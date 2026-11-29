@@ -596,8 +596,6 @@ fn the_jailer_is_told_the_cgroup_parent_and_the_limits() {
             CGROUP_PARENT,
             "--new-pid-ns",
             "--cgroup",
-            "cpu.max=200000 100000",
-            "--cgroup",
             "cpu.weight=200",
             "--cgroup",
             "memory.max=805306368",
@@ -787,24 +785,31 @@ fn firecracker_logs_warnings_to_its_own_pipe_after_the_one_separator_the_jailer_
 }
 
 #[test]
-fn fractional_cpu_quota_respects_kernel_granularity() {
-    assert_eq!(cpu_quota(250), (25000, 100000));
-    assert_eq!(cpu_quota(1), (1000, 1000000));
-    assert_eq!(cpu_quota(10), (1000, 100000));
-    let jail = Jail {
-        jailer: "jailer".into(),
-        base: "/tmp/jail".into(),
-        uid: 1,
-        gid: 1,
-        cpu_millis: 250,
-        memory_mb: 128,
-    };
-    let args: Vec<_> = jailer_args(&jail, "m_abc123", Path::new("firecracker"))
-        .into_iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    assert!(args.iter().any(|a| a == "cpu.max=25000 100000"));
-    assert!(args.iter().any(|a| a == "cpu.weight=25"));
+fn cpu_has_a_weight_by_size_and_no_ceiling() {
+    for (millis, weight) in [
+        (250, "cpu.weight=25"),
+        (1, "cpu.weight=1"),
+        (4000, "cpu.weight=400"),
+    ] {
+        let jail = Jail {
+            jailer: "jailer".into(),
+            base: "/tmp/jail".into(),
+            uid: 1,
+            gid: 1,
+            cpu_millis: millis,
+            memory_mb: 128,
+        };
+        let args: Vec<_> = jailer_args(&jail, "m_abc123", Path::new("firecracker"))
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == weight), "{millis}m: {args:?}");
+        // Idle CPU above the size is the machine's to use (ADR 0150).
+        assert!(
+            !args.iter().any(|a| a.starts_with("cpu.max")),
+            "{millis}m: {args:?}"
+        );
+    }
 }
 
 #[tokio::test]
