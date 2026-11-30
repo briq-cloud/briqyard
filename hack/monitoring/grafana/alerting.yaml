@@ -200,8 +200,10 @@ groups:
             datasourceUid: briqyard-prometheus
             model:
               refId: A
-              # The fleet retries once a minute; a failed outcome in each of fifteen minutes is a
-              # store that refuses, long before the three hours the last ack takes to read stale.
+              # The fleet retries a minute after each attempt, and a write that times out takes 30
+              # seconds, so a store that refuses fails every 60 to 90 seconds: more than five in
+              # fifteen minutes is a store that refuses, long before the three hours the last ack
+              # takes to read stale.
               expr: 'sum by (instance, job) (increase(briqyard_fleet_registry_backup_caller_outcomes_total{outcome="failed"}[15m]))'
               instant: true
           - refId: C
@@ -211,7 +213,7 @@ groups:
               type: threshold
               expression: A
               conditions:
-                - evaluator: { type: gt, params: [10] }
+                - evaluator: { type: gt, params: [5] }
         noDataState: OK
         execErrState: Error
         for: 5m

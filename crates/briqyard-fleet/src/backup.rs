@@ -335,8 +335,8 @@ fn without_telemetry(reg: &Registry) -> Registry {
 /// again from its hosts or can lose for ten minutes: the namespaces and their pins, the machines
 /// and endpoints, the versions and their floor, the replay routes and admissions, and each
 /// host's list of namespaces. What stays is what only the fleet knows: each host's identity,
-/// token, pin and pool key, the retired keys, the join tokens, the namespace moves and the
-/// placement settings (ADR 0151).
+/// token, pin and pool key, the retired keys, the join tokens and the namespace moves (ADR
+/// 0151).
 fn settled_digest(reg: &Registry) -> [u8; 32] {
     let mut settled = without_telemetry(reg);
     settled
@@ -1729,24 +1729,33 @@ pub(super) mod tests {
         reg.lock().unwrap().hosts.get_mut("h1").unwrap().token = "t2".into();
         assert!(push().await.unwrap());
         assert_eq!(count(), 4);
+        reg.lock()
+            .unwrap()
+            .hosts
+            .get_mut("h1")
+            .unwrap()
+            .tls_fingerprint = "ab".repeat(32);
+        assert!(push().await.unwrap());
+        assert_eq!(count(), 5);
         reg.lock().unwrap().retired_keys.push(RetiredKey {
             host: "gone".into(),
             key: PoolKey::default(),
             retired_at: chrono::Utc::now(),
         });
         assert!(push().await.unwrap());
-        assert_eq!(count(), 5);
+        assert_eq!(count(), 6);
         // Churn alone after those: nothing for ten minutes, then the newest.
         churn(&reg, 4);
         assert!(!push().await.unwrap());
         b.last.lock().unwrap().published =
             Instant::now().checked_sub(CHURN_REFRESH + Duration::from_secs(1));
         assert!(push().await.unwrap());
-        assert_eq!(count(), 6);
+        assert_eq!(count(), 7);
     }
 
     /// `briqyard-fleet restore` puts the floor past what the backup holds: the backup lags the
-    /// fleet by the churn refresh or, after a store failure, by hours: no create after it may repeat a version.
+    /// fleet by the churn refresh or, after a store failure, by hours: no create after it may
+    /// repeat a version.
     #[tokio::test]
     async fn a_restore_raises_the_version_floor() {
         let dir = tempfile::tempdir().unwrap();
@@ -1774,9 +1783,9 @@ pub(super) mod tests {
         let path = dir.path().join("state").join("registry.json");
         crate::restore(&cfg, &path, &key, LATEST).await.unwrap();
         let mut restored = Registry::load(&path).unwrap();
-        assert!(restored.namespace_version_floor > 60 + 100_000);
+        assert_eq!(restored.namespace_version_floor, 60 + 1_000_000);
         restored.note_namespace_create("a");
-        assert!(restored.namespace_version("a") > 60 + 100_000);
+        assert!(restored.namespace_version("a") > 60 + 1_000_000);
     }
 
     fn synthetic_panic() -> Result<()> {

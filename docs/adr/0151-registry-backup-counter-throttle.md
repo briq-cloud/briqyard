@@ -20,19 +20,27 @@ routes and the admissions (ADR 0128), and each host's list of namespaces.
 differs from the last write only in that churn (`settled_digest`) is written again after ten
 minutes, not at once, which is about 144 versions a day instead of 1,430. What is written at once,
 as before: each host's identity, token, TLS pin and pool key, its state, the retired keys, the join
-tokens, the namespace moves and the placement settings. Telemetry alone still waits an hour. The
+tokens and the namespace moves. Telemetry alone still waits an hour. The
 daily object is written in the same turn, so it can lag by the same ten minutes.
 
 **The cost, stated.** A restore from the newest object can miss up to ten minutes of pins,
 machine and endpoint mappings, replay routes and admissions, and the namespaces created in them.
 A client retrying a create it made in those ten minutes, after a total loss of the fleet's disk,
 may be treated as a new request. Hosts' heartbeats teach a restored fleet its machines, namespaces
-and pins; a replay route or admission lost to the restore is the one thing they cannot return.
+and pins once each host has reported; a replay route or admission lost to the restore is the one
+thing they cannot return. Until a host reports, a restored fleet does not know the namespaces
+younger than ten minutes on it: a create or a gateway request for one that arrives first, or while
+that host is down or cut off, finds no pin and is placed afresh, possibly on another host, so the
+namespace exists on two. The same race existed for namespaces under one minute old; short-lived
+sandbox namespaces make it larger. A restore therefore lets every host report before it admits
+creates (docs/FLEET-OPERATIONS.md), and treats a host that stays silent as holding unknown
+namespaces.
 ADR 0032 already accepts losing the last minute on that loss; this widens the same loss from one
 minute to ten, only for what a create or a delete moves, and never for a key, a token or a host.
 
 **A restore raises the version floor.** `briqyard-fleet restore` puts `namespace_version_floor`
-past every version it reads, by a million. A backup lags the fleet it restores by the refresh at
+past every version it reads, by a million, which exceeds any gap in practice but is not a bound: a namespace that moved on by
+more than a million versions after the last covered write could repeat one. A backup lags the fleet it restores by the refresh at
 best and by hours when the store failed (this incident) or a daily object is named; a version is
 held only in an in-process wait and in the move fence key persisted in the same snapshot, and a
 restart ends the waits, so a create after a restore never gets a version a stale answer held (ADR
@@ -42,13 +50,13 @@ restart ends the waits, so a create after a restore never gets a version a stale
 read the bucket's configuration (its policy gives it `fleet/` objects only). The fleet exposes
 `briqyard_fleet_registry_backup_latest_puts_total` and `..._latest_put_bytes_total`, acknowledged
 writes of the newest object and their sealed bytes since it started. A warning fires over 400 writes
-or 100 MiB in a day (normal: about 144 and 30 MB), and another when failed writes grow for fifteen
-minutes (this incident took 3 h 20 min to page). Neither sees the bucket's own count, a prune or its
+or 100 MiB in a day (normal: about 144 and 30 MB), and another when more than five writes fail in
+fifteen minutes (this incident took 3 h 20 min to page). Neither sees the bucket's own count, a prune or its
 expiry: counting the object's versions needs the owner's key, outside the fleet.
 
 ## Consequences
 
 The newest object may lag the churn by up to ten minutes, and the day's last object by the same.
 Nothing a restore cannot re-learn lags. The bucket's lifecycle rule (`expire-old-fleet-versions`,
-one day) matched `infra/scaleway/storage.mjs` but expired nothing on 2026-11-30: still to ask the
+one day) matched the declared configuration but expired nothing on 2026-11-30: still to ask the
 store's support. Until it works, even 144 versions a day fill an object in weeks, not days.

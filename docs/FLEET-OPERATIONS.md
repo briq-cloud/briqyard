@@ -189,7 +189,9 @@ briqyard-fleet restore --identity fleet-backup.key        # --from fleet/registr
 which writes the registry (`0600`), refuses to write over one, and prints what the fleet will
 trust: each host's id, url, pin prefix, token and pool key there or not, and the newest
 heartbeat in the backup. Check them, then start the fleet and remove the identity from the
-host. From the backup's last minute, a restore does not bring back an added host not yet
+host. A backup can be up to ten minutes behind on pins, so let every host report (`briqyard host ls`
+shows each one ready) before you admit creates, and treat a host that stays silent as holding
+namespaces the fleet does not know. From the backup's last minute, a restore does not bring back an added host not yet
 keyed (add it again), a rotated token (put it in the record), a drain, or a forget. Placements made since the backup come back from the hosts' heartbeats.
 `age -d -i fleet-backup.key registry.json.age | zstd -dcf` reads a backup without us (the sealed plaintext is zstd-compressed JSON since 0.2.11; `-f` passes an older, plain one through).
 
