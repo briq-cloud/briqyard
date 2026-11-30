@@ -23,7 +23,7 @@ all are deleted on success, failure or handled interruption.
 | `BENCH_TLS_SERVER`, `BENCH_STREAM_CLIENT` | `rust` for high-concurrency stream tests; defaults `python` |
 | `BENCH_NAMESPACE_GATEWAY` |1 uses the native gateway role and verifies consumer-driven start/stop plus host CPU reservations |
 | `BENCH_VCPUS` | Guest CPU topology, default1 |
-| `BENCH_NATIVE_CPU_MILLIS` | Set the native API CPU limit at boot; must match a single measured quota |
+| `BENCH_NATIVE_CPU_MILLIS` | Set the native API CPU reservation at boot (its weight, no quota); must match a single measured size |
 | `BENCH_MEMORY_MB` | Gateway guest memory, default128 |
 | `BENCH_CPU_MILLIS` | Comma-separated quotas applied after boot |
 | `BENCH_HELD_BODIES`, `BENCH_MAX_BODY_MB`, `BENCH_MAX_CONNECTIONS` | Gateway resource controls |
