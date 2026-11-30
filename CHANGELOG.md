@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.19 — 2026-11-30
+
+### Upgrade notes
+
+- Exec on a machine whose guest floods its disk waits out a slow vsock handshake instead of failing: `guestc::dial` waits up to 15 s (was 5 s) for the `OK` on its one connection, and the machine dispatch routes (exec, session, ping, and the `/files/...` stream and its capability ping) are bounded at 20 s per step (was 10 s); the exec stream route pings for the capability first and then dispatches, each step bounded at 20 s, so it can take up to about 40 s (was about 20 s). A silent handshake reports its own error (#284, ADR 0152; validation on real hosts is pending). Resets before the `OK` are still retried, and nothing is written before it, so a request is never sent twice.
+- Scoped and guarded execution keep their 10 s bounds; their handshake is now cut at 10 s instead of 5 s. Control exchanges (freeze, thaw, sync, destination control) stay at 10 s. The probe kill path bounds its guest shutdown at 5 s, so it does not hold the machine lock longer.
+- Pings with no outer bound (assigned-run settle, adoption, bind, template sealing and template start) now wait up to 15 s per handshake attempt for a silent handshake instead of 5 s. A reset is retried, up to four attempts in all, each with its own wait, so a stalled guest's worst case for those steps goes from about 20 s to about 60 s.
+- API clients that bound a synchronous exec at command timeout + 15 s must allow more than 20 s beyond the command timeout; briq's provider margin is raised with this release (ADR 0152).
+- Daemon-only change: the fleet, the CLI, the bootstrap and `briqyard-api` are unchanged since 0.2.18. Guest-init code, its dependencies' code and the toolchain are unchanged; confirm the candidate init checksum against 0.2.18 before reusing existing seeds.
+- No wire format change. Roll the fleet and every host in the usual order.
+
+### Fixes
+
+- wait out a slow vsock handshake under guest disk load (#284) ([0a276dac](https://github.com/briq-cloud/briqyard/commit/0a276dac811dcd0985e349a8bd4f51e0c648dc4e))
+
 ## 0.2.18 — 2026-11-30
 
 ### Upgrade notes
