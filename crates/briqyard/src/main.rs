@@ -407,7 +407,8 @@ struct RunArgs {
     labels: Vec<String>,
     #[arg(long, default_value_t = 1)]
     vcpus: u32,
-    /// CPU-time limit in millicores; omitted is 1000 per guest vCPU
+    /// CPU reserved in millicores (placement and weight; idle CPU above it is usable); omitted
+    /// is 1000 per guest vCPU
     #[arg(long)]
     cpu_millis: Option<u32>,
     /// Memory in MB

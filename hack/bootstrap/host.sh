@@ -373,7 +373,7 @@ cpu_performance() {
   fi
   if [ -e "$turbo" ]; then
     { echo 0 > "$turbo"; } 2>/dev/null || true
-    if [ "$(cat "$turbo" 2>/dev/null)" = 0 ]; then boost=on; else
+    if [ "$(cat "$turbo" 2>/dev/null)" = 0 ]; then [ "$boost" = off ] || boost=on; else
       boost=off
       echo "   warning: the kernel refuses turbo: enable Turbo Boost in the firmware, then reboot"
     fi
