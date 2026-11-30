@@ -280,7 +280,7 @@ fn describe_shows_the_machine_then_its_events() {
             "               liveness exec test -f /tmp/alive, every 10 s: not run yet",
             "IP:            10.64.1.2",
             "Size:          1 vCPU, 256 MB",
-            "CPU limit:     1000m",
+            "CPU reserved:  1000m",
             "Volume:        2 GB at /data",
             "Disk limits:   32MB/s 4000io each, 10s burst",
             "Egress:        via:gateway",

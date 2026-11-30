@@ -354,6 +354,47 @@ fetch() {
   mv "$tmp" "$dest"
 }
 
+# Each core boosts, and every policy runs the performance governor (ADR 0150): a briq's vCPU is a
+# host thread, so the host's frequency policy is its speed. A tmpfiles rule sets both again at
+# every boot. A setting the host refuses is a warning, never a failed install: amd-pstate refuses
+# boost for the whole boot when the firmware started with it disabled (HWCR.CpbDis), and only the
+# firmware can change that. `$1` is the sysfs root, `$2` the rule file; a host without cpufreq
+# gets no rule.
+cpu_performance() {
+  local sys=$1 conf=$2 rules="" policy boost=n/a governor=n/a
+  local knob=$sys/devices/system/cpu/cpufreq/boost turbo=$sys/devices/system/cpu/intel_pstate/no_turbo
+  if [ -e "$knob" ]; then
+    { echo 1 > "$knob"; } 2>/dev/null || true
+    if [ "$(cat "$knob" 2>/dev/null)" = 1 ]; then boost=on; else
+      boost=off
+      echo "   warning: the kernel refuses boost (firmware started with Core Performance Boost off): enable it in the firmware, then reboot"
+    fi
+    rules+="w /sys/devices/system/cpu/cpufreq/boost - - - - 1"$'\n'
+  fi
+  if [ -e "$turbo" ]; then
+    { echo 0 > "$turbo"; } 2>/dev/null || true
+    if [ "$(cat "$turbo" 2>/dev/null)" = 0 ]; then [ "$boost" = off ] || boost=on; else
+      boost=off
+      echo "   warning: the kernel refuses turbo: enable Turbo Boost in the firmware, then reboot"
+    fi
+    rules+="w /sys/devices/system/cpu/intel_pstate/no_turbo - - - - 0"$'\n'
+  fi
+  for policy in "$sys"/devices/system/cpu/cpufreq/policy*/scaling_governor; do
+    [ -e "$policy" ] || continue
+    { echo performance > "$policy"; } 2>/dev/null || true
+    if [ "$(cat "$policy" 2>/dev/null)" = performance ]; then
+      [ "$governor" = mixed ] || governor=performance
+    else
+      governor=mixed
+      echo "   warning: $policy refuses the performance governor"
+    fi
+    [[ "$rules" = *scaling_governor* ]] || rules+="w /sys/devices/system/cpu/cpufreq/policy*/scaling_governor - - - - performance"$'\n'
+  done
+  mkdir -p "$(dirname "$conf")"
+  if [ -n "$rules" ]; then printf '%s' "$rules" > "$conf"; else rm -f "$conf"; fi
+  echo "   boost $boost, governor $governor"
+}
+
 host_provision() {
 # Read-only safety checks before maintenance which could reclaim host memory.
 # Memory ancestor policy preflight.
@@ -490,6 +531,9 @@ if [ -e /sys/kernel/mm/ksm/run ]; then
   mkdir -p /etc/tmpfiles.d
   echo 'w /sys/kernel/mm/ksm/run - - - - 0' > /etc/tmpfiles.d/briqyard-memory.conf
 fi
+
+echo "== cpu performance"
+cpu_performance /sys /etc/tmpfiles.d/briqyard-cpu.conf
 
 echo "== no crash dumps"
 # A kernel crash dump is the whole memory, guests' included, written to /var/crash in clear.
