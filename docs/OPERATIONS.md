@@ -1295,9 +1295,12 @@ goes into a runner group limited to this repository, the KVM job runs on `push` 
 
 ### CPU reservations
 
-`size.vcpus` is the guest topology. Optional `size.cpu_millis` limits CPU time in thousandths
-of a CPU, between 1 and `vcpus × 1000`; omission keeps the whole-CPU limit. Fractional
-limits require the jailer and cgroup v2. The CLI accepts `--cpu-millis` on machine run/set,
+`size.vcpus` is the guest topology. Optional `size.cpu_millis` reserves CPU in thousandths
+of a CPU, between 1 and `vcpus × 1000`; omission reserves whole CPUs. The reservation is what
+placement and quotas count and the machine's `cpu.weight` when the host is busy; there is no
+`cpu.max`, so an idle host lets a machine use more (ADR 0150). A running machine keeps the
+ceiling of the runtime that started it until its next start. Fractional reservations require
+the jailer and cgroup v2. The CLI accepts `--cpu-millis` on machine run/set,
 namespace gateway set and namespace quota set. Reports expose precise `cpu_millis`
 separately from guest CPU count. Both legacy `vcpus × 1000` and explicit `cpu_millis`
 quotas apply when both are set.

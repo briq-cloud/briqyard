@@ -2,7 +2,7 @@
 import unittest
 
 from bootstrap_tests.delivery import BootstrapDelivery
-from bootstrap_tests.host import DroppedNestedClass, InstallerLock, PoolKeyRetry, UnknownClass
+from bootstrap_tests.host import CpuPerformance, DroppedNestedClass, InstallerLock, PoolKeyRetry, UnknownClass
 from bootstrap_tests.runtime import AssignmentCompatibility, BootstrapRelease
 from bootstrap_tests.wireguard import WireguardPeers, WireguardRun
 
