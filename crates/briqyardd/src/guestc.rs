@@ -288,10 +288,23 @@ pub struct Unreachable(pub String);
 /// request was written: nothing reached the guest, so the handshake is tried again, a few
 /// times, then reported as an unreachable guest. Only the handshake is retried: once a request
 /// is sent, a command may have started and is never sent twice.
+///
+/// A handshake that gets no answer within `HANDSHAKE_WAIT` is tried again on a new connection
+/// until `HANDSHAKE_BUDGET` has passed: Firecracker answers the `CONNECT` line from the same
+/// event loop that serves the machine's disks, and a guest flooding its disk can hold that loop
+/// in host writeback for several seconds. No request is written before the `OK`, so nothing
+/// reached the guest; a late `OK` on the dropped connection reaches a closed socket.
 pub async fn dial(uds: &Path) -> Result<UnixStream> {
+    let start = tokio::time::Instant::now();
     let mut attempt = 1;
     loop {
         match handshake(uds).await {
+            Err(Handshake::Silent) if start.elapsed() + HANDSHAKE_WAIT <= HANDSHAKE_BUDGET => {}
+            Err(Handshake::Silent) => {
+                return Err(anyhow!(
+                    "vsock connect: no answer within {HANDSHAKE_BUDGET:?}"
+                ))
+            }
             Err(Handshake::Reset(_)) if attempt < HANDSHAKE_ATTEMPTS => {
                 attempt += 1;
                 tokio::time::sleep(HANDSHAKE_PAUSE * attempt).await;
@@ -311,10 +324,14 @@ pub async fn dial(uds: &Path) -> Result<UnixStream> {
 
 const HANDSHAKE_ATTEMPTS: u32 = 4;
 const HANDSHAKE_PAUSE: Duration = Duration::from_millis(100);
+const HANDSHAKE_WAIT: Duration = Duration::from_secs(5);
+const HANDSHAKE_BUDGET: Duration = Duration::from_secs(30);
 
 enum Handshake {
     /// The socket was reset before the guest answered: nothing was delivered.
     Reset(std::io::Error),
+    /// No answer to `CONNECT` within `HANDSHAKE_WAIT`: nothing was delivered.
+    Silent,
     Failed(anyhow::Error),
 }
 
@@ -341,9 +358,9 @@ async fn handshake(uds: &Path) -> std::result::Result<UnixStream, Handshake> {
         .await?;
     let mut r = BufReader::new(s);
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), r.read_line(&mut line))
+    tokio::time::timeout(HANDSHAKE_WAIT, r.read_line(&mut line))
         .await
-        .map_err(|e| Handshake::Failed(anyhow::Error::new(e).context("vsock connect")))??;
+        .map_err(|_| Handshake::Silent)??;
     if !line.starts_with("OK ") {
         return Err(Handshake::Failed(
             Unreachable(format!("vsock connect refused: {}", line.trim())).into(),
@@ -888,6 +905,61 @@ mod tests {
             let _ = dialed;
             server.abort();
         }
+    }
+
+    /// A stand-in whose first `silent` connections read the `CONNECT` line and never answer, as
+    /// Firecracker does while its event loop is held in host writeback, then answers `OK`. It
+    /// returns how many connections it saw and whether a request came on a silent one.
+    fn serve_silent_then_ok(uds: &Path, silent: usize) -> tokio::task::JoinHandle<(usize, bool)> {
+        let ln = UnixListener::bind(uds).unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            let mut seen = 0;
+            loop {
+                let (s, _) = ln.accept().await.unwrap();
+                seen += 1;
+                let mut r = BufReader::new(s);
+                let mut line = String::new();
+                r.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("CONNECT {}\n", guest::PORT));
+                if seen <= silent {
+                    held.push(r);
+                    continue;
+                }
+                r.get_mut().write_all(OK.as_bytes()).await.unwrap();
+                let mut early = false;
+                for mut h in held {
+                    let mut one = [0u8; 1];
+                    early |= matches!(
+                        tokio::time::timeout(Duration::from_millis(1), h.read(&mut one)).await,
+                        Ok(Ok(n)) if n > 0
+                    );
+                }
+                return (seen, early);
+            }
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_handshake_is_tried_again_without_sending_anything() {
+        let (_dir, path) = socket();
+        let server = serve_silent_then_ok(&path, 3);
+        let _s = dial(&path).await.expect("the fourth handshake answers");
+        let (seen, early) = server.await.unwrap();
+        assert_eq!(seen, 4);
+        assert!(!early, "a request went out on an unanswered handshake");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_handshake_gives_up_after_the_budget() {
+        let (_dir, path) = socket();
+        let server = serve_silent_then_ok(&path, usize::MAX);
+        let start = tokio::time::Instant::now();
+        let err = dial(&path).await.unwrap_err();
+        assert_eq!(err.to_string(), "vsock connect: no answer within 30s");
+        assert!(!err.is::<Unreachable>());
+        assert_eq!(start.elapsed(), HANDSHAKE_BUDGET);
+        server.abort();
     }
 
     #[test]
