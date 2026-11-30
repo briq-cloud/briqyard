@@ -191,6 +191,37 @@ groups:
         annotations:
           summary: "{{ .Labels.instance }} has not published its registry backup for three hours: no new pool key is handed out and a lost registry is not recoverable."
           description: "The fleet's log has `registry backup` at error with the store's answer; see the runbook's table."
+      - uid: briqyard-registry-backup-write-rate
+        title: "Registry backup writing too fast"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              # 1 when the fleet acknowledged over 400 writes (a counter alone is written every
+              # ten minutes: about 144 a day) or over 100 MiB of them in a day, 0 otherwise. Each
+              # write is a version of one object in a bucket that keeps them and refuses writes
+              # to an object that holds too many. A fleet without a backup reads 0.
+              expr: '((increase(briqyard_fleet_registry_backup_latest_puts_total[24h]) > bool 400) + (increase(briqyard_fleet_registry_backup_latest_put_bytes_total[24h]) > bool 104857600)) * on(instance, job) briqyard_fleet_registry_backup_configured'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ .Labels.instance }} wrote its registry backup far more often than expected in a day: the object's versions are filling."
+          description: "Count the object's versions with the bucket's owner key and prune the old ones (the runbook); then find what changes the registry so often. The counters measure writes since the fleet started, not the versions the bucket holds."
       - uid: briqyard-out-of-room
         title: "Creates refused: no room"
         condition: C

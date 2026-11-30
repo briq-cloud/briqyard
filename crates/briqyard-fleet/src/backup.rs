@@ -22,6 +22,11 @@ pub const LATEST: &str = "fleet/registry.json.age";
 /// change reached that limit in days and then failed for good. A registry at rest is written
 /// after this long too, so its backup is never older and a broken store shows.
 const TELEMETRY_REFRESH: std::time::Duration = std::time::Duration::from_secs(3600);
+/// A registry whose only change is a version counter (`namespace_version_floor`, the version of
+/// each namespace: every create moves them) is written again after this long. A counter is not
+/// worth a version a minute, and a restore raises the floor past anything lost here
+/// (`Registry::raise_floor_after_restore`).
+const COUNTER_REFRESH: std::time::Duration = std::time::Duration::from_secs(600);
 /// A write of the registry is given this long, retries included: a key request waits on it,
 /// and the store's client retries for minutes, which suits a machine's backup.
 const PUT_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
@@ -37,6 +42,9 @@ pub struct Backup {
     target: AckTarget,
     blocked: Arc<AtomicBool>,
     caller_outcomes: [AtomicU64; 4],
+    /// Acknowledged writes of `LATEST` since this process started, and their sealed bytes: each
+    /// one is a version in a bucket that keeps them.
+    latest_puts: Arc<[AtomicU64; 2]>,
 }
 
 /// The keys the store acknowledged, by `ack_id`, kept in a file beside the registry so that a
@@ -180,6 +188,8 @@ struct Written {
     /// The digest of the registry without its heartbeat telemetry (`stable_digest`), and when
     /// it was written: what decides that a change is only telemetry.
     stable: Option<[u8; 32]>,
+    /// The digest without the version counters either (`settled_digest`).
+    settled: Option<[u8; 32]>,
     published: Option<std::time::Instant>,
     ack_timestamp_seconds: Option<u64>,
     /// The pool key of each host in it.
@@ -192,6 +202,8 @@ pub struct Observation {
     pub publication_observed: Option<bool>,
     pub last_ack_timestamp_seconds: Option<u64>,
     pub caller_outcomes: [u64; 4],
+    /// Acknowledged writes of the newest object, and their bytes.
+    pub latest_puts: [u64; 2],
     /// match, mismatch, unknown (one-hot when rendered).
     pub durable_match: usize,
 }
@@ -206,6 +218,7 @@ pub fn observe(
         publication_observed: Some(false),
         last_ack_timestamp_seconds: None,
         caller_outcomes: [0; 4],
+        latest_puts: [0; 2],
         durable_match: 2,
     };
     let Some(backup) = backup else {
@@ -213,6 +226,8 @@ pub fn observe(
     };
     observation.caller_outcomes =
         std::array::from_fn(|i| backup.caller_outcomes[i].load(Ordering::Relaxed));
+    observation.latest_puts =
+        std::array::from_fn(|i| backup.latest_puts[i].load(Ordering::Relaxed));
     let Ok(last) = backup.last.try_lock() else {
         observation.publication_observed = None;
         return observation;
@@ -298,6 +313,10 @@ where
 /// disk, conditions, the machine count, the boot queue): the next report after a restore is the truth for all
 /// of them. Two registries with the same digest differ in nothing a restore needs.
 fn stable_digest(reg: &Registry) -> [u8; 32] {
+    Sha256::digest(encode(&without_telemetry(reg))).into()
+}
+
+fn without_telemetry(reg: &Registry) -> Registry {
     let mut stable = reg.clone();
     for h in stable.hosts.values_mut() {
         h.last_seen = chrono::DateTime::UNIX_EPOCH;
@@ -308,7 +327,16 @@ fn stable_digest(reg: &Registry) -> [u8; 32] {
         h.boots_at_once = None;
         h.boot_queue = None;
     }
-    Sha256::digest(encode(&stable)).into()
+    stable
+}
+
+/// `stable_digest` without the version counters too: `namespace_version_floor` and the version
+/// of each namespace, which every create moves (the keys stay: a namespace's arrival counts).
+fn settled_digest(reg: &Registry) -> [u8; 32] {
+    let mut settled = without_telemetry(reg);
+    settled.namespace_version_floor = 0;
+    settled.namespace_versions.values_mut().for_each(|v| *v = 0);
+    Sha256::digest(encode(&settled)).into()
 }
 
 /// The registry as written: the same bytes as `registry.json`.
@@ -335,6 +363,7 @@ impl Backup {
             },
             blocked: Default::default(),
             caller_outcomes: Default::default(),
+            latest_puts: Default::default(),
         }))
     }
 
@@ -427,17 +456,17 @@ impl Backup {
                 }
             }
             let stable = stable_digest(&reg);
-            let telemetry_only = {
+            let settled = settled_digest(&reg);
+            let unchanged_for_a_restore = {
                 let last = self
                     .last
                     .lock()
                     .map_err(|_| anyhow!("backup ACK cache unavailable"))?;
-                last.stable == Some(stable)
-                    && last
-                        .published
-                        .is_some_and(|at| at.elapsed() < TELEMETRY_REFRESH)
+                let within = |limit| last.published.is_some_and(|at| at.elapsed() < limit);
+                (last.stable == Some(stable) && within(TELEMETRY_REFRESH))
+                    || (last.settled == Some(settled) && within(COUNTER_REFRESH))
             };
-            if telemetry_only {
+            if unchanged_for_a_restore {
                 return Ok(false);
             }
             let recipient = self.recipient.clone();
@@ -445,6 +474,7 @@ impl Backup {
                 ack_timestamp_seconds: None,
                 digest: Some(digest),
                 stable: Some(stable),
+                settled: Some(settled),
                 published: Some(std::time::Instant::now()),
                 keys: reg
                     .hosts
@@ -462,6 +492,7 @@ impl Backup {
             ];
             let last = self.last.clone();
             let acks = self.acks.clone();
+            let latest_puts = self.latest_puts.clone();
             let mut guard = Publication {
                 _turn: turn,
                 blocked: self.blocked.clone(),
@@ -480,6 +511,7 @@ impl Backup {
                             .map_err(|e| anyhow!("seal the registry: {e}"))??
                             .into();
                     for object in objects {
+                        let latest = object == LATEST;
                         let future = put(object.clone(), sealed.clone());
                         tokio::pin!(future);
                         tokio::select! {
@@ -495,6 +527,10 @@ impl Backup {
                             }
                         }
                         .context("write the registry's backup")?;
+                        if latest {
+                            latest_puts[0].fetch_add(1, Ordering::Relaxed);
+                            latest_puts[1].fetch_add(sealed.len() as u64, Ordering::Relaxed);
+                        }
                     }
                     written.ack_timestamp_seconds = clock();
                     // Only now that the store acknowledged both objects.
@@ -1527,6 +1563,152 @@ pub(super) mod tests {
         }
         assert!(push().await.unwrap());
         assert_eq!(count(LATEST), 4);
+    }
+
+    /// Every create moves `namespace_version_floor` and the version of its namespace, so a busy
+    /// fleet changed the registry every minute and wrote a version a minute (7,363 of them
+    /// in five days, then the store refused). A counter alone is written every ten minutes.
+    #[tokio::test]
+    async fn version_counters_write_a_version_every_ten_minutes_at_most() {
+        const LIMIT: usize = 1000;
+        let (_dir, b, reg) = fixture();
+        reg.lock()
+            .unwrap()
+            .namespace_versions
+            .insert("n1".into(), 1);
+        let versions: Arc<Mutex<HashMap<String, usize>>> = Default::default();
+        let store = versions.clone();
+        let put = move |object: String, _: Arc<[u8]>| {
+            let store = store.clone();
+            async move {
+                let mut store = store.lock().unwrap();
+                let n = store.entry(object).or_default();
+                if *n >= LIMIT {
+                    bail!("400 Bad Request: the current object has too many versions");
+                }
+                *n += 1;
+                Ok(())
+            }
+        };
+        let push = || bounded(b.push_with(&reg, put.clone()));
+        let count = |object: &str| versions.lock().unwrap()[object];
+        let age = |b: &Backup, by: Duration| {
+            b.last.lock().unwrap().published = Instant::now().checked_sub(by);
+        };
+        assert!(push().await.unwrap());
+        // Three days of creates, one a minute: a write each ten minutes, 433 versions.
+        for minute in 1..=3 * 24 * 60u64 {
+            {
+                let mut reg = reg.lock().unwrap();
+                reg.namespace_version_floor += 1;
+                *reg.namespace_versions.get_mut("n1").unwrap() += 1;
+                let h = reg.hosts.get_mut("h1").unwrap();
+                h.last_seen += chrono::Duration::seconds(60);
+                h.used.memory_mb = (minute % 97) as u32;
+            }
+            if minute % 10 == 0 {
+                age(&b, COUNTER_REFRESH + Duration::from_secs(1));
+                assert!(push().await.unwrap(), "minute {minute}");
+            } else {
+                assert!(!push().await.unwrap(), "minute {minute}");
+            }
+        }
+        assert_eq!(count(LATEST), 1 + 3 * 24 * 6);
+        // Counted: each acknowledged write of the newest object and its sealed bytes.
+        let puts = [
+            b.latest_puts[0].load(Ordering::Relaxed),
+            b.latest_puts[1].load(Ordering::Relaxed),
+        ];
+        assert_eq!(puts[0], count(LATEST) as u64);
+        assert!(puts[1] > 0);
+        assert_eq!(
+            observe(
+                Some(&b),
+                &tokio::sync::Mutex::new(None),
+                &AtomicBool::new(false)
+            )
+            .latest_puts,
+            puts
+        );
+    }
+
+    /// Only counters wait: a change a restore needs, even one that also moves a counter, is
+    /// written at once, and so is a namespace's arrival.
+    #[tokio::test]
+    async fn a_change_a_restore_needs_is_written_at_once_with_the_counters() {
+        let (_dir, b, reg) = fixture();
+        let versions: Arc<Mutex<HashMap<String, usize>>> = Default::default();
+        let store = versions.clone();
+        let put = move |object: String, _: Arc<[u8]>| {
+            let store = store.clone();
+            async move {
+                *store.lock().unwrap().entry(object).or_default() += 1;
+                Ok(())
+            }
+        };
+        let push = || bounded(b.push_with(&reg, put.clone()));
+        let count = || versions.lock().unwrap()[LATEST];
+        assert!(push().await.unwrap());
+        reg.lock().unwrap().namespace_version_floor += 3;
+        assert!(!push().await.unwrap());
+        assert_eq!(count(), 1);
+        {
+            let mut reg = reg.lock().unwrap();
+            reg.namespace_version_floor += 1;
+            reg.namespaces.insert("n1".into(), "h1".into());
+        }
+        assert!(push().await.unwrap());
+        assert_eq!(count(), 2);
+        reg.lock()
+            .unwrap()
+            .namespace_versions
+            .insert("n2".into(), 1);
+        assert!(push().await.unwrap());
+        assert_eq!(count(), 3);
+        // Counters alone: nothing for ten minutes, then the newest values.
+        reg.lock()
+            .unwrap()
+            .namespace_versions
+            .insert("n2".into(), 9);
+        assert!(!push().await.unwrap());
+        b.last.lock().unwrap().published =
+            Instant::now().checked_sub(COUNTER_REFRESH + Duration::from_secs(1));
+        assert!(push().await.unwrap());
+        assert_eq!(count(), 4);
+    }
+
+    /// `briqyard-fleet restore` puts the floor past what the backup holds: the backup lags the
+    /// fleet by up to the counter refresh, and no create after it may repeat a version.
+    #[tokio::test]
+    async fn a_restore_raises_the_version_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("backup.key");
+        let store = dir.path().join("store");
+        let b = backup(&store, &keygen(&key).unwrap());
+        let mut reg = Registry::default();
+        reg.namespace_version_floor = 50;
+        reg.namespace_versions.insert("a".into(), 60);
+        assert!(b.push(&RegLock::new(reg)).await.unwrap());
+        let cfg = crate::config::Config {
+            state_dir: dir.path().join("state"),
+            backup: crate::config::Backup {
+                store: format!("file://{}", store.display()),
+                recipient: std::fs::read_to_string(&key)
+                    .unwrap()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("# public key: "))
+                    .unwrap()
+                    .to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let path = dir.path().join("state").join("registry.json");
+        crate::restore(&cfg, &path, &key, LATEST).await.unwrap();
+        let mut restored = Registry::load(&path).unwrap();
+        assert!(restored.namespace_version_floor > 60 + 100_000);
+        restored.note_namespace_create("a");
+        assert!(restored.namespace_version("a") > 60 + 100_000);
     }
 
     fn synthetic_panic() -> Result<()> {

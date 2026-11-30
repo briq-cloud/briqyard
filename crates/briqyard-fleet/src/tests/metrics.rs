@@ -476,6 +476,8 @@ fn check_backup_contract(text: &str) {
         ("publication_observed", "gauge", "Process-local observation of a fully acknowledged registry snapshot; NaN when the ACK cache is unavailable, not current store coverage."),
         ("last_ack_timestamp_seconds", "gauge", "Process-local receipt time of the last fully acknowledged registry snapshot; NaN when absent or unavailable, not data age or remote commit time."),
         ("caller_outcomes_total", "counter", "Process-local settled registry push caller outcomes; failed or canceled callers may still have a worker commit a later ACK."),
+        ("latest_puts_total", "counter", "Acknowledged writes of the newest registry backup object since the process started; each is a version in a versioned bucket."),
+        ("latest_put_bytes_total", "counter", "Sealed bytes of those writes since the process started; the store limits what old versions of one object may hold."),
         ("last_ack_current_durable_match", "gauge", "Process-local comparison of the last acknowledged snapshot with the valid cached durable-file digest; assumes exclusive file ownership, not current store or recovery coverage."),
     ] {
         assert!(text.contains(&format!("# HELP {OBSERVATION_PREFIX}{suffix} {help}\n# TYPE {OBSERVATION_PREFIX}{suffix} {kind}\n")));
@@ -484,18 +486,18 @@ fn check_backup_contract(text: &str) {
         .lines()
         .filter(|line| line.starts_with(OBSERVATION_PREFIX))
         .collect();
-    assert_eq!(lines.len(), 10);
+    assert_eq!(lines.len(), 12);
     assert_eq!(
         text.lines()
             .filter(|line| line.starts_with(&format!("# HELP {OBSERVATION_PREFIX}")))
             .count(),
-        5
+        7
     );
     assert_eq!(
         text.lines()
             .filter(|line| line.starts_with(&format!("# TYPE {OBSERVATION_PREFIX}")))
             .count(),
-        5
+        7
     );
     let expected: std::collections::BTreeSet<String> = [
         "configured",
@@ -505,6 +507,8 @@ fn check_backup_contract(text: &str) {
         "caller_outcomes_total{outcome=\"unchanged\"}",
         "caller_outcomes_total{outcome=\"failed\"}",
         "caller_outcomes_total{outcome=\"canceled\"}",
+        "latest_puts_total",
+        "latest_put_bytes_total",
         "last_ack_current_durable_match{state=\"match\"}",
         "last_ack_current_durable_match{state=\"mismatch\"}",
         "last_ack_current_durable_match{state=\"unknown\"}",
@@ -744,6 +748,7 @@ fn registry_backup_renderer_preserves_nan_and_each_one_hot_state() {
             publication_observed: None,
             last_ack_timestamp_seconds: None,
             caller_outcomes: [1, 2, 3, 4],
+            latest_puts: [5, 6],
             durable_match,
         };
         let text = signals::render_backup(&observation);

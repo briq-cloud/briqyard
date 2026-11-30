@@ -592,7 +592,8 @@ async fn restore(
             state_path.display()
         ));
     }
-    let reg = b.fetch(from, &backup::identity(identity)?).await?;
+    let mut reg = b.fetch(from, &backup::identity(identity)?).await?;
+    reg.raise_floor_after_restore();
     std::fs::create_dir_all(&cfg.state_dir)?;
     write_registry(state_path, &backup::encode(&reg))
         .with_context(|| format!("write {}", state_path.display()))?;

@@ -172,7 +172,9 @@ non-current versions (a day), because a store refuses a write to an object that 
 (1,000 on some, a `400 BadRequest` that stops the backup for good). The fleet
 writes `fleet/registry.json.age` once a minute when the registry changed, and
 `fleet/registry-<day>.json.age` with the last of each day; a change that is only heartbeat
-telemetry (`last_seen`, `used`, free disk, conditions) waits for the hour; a host's pool key is served only once
+telemetry (`last_seen`, `used`, free disk, conditions) waits for the hour, and one that is only
+a version counter (`namespace_version_floor`, a namespace's version: every create moves them) waits
+ten minutes (ADR 0150), so `restore` raises the floor past every version it reads; a host's pool key is served only once
 the store holds it (503 `backup` otherwise). A failed write is `registry backup` at `error`.
 
 To restore, on the fleet's host: stop the fleet, move `registry.json` aside if there is one,
