@@ -191,6 +191,35 @@ groups:
         annotations:
           summary: "{{ .Labels.instance }} has not published its registry backup for three hours: no new pool key is handed out and a lost registry is not recoverable."
           description: "The fleet's log has `registry backup` at error with the store's answer; see the runbook's table."
+      - uid: briqyard-registry-backup-failing
+        title: "Registry backup failing"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              # The fleet retries once a minute; a failed outcome in each of fifteen minutes is a
+              # store that refuses, long before the three hours the last ack takes to read stale.
+              expr: 'sum by (instance, job) (increase(briqyard_fleet_registry_backup_caller_outcomes_total{outcome="failed"}[15m]))'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [10] }
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ .Labels.instance }} has failed to write its registry backup in most of the last fifteen minutes."
+          description: "The fleet's log has registry backup at error with the store's answer; a 400 BadRequest on fleet/registry.json.age is the object's version limit (the runbook)."
       - uid: briqyard-registry-backup-write-rate
         title: "Registry backup writing too fast"
         condition: C

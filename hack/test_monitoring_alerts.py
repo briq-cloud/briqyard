@@ -44,6 +44,7 @@ class TestConfig(unittest.TestCase):
                    "briqyard-out-of-room", "briqyard-host-pressure", "briqyard-slots-small"}
         uncovered = {"briqyard-pool-full",  # ADR 0094: a pool over 80 % needs tens of GB of disk
                      "briqyard-registry-backup-stale",  # three hours of silence: no sandbox runner waits that long
+                     "briqyard-registry-backup-failing",  # a store that refuses writes: the stale rule covers the same hours
                      "briqyard-registry-backup-write-rate"}  # a day of writes: the bucket's version limit takes days to reach
         uids = {r["uid"] for g in alerts.production_rules()["groups"] for r in g["rules"]}
         self.assertEqual(uids, covered | uncovered)

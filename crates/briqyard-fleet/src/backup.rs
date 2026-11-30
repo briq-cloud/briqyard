@@ -22,11 +22,12 @@ pub const LATEST: &str = "fleet/registry.json.age";
 /// change reached that limit in days and then failed for good. A registry at rest is written
 /// after this long too, so its backup is never older and a broken store shows.
 const TELEMETRY_REFRESH: std::time::Duration = std::time::Duration::from_secs(3600);
-/// A registry whose only change is a version counter (`namespace_version_floor`, the version of
-/// each namespace: every create moves them) is written again after this long. A counter is not
-/// worth a version a minute, and a restore raises the floor past anything lost here
-/// (`Registry::raise_floor_after_restore`).
-const COUNTER_REFRESH: std::time::Duration = std::time::Duration::from_secs(600);
+/// A registry that differs from the last write only in what every create and delete moves (the
+/// namespaces, their pins, machines, endpoints, versions, replay routes and admissions; see
+/// `settled_digest`) is written again after this long. It is not worth a version a minute (ADR
+/// 0150), the hosts' heartbeats teach it back, and a restore raises the version floor past
+/// anything lost here (`Registry::raise_floor_after_restore`).
+const CHURN_REFRESH: std::time::Duration = std::time::Duration::from_secs(600);
 /// A write of the registry is given this long, retries included: a key request waits on it,
 /// and the store's client retries for minutes, which suits a machine's backup.
 const PUT_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
@@ -188,7 +189,7 @@ struct Written {
     /// The digest of the registry without its heartbeat telemetry (`stable_digest`), and when
     /// it was written: what decides that a change is only telemetry.
     stable: Option<[u8; 32]>,
-    /// The digest without the version counters either (`settled_digest`).
+    /// The digest without the churn of creates and deletes either (`settled_digest`).
     settled: Option<[u8; 32]>,
     published: Option<std::time::Instant>,
     ack_timestamp_seconds: Option<u64>,
@@ -330,12 +331,26 @@ fn without_telemetry(reg: &Registry) -> Registry {
     stable
 }
 
-/// `stable_digest` without the version counters too: `namespace_version_floor` and the version
-/// of each namespace, which every create moves (the keys stay: a namespace's arrival counts).
+/// `stable_digest` without what every create and delete moves, which a restored fleet learns
+/// again from its hosts or can lose for ten minutes: the namespaces and their pins, the machines
+/// and endpoints, the versions and their floor, the replay routes and admissions, and each
+/// host's list of namespaces. What stays is what only the fleet knows: each host's identity,
+/// token, pin and pool key, the retired keys, the join tokens, the namespace moves and the
+/// placement settings (ADR 0150).
 fn settled_digest(reg: &Registry) -> [u8; 32] {
     let mut settled = without_telemetry(reg);
+    settled
+        .hosts
+        .values_mut()
+        .for_each(|h| h.namespaces.clear());
+    settled.namespaces.clear();
+    settled.pinned_at.clear();
+    settled.machines.clear();
+    settled.endpoints.clear();
+    settled.namespace_versions.clear();
     settled.namespace_version_floor = 0;
-    settled.namespace_versions.values_mut().for_each(|v| *v = 0);
+    settled.sandbox_requests.clear();
+    settled.sandbox_admissions.clear();
     Sha256::digest(encode(&settled)).into()
 }
 
@@ -464,7 +479,7 @@ impl Backup {
                     .map_err(|_| anyhow!("backup ACK cache unavailable"))?;
                 let within = |limit| last.published.is_some_and(|at| at.elapsed() < limit);
                 (last.stable == Some(stable) && within(TELEMETRY_REFRESH))
-                    || (last.settled == Some(settled) && within(COUNTER_REFRESH))
+                    || (last.settled == Some(settled) && within(CHURN_REFRESH))
             };
             if unchanged_for_a_restore {
                 return Ok(false);
@@ -690,6 +705,7 @@ pub async fn run(st: std::sync::Arc<crate::AppState>) {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::registry::RetiredKey;
 
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -893,8 +909,11 @@ pub(super) mod tests {
         st.reg
             .lock()
             .unwrap()
-            .namespaces
-            .insert("unrelated-change".into(), "h2".into());
+            .hosts
+            .values_mut()
+            .next()
+            .unwrap()
+            .note = "unrelated-change".into();
         let writes = PutFixture::new();
         let actual = writes.clone();
         let (entered, entering) = tokio::sync::oneshot::channel();
@@ -1461,10 +1480,7 @@ pub(super) mod tests {
                 bounded(b.push_with(&reg, |_, _| async { Ok(()) }))
                     .await
                     .unwrap();
-                reg.lock()
-                    .unwrap()
-                    .namespaces
-                    .insert("next-snapshot".into(), "h1".into());
+                reg.lock().unwrap().hosts.get_mut("h1").unwrap().note = "next-snapshot".into();
             }
             let prior_digest = b.last.lock().unwrap().digest;
             let prior_time = b.last.lock().unwrap().ack_timestamp_seconds;
@@ -1540,10 +1556,7 @@ pub(super) mod tests {
         let count = |object: &str| versions.lock().unwrap()[object];
         assert_eq!((count(LATEST), versions.lock().unwrap().len()), (1, 2));
         // A change a restore needs is written at once.
-        reg.lock()
-            .unwrap()
-            .namespaces
-            .insert("n1".into(), "h1".into());
+        reg.lock().unwrap().hosts.get_mut("h1").unwrap().note = "n1".into();
         assert!(push().await.unwrap());
         assert_eq!(count(LATEST), 2);
         // Telemetry alone is written after an hour, so the backup is never older than that.
@@ -1565,22 +1578,68 @@ pub(super) mod tests {
         assert_eq!(count(LATEST), 4);
     }
 
-    /// Every create moves `namespace_version_floor` and the version of its namespace, so a busy
-    /// fleet changed the registry every minute and wrote a version a minute (7,363 of them
-    /// in five days, then the store refused). A counter alone is written every ten minutes.
-    #[tokio::test]
-    async fn version_counters_write_a_version_every_ten_minutes_at_most() {
+    /// A create or a delete moves the namespaces, their pins, the machines and endpoints, the
+    /// versions and the floor, the replay routes and admissions, and the host's list: a busy
+    /// fleet changed the registry every minute and wrote a version a minute (7,363 of them in five
+    /// days, then the store refused). That churn alone is written every ten minutes.
+    fn churn(reg: &RegLock, minute: u64) {
+        let mut reg = reg.lock().unwrap();
+        let ns = format!("n{minute}");
+        reg.namespaces.insert(ns.clone(), "h1".into());
+        reg.pinned_at.insert(ns.clone(), chrono::Utc::now());
+        reg.machines.insert(format!("m{minute}"), "h1".into());
+        reg.endpoints.insert(format!("e{minute}"), "h1".into());
+        reg.namespace_versions.insert(ns.clone(), minute);
+        reg.namespace_version_floor += 1;
+        reg.hosts.get_mut("h1").unwrap().namespaces.push(ns.clone());
+        let route = serde_json::json!({
+            "namespace": ns, "request_id": "r", "host": "h1",
+            "create_sha256": "00", "accepted": true,
+        });
+        reg.sandbox_requests
+            .insert(format!("{ns}/r"), serde_json::from_value(route).unwrap());
+        let admission = serde_json::json!({
+            "namespace": ns, "request_id": "r", "fingerprint": "f", "request": null,
+            "mode": "cold", "host": "h1", "phase": "dispatched",
+        });
+        reg.sandbox_admissions.insert(
+            format!("{ns}/r"),
+            serde_json::from_value(admission).unwrap(),
+        );
+        if minute > 5 {
+            let old = format!("n{}", minute - 5);
+            reg.namespaces.remove(&old);
+            reg.pinned_at.remove(&old);
+            reg.namespace_versions.remove(&old);
+            reg.machines.remove(&format!("m{}", minute - 5));
+            reg.endpoints.remove(&format!("e{}", minute - 5));
+            reg.sandbox_requests.remove(&format!("{old}/r"));
+            reg.sandbox_admissions.remove(&format!("{old}/r"));
+            reg.hosts
+                .get_mut("h1")
+                .unwrap()
+                .namespaces
+                .retain(|n| *n != old);
+        }
+    }
+
+    fn counting_store() -> (
+        Arc<Mutex<HashMap<String, usize>>>,
+        impl FnMut(
+                String,
+                Arc<[u8]>,
+            )
+                -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+            + Clone
+            + Send
+            + 'static,
+    ) {
         const LIMIT: usize = 1000;
-        let (_dir, b, reg) = fixture();
-        reg.lock()
-            .unwrap()
-            .namespace_versions
-            .insert("n1".into(), 1);
         let versions: Arc<Mutex<HashMap<String, usize>>> = Default::default();
         let store = versions.clone();
         let put = move |object: String, _: Arc<[u8]>| {
             let store = store.clone();
-            async move {
+            Box::pin(async move {
                 let mut store = store.lock().unwrap();
                 let n = store.entry(object).or_default();
                 if *n >= LIMIT {
@@ -1588,33 +1647,38 @@ pub(super) mod tests {
                 }
                 *n += 1;
                 Ok(())
-            }
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
         };
+        (versions, put)
+    }
+
+    #[tokio::test]
+    async fn churn_alone_writes_a_version_every_ten_minutes_at_most() {
+        let (_dir, b, reg) = fixture();
+        let (versions, put) = counting_store();
         let push = || bounded(b.push_with(&reg, put.clone()));
         let count = |object: &str| versions.lock().unwrap()[object];
-        let age = |b: &Backup, by: Duration| {
-            b.last.lock().unwrap().published = Instant::now().checked_sub(by);
-        };
         assert!(push().await.unwrap());
-        // Three days of creates, one a minute: a write each ten minutes, 433 versions.
-        for minute in 1..=3 * 24 * 60u64 {
+        // A day of creates and deletes, one of each a minute, and heartbeats: a write each ten
+        // minutes, 145 versions where the minute-by-minute rule wrote 1,441.
+        for minute in 1..=24 * 60u64 {
+            churn(&reg, minute);
             {
                 let mut reg = reg.lock().unwrap();
-                reg.namespace_version_floor += 1;
-                *reg.namespace_versions.get_mut("n1").unwrap() += 1;
                 let h = reg.hosts.get_mut("h1").unwrap();
                 h.last_seen += chrono::Duration::seconds(60);
                 h.used.memory_mb = (minute % 97) as u32;
             }
             if minute % 10 == 0 {
-                age(&b, COUNTER_REFRESH + Duration::from_secs(1));
+                b.last.lock().unwrap().published =
+                    Instant::now().checked_sub(CHURN_REFRESH + Duration::from_secs(1));
                 assert!(push().await.unwrap(), "minute {minute}");
             } else {
                 assert!(!push().await.unwrap(), "minute {minute}");
             }
         }
-        assert_eq!(count(LATEST), 1 + 3 * 24 * 6);
-        // Counted: each acknowledged write of the newest object and its sealed bytes.
+        assert_eq!(count(LATEST), 1 + 24 * 6);
         let puts = [
             b.latest_puts[0].load(Ordering::Relaxed),
             b.latest_puts[1].load(Ordering::Relaxed),
@@ -1632,53 +1696,61 @@ pub(super) mod tests {
         );
     }
 
-    /// Only counters wait: a change a restore needs, even one that also moves a counter, is
-    /// written at once, and so is a namespace's arrival.
+    /// What only the fleet knows is written at once, with or without churn beside it.
     #[tokio::test]
-    async fn a_change_a_restore_needs_is_written_at_once_with_the_counters() {
+    async fn what_only_the_fleet_knows_is_written_at_once_with_the_churn() {
         let (_dir, b, reg) = fixture();
-        let versions: Arc<Mutex<HashMap<String, usize>>> = Default::default();
-        let store = versions.clone();
-        let put = move |object: String, _: Arc<[u8]>| {
-            let store = store.clone();
-            async move {
-                *store.lock().unwrap().entry(object).or_default() += 1;
-                Ok(())
-            }
-        };
+        let (versions, put) = counting_store();
         let push = || bounded(b.push_with(&reg, put.clone()));
         let count = || versions.lock().unwrap()[LATEST];
         assert!(push().await.unwrap());
-        reg.lock().unwrap().namespace_version_floor += 3;
+        churn(&reg, 1);
         assert!(!push().await.unwrap());
         assert_eq!(count(), 1);
+        // A new host with its pool key (hosts), beside churn.
+        churn(&reg, 2);
         {
             let mut reg = reg.lock().unwrap();
-            reg.namespace_version_floor += 1;
-            reg.namespaces.insert("n1".into(), "h1".into());
+            reg.hosts.insert(
+                "h2".into(),
+                crate::static_host(
+                    &crate::config::StaticHost {
+                        id: "h2".into(),
+                        ..Default::default()
+                    },
+                    chrono::Utc::now(),
+                ),
+            );
+            reg.pool_key("h2").unwrap();
         }
         assert!(push().await.unwrap());
         assert_eq!(count(), 2);
-        reg.lock()
-            .unwrap()
-            .namespace_versions
-            .insert("n2".into(), 1);
+        // A host's state, its token and pin, a retired key: each at once.
+        churn(&reg, 3);
+        reg.lock().unwrap().hosts.get_mut("h1").unwrap().state = "draining".into();
         assert!(push().await.unwrap());
         assert_eq!(count(), 3);
-        // Counters alone: nothing for ten minutes, then the newest values.
-        reg.lock()
-            .unwrap()
-            .namespace_versions
-            .insert("n2".into(), 9);
-        assert!(!push().await.unwrap());
-        b.last.lock().unwrap().published =
-            Instant::now().checked_sub(COUNTER_REFRESH + Duration::from_secs(1));
+        reg.lock().unwrap().hosts.get_mut("h1").unwrap().token = "t2".into();
         assert!(push().await.unwrap());
         assert_eq!(count(), 4);
+        reg.lock().unwrap().retired_keys.push(RetiredKey {
+            host: "gone".into(),
+            key: PoolKey::default(),
+            retired_at: chrono::Utc::now(),
+        });
+        assert!(push().await.unwrap());
+        assert_eq!(count(), 5);
+        // Churn alone after those: nothing for ten minutes, then the newest.
+        churn(&reg, 4);
+        assert!(!push().await.unwrap());
+        b.last.lock().unwrap().published =
+            Instant::now().checked_sub(CHURN_REFRESH + Duration::from_secs(1));
+        assert!(push().await.unwrap());
+        assert_eq!(count(), 6);
     }
 
     /// `briqyard-fleet restore` puts the floor past what the backup holds: the backup lags the
-    /// fleet by up to the counter refresh, and no create after it may repeat a version.
+    /// fleet by the churn refresh or, after a store failure, by hours: no create after it may repeat a version.
     #[tokio::test]
     async fn a_restore_raises_the_version_floor() {
         let dir = tempfile::tempdir().unwrap();
@@ -1721,10 +1793,7 @@ pub(super) mod tests {
         assert!(bounded(b.push_with(&reg, |_, _| async { Ok(()) }))
             .await
             .unwrap());
-        reg.lock()
-            .unwrap()
-            .namespaces
-            .insert("changed".into(), "h1".into());
+        reg.lock().unwrap().hosts.get_mut("h1").unwrap().note = "changed".into();
         let result = bounded(b.push_with(&reg, |_, _| std::future::ready(synthetic_panic()))).await;
         assert!(result.is_err());
         let turn = bounded(b.turn.lock()).await;
@@ -1818,10 +1887,7 @@ pub(super) mod tests {
                 )
                 .await
                 .unwrap();
-                reg.lock()
-                    .unwrap()
-                    .namespaces
-                    .insert("changed".into(), "h1".into());
+                reg.lock().unwrap().hosts.get_mut("h1").unwrap().note = "changed".into();
             }
             let prior_digest = b.last.lock().unwrap().digest;
             let writes = PutFixture::new();

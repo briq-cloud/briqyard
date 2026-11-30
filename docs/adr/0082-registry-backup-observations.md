@@ -9,7 +9,7 @@ Caller results and worker ACKs therefore describe independent facts.
 
 ## Decisions
 
-**Separate caller outcomes from worker ACKs.** The fleet exposes five fixed metric families, ten samples, even when backup is disabled.
+**Separate caller outcomes from worker ACKs.** The fleet exposes five fixed metric families, ten samples, even when backup is disabled (seven and twelve since ADR 0150 added the write counters).
 Four relaxed atomic counters settle a polled caller exactly once: acknowledged, unchanged,
 failed or canceled. A scoped guard counts cancellation; an unpolled future counts nothing.
 Only the existing worker records receipt time, after both actual PUT successes, in the same
