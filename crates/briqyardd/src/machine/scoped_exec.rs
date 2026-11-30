@@ -341,7 +341,7 @@ impl Manager {
             .ok_or_else(|| invalid("no live execution identity"))?
             .vsock
             .clone();
-        let pong = tokio::time::timeout(guestc::GUEST_DISPATCH, self.inner.guest.ping(&sock))
+        let pong = tokio::time::timeout(Duration::from_secs(10), self.inner.guest.ping(&sock))
             .await
             .map_err(|_| MError::Conflict("renewable guest capability timeout".into()))?
             .map_err(not_running_if_unreachable)?;

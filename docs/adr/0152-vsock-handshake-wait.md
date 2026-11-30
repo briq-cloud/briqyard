@@ -21,10 +21,16 @@ throws away its place. Resets before the `OK` are still retried as ADR 0091 says
 that stays silent fails as `vsock connect: no answer within 15s`; nothing was written, so
 nothing reached the guest.
 
-**Exec, session, file-stream and ping dispatch are bounded at 20 s** (`GUEST_DISPATCH`), longer
-than the handshake, so a slow handshake is not cut by the caller's bound and a silent one reports
-its own error. Before, those bounds were 10 s and the handshake's own wait never got to run in
-full.
+**Machine exec, session, file-stream and ping dispatch are bounded at 20 s**
+(`GUEST_DISPATCH`, `machine/exec.rs`: the `/v1/machines/:id/exec` routes), longer than the handshake,
+so a slow handshake is not cut by the caller's bound and a silent one reports its own error.
+Before, those bounds were 10 s and the handshake's own wait never got to run in full. These
+dispatches hold no machine lock.
+
+**Scoped and guarded execution keep their 10 s bounds.** Their ping and dispatch run while the
+machine's execution turns are held, and every other scoped exec on the machine waits 10 s for
+those turns. Their handshake is now cut at 10 s (5 s before), so a stall of 5 to 10 s no longer
+fails them; the turns can be held up to 10 s per step instead of about 5 s.
 
 **The probe kill path keeps its old bound.** The best-effort guest shutdown before a probe kills
 a machine, which runs under the machine's lock, is bounded at 5 s: the kill follows whatever the
@@ -35,6 +41,10 @@ their 10 s bounds: a longer freeze holds the guest's filesystem longer, and thos
 measured here. An exec still runs at most once (ADR 0091).
 
 ## Cost
+
+Pings with no outer bound (settling, adopting and binding assigned runs, sealing a template) run
+under the machine's lock and now wait up to 15 s for a silent handshake instead of 5 s. Their read
+after the handshake had no bound before either.
 
 An exec to a guest that is really gone, rather than slow, now fails after up to 15 s of handshake
 instead of 5 s, unless the socket is refused or reset first (the usual case for a stopped VMM).
