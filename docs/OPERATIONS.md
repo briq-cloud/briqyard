@@ -909,8 +909,8 @@ See [the fleet runbook](FLEET-OPERATIONS.md#the-fleet-in-docker-adr-0060).
 
 See [the fleet runbook](FLEET-OPERATIONS.md#the-registrys-backup-adr-0032).
 
-The fleet's `/metrics` always includes these five families (prefix
-`briqyard_fleet_registry_backup_`), ten samples total (ADR 0082):
+The fleet's `/metrics` always includes these seven families (prefix
+`briqyard_fleet_registry_backup_`), twelve samples total (ADR 0082, ADR 0151):
 
 | Suffix | Type and meaning |
 |---|---|
@@ -918,6 +918,7 @@ The fleet's `/metrics` always includes these five families (prefix
 | `publication_observed` | Gauge, 0 or 1: this process observed a full two-object ACK; NaN if its cache is unavailable |
 | `last_ack_timestamp_seconds` | Gauge, Unix receipt seconds; NaN when absent or unavailable; neither data age nor remote commit time |
 | `caller_outcomes_total{outcome}` | Counter, fixed `acknowledged`, `unchanged`, `failed`, `canceled`: settled caller results, not upload counts |
+| `latest_puts_total`, `latest_put_bytes_total` | Counters: acknowledged writes of `fleet/registry.json.age` since the process started, and their sealed bytes. Each write is a version in a versioned bucket; the fleet's key cannot list them, so these are the measure, not the bucket's count |
 | `last_ack_current_durable_match{state}` | Gauge, one-hot `match`, `mismatch`, `unknown`: comparison with the valid cached durable-file digest |
 
 Disabled and newly started instances report no observed ACK, NaN time, zero counters and
@@ -1017,6 +1018,8 @@ To verify delivery without an alert, `python3 hack/monitoring-webhook-check.py` 
 | Machine in a crash loop | restarted at least twice in 10 minutes by its policy (a first restart can predate the first sample), held 3 minutes after |
 | Backup failure observed | a host's `backup_failed` counter grew in 10 minutes, or is positive without a ten-minute baseline; one observed failure is enough |
 | Registry backup not published | `briqyard_fleet_registry_backup_last_ack_timestamp_seconds` is over three hours old or absent for 10 minutes on a fleet with a backup: the fleet's `registry backup` errors say why (store, credentials, the bucket's object limits) |
+| Registry backup failing | `briqyard_fleet_registry_backup_caller_outcomes_total{outcome="failed"}` grew by more than 5 in 15 minutes (held 5 minutes): the store refused the writes (credentials, endpoint, the bucket's version limit); the fleet's `registry backup` errors say why |
+| Registry backup writing too fast | `briqyard_fleet_registry_backup_latest_puts_total` grew over 400 or `..._put_bytes_total` over 100 MiB in a day (normal: about 144 writes, 30 MB) for 30 minutes: the object's versions are filling toward the store's limit; see the `registry backup` row above |
 | Creates refused: no room | `briqyard_fleet_unschedulable_total{resource=~"memory\|cpu\|disk"}` grew (the fleet's refusal, or a pinned namespace's full host): check regional capacity and host compatibility |
 | Creates refused: host under pressure | `{resource="pressure"}` grew: free the namespace's host |
 | Largest slot too small | a region's largest memory slot under `LARGEST_SLOT_MB` for 10 minutes |

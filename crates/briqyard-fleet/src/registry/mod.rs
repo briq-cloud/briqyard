@@ -564,7 +564,24 @@ pub struct RetiredKey {
     pub retired_at: DateTime<Utc>,
 }
 
+/// How far above every version it held a restored registry puts its floor. A backup lags the
+/// fleet it restores by the churn refresh (`backup::CHURN_REFRESH`) at best, by hours or days if
+/// the store failed or an older object is named; a million is more creates than any of those
+/// takes, so no create after a restore gets a version a stale answer once held.
+const RESTORE_VERSION_MARGIN: u64 = 1_000_000;
+
 impl Registry {
+    /// A restored registry may lag the fleet it replaces in the versions its creates advanced:
+    /// the floor goes past every version it holds, by a margin larger than that lag (ADR 0119:
+    /// only the order matters, never the number).
+    pub fn raise_floor_after_restore(&mut self) {
+        let held = self.namespace_versions.values().copied().max().unwrap_or(0);
+        self.namespace_version_floor = self
+            .namespace_version_floor
+            .max(held)
+            .saturating_add(RESTORE_VERSION_MARGIN);
+    }
+
     /// The registry in `path`; none yet is an empty one. A file that cannot be read or parsed
     /// is an error, never an empty registry: the next write would replace every host's token
     /// and pool key with nothing (ADR 0026). Fields it does not know are kept (`unknown`).

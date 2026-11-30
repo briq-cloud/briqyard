@@ -163,6 +163,25 @@ fn a_version_pruned_is_never_given_again() {
 }
 
 #[test]
+fn a_restore_puts_the_floor_past_every_version_it_holds() {
+    let mut reg = Registry::default();
+    reg.namespace_version_floor = 5;
+    reg.namespace_versions.insert("a".into(), 90);
+    reg.namespace_versions.insert("b".into(), 3);
+    reg.raise_floor_after_restore();
+    let floor = reg.namespace_version_floor;
+    assert_eq!(floor, 90 + 1_000_000);
+    for namespace in ["a", "b", "new"] {
+        reg.note_namespace_create(namespace);
+        assert!(reg.namespace_version(namespace) > floor, "{namespace}");
+    }
+    let mut high = Registry::default();
+    high.namespace_version_floor = 2_000_000;
+    high.raise_floor_after_restore();
+    assert_eq!(high.namespace_version_floor, 3_000_000);
+}
+
+#[test]
 fn a_heartbeat_prunes() {
     let mut reg = old_registry();
     let now = Utc::now();

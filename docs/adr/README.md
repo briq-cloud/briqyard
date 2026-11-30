@@ -160,3 +160,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0148: Native asset delivery v3, the suffix and typed secret acquisition](0148-native-asset-delivery-v3.md)
 - [0149: Retire authority evidence by expiry and registration generation](0149-authority-journal-retirement.md)
 - [0150: CPU burst, no CPU ceiling; hosts boost at the performance governor](0150-cpu-burst-and-host-performance.md)
+- [0151: The churn of creates and deletes is written to the registry backup every ten minutes](0151-registry-backup-counter-throttle.md)
