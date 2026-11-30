@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.18 — 2026-11-30
+
+### Upgrade notes
+
+- Machines no longer get a `cpu.max` ceiling. The jailer sets only `cpu.weight` (millis / 10, at least 1): a machine can use idle CPU above its reservation, and a busy host still shares CPU by reservation (#281, ADR 0150). Placement, admission and quotas still count `cpu_millis`, now documented as a reservation. A running machine keeps its old `cpu.max` until its next start. No API or wire field changes, only descriptions.
+- Install and activate run a new `cpu_performance` step in `host_provision`. It turns boost on (`cpufreq/boost=1` on AMD, `intel_pstate/no_turbo=0` on Intel), sets every cpufreq policy to the `performance` governor, writes `/etc/tmpfiles.d/briqyard-cpu.conf` so every boot applies both again, and prints what it applied. A setting the kernel refuses prints a warning and the install goes on: amd-pstate refuses boost for the whole boot when the firmware started with `HWCR.CpbDis` set. Record each host's output when it activates.
+- The fleet writes the churn of creates and deletes (namespaces, pins, machines, endpoints, versions and floor, replay routes, admissions, each host's namespace list) to the registry backup at most every ten minutes. Host identity, tokens, TLS pins, pool keys and state, retired keys, join tokens and namespace moves are still written at once; telemetry alone still waits an hour (#282, ADR 0151). Expect about 144 versions a day instead of about 1,430.
+- A restore from the newest object can miss up to ten minutes of create/delete state. `briqyard-fleet restore` now raises `namespace_version_floor` a million past every version it reads, and the runbook says to let every host report before admitting creates.
+- New metrics `briqyard_fleet_registry_backup_latest_puts_total` and `briqyard_fleet_registry_backup_latest_put_bytes_total`, and two warnings: "Registry backup writing too fast" and "Registry backup failing".
+- Guest-init source, its dependencies and the toolchain are unchanged since 0.2.17. Confirm the candidate init checksum against 0.2.17 before reusing existing seeds.
+- No wire format change. Roll the fleet and every host in the usual order.
+
+### Fixes
+
+- write the churn of creates and deletes to the registry backup every ten minutes (#282) ([f01bbd1a](https://github.com/briq-cloud/briqyard/commit/f01bbd1ae65cb66f4e835602ce30f6b5909451c9))
+
+
+### Performance
+
+- CPU burst without cpu.max; hosts boost at the performance governor (#281) ([c8542156](https://github.com/briq-cloud/briqyard/commit/c8542156e828dd1f906cfe9ed0d95e1681fdcf4f))
+
 ## 0.2.17 — 2026-11-27
 
 ### Upgrade notes
