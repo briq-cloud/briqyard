@@ -1623,16 +1623,12 @@ pub(super) mod tests {
         }
     }
 
+    type PutFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+    type Versions = Arc<Mutex<HashMap<String, usize>>>;
+
     fn counting_store() -> (
-        Arc<Mutex<HashMap<String, usize>>>,
-        impl FnMut(
-                String,
-                Arc<[u8]>,
-            )
-                -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
-            + Clone
-            + Send
-            + 'static,
+        Versions,
+        impl FnMut(String, Arc<[u8]>) -> PutFuture + Clone + Send + 'static,
     ) {
         const LIMIT: usize = 1000;
         let versions: Arc<Mutex<HashMap<String, usize>>> = Default::default();
