@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.19 — 2026-11-30
+
+### Upgrade notes
+
+- Exec on a machine whose guest floods its disk no longer fails on a slow vsock handshake: `guestc::dial` waits up to 15 s (was 5 s) for the `OK` on its one connection, and the `/v1/machines/:id/exec` routes (exec, session, file stream, ping) are bounded at 20 s (was 10 s), so a silent handshake reports its own error (#284, ADR 0152). Resets before the `OK` are still retried, and nothing is written before it, so a request is never sent twice.
+- Scoped and guarded execution keep their 10 s bounds; their handshake is now cut at 10 s instead of 5 s. Control exchanges (freeze, thaw, sync, destination control) stay at 10 s. The probe kill path bounds its guest shutdown at 5 s, so it does not hold the machine lock longer.
+- Pings with no outer bound (assigned-run settle, adoption, bind, template sealing) now wait up to 15 s for a silent handshake instead of 5 s, so a stalled guest can lengthen those steps by up to 10 s.
+- Daemon-only change: the fleet, the CLI, the bootstrap and `briqyard-api` are unchanged since 0.2.18. Guest-init code, its dependencies' code and the toolchain are unchanged; confirm the candidate init checksum against 0.2.18 before reusing existing seeds.
+- No wire format change. Roll the fleet and every host in the usual order.
+
+### Fixes
+
+- wait out a slow vsock handshake under guest disk load (#284) ([0a276dac](https://github.com/briq-cloud/briqyard/commit/0a276dac811dcd0985e349a8bd4f51e0c648dc4e))
+
 ## 0.2.18 — 2026-11-30
 
 ### Upgrade notes
