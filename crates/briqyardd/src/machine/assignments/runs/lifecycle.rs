@@ -329,7 +329,11 @@ impl Manager {
         let Some(live) = entry.live.lock().unwrap().clone() else {
             return;
         };
-        let _ = self.inner.guest.shutdown(&live.vsock, Duration::ZERO).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.inner.guest.shutdown(&live.vsock, Duration::ZERO),
+        )
+        .await;
         self.inner.vmm.kill(live.pid);
         let mut exited = live.exited.clone();
         if !tokio::time::timeout(Duration::from_secs(15), exited.wait_for(|gone| *gone))

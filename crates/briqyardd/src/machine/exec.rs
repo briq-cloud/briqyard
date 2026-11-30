@@ -164,7 +164,7 @@ impl Manager {
         self.ordinary_operation(&e.snapshot())?;
         let in_use = InUse::new(e);
         let sock = self.running_vsock(id, req.wake).await?;
-        let pong = tokio::time::timeout(Duration::from_secs(10), self.inner.guest.ping(&sock))
+        let pong = tokio::time::timeout(guestc::GUEST_DISPATCH, self.inner.guest.ping(&sock))
             .await
             .map_err(|_| MError::NotRunning("exec stream capability timeout".into()))?
             .map_err(not_running_if_unreachable)?;
@@ -172,7 +172,7 @@ impl Manager {
             return Err(MError::ExecStreamUnsupported);
         }
         let conn = tokio::time::timeout(
-            Duration::from_secs(10),
+            guestc::GUEST_DISPATCH,
             self.inner.guest.exec_stream_v1(&sock, req.into_guest()),
         )
         .await
@@ -215,13 +215,11 @@ impl Manager {
             };
             return Err(MError::Conflict(old.to_string()));
         }
-        let conn = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.inner.guest.session(&sock, req),
-        )
-        .await
-        .map_err(|_| MError::NotRunning("the guest did not take the command".into()))?
-        .map_err(not_running_if_unreachable)?;
+        let conn =
+            tokio::time::timeout(guestc::GUEST_DISPATCH, self.inner.guest.session(&sock, req))
+                .await
+                .map_err(|_| MError::NotRunning("the guest did not take the command".into()))?
+                .map_err(not_running_if_unreachable)?;
         Ok((conn, in_use))
     }
 
@@ -232,7 +230,7 @@ impl Manager {
     ) -> Result<api::files::FileCapabilities, MError> {
         let _in_use = InUse::new(self.own_entry(id)?);
         let sock = self.running_vsock(id, false).await?;
-        let pong = tokio::time::timeout(Duration::from_secs(10), self.inner.guest.ping(&sock))
+        let pong = tokio::time::timeout(guestc::GUEST_DISPATCH, self.inner.guest.ping(&sock))
             .await
             .map_err(|_| MError::NotRunning("file capability handshake timeout".into()))?
             .map_err(not_running_if_unreachable)?;
@@ -250,7 +248,7 @@ impl Manager {
         let in_use = InUse::new(e);
         let sock = self.running_vsock(id, false).await?;
         let (conn, size) = tokio::time::timeout(
-            Duration::from_secs(10),
+            guestc::GUEST_DISPATCH,
             self.inner.guest.file_stream(&sock, req),
         )
         .await
