@@ -10,7 +10,8 @@ pub struct Jail {
     pub base: PathBuf,
     pub uid: u32,
     pub gid: u32,
-    /// CPU time the machine may use, in millicores; 0 for no limit.
+    /// CPU the machine reserves, in millicores: its weight under contention (ADR 0150); 0 for
+    /// the default weight.
     pub cpu_millis: u32,
     /// Memory the Firecracker process may use, in MB (the guest's memory plus Firecracker's
     /// own); 0 for no limit.
@@ -270,16 +271,8 @@ pub(super) fn jailer_args(j: &Jail, id: &str, binary: &Path) -> Vec<std::ffi::Os
         "--new-pid-ns".into(),
     ];
     if j.cpu_millis > 0 {
-        args.push("--cgroup".into());
-        args.push(
-            format!(
-                "cpu.max={} {}",
-                cpu_quota(j.cpu_millis).0,
-                cpu_quota(j.cpu_millis).1
-            )
-            .into(),
-        );
-        // Under contention CPU goes by size: the default weight (100) per vCPU (ADR 0030).
+        // No `cpu.max`: a machine may use idle CPU above its size (ADR 0150). Under
+        // contention CPU goes by size: the default weight (100) per vCPU (ADR 0030).
         args.push("--cgroup".into());
         args.push(format!("cpu.weight={}", (j.cpu_millis / 10).max(1)).into());
     }
@@ -313,13 +306,6 @@ pub(super) fn firecracker_log_args(log: &Path, pci: bool) -> Vec<std::ffi::OsStr
 /// The pid the jailer wrote for Firecracker: with a new pid namespace the jailer forks, the
 /// process we spawned writes its child's pid to this file and exits, and the child is the one
 /// to kill or adopt.
-/// CFS accepts at least 1000µs quota. Preserve 1m precision below 10m with a 1s period;
-/// normal sizes use the existing 100ms period.
-pub(super) fn cpu_quota(millis: u32) -> (u64, u64) {
-    let period = if millis < 10 { 1_000_000 } else { 100_000 };
-    (u64::from(millis) * period / 1000, period)
-}
-
 pub(super) fn jailed_pid(root: &Path) -> Result<u32> {
     let path = root.join("firecracker.pid");
     let text =

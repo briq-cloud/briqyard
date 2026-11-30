@@ -25,7 +25,7 @@ const TELEMETRY_REFRESH: std::time::Duration = std::time::Duration::from_secs(36
 /// A registry that differs from the last write only in what every create and delete moves (the
 /// namespaces, their pins, machines, endpoints, versions, replay routes and admissions; see
 /// `settled_digest`) is written again after this long. It is not worth a version a minute (ADR
-/// 0150), the hosts' heartbeats teach it back, and a restore raises the version floor past
+/// 0151), the hosts' heartbeats teach it back, and a restore raises the version floor past
 /// anything lost here (`Registry::raise_floor_after_restore`).
 const CHURN_REFRESH: std::time::Duration = std::time::Duration::from_secs(600);
 /// A write of the registry is given this long, retries included: a key request waits on it,
@@ -336,7 +336,7 @@ fn without_telemetry(reg: &Registry) -> Registry {
 /// and endpoints, the versions and their floor, the replay routes and admissions, and each
 /// host's list of namespaces. What stays is what only the fleet knows: each host's identity,
 /// token, pin and pool key, the retired keys, the join tokens, the namespace moves and the
-/// placement settings (ADR 0150).
+/// placement settings (ADR 0151).
 fn settled_digest(reg: &Registry) -> [u8; 32] {
     let mut settled = without_telemetry(reg);
     settled

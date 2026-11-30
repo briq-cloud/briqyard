@@ -186,3 +186,62 @@ class PoolKeyRetry(unittest.TestCase):
         result, calls = self.run_key(["e60", "200"])  # certificate
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(calls, 1)
+
+
+CPU_PERFORMANCE = ("fail() { echo \"   $*\" >&2; exit 1; }\n" + "cpu_performance() {"
+                   + SCRIPT.split("\ncpu_performance() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n")
+
+
+class CpuPerformance(unittest.TestCase):
+    """Boost and the performance governor now, and a tmpfiles rule for every boot (ADR 0150)."""
+
+    def run_in(self, files):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name, value in files.items():
+                path = root / "sys/devices/system/cpu" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(value + "\n")
+            conf = root / "etc/tmpfiles.d/briqyard-cpu.conf"
+            result = subprocess.run(["bash", "-c", CPU_PERFORMANCE + 'cpu_performance "$1" "$2"', "x",
+                                     str(root / "sys"), str(conf)], text=True, capture_output=True)
+            after = {name: (root / "sys/devices/system/cpu" / name).read_text().strip() for name in files}
+            return result, after, conf.read_text() if conf.exists() else None
+
+    def test_an_amd_host_boosts_and_runs_every_policy_at_performance(self):
+        result, after, conf = self.run_in({"cpufreq/boost": "0", "cpufreq/policy0/scaling_governor": "powersave",
+                                           "cpufreq/policy1/scaling_governor": "powersave"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("boost on, governor performance", result.stdout)
+        self.assertEqual(after, {"cpufreq/boost": "1", "cpufreq/policy0/scaling_governor": "performance",
+                                 "cpufreq/policy1/scaling_governor": "performance"})
+        self.assertEqual(conf, "w /sys/devices/system/cpu/cpufreq/boost - - - - 1\n"
+                               "w /sys/devices/system/cpu/cpufreq/policy*/scaling_governor - - - - performance\n")
+
+    def test_an_intel_host_turns_turbo_on(self):
+        result, after, conf = self.run_in({"intel_pstate/no_turbo": "1", "cpufreq/policy0/scaling_governor": "powersave"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(after["intel_pstate/no_turbo"], "0")
+        self.assertIn("w /sys/devices/system/cpu/intel_pstate/no_turbo - - - - 0\n", conf)
+        self.assertNotIn("cpufreq/boost", conf)
+
+    def test_a_host_without_cpufreq_writes_no_rule(self):
+        result, _, conf = self.run_in({"online": "0-3"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("boost n/a, governor n/a", result.stdout)
+        self.assertIsNone(conf)
+
+    def test_a_refused_boost_warns_and_the_install_goes_on(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cpu = root / "sys/devices/system/cpu"
+            (cpu / "cpufreq/boost").mkdir(parents=True)
+            (cpu / "cpufreq/policy0").mkdir(parents=True)
+            (cpu / "cpufreq/policy0/scaling_governor").write_text("powersave\n")
+            conf = root / "etc/tmpfiles.d/briqyard-cpu.conf"
+            result = subprocess.run(["bash", "-c", CPU_PERFORMANCE + 'cpu_performance "$1" "$2"', "x",
+                                     str(root / "sys"), str(conf)], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("warning: the kernel refuses boost", result.stdout)
+            self.assertIn("boost off, governor performance", result.stdout)
+            self.assertIn("cpufreq/boost - - - - 1", conf.read_text())

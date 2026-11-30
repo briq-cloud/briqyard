@@ -1,6 +1,6 @@
 # ADR 0030: Disk limits per machine, by Firecracker's rate limiter; CPU shared by size
 
-Date: 2026-10-21 · Status: accepted; amends ADR 0021 (three more per-machine series)
+Date: 2026-10-21 · Status: accepted; amends ADR 0021 (three more per-machine series) · Amended by [ADR 0150](0150-cpu-burst-and-host-performance.md) (no `cpu.max`)
 
 ## Context
 

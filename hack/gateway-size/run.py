@@ -252,9 +252,8 @@ def vm_fault(bench, mid, gateway_size):
             if api('GET', '/status', timeout=5)['used'] != before_use:
                 raise RuntimeError('host resource reservations changed after gateway recovery')
             cg = cgroup(mid)
-            expected = f'{NATIVE_CPU * 100} 100000' if NATIVE_CPU >= 10 else f'{NATIVE_CPU * 1000} 1000000'
-            if cg.joinpath('cpu.max').read_text().strip() != expected or int(cg.joinpath('cpu.weight').read_text()) != max(1, NATIVE_CPU // 10):
-                raise RuntimeError('recovered gateway lost its CPU quota or weight')
+            if cg.joinpath('cpu.max').read_text().strip() != 'max 100000' or int(cg.joinpath('cpu.weight').read_text()) != max(1, NATIVE_CPU // 10):
+                raise RuntimeError('recovered gateway lost its CPU weight or gained a ceiling')
             marker('fault-release', write=True)
             p.wait(timeout=20)
         result = json.loads(path.read_text())
@@ -345,8 +344,8 @@ try:
         period = 100000 if millis >= 10 else 1000000
         expected_cpu_max = f'{millis * period // 1000} {period}'
         if NATIVE_CPU:
-            if cgroup(mid).joinpath('cpu.max').read_text().strip() != expected_cpu_max:
-                raise RuntimeError('native CPU quota does not match the requested size')
+            if cgroup(mid).joinpath('cpu.max').read_text().strip() != 'max 100000':
+                raise RuntimeError('native machine has a CPU ceiling (ADR 0150 sets none)')
         else:
             cgroup(mid).joinpath('cpu.max').write_text(expected_cpu_max)
         emit('cpu', millis=millis, cpu_max=cgroup(mid).joinpath('cpu.max').read_text().strip())

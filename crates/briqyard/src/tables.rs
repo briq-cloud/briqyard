@@ -468,7 +468,7 @@ pub(super) fn describe(m: &api::Machine, evs: &[api::Event]) -> String {
         "Size",
         format!("{} vCPU, {} MB", m.size.vcpus, m.size.memory_mb),
     ));
-    lines.push(("CPU limit", format!("{}m", m.size.cpu_millis())));
+    lines.push(("CPU reserved", format!("{}m", m.size.cpu_millis())));
     if let Some(v) = &m.volume {
         lines.push(("Volume", format!("{} GB at {}", v.size_gb, v.mount)));
     }

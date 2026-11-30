@@ -3,7 +3,7 @@ use super::*;
 
 impl Size {
     /// Sandbox recipe eligibility compares resources, without changing request identity.
-    /// An omitted CPU limit means the same full allocation as an explicit vCPU * 1000.
+    /// An omitted CPU reservation means the same full allocation as an explicit vCPU * 1000.
     pub fn matches_sandbox_resources(&self, other: &Self) -> bool {
         self.vcpus == other.vcpus
             && self.memory_mb == other.memory_mb

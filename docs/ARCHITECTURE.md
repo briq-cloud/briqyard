@@ -173,8 +173,8 @@ Each disk the guest writes (the root disk and the volume) has Firecracker's rate
 those rates once per start. Given at boot, set again after a resume (the snapshot holds the old
 run's), changed on a running machine by `PATCH /drives` at once. Firecracker's metrics come
 through a pipe in the jail, a line a minute: disk bytes and throttled requests per machine on
-`/metrics`. CPU is bounded by the jail's cgroup: `cpu.max` at the machine's vCPUs, `cpu.weight`
-100 per vCPU, so a host short of CPU shares it by size.
+`/metrics`. CPU is shared by the jail's cgroup: `cpu.weight` 100 per vCPU and no `cpu.max`, so a
+machine uses idle CPU above its size and a host short of CPU shares it by size (ADR 0150).
 
 The root disk is not mounted by the host, ever: the host writes nothing into guest filesystems.
 Image extraction happens once per image into a directory the host controls: layers in manifest

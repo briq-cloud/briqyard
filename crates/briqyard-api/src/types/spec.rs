@@ -6,7 +6,8 @@ use super::*;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Size {
     pub vcpus: u32,
-    /// CPU-time limit in millicores; omitted means one CPU per guest vCPU.
+    /// CPU reserved in millicores: what placement counts, and the machine's weight when the
+    /// host is busy; an idle host lets it use more (ADR 0150). Omitted means one CPU per guest vCPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_millis: Option<u32>,
     pub memory_mb: u32,

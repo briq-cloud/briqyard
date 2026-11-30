@@ -62,7 +62,7 @@ Legend: ✓ equivalent · ◐ partial · ✗ missing · ★ briqyard goes furthe
 | Readiness gates traffic (endpoints follow Ready) | ✓ the ingress, `/wait` and the gateway's start wait for `ready` | another replica to send to (groups) | yard, later |
 | `terminationGracePeriod` | ✓ stop timeout, SIGTERM then reset | | |
 | preStop hook | ✗ | | — |
-| Requests, limits | ✓ size (vCPUs, memory) as cgroup limits; CPU shared by size under contention (`cpu.weight`, ADR 0030) | | |
+| Requests, limits | ✓ size: memory as a cgroup limit; CPU as a request, shared by size under contention (`cpu.weight`, ADR 0030) with no limit (no `cpu.max`, ADR 0150) | | |
 | Block IO limits (no pod field: cgroup v2 `io.max` set on the node by hand, or a CSI driver's QoS) | ★ `disk_limits` per machine: MB/s and IOPS on each disk with a burst, by size from the host's config, changed live (ADR 0030) | | |
 | Init containers | ◐ boot steps (briq recipes) | commands the init runs before the main process | yard, later (briq composes them) |
 | Sidecars | ✗ one main process; exec for the rest | | — |
