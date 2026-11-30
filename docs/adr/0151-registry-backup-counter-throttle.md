@@ -43,8 +43,8 @@ past every version it reads, by a million, which exceeds any gap in practice but
 more than a million versions after the last covered write could repeat one. A backup lags the fleet it restores by the refresh at
 best and by hours when the store failed (this incident) or a daily object is named; a version is
 held only in an in-process wait and in the move fence key persisted in the same snapshot, and a
-restart ends the waits, so a create after a restore never gets a version a stale answer held (ADR
-0119 relies on an order, never a number). The jump costs nothing.
+restart ends the waits, so no stale holder survives a restore and the margin is a second line of
+defence (ADR 0119 relies on an order, never a number). The jump costs nothing.
 
 **Write counters and two alerts, not a bucket count.** The fleet's key cannot list versions or
 read the bucket's configuration (its policy gives it `fleet/` objects only). The fleet exposes
