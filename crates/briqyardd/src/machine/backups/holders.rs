@@ -323,10 +323,7 @@ impl Manager {
                     "restored root disk is {bytes} bytes, not a whole number of GB"
                 );
                 let gb = u32::try_from(bytes >> 30).context("restored root disk is too large")?;
-                e.rec.lock().unwrap().root_disk_gb = match gb == self.inner.cfg.root_disk_gb {
-                    true => 0,
-                    false => gb,
-                };
+                e.rec.lock().unwrap().root_disk_gb = gb;
             }
         }
         Ok(())

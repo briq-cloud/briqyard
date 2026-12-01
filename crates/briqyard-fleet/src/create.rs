@@ -774,6 +774,19 @@ async fn named_memory_size(
     Ok((size, snapshot.id, profile))
 }
 
+/// Whether a seed sealed at `seed` serves a requirement for `wanted`, on a host whose default
+/// root is `default` (ADR 0153). An absent requirement is the host's default; a daemon from before
+/// the field reports neither root, ignores a root it is asked and makes its own default, so
+/// with either unknown only an absent requirement is served, as it was.
+fn root_matches(wanted: Option<u32>, default: Option<u32>, seed: Option<u32>) -> bool {
+    match (wanted, default, seed) {
+        (None, Some(default), Some(seed)) => default == seed,
+        (None, ..) => true,
+        (Some(wanted), Some(_), Some(seed)) => wanted == seed,
+        (Some(_), ..) => false,
+    }
+}
+
 pub(super) async fn check_sandbox_selector(
     st: &Arc<AppState>,
     seed: &api::SandboxSeed,
@@ -843,7 +856,6 @@ pub(super) async fn check_sandbox_selector(
                 "sandbox source daemon identity unavailable",
             )
         })?;
-    let host_root = daemon.root_disk_gb.unwrap_or(api::DEFAULT_ROOT_DISK_GB);
     let valid = snapshots.iter().any(|s| {
         s.id == seed.snapshot
             && s.clone_generation.as_deref() == Some(&seed.generation)
@@ -851,7 +863,7 @@ pub(super) async fn check_sandbox_selector(
             && s.memory
             && s.clone_size
                 .is_some_and(|source| source.matches_sandbox_resources(&size))
-            && s.clone_root_disk_gb.unwrap_or(host_root) == root_disk_gb.unwrap_or(host_root)
+            && root_matches(root_disk_gb, daemon.root_disk_gb, s.clone_root_disk_gb)
             && s.source_host.as_deref() == Some(&daemon.host_id)
     });
     if !valid {

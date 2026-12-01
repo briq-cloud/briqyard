@@ -1330,12 +1330,10 @@ async fn an_absent_root_is_the_hosts_default_root_and_a_seed_sealed_at_it_serves
         admit_mode(rooted(with_seed("m_seed"), 8)).await,
         "sandbox-seed"
     );
+    // A seed that does not say its root is unknown: only an absent root is served by it.
     seed_root(None);
     assert_eq!(admit_mode(with_seed("m_seed")).await, "sandbox-seed");
-    assert_eq!(
-        admit_mode(rooted(with_seed("m_seed"), 8)).await,
-        "sandbox-seed"
-    );
+    assert_eq!(admit_mode(rooted(with_seed("m_seed"), 8)).await, "cold");
     assert_eq!(admit_mode(rooted(with_seed("m_seed"), 25)).await, "cold");
     // The default is the host's: a host whose default is 16 serves absent from a 16 seed only.
     *ds[0].stub.root_disk_gb.lock().unwrap() = Some(16);
@@ -1344,6 +1342,49 @@ async fn an_absent_root_is_the_hosts_default_root_and_a_seed_sealed_at_it_serves
     assert_eq!(admit_mode(rooted(with_seed("m_seed"), 8)).await, "cold");
     seed_root(Some(8));
     assert_eq!(admit_mode(with_seed("m_seed")).await, "cold");
+    assert_eq!(admit_mode(rooted(with_seed("m_seed"), 16)).await, "cold");
+    seed_root(Some(16));
+    assert_eq!(
+        admit_mode(rooted(with_seed("m_seed"), 16)).await,
+        "sandbox-seed"
+    );
+}
+
+/// A daemon from before the field reports no default root and no seed root, and ignores the
+/// root it is asked: its seeds serve a requirement with none, as they did, and never an explicit
+/// one, whichever size it names (ADR 0153).
+#[tokio::test]
+async fn a_host_that_does_not_say_its_root_serves_its_seeds_to_an_absent_root_only() {
+    let (f, ds) = fleet_in_regions(&["bhs"]).await;
+    seed_on(&f, &ds[0], "m_seed");
+    *ds[0].stub.root_disk_gb.lock().unwrap() = None;
+    let mode = |b: &Value| b["mode"].as_str().unwrap().to_string();
+    for (i, (root, want)) in [
+        (None, "sandbox-seed"),
+        (Some(8), "cold"),
+        (Some(16), "cold"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let requirement = match root {
+            Some(root) => rooted(with_seed("m_seed"), root),
+            None => with_seed("m_seed"),
+        };
+        let ns = format!("n{i}");
+        let (s, b) = admit(
+            &f,
+            &ns,
+            &format!("req_{ns}"),
+            body(&["bhs"], vec![requirement]),
+        )
+        .await;
+        assert_eq!(
+            (s, mode(&b).as_str()),
+            (StatusCode::OK, want),
+            "{root:?}: {b}"
+        );
+    }
 }
 
 #[tokio::test]

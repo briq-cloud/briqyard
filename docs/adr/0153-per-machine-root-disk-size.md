@@ -39,9 +39,13 @@ the others when unused (`image_keep_days`).
 **A machine keeps its root for life.** `remake_root` (an image change, ADR 0024), the assigned root swap
 and the live creation checks use the record's size. A fork keeps its source's (a ZFS clone keeps the
 volume size). A restore keeps what the backup's stream carries: after the disks are received the root
-volume's size is read back, in whole GB, and the record stores it as its root unless it is the host's
-default (a backup from before the field, made on a host whose default was another, restores at the size
-it had). Both refuse the field, as a named memory clone and a warm slot do.
+volume's size is read back, in whole GB, and the record stores it as its root, always explicit: a size
+learned from a stream is a fact, so a later change of the host's default does not change the machine
+(a backup from before the field, made on a host whose default was another, restores at the size it
+had). The create's pool check runs before anything is received and asks for the backup record's root;
+a record from before the field names none, and the check asks for the host's default. The same holds
+for a named memory clone, whose root is its sealed artifact's. Only a create that names no root stores
+`0`. Both refuse the field, as a named memory clone and a warm slot do.
 
 **Seeds are sealed per root size.** ADR 0091's rule stands: the request names the shape, nothing is adapted.
 A `templates.sandbox_recipes` entry gains an optional `root_disk_gb` (default: the host's, so existing
@@ -52,8 +56,12 @@ the builder record's root into `artifact.recipe.root_disk_gb`. A create against 
 requirement and the create body carry the same `root_disk_gb`, and the host's snapshot listing says the
 sealed root (`clone_root_disk_gb`). The fleet compares both against the host's default when one is
 absent: a seed is offered when its root equals the requirement's, or the host's default for a requirement
-that names none, and a snapshot listing from a daemon that predates `clone_root_disk_gb` is a seed at the
-default. A requirement or an admission with `root_disk_gb: 0` is 400. Unbound warm slots are made at their seed's root and a slot is claimed only by
+that names none. A daemon from before the fields reports neither its default root nor its seeds' roots,
+and ignores a root it is asked: its default may be any size, so with either unknown a seed serves only a
+requirement that names no root (as before the field), never an explicit one, which places cold. A
+requirement or an admission with `root_disk_gb: 0` is 400. Rolling upgrade: creates that name a root place
+cold on a host not yet upgraded, and are served by its seeds only after it is; a caller that names roots
+only once every host is upgraded never sees it. Unbound warm slots are made at their seed's root and a slot is claimed only by
 a create at it; configured warm slots keep the host's default (no change to their charge, which is
 already the recipe's root, ADR 0074).
 

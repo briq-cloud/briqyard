@@ -57,10 +57,7 @@ impl Manager {
         rec.image = artifact.recipe.image.clone();
         rec.image_key = artifact.recipe.image_key.clone();
         rec.root_key = artifact.recipe.image_key.clone();
-        rec.root_disk_gb = match artifact.recipe.root_disk_gb {
-            gb if gb == self.inner.cfg.root_disk_gb => 0,
-            gb => gb,
-        };
+        rec.root_disk_gb = artifact.recipe.root_disk_gb;
         rec.image_digest = artifact.recipe.image_digest.clone();
         rec.image_config_digest = artifact.recipe.image_config_digest.clone();
         rec.image_config = ImageConfig {

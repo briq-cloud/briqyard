@@ -337,6 +337,12 @@ async fn reviewed_builder_seals_and_named_clone_crosses_identity_before_network_
     h.host_calls();
     let clone = h.m.create_made(req).await.unwrap();
     assert_eq!(clone.state, state::RUNNING);
+    let stored = h.stored(&clone.id).unwrap();
+    assert_eq!(stored.root_disk_gb, h.m.inner.cfg.root_disk_gb);
+    assert_eq!(
+        stored.root_gb(h.m.inner.cfg.root_disk_gb + 1),
+        h.m.inner.cfg.root_disk_gb
+    );
     let origin = clone.memory_origin.unwrap();
     assert_eq!(origin.stage, "active");
     assert_eq!(origin.snapshot, snapshot.id);

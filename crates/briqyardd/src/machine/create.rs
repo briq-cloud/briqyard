@@ -364,8 +364,10 @@ impl Manager {
             rec.image_config_digest = was.image_config_digest;
             rec.image_config = was.image_config;
             // The root disk comes from the backup: made from what it was made from. Its size
-            // is the disk received's (`receive_disks`), whatever the record says.
+            // is the disk received's (`receive_disks`); the backup's record is the guess the pool
+            // check asks for, and a record from before the field asks for the host's default.
             rec.root_key = was.root_key;
+            rec.root_disk_gb = was.root_disk_gb;
             rec.runtime_class = classes::inherited(
                 &req.runtime_class,
                 &was.runtime_class,

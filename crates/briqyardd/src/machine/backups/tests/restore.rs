@@ -373,6 +373,19 @@ async fn a_restore_keeps_the_backups_root_disk_size_and_refuses_one() {
     asked.root_disk_gb = Some(25);
     let err = h.m.create_made(asked).await.unwrap_err();
     assert!(err.to_string().contains("fork and a restore"), "{err}");
+    // The pool check asks for the root the backup holds, not the host's default.
+    h.pool
+        .answer("used,available", &format!("0\n{}\n", 10u64 << 30));
+    let err =
+        h.m.create_made(restore_of(&m.id, &b.id, "full"))
+            .await
+            .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "the host is full: the pool has 10.0 GB free, the disks ask 25 GB"
+    );
+    h.pool
+        .answer("used,available", &format!("0\n{}\n", 100u64 << 30));
     let r =
         h.m.create_made(restore_of(&m.id, &b.id, "r"))
             .await
@@ -388,7 +401,8 @@ async fn a_restore_keeps_the_backups_root_disk_size_and_refuses_one() {
         25 << 30,
         "the stream carries the volume's size"
     );
-    // A backup of a machine at the host's default stores no root, and restores to none.
+    // A root learned from the stream is a fact: stored even when it is the host's default, so
+    // a later change of the default does not change the machine.
     let d =
         h.m.create_made({
             let mut req = h.request("plain");
@@ -403,7 +417,9 @@ async fn a_restore_keeps_the_backups_root_disk_size_and_refuses_one() {
             .await
             .unwrap();
     assert_eq!(r.root_disk_gb, 8);
-    assert_eq!(h.stored(&r.id).unwrap().root_disk_gb, 0);
+    let stored = h.stored(&r.id).unwrap();
+    assert_eq!(stored.root_disk_gb, 8);
+    assert_eq!(stored.root_gb(16), 8);
 }
 
 /// A backup made before the field names no root disk; the disk received decides it, so a

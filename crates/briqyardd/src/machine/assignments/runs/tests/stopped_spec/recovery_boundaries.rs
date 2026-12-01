@@ -24,6 +24,9 @@ fn assert_no_launch_or_adoption(calls: &[String]) {
 async fn creation_image_swap_full_startup_recovers_each_durable_boundary() {
     for boundary in 0..5 {
         let (h, entry) = stopped(false).await;
+        // The slot is on disk as a daemon from before the field wrote it: no root named.
+        entry.rec.lock().unwrap().root_disk_gb = 0;
+        h.m.save(&entry).unwrap();
         let before = entry.snapshot();
         let id = before.id.clone();
         let data_guid = h.pool.zfs.guid(&before.data_dataset()).await.unwrap();

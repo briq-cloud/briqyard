@@ -183,7 +183,7 @@ pub(super) async fn start_daemon_on(
         creates: Mutex::new(vec![]),
         egress_siblings: std::sync::atomic::AtomicBool::new(true),
         gateway_policy: std::sync::atomic::AtomicBool::new(true),
-        root_disk_gb: Mutex::new(None),
+        root_disk_gb: Mutex::new(Some(api::DEFAULT_ROOT_DISK_GB)),
         sandbox_lookup: Mutex::new(None),
         sandbox_lookups: Mutex::new(vec![]),
         snapshots: Mutex::new(vec![]),
