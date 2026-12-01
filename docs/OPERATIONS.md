@@ -584,7 +584,7 @@ microcode move is a step of its own, on one host at a time:
 1. `briqyard host drain <id>`, and stop the daemon (see A reboot).
 2. `KERNEL_ONLY=upgrade` (skip it when the kernel to boot is already installed and pending: the warning names it). It holds the packages again when it ends, and when it fails. Read the kernel the next reboot boots in its last line, and stop if it is not the release you intend.
 3. Reboot. Check `uname -r` is that release.
-4. `KERNEL_ONLY=hold`: it holds the new release's own packages and releases the previous release's (the names it recorded in `/etc/briqyard/kernel-holds`; a package you had held before the bootstrap came, a fallback kernel for instance, is never recorded and is left alone), so apt can remove the old kernel.
+4. `KERNEL_ONLY=hold`: it holds the new release's own packages and releases the previous release's (the names it recorded in `/etc/briqyard/kernel-holds`; a package you had held before the bootstrap came, a fallback kernel for instance, is never recorded and is left alone. A hold is only a flag, so one you make after the bootstrap recorded the package looks like its own: to keep an old kernel, delete its line from that file before this step), so apt can remove the old kernel.
 5. Seal the host's memory templates again, qualify them, and point the control plane at the new seeds (see A release that changes the boot identity). Then `briqyard host undrain <id>`.
 
 A host from before ADR 0014 (jails on `/`): stop the daemon and empty `jail_dir` before the

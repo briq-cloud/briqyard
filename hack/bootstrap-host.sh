@@ -431,7 +431,8 @@ kernel_wait_updater() {
 # names this run or an earlier one held are kept in KERNEL_HOLDS: the next run releases the ones
 # it no longer selects (the packages of the release that ran before), so old kernels can be
 # removed. A package held before the bootstrap came, by the operator, is not recorded and never
-# released.
+# released; one the operator holds after it was recorded looks like ours, and is kept by deleting
+# its line from KERNEL_HOLDS.
 KERNEL_HOLDS=/etc/briqyard/kernel-holds
 kernel_theirs=""
 kernel_hold() {
