@@ -13,11 +13,19 @@ lineage_json() {
 lineage_head() {
   lineage_json | jq -r --arg l "$1" '.[] | select(.id == $l) | .head'
 }
+lineage_explain() {
+  briqyard machine get "$1" | jq '{state,error,error_reason,stopped_reason,exit}' >&2
+  briqyard machine logs "$1" | tail -20 >&2
+}
 lineage_start() {
   briqyard machine start "$1" >/dev/null
   for i in $(seq 1 30); do [ "$(briqyard machine get "$1" | jq -r .state)" = running ] && break; sleep 1; done
+  [ "$(briqyard machine get "$1" | jq -r .state)" = running ] || { lineage_explain "$1"; return 1; }
 }
-lineage_clean_stop() { briqyard machine exec "$1" -- sync >/dev/null && briqyard machine stop "$1" >/dev/null; }
+lineage_clean_stop() {
+  briqyard machine exec "$1" -- sync >/dev/null || { lineage_explain "$1"; return 1; }
+  briqyard machine stop "$1" >/dev/null
+}
 L1=$(lineage_create lineage-first "$L" true)
 LE=$(lineage_create lineage-expired "$L" false)
 check "a missing lineage binds an empty start" '[ "$(briqyard machine get "$L1" | jq -r .volume_from.generation)" = null ] && [ "$(briqyard machine get "$LE" | jq -r .volume_from.reason)" = expired ]'
