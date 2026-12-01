@@ -152,6 +152,10 @@ if [ -f "$DEV/$2.origin" ]; then
 fi
 exit 0;;
   destroy)
+if [ -f "$DEV/fail-once-destroy" ] && [ "$last" = "$(cat "$DEV/fail-once-destroy")" ]; then
+  rm "$DEV/fail-once-destroy"
+  echo "cannot destroy '$last': temporary failure" >&2; exit 1
+fi
 if [ -f "$DEV/busy" ] && [ "$(cat "$DEV/busy")" -gt 0 ]; then
   echo $(($(cat "$DEV/busy") - 1)) > "$DEV/busy"
   echo "cannot destroy '$last': dataset is busy" >&2; exit 1

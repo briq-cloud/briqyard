@@ -857,7 +857,7 @@ impl Manager {
         }
         if let Some(from) = &rec.volume_from {
             if let Err(error) = self.tidy_lineage(&from.lineage).await {
-                tracing::warn!(machine = id, %error, "lineage tidy deferred to the tick");
+                self.defer_lineage_tidy(&from.lineage, &error);
             }
         }
         // Its backups stay, for a restore: a holder keeps them listed, counted and finite.

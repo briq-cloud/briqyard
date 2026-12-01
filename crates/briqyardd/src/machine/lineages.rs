@@ -101,6 +101,7 @@ pub(super) fn next_seq(clock_micros: i64, last: u64) -> u64 {
 
 pub(super) struct Lineages {
     pub(super) records: BTreeMap<String, LineageRecord>,
+    pub(super) pending_tidy: BTreeSet<String>,
     locks: BTreeMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// False when one state file could not be read: no dataset sweep may infer absence.
     pub(super) sweep_safe: bool,
@@ -110,6 +111,7 @@ impl Default for Lineages {
     fn default() -> Self {
         Self {
             records: BTreeMap::new(),
+            pending_tidy: BTreeSet::new(),
             locks: BTreeMap::new(),
             sweep_safe: true,
         }
@@ -159,12 +161,13 @@ impl Manager {
     }
 
     pub(super) fn lineage_load(store: &Store) -> Result<Lineages> {
-        let records = store
+        let records: BTreeMap<String, LineageRecord> = store
             .list::<LineageRecord>("lineages")?
             .into_iter()
             .map(|record| (record.id.clone(), record))
             .collect();
         Ok(Lineages {
+            pending_tidy: records.keys().cloned().collect(),
             records,
             locks: BTreeMap::new(),
             sweep_safe: true,
@@ -754,9 +757,21 @@ mod tests {
             "cache_main".into(),
             LineageRecord::new("cache_main".into(), "one".into(), 1, None),
         );
-        h.m.inner.lineages.lock().unwrap().sweep_safe = false;
+        std::fs::write(
+            h.pool.dev().join("fail-once-destroy"),
+            "byard/v/cache_main/m_old",
+        )
+        .unwrap();
         h.m.destroy_machine("m_reader", None).await.unwrap();
         assert!(!h.m.inner.machines.lock().unwrap().contains_key("m_reader"));
+        assert!(h
+            .m
+            .inner
+            .lineages
+            .lock()
+            .unwrap()
+            .pending_tidy
+            .contains("cache_main"));
     }
 
     #[test]

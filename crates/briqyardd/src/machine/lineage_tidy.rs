@@ -85,6 +85,16 @@ impl Manager {
         self.settle_lineage_tombstone(id).await
     }
 
+    pub(in crate::machine) fn defer_lineage_tidy(&self, id: &str, error: impl std::fmt::Display) {
+        self.inner
+            .lineages
+            .lock()
+            .unwrap()
+            .pending_tidy
+            .insert(id.into());
+        tracing::warn!(lineage = id, %error, "lineage tidy deferred to the tick");
+    }
+
     pub(super) async fn settle_lineage_tombstone(&self, id: &str) -> Result<()> {
         let _guard = self.lineage_lock(id).await;
         let Some(mut lineage) = self.lineage_get(id) else {
@@ -224,17 +234,20 @@ impl Manager {
     /// Startup: finish every journal it can, log the rest and let the tick retry. A lineage
     /// anomaly never turns into a host-wide recovery failure.
     pub(super) async fn recover_lineages(&self) {
-        let publishers: Vec<String> = self
+        let publishers: Vec<(String, String)> = self
             .inner
             .machines
             .lock()
             .unwrap()
             .values()
-            .filter(|entry| entry.snapshot().publishing.is_some())
-            .map(|entry| entry.snapshot().id)
+            .filter_map(|entry| {
+                let machine = entry.snapshot();
+                machine.publishing.map(|lineage| (machine.id, lineage))
+            })
             .collect();
-        for id in publishers {
+        for (id, lineage) in publishers {
             if let Err(error) = self.destroy_machine(&id, None).await {
+                self.defer_lineage_tidy(&lineage, &error);
                 tracing::warn!(machine = id, %error, "lineage publish recovery deferred to the tick");
             }
         }
@@ -265,13 +278,14 @@ impl Manager {
                     });
                     Ok(())
                 }) {
-                    tracing::warn!(lineage = id, %error, "lineage membership cleanup deferred");
+                    self.defer_lineage_tidy(id, &error);
                 }
             }
         }
         for id in records {
+            self.inner.lineages.lock().unwrap().pending_tidy.remove(&id);
             if let Err(error) = self.tidy_lineage(&id).await {
-                tracing::warn!(lineage = id, %error, "lineage tidy deferred to the tick");
+                self.defer_lineage_tidy(&id, &error);
             }
         }
         self.sweep_lineage_datasets().await;
