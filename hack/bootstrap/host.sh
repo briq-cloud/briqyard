@@ -646,7 +646,7 @@ if [ "$ZFS_BLK_MQ" = 1 ]; then
   echo "   at most $ARC_GB GB, zvol blk-mq on"
 else
   echo "   at most $ARC_GB GB"
-  echo "   warning: OpenZFS $ZFS_VERSION is below 2.4.1 or unrecognized; zvol blk-mq stays off" >&2
+  echo "   warning: OpenZFS $ZFS_VERSION is below 2.4.1 or unrecognized; zvol blk-mq is not enabled" >&2
 fi
 
 # A run that does not name the nested class must not turn it off for a host whose configuration

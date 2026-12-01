@@ -42,14 +42,14 @@ class ZfsCache(unittest.TestCase):
         self.assertEqual(live, {"zfs_arc_max": "2147483648\n", "zvol_use_blk_mq": "1\n"})
         self.assertIn("zvol blk-mq on", result.stdout)
 
-    def test_an_older_version_warns_and_keeps_blk_mq_off(self):
+    def test_an_older_version_warns_and_does_not_enable_blk_mq(self):
         for version in ("2.2.2-0ubuntu9.5", "2.4.0"):
             with self.subTest(version=version):
                 result, conf, live = self.run_step(version)
                 self.assertEqual(conf, "options zfs zfs_arc_max=2147483648\n")
                 self.assertEqual(live, {"zfs_arc_max": "2147483648\n", "zvol_use_blk_mq": None})
                 self.assertIn("warning:", result.stderr)
-                self.assertIn("zvol blk-mq stays off", result.stderr)
+                self.assertIn("zvol blk-mq is not enabled", result.stderr)
 
     def test_version_comparison_is_numeric(self):
         _, conf, live = self.run_step("2.10.0")

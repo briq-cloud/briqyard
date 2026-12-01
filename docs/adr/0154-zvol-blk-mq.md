@@ -12,7 +12,7 @@ OpenZFS reads the global parameter once per zvol in `zvol_alloc`. It stores the 
 
 ## Decision
 
-- **Enable blk-mq only on OpenZFS 2.4.1 or newer.** The bootstrap reads `/sys/module/zfs/version` and compares the numeric version, tolerating distribution suffixes. Older or unrecognized versions keep blk-mq off and produce a warning.
+- **Enable blk-mq only on OpenZFS 2.4.1 or newer.** The bootstrap reads `/sys/module/zfs/version` and compares the numeric version, tolerating distribution suffixes. Older or unrecognized versions do not enable blk-mq and produce a warning.
 - **Apply the setting persistently and live.** A supported host gets `zvol_use_blk_mq=1` on the `options zfs` line in `/etc/modprobe.d/briqyard-zfs.conf` and in `/sys/module/zfs/parameters/zvol_use_blk_mq`. Zvols instantiated after the step use blk-mq immediately; the modprobe option applies after later module loads and reboots.
 - **Leave the rest of the IO path unchanged.** Firecracker, volblocksize and the other ZFS tunables stay as they are.
 

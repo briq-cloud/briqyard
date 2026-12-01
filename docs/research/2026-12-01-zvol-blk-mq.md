@@ -20,7 +20,7 @@ With the default non-blk-mq queue, OpenZFS sets `QUEUE_FLAG_NOMERGES`. Each 4 Ki
 
 ## Writer and neighbour results
 
-The following figures are the ranges reported from the staging sessions. “Double write” is an observation of this workload's ZIL behavior, not a guarantee about every request size.
+The following figures are the ranges reported from the staging sessions. They are not paired per-run observations, so their endpoints do not support a new ratio. “Double write” is an observation of this workload's ZIL behavior, not a guarantee about every request size.
 
 | Buffered-writer arm | Neighbour fsync p99 | ZFS transactions in 25 s | Double write observed | Writer throughput |
 |---|---:|---:|---|---:|
