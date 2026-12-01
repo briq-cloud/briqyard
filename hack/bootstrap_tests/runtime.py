@@ -72,6 +72,7 @@ if os.environ.get("REJECT_CONFIG") == "1":
             self.old_paths[key] = dest
         self.config.write_text(yaml.safe_dump({k: str(v) for k, v in self.old_paths.items()} | {"token": "test", "network": {"tcp_ports": "30000-32767"}}))
         self.original = self.config.read_bytes()
+        self.pristine = self.original
         self.old_config = self.root / "old-config"
         self.old_config.write_bytes(self.original)
         self.kernel_sha = sha(self.old_paths["kernel"])
@@ -324,7 +325,7 @@ fetch() { [ "${NO_ARTIFACT_NETWORK:-0}" != 1 ] || exit 99; cp "$KERNEL_URL" "$3"
         self.assertEqual(yaml.safe_load((self.root / "validated").read_text()), written)
 
     def upgrade_with(self, extra):
-        self.original = self.config.read_bytes() + extra.encode()
+        self.original = self.pristine + extra.encode()
         self.config.write_bytes(self.original)
         self.old_config.write_bytes(self.original)
         return self.run_install()
@@ -367,10 +368,15 @@ fetch() { [ "${NO_ARTIFACT_NETWORK:-0}" != 1 ] || exit 99; cp "$KERNEL_URL" "$3"
         self.assertEqual(self.config.read_text().count("root_disk_gb"), 1)
 
     def test_shapes_that_cannot_be_edited_safely_are_refused_untouched(self):
-        for extra in ("conditions: {memory_pct: 90}\n", "root_disk_gb: &r 8\nconditions:\n  memory_pct: 90\n", "conditions:\n", "conditions: &c\n  memory_pct: 90\n",
-                      "root_disk_gb: 20\nroot_disk_gb: 8\nconditions:\n  memory_pct: 90\n"):
+        for extra, reason in (("conditions: {memory_pct: 90}\n", "conditions must be a block mapping"),
+                              ("conditions:\n", "conditions must be a block mapping"),
+                              ("root_disk_gb: &r 8\nconditions:\n  memory_pct: 90\n", "root_disk_gb is anchored or aliased"),
+                              ("conditions: &c\n  memory_pct: 90\n", "conditions is anchored or aliased"),
+                              ("root_disk_gb: 20\nroot_disk_gb: 8\nconditions:\n  memory_pct: 90\n", "duplicate root_disk_gb")):
             with self.subTest(extra=extra):
-                self.assert_untouched(self.upgrade_with(extra))
+                result = self.upgrade_with(extra)
+                self.assert_untouched(result)
+                self.assertIn(reason, result.stderr)
 
     def test_floor_can_advance_after_probes_before_copy_with_full_candidate(self):
         floor = self.root / "data/state/meta/required-assignment-protocol.json"

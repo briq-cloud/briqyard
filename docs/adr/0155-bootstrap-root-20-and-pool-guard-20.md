@@ -21,7 +21,7 @@ Appended text goes at the end of the file, or before an explicit document end (`
 
 ## Why
 
-One uniform root for every machine, whatever its plan or size, is two existing keys. A root of 20 GB is thin, so it costs the pool only what a machine writes. The guard moves from 90 % to 80 % of the pool used, so `disk_pressure` starts before the pool is short of room for those roots: the fleet places no new namespace there and answers 503 `capacity` for creates in namespaces pinned to it.
+One uniform root for every machine, whatever its size, is two existing keys. A root of 20 GB is thin, so it costs the pool only what a machine writes. The guard moves from 90 % to 80 % of the pool used, so `disk_pressure` starts before the pool is short of room for those roots: the fleet places no new namespace there and answers 503 `capacity` for creates in namespaces pinned to it.
 
 The runtime receiver refuses a host whose configuration file differs from what its daemon loaded. A hand edit before a roll is therefore not possible, and applying the keys inside the upgrade makes the configuration after the roll a function of the one before it.
 
