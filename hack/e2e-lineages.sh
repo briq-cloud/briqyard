@@ -7,6 +7,12 @@ lineage_create() { # name lineage empty
       '{namespace:$ns,name:$name,image:"alpine:3.20",size:{vcpus:1,memory_mb:128},start:false,metadata:{team:"e2e"},volume:{size_gb:1,mount:"/cache",from:{lineage:$lineage,empty:$empty}}}')" \
     "$BRIQYARD_URL/v1/machines" | jq -er .id
 }
+lineage_json() {
+  "${CURL[@]}" -fsS "${auth[@]}" "$BRIQYARD_URL/v1/lineages"
+}
+lineage_head() {
+  lineage_json | jq -r --arg l "$1" '.[] | select(.id == $l) | .head'
+}
 lineage_start() {
   briqyard machine start "$1" >/dev/null
   for i in $(seq 1 30); do [ "$(briqyard machine get "$1" | jq -r .state)" = running ] && break; sleep 1; done
@@ -23,7 +29,7 @@ P1=$(briqyard machine rm "$L1" --publish "$L")
 check "publish makes the machine its generation" '[ "$(echo "$P1" | jq -r .published.generation)" = "$L1" ]'
 L2=$(lineage_create lineage-second "$L" false)
 L3=$(lineage_create lineage-third "$L" false)
-check "the lineage lists that head and sequence" '[ "$(briqyard lineage ls | jq -r --arg l "$L" --arg head "$L1" ".[] | select(.id == $l) | .head")" = "$head" ] && [ "$(echo "$P1" | jq -r .published.seq)" -gt 0 ]'
+check "the lineage lists that head and sequence" '[ "$(lineage_head "$L")" = "$L1" ] && [ "$(echo "$P1" | jq -r .published.seq)" -gt 0 ]'
 check "the next machine clones the head" '[ "$(briqyard machine get "$L2" | jq -r .volume_from.generation)" = "$L1" ]'
 lineage_start "$L2"
 briqyard machine exec "$L2" -- sh -c 'echo second >> /cache/value; sync' >/dev/null
@@ -35,7 +41,8 @@ check "a concurrent reader keeps its generation bytes" '[ "$(briqyard machine ex
 D=$(briqyard lineage rm "$L" --host "$(briqyard status | jq -r .host_id)")
 check "delete reports deleting with a live reader" '[ "$(echo "$D" | jq -r .state)" = deleting ] && [ "$(echo "$D" | jq -r ".readers | join(\",\")")" = "$L3" ]'
 briqyard machine rm "$L3" >/dev/null
-check "the reader's destroy finishes the delete" '[ "$(briqyard lineage ls | jq --arg l "$L" "[.[] | select(.id == $l and .state !=\"deleted\")] | length")" = 0 ]'
+LIVE_LINEAGES=$(lineage_json | jq -r --arg l "$L" '[.[] | select(.id == $l and .state != "deleted")] | length')
+check "the reader's destroy finishes the delete" '[ "$LIVE_LINEAGES" = 0 ]'
 
 # A stopped publisher's disk and intent are moved to the exact post-rename crash state while the
 # daemon is down. Starting finishes the publish before tidy, never destroys the promoted disk.
@@ -55,10 +62,11 @@ sudo stat -c %U "$DATA/state" | xargs -I{} sudo chown {} "$DATA/state/lineages"
 jq -n --arg l "$L" --arg id "$LC" --arg team "$LC_TEAM"   '{id:$l,team:$team,size_gb:1,state:"live",head:null,published_by:{},readers:{},publishing:[$id],floor:null,seq:0}'   | sudo tee "$DATA/state/lineages/$L.json.tmp" >/dev/null
 sudo chmod 600 "$DATA/state/lineages/$L.json.tmp"
 sudo mv "$DATA/state/lineages/$L.json.tmp" "$DATA/state/lineages/$L.json"
+sudo zfs create "$POOL/v/$L"
 sudo zfs rename "$POOL/m/$LC/data" "$POOL/v/$L/$LC"
 sudo systemctl start briqyardd
 for i in $(seq 1 60); do briqyard status >/dev/null 2>&1 && break; sleep 1; done
 briqyard machine rm "$LC" >/dev/null
-check "startup finishes a publish interrupted after rename" '[ "$(briqyard lineage ls | jq -r --arg l "$L" --arg head "$LC" ".[] | select(.id == $l) | .head")" = "$head" ]'
+check "startup finishes a publish interrupted after rename" '[ "$(lineage_head "$L")" = "$LC" ]'
 check "the resumed generation is sealed without a device" '[ "$(sudo zfs list -H -t snapshot -o name -r "$POOL/v/$L/$LC")" = "$POOL/v/$L/$LC@p-$LC" ] && [ "$(sudo zfs get -H -o value volmode "$POOL/v/$L/$LC")" = none ]'
 briqyard lineage rm "$L" --host "$(briqyard status | jq -r .host_id)" >/dev/null
