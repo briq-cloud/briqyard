@@ -12,7 +12,7 @@ One uniform root for every machine, whatever its plan or size, is two existing k
 
 ## Consequences
 
-- This changes new hosts only. An existing host changes its two values by hand, in the order of the init-digest procedure in the runtime README.
+- This changes new hosts only. An existing host changes its two values by hand: clear its sealed seeds, edit the configuration, roll the runtime, seal the seeds again under a new namespace, then restore them.
 - `root_disk_gb` is part of every image key (digest, init, root size). Changing it on a host invalidates its sealed seeds and named templates, like a new init digest. A machine keeps the root it was made with.
 - The host condition blocks a runtime roll while true, so the pool's use is measured before one.
 

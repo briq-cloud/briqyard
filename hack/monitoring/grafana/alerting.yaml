@@ -100,7 +100,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "The pool of host {{ .Labels.host }} is over 80 % used; disk_pressure starts under 10 % free."
+          summary: "The pool of host {{ .Labels.host }} is over 80 % used; disk_pressure starts when its free space falls under the host's conditions.disk_free_pct (10 % by the daemon default, 20 % on bootstrapped hosts)."
       - uid: briqyard-crash-loop
         title: "Machine in a crash loop"
         condition: C
