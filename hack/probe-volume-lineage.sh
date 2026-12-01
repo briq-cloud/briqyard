@@ -144,7 +144,7 @@ for i in $(seq 1 "$GENS"); do
   while o=$(zfs get -H -o value origin "$POOL/v/a/$r") && [[ "$o" == "$POOL/v/a/"* ]]; do
     zfs promote "$POOL/v/a/$r"
   done
-  t5=$(now)
+  tp=$(now)
   old=$((i - 2))
   if [ "$old" -ge 1 ]; then
     [ "$(sum_dev "$(dev "m/pr$old/data")")" = "${pr_sum[$old]}" ] || { echo "reader pr$old changed under later publishes" >&2; exit 1; }
@@ -153,7 +153,7 @@ for i in $(seq 1 "$GENS"); do
   t5=$(now)
   tidy a "$r"
   t6=$(now)
-  echo "| $i | $(ms "$t0" "$t1") | $cl | $(ms "$t2" "$t3") | $rl | $(ms "$t4" "$t5") | $(ms "$t5" "$t6") | $(count volume v/a) | $(count snapshot v/a) | $(alloc_mb) |"
+  echo "| $i | $(ms "$t0" "$t1") | $cl | $(ms "$t2" "$t3") | $rl | $(ms "$t4" "$tp") | $(ms "$t5" "$t6") | $(count volume v/a) | $(count snapshot v/a) | $(alloc_mb) |"
   head=$r
 done
 echo
@@ -248,6 +248,8 @@ mk m/d0/data
 t0=$(now); zfs rename "$POOL/m/d0/data" "$POOL/v/d/d0"; t1=$(now)
 udevadm settle || true
 echo "- rename into a volmode=none parent: $(ms "$t0" "$t1") ms; device node after settle: $([ -e "$(dev v/d/d0)" ] && echo present || echo absent); volmode $(zfs get -H -o value,source volmode "$POOL/v/d/d0" | tr '\t' ' ')"
+zfs set volmode=none "$POOL/v/d/d0"; udevadm settle || true
+echo "- volmode=none set on the renamed volume itself: device node after settle: $([ -e "$(dev v/d/d0)" ] && echo present || echo absent)"
 zfs snapshot "$POOL/v/d/d0@p-d0"
 zfs create -p "$POOL/m/d1"
 t0=$(now); zfs clone "$POOL/v/d/d0@p-d0" "$POOL/m/d1/data"; t1=$(now)
