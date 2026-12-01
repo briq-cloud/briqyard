@@ -34,6 +34,7 @@ pub(in crate::machine) async fn reserved_with(volume: Option<u32>) -> (Harness, 
     record.volume = volume.map(|size_gb| api::VolumeSpec {
         size_gb,
         mount: "/work".into(),
+        from: None,
     });
     record.state = state::CREATING.into();
     record.env.clear();

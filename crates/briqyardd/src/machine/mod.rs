@@ -44,6 +44,9 @@ mod gateway_policy;
 mod idle_protection;
 mod launch_identity;
 mod leaves;
+mod lineage_publish;
+mod lineage_tidy;
+mod lineages;
 mod logpage;
 mod maintenance;
 mod memory;
@@ -116,6 +119,8 @@ pub enum MError {
     PathRefused(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("{0}")]
+    Unclean(String),
     /// A create of a name the namespace has: the machine of that name, for a caller sending the
     /// same create again to find the one it made (ADR 0048).
     #[error("a machine with that name exists in the namespace: {}", .0.id)]
@@ -253,6 +258,10 @@ pub struct Record {
     pub runtime_class: String,
     #[serde(default)]
     pub volume: Option<api::VolumeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_from: Option<api::VolumeFrom>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publishing: Option<String>,
     #[serde(default)]
     pub ports: Vec<u16>,
     #[serde(default)]
@@ -925,6 +934,7 @@ struct Inner {
     idle_protection: Mutex<idle_protection::Protection>,
     execution_fence: Mutex<execution_fence::ExecutionFence>,
     zfs: Zfs,
+    lineages: std::sync::Mutex<lineages::Lineages>,
     images: Builder,
     dns: Resolver,
     /// The host behind the manager: its VMM, the guests, its network. Mocks in tests.
@@ -1001,6 +1011,8 @@ enum Make {
     Existing,
     /// Its image, pulled when the host has not seen it.
     Image,
+    /// A fresh image root and a clone of a lineage generation, already reserved.
+    Lineage,
     /// Snapshots of another machine's disks, taken now.
     Fork(Arc<Entry>, api::ForkSpec),
     /// A backup, and the key its streams are under.

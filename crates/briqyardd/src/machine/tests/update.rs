@@ -527,6 +527,7 @@ async fn a_fork_takes_a_larger_volume_never_a_smaller_one() {
         volume: Some(api::VolumeSpec {
             size_gb: gb,
             mount: "/data".into(),
+            from: None,
         }),
         image: String::new(),
         start: Some(false),

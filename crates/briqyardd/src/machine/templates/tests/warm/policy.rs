@@ -439,6 +439,7 @@ async fn data_volumes_are_fully_budgeted_and_subtracted_from_disk_floor() {
     entry.rec.lock().unwrap().volume = Some(api::VolumeSpec {
         size_gb: 2,
         mount: "/work".into(),
+        from: None,
     });
     h.m.inner.warm_policy.lock().unwrap().budget.data_disk_gb = 2;
     let status = h.m.warm_catalog("t1").await.unwrap();
@@ -506,6 +507,7 @@ async fn a_claim_cannot_erase_root_and_data_liability_from_a_usable_sample() {
     entry.rec.lock().unwrap().volume = Some(api::VolumeSpec {
         size_gb: 2,
         mount: "/work".into(),
+        from: None,
     });
     h.m.inner.warm_policy.lock().unwrap().budget.data_disk_gb = 2;
     let boundary = h.m.warm_probe_boundary().unwrap();
@@ -560,6 +562,7 @@ async fn data_volume_budget_is_independent_and_retained_through_uncertain_cleanu
     entry.rec.lock().unwrap().volume = Some(api::VolumeSpec {
         size_gb: 12,
         mount: "/work".into(),
+        from: None,
     });
     let before = h.m.quota("t1").unwrap().used;
     let status = h.m.warm_catalog("t1").await.unwrap();
@@ -617,6 +620,7 @@ async fn pool_space_floor_subtracts_both_full_root_and_data_liabilities() {
     entry.rec.lock().unwrap().volume = Some(api::VolumeSpec {
         size_gb: 12,
         mount: "/work".into(),
+        from: None,
     });
     h.m.inner.warm_policy.lock().unwrap().budget.data_disk_gb = 12;
     let root = h.m.inner.cfg.root_disk_gb;
@@ -655,6 +659,7 @@ async fn durable_claim_transfers_data_charge_to_ordinary_without_releasing_names
     entry.rec.lock().unwrap().volume = Some(api::VolumeSpec {
         size_gb: 12,
         mount: "/work".into(),
+        from: None,
     });
     let before = h.m.quota("t1").unwrap().used;
     // Existing durable claim receipt boundary, before the in-memory claimed marker.

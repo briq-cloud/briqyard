@@ -82,6 +82,7 @@ impl Manager {
             size: r.size,
             runtime_class: api::class_name(&r.runtime_class).into(),
             volume: r.volume.clone(),
+            volume_from: r.volume_from.clone(),
             ports: r.ports.clone(),
             sleep: r.sleep.clone(),
             restart: r.restart.clone(),

@@ -121,6 +121,11 @@ impl Manager {
     /// A source or backup bound to a gateway loaded policy is never derived from, whatever the
     /// request says its egress is: checked before any override is applied.
     pub(super) fn check_policy_source(&self, source: &Record) -> Result<(), MError> {
+        if source.volume_from.is_some() {
+            return Err(MError::Conflict(
+                "a lineage volume is not a fork, restore or seed source".into(),
+            ));
+        }
         match source.egress.gateway_policy.is_some() {
             true => Err(not_cold_born(
                 "a machine bound to it is not forked, restored or seeded",

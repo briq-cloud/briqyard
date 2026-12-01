@@ -193,6 +193,11 @@ impl Zfs {
             .map_err(|_| anyhow!("zfs get volsize {name}: {:?}", out.trim()))
     }
 
+    pub async fn set_volmode_none(&self, name: &str) -> Result<()> {
+        self.run(&["set", "volmode=none", &self.ds(name)]).await?;
+        Ok(())
+    }
+
     /// Grows a volume to `bytes` (ADR 0040). Never called smaller: ZFS would cut the volume's
     /// end off, and the filesystem with it.
     pub async fn grow(&self, name: &str, bytes: u64) -> Result<()> {
