@@ -262,15 +262,19 @@ impl Manager {
                 lineage
                     .readers
                     .keys()
+                    .chain(lineage.publishing.iter())
                     .any(|machine| !self.inner.machines.lock().unwrap().contains_key(machine))
             }) {
                 if let Err(error) = self.with_lineage(id, |lineage| {
                     lineage.readers.retain(|machine, _| {
                         self.inner.machines.lock().unwrap().contains_key(machine)
                     });
+                    lineage.publishing.retain(|machine| {
+                        self.inner.machines.lock().unwrap().contains_key(machine)
+                    });
                     Ok(())
                 }) {
-                    tracing::warn!(lineage = id, %error, "lineage reader cleanup deferred");
+                    tracing::warn!(lineage = id, %error, "lineage membership cleanup deferred");
                 }
             }
         }

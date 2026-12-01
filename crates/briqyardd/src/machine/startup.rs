@@ -125,12 +125,7 @@ impl Manager {
             idle_protection: Mutex::new(idle_protection),
             execution_fence: Mutex::new(execution_fence),
             zfs,
-            lineages: std::sync::Mutex::new(Self::lineage_load(&store).unwrap_or_else(|error| {
-                tracing::error!(%error, "lineage records unreadable: dataset sweep disabled");
-                let mut lineages = lineages::Lineages::default();
-                lineages.sweep_safe = false;
-                lineages
-            })),
+            lineages: std::sync::Mutex::new(lineages::Lineages::load(&store)),
             images,
             dns,
             range,

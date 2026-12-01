@@ -54,7 +54,7 @@ impl Manager {
             && machine
                 .volume
                 .as_ref()
-                .is_some_and(|volume| volume.size_gb >= lineage.size_gb)
+                .is_some_and(|volume| lineage.state != LIVE || volume.size_gb >= lineage.size_gb)
             && lineage.floor.is_none_or(|floor| machine.created_at > floor)
     }
 
@@ -271,6 +271,7 @@ mod tests {
 #[cfg(test)]
 mod resume_tests {
     use super::*;
+    use crate::machine::lineages::DELETING;
 
     fn bind(entry: &Entry, lineage: &str, generation: Option<&str>) {
         let mut record = entry.rec.lock().unwrap();
@@ -468,5 +469,23 @@ mod resume_tests {
             Some("m_new")
         );
         assert!(h.m.lineage_get("cache_main").unwrap().publishing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_publisher_reopens_a_tombstone_with_its_own_size() {
+        let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
+        let e = h.add("m_reborn", state::STOPPED, 256);
+        bind(&e, "cache_main", None);
+        h.disks(&e).await;
+        let mut lineage = existing("cache_main", "");
+        lineage.head = None;
+        lineage.published_by.clear();
+        lineage.state = DELETING.into();
+        lineage.floor = Some(e.snapshot().created_at - chrono::Duration::seconds(1));
+        lineage.size_gb = 30;
+        h.m.lineage_put(lineage).unwrap();
+        assert!(h.m.finish_publish(&e.snapshot()).await.unwrap().is_some());
+        let lineage = h.m.lineage_get("cache_main").unwrap();
+        assert_eq!((lineage.state.as_str(), lineage.size_gb), (LIVE, 20));
     }
 }

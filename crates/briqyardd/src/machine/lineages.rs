@@ -7,7 +7,6 @@ pub(super) const LIVE: &str = "live";
 pub(super) const DELETING: &str = "deleting";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct LineageRecord {
     pub id: String,
     pub team: String,
@@ -28,7 +27,6 @@ pub(super) struct LineageRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Published {
     pub machine: String,
     pub seq: u64,
@@ -119,6 +117,18 @@ impl Default for Lineages {
 }
 
 impl Lineages {
+    pub(super) fn load(store: &Store) -> Self {
+        match Manager::lineage_load(store) {
+            Ok(lineages) => lineages,
+            Err(error) => {
+                tracing::error!(%error, "lineage records unreadable: dataset sweep disabled");
+                Self {
+                    sweep_safe: false,
+                    ..Default::default()
+                }
+            }
+        }
+    }
     fn lock(&mut self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.locks
             .entry(id.into())
@@ -128,6 +138,10 @@ impl Lineages {
 }
 
 impl Manager {
+    pub(crate) fn volume_lineage_v1(&self) -> bool {
+        self.inner.lineages.lock().unwrap().sweep_safe
+    }
+
     pub(super) fn lineages_available(&self) -> Result<(), MError> {
         if self.inner.lineages.lock().unwrap().sweep_safe {
             Ok(())
@@ -475,6 +489,7 @@ mod tests {
         let mut lineage = LineageRecord::new("cache_main".into(), "team_one".into(), 2, None);
         lineage.head = Some("m_head".into());
         lineage.readers.insert("m_orphan".into(), "m_head".into());
+        lineage.publishing.insert("m_orphan_publisher".into());
         h.m.lineage_put(lineage).unwrap();
         h.m.reserve_lineage(&e).await.unwrap();
         let record = h.m.lineage_get("cache_main").unwrap();
@@ -490,6 +505,7 @@ mod tests {
             .unwrap()
             .readers
             .contains_key("m_orphan"));
+        assert!(h.m.lineage_get("cache_main").unwrap().publishing.is_empty());
     }
 
     #[test]
@@ -593,6 +609,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn later_lineage_fields_survive_a_rollback() {
+        let mut lineage = record();
+        lineage.published_by.insert(
+            "m_one".into(),
+            Published {
+                machine: "m_one".into(),
+                seq: 42,
+            },
+        );
+        let mut value = serde_json::to_value(lineage).unwrap();
+        value["new_in_a_later_release"] = serde_json::json!(true);
+        value["published_by"]["m_one"]["another_later_field"] = serde_json::json!(1);
+        let _: LineageRecord = serde_json::from_value(value).unwrap();
+    }
+
     #[tokio::test]
     async fn an_expired_lineage_is_an_empty_start_with_a_reason() {
         let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
@@ -645,4 +677,40 @@ mod tests {
         assert!(entry.snapshot().backup.policy.is_none());
     }
 
+    #[tokio::test]
+    async fn a_tidy_error_does_not_keep_a_destroyed_machine() {
+        let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
+        h.ready().await;
+        let e = h.add("m_reader", state::CREATED, 256);
+        e.rec.lock().unwrap().volume_from = Some(Box::new(api::VolumeFrom {
+            lineage: "cache_main".into(),
+            generation: Some("m_head".into()),
+            team: "one".into(),
+            reason: None,
+        }));
+        h.disks(&e).await;
+        h.pool
+            .zfs
+            .create("v/cache_main/m_old", 1 << 20)
+            .await
+            .unwrap();
+        h.m.inner.lineages.lock().unwrap().records.insert(
+            "cache_main".into(),
+            LineageRecord::new("cache_main".into(), "one".into(), 1, None),
+        );
+        h.m.inner.lineages.lock().unwrap().sweep_safe = false;
+        h.m.destroy_machine("m_reader", None).await.unwrap();
+        assert!(!h.m.inner.machines.lock().unwrap().contains_key("m_reader"));
+    }
+
+    #[test]
+    fn a_lineage_load_failure_closes_only_lineage_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state")).unwrap();
+        store
+            .put_durable("lineages", "cache_main", &record())
+            .unwrap();
+        std::fs::write(store.dir("lineages").join("cache_main.json"), "{").unwrap();
+        assert!(!Lineages::load(&store).sweep_safe);
+    }
 }
