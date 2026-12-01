@@ -473,6 +473,7 @@ async fn run(args: Args) -> Result<()> {
     // the machines come first.
     ing.stop_accepting();
     mgr.close_backup_admission();
+    mgr.stop_template_verification();
     mgr.events().close();
     handle.graceful_shutdown(Some(DRAIN));
     let drain = async {

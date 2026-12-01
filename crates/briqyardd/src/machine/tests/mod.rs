@@ -282,6 +282,7 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             warm_probe_override: Mutex::new(None),
             verified_templates: Mutex::new(std::collections::HashSet::new()),
             template_verification: Default::default(),
+            template_verification_stop: Default::default(),
             template_verification_hold: Default::default(),
             range: Range::parse(&cfg.network.range).unwrap(),
             cfg,

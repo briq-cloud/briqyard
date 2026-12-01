@@ -330,9 +330,17 @@ impl Manager {
         })
     }
 
+    /// The process is stopping: the pass ends at the next chunk it reads and leaves the rest
+    /// of the templates unverified, because runtime teardown waits for a blocking task and the
+    /// next daemon verifies them again. Never reset: a stopping process does not start again.
+    pub fn stop_template_verification(&self) {
+        self.inner.template_verification_stop.store(true, Relaxed);
+    }
+
     pub(super) fn verify_clone_artifacts(&self) {
         let phase = std::time::Instant::now();
-        let (mut templates, mut verified) = (0, 0);
+        let (mut templates, mut verified, mut stopped) = (0, 0, false);
+        let stop = &self.inner.template_verification_stop;
         let entries: Vec<_> = self
             .inner
             .machines
@@ -341,12 +349,16 @@ impl Manager {
             .values()
             .cloned()
             .collect();
-        for e in entries {
+        'templates: for e in entries {
             let r = e.snapshot();
             for s in &r.snapshots {
                 let Some(a) = &s.clone_artifact else {
                     continue;
                 };
+                if stop.load(Relaxed) {
+                    stopped = true;
+                    break 'templates;
+                }
                 templates += 1;
                 #[cfg(test)]
                 let held = self.inner.template_verification_hold.lock().unwrap().take();
@@ -357,11 +369,11 @@ impl Manager {
                 let checked = (|| -> Result<()> {
                     let files = self.artifact_files(&r.id, &s.id, &a.generation)?;
                     anyhow::ensure!(
-                        a.state.matches(&fingerprint(&files[0])?),
+                        a.state.matches(&fingerprint_until(&files[0], stop)?),
                         "template state differs from manifest"
                     );
                     anyhow::ensure!(
-                        a.memory.matches(&fingerprint(&files[1])?),
+                        a.memory.matches(&fingerprint_until(&files[1], stop)?),
                         "template memory differs from manifest"
                     );
                     Ok(())
@@ -374,6 +386,10 @@ impl Manager {
                             s.id.clone(),
                             a.generation.clone(),
                         ));
+                    }
+                    Err(_) if stop.load(Relaxed) => {
+                        stopped = true;
+                        break 'templates;
                     }
                     Err(error) => {
                         // A delete while the bytes were read removes the files: not corruption.
@@ -402,6 +418,7 @@ impl Manager {
             phase = "verify_clone_artifacts",
             templates,
             verified,
+            stopped,
             elapsed_ms = phase.elapsed().as_millis() as u64,
             "startup phase"
         );
@@ -439,6 +456,11 @@ fn check_inode(path: &Path, expected: &ArtifactFile) -> Result<()> {
     Ok(())
 }
 pub(in crate::machine) fn fingerprint(path: &Path) -> Result<ArtifactFile> {
+    fingerprint_until(path, &AtomicBool::new(false))
+}
+
+/// The hashing ends with an error at the first chunk read after `stop` is set.
+fn fingerprint_until(path: &Path, stop: &AtomicBool) -> Result<ArtifactFile> {
     use std::io::Read;
     let meta = std::fs::symlink_metadata(path)?;
     anyhow::ensure!(meta.is_file(), "memory artifact is not a regular file");
@@ -446,6 +468,7 @@ pub(in crate::machine) fn fingerprint(path: &Path) -> Result<ArtifactFile> {
     let mut digest = Sha256::new();
     let mut buf = [0u8; 256 * 1024];
     loop {
+        anyhow::ensure!(!stop.load(Relaxed), "hashing stopped");
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;

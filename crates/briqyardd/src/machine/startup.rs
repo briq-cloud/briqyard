@@ -93,6 +93,7 @@ impl Manager {
             warm_probe_override: Mutex::new(None),
             verified_templates: Mutex::new(std::collections::HashSet::new()),
             template_verification: Default::default(),
+            template_verification_stop: Default::default(),
             #[cfg(test)]
             template_verification_hold: Default::default(),
             vmm: Arc::new({

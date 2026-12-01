@@ -97,6 +97,35 @@ async fn startup_does_not_wait_for_template_hashing_and_clone_reads_wait_for_it(
 }
 
 #[tokio::test]
+async fn a_pass_in_progress_ends_when_the_process_stops_and_leaves_templates_unverified() {
+    let (h, e, snapshot, a) = source().await;
+    let (release, held) = std::sync::mpsc::channel();
+    *h.m.inner.template_verification_hold.lock().unwrap() = Some(held);
+    let verifying = h.m.verify_clone_artifacts_in_background();
+    h.m.stop_template_verification();
+    drop(release);
+    tokio::time::timeout(Duration::from_secs(5), verifying)
+        .await
+        .expect("the pass ends once the process stops")
+        .unwrap();
+    assert!(!h.m.inner.template_verification.load(Relaxed));
+    assert!(h.m.inner.verified_templates.lock().unwrap().is_empty());
+    assert!(matches!(
+        h.m.reserve_named_clone("m_template", &snapshot, "m_clone", &e.snapshot().namespace)
+            .await,
+        Err(MError::Invalid(_))
+    ));
+    let files =
+        h.m.artifact_files("m_template", &snapshot, "g_one")
+            .unwrap();
+    assert!(fingerprint_until(&files[1], &AtomicBool::new(true)).is_err());
+    assert_eq!(
+        fingerprint_until(&files[1], &AtomicBool::new(false)).unwrap(),
+        a.memory
+    );
+}
+
+#[tokio::test]
 async fn a_template_that_fails_verification_stays_refused_after_the_background_pass() {
     let (h, e, snapshot, _) = source().await;
     let namespace = e.snapshot().namespace;
