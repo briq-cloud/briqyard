@@ -565,6 +565,7 @@ async fn disk_limits_change_at_once_on_a_running_machine_and_at_the_boot_otherwi
     h.m.entry(&m.id).unwrap().rec.lock().unwrap().volume = Some(api::VolumeSpec {
         size_gb: 1,
         mount: "/data".into(),
+        from: None,
     });
     let iops = api::DiskLimits {
         iops: Some(100),

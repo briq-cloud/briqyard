@@ -164,6 +164,7 @@ fn describe_shows_the_machine_then_its_events() {
         volume: Some(api::VolumeSpec {
             size_gb: 2,
             mount: "/data".into(),
+            from: None,
         }),
         sleep: "30m".into(),
         backup: Some(api::BackupPolicy {

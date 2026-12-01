@@ -190,6 +190,7 @@ async fn volume_free_slot_recovers_with_root_only_charge_and_exact_request_shape
     with_volume.volume = Some(api::VolumeSpec {
         size_gb: 2,
         mount: "/work".into(),
+        from: None,
     });
     assert!(h
         .m

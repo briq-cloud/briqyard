@@ -250,6 +250,11 @@ impl Manager {
         let _lock = e.lock.lock().await;
         self.settle_stopped_update(&e)?;
         let r = e.snapshot();
+        if r.volume_from.is_some() {
+            return Err(MError::Conflict(
+                "a machine with a lineage volume cannot be snapshotted".into(),
+            ));
+        }
         if req.memory && (r.state != state::RUNNING || e.live.lock().unwrap().is_none()) {
             return Err(MError::NotRunning(
                 "a snapshot with memory needs the machine running".into(),

@@ -11,6 +11,48 @@
       properties:
         size_gb: { type: integer, minimum: 1 }
         mount: { type: string, description: absolute path in the machine }
+        from: { $ref: "#/components/schemas/LineageSource" }
+    LineageSource:
+      type: object
+      additionalProperties: false
+      required: [lineage]
+      properties:
+        lineage: { type: string }
+        empty: { type: boolean, default: false, description: "start empty, retaining the publish binding for a miss or a new lineage" }
+    VolumeFrom:
+      type: object
+      additionalProperties: false
+      required: [lineage, generation, team]
+      properties:
+        lineage: { type: string }
+        generation: { type: string, nullable: true, description: "the cloned generation; null means a fresh empty volume" }
+        team: { type: string }
+        reason: { type: string, enum: [size, expired], description: "why an empty start was required: size, the head is larger than the volume asked; expired, a non-empty request found no lineage on the host" }
+    PublishedVolume:
+      type: object
+      required: [lineage, generation, seq]
+      properties:
+        lineage: { type: string }
+        generation: { type: string }
+        seq: { type: integer, format: int64, maximum: 9007199254740991 }
+    DestroyResult:
+      type: object
+      properties:
+        published: { $ref: "#/components/schemas/PublishedVolume", nullable: true }
+    Lineage:
+      type: object
+      required: [id, team, size_gb, used, readers, state]
+      properties:
+        id: { type: string }
+        host: { type: string, description: "the fleet's aggregate listing sets the host" }
+        team: { type: string }
+        size_gb: { type: integer }
+        head: { type: string, nullable: true }
+        seq: { type: integer, format: int64, maximum: 9007199254740991, description: "publication sequence of the current head" }
+        published_by: { type: string, description: "machine that published the current head" }
+        used: { type: integer, format: int64 }
+        readers: { type: array, items: { type: string } }
+        state: { type: string, enum: [live, deleting, deleted] }
     VolumeSize:
       type: object
       required: [size_gb]
@@ -148,6 +190,7 @@
         files: { type: array, items: { $ref: "#/components/schemas/File" }, description: "empty: for a restore, the backup's; a disk fork keeps its disk's copy (ADR 0097)" }
         size: { allOf: [{ $ref: "#/components/schemas/Size" }], description: "absent or all-zero: inherit a named memory template's or backup's size; ordinary creates require a valid size. An explicit empty object is invalid" }
         volume: { $ref: "#/components/schemas/VolumeSpec" }
+        volume_from: { $ref: "#/components/schemas/VolumeFrom" }
         ports: { type: array, items: { type: integer }, description: "empty: for a disk fork and a restore, the source's" }
         sleep: { type: string, description: '"30m", "2h", "7d" or "never"; stops the machine after that long without use' }
         restart: { $ref: "#/components/schemas/RestartPolicy" }
@@ -208,6 +251,7 @@
         size: { $ref: "#/components/schemas/Size" }
         runtime_class: { type: string, description: "`default`, or the class it was created under (ADR 0088); a `nested` machine is stopped the plain way when a stop asks to suspend (the event says `suspend: refused (runtime class nested)`)" }
         volume: { $ref: "#/components/schemas/VolumeSpec" }
+        volume_from: { $ref: "#/components/schemas/VolumeFrom" }
         ports: { type: array, items: { type: integer } }
         sleep: { type: string }
         restart: { $ref: "#/components/schemas/RestartPolicy" }

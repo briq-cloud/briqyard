@@ -15,7 +15,7 @@ pub(super) fn reason_of(m: &api::Machine) -> &str {
 
 pub(super) fn machine_table(ms: &[api::Machine]) -> String {
     let mut out = format!(
-        "{:<16} {:<12} {:<14} {:<24} {:<8} {:<18} {:<5} {:<12} {:<9} {:<7} {:<6} {:<18} {:<24} {:<16} {:<8} {:<12} HOST\n",
+        "{:<16} {:<12} {:<14} {:<24} {:<8} {:<18} {:<5} {:<12} {:<9} {:<7} {:<6} {:<18} {:<24} {:<16} {:<8} {:<12} {:<20} HOST\n",
         "ID",
         "NAMESPACE",
         "NAME",
@@ -31,7 +31,8 @@ pub(super) fn machine_table(ms: &[api::Machine]) -> String {
         "LIMITS",
         "DISK",
         "BACKUP",
-        "PENDING"
+        "PENDING",
+        "FROM"
     );
     for m in ms {
         let state = match reason_of(m) {
@@ -43,7 +44,7 @@ pub(super) fn machine_table(ms: &[api::Machine]) -> String {
             None => "-".into(),
         };
         out.push_str(&format!(
-            "{:<16} {:<12} {:<14} {:<24} {:<8} {:<18} {:<5} {:<12} {:<9} {:<7} {:<6} {:<18} {:<24} {:<16} {:<8} {:<12} {}\n",
+            "{:<16} {:<12} {:<14} {:<24} {:<8} {:<18} {:<5} {:<12} {:<9} {:<7} {:<6} {:<18} {:<24} {:<16} {:<8} {:<12} {:<20} {}\n",
             m.id,
             m.namespace,
             m.name,
@@ -60,6 +61,14 @@ pub(super) fn machine_table(ms: &[api::Machine]) -> String {
             disk_label(&m.disk_limits),
             backup_label(m.backup.as_ref()),
             pending,
+            m.volume_from.as_ref().map_or_else(
+                || "-".into(),
+                |from| format!(
+                    "{}@{}",
+                    from.lineage,
+                    from.generation.as_deref().unwrap_or("empty")
+                )
+            ),
             m.host
         ));
     }
@@ -585,4 +594,23 @@ pub(super) fn probe_line(name: &str, p: &api::Probe, st: Option<&api::ProbeStatu
         Some(s) => format!("failed {} in a row ({})", s.failures, s.message),
     };
     format!("{name} {}, every {} s: {last}", p.target(), p.period_sec)
+}
+
+pub(super) fn lineage_table(lineages: &[api::Lineage]) -> String {
+    let mut out = "ID               HOST          TEAM          SIZE     HEAD            USED       READERS  STATE\n".to_string();
+    for lineage in lineages {
+        out.push_str(&format!(
+            "{:<16} {:<13} {:<13} {:<8} {:<15} {:<10} {:<8} {:<9} {}\n",
+            lineage.id,
+            lineage.host,
+            lineage.team,
+            format!("{}G", lineage.size_gb),
+            lineage.head.as_deref().unwrap_or("-"),
+            lineage.used,
+            lineage.readers.len(),
+            lineage.state,
+            "-",
+        ));
+    }
+    out
 }

@@ -375,3 +375,28 @@ pub(super) async fn events_of_every_host(
     })
     .into_response()
 }
+
+/// Every host's lineages. Missing a host fails the listing rather than silently losing a cache.
+pub(super) async fn list_lineages(State(st): S, headers: HeaderMap, uri: Uri) -> Response {
+    let hosts = st.reg.lock().unwrap().listed();
+    let path = match uri.query() {
+        Some(query) => format!("/v1/lineages?{query}"),
+        None => "/v1/lineages".into(),
+    };
+    let mut all = Vec::new();
+    for host in hosts {
+        let response = forward(&st, &host, Method::GET, &path, &headers, Bytes::new()).await;
+        if !response.status().is_success() {
+            return response;
+        }
+        let (_, data) = read(response).await;
+        match serde_json::from_slice::<Vec<api::Lineage>>(&data) {
+            Ok(lineages) => all.extend(lineages.into_iter().map(|lineage| api::Lineage {
+                host: host.id.clone(),
+                ..lineage
+            })),
+            Err(error) => return unreadable(&host, error),
+        }
+    }
+    Json(all).into_response()
+}

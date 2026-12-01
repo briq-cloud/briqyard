@@ -18,6 +18,20 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                 .await?,
         ),
         Cmd::Openapi => print!("{}", c.raw(GET, "/v1/openapi.yaml", NONE).await?),
+        Cmd::Lineage(command) => match command {
+            LineageCmd::Ls { team } => {
+                let path = team.map_or_else(
+                    || "/v1/lineages".into(),
+                    |team| format!("/v1/lineages?team={team}"),
+                );
+                let lineages: Vec<api::Lineage> = c.call(GET, &path, NONE).await?;
+                print!("{}", lineage_table(&lineages));
+            }
+            LineageCmd::Rm { id, host } => print_json(
+                &c.call::<api::Lineage>(DELETE, &format!("/v1/lineages/{id}?host={host}"), NONE)
+                    .await?,
+            ),
+        },
         Cmd::Machine(m) => match *m {
             MachineCmd::Ls { namespace, labels } => {
                 let path = machines_path(namespace.as_deref(), &labels);
@@ -45,6 +59,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                         Some(api::VolumeSpec {
                             size_gb: gb,
                             mount: mount.to_string(),
+                            from: None,
                         })
                     }
                     None => None,
@@ -158,8 +173,19 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                 )
                 .await?,
             ),
-            MachineCmd::Rm { id } => {
-                c.raw(DELETE, &format!("/v1/machines/{id}"), NONE).await?;
+            MachineCmd::Rm { id, publish } => {
+                if let Some(lineage) = publish {
+                    print_json(
+                        &c.call::<api::DestroyResult>(
+                            DELETE,
+                            &format!("/v1/machines/{id}?publish={lineage}"),
+                            NONE,
+                        )
+                        .await?,
+                    );
+                } else {
+                    c.raw(DELETE, &format!("/v1/machines/{id}"), NONE).await?;
+                }
             }
             MachineCmd::Exec {
                 no_wake,

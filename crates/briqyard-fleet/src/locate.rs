@@ -152,6 +152,7 @@ pub(crate) async fn refresh_within(st: &AppState, host: &HostRec, within: std::t
         if let Some(h) = st.reg.lock().unwrap().hosts.get_mut(&host.id) {
             h.egress_siblings_v1 = s.egress_siblings_v1;
             h.named_memory_fork_v1 = s.named_memory_fork_v1;
+            h.volume_lineage_v1 = s.volume_lineage_v1;
             h.named_memory_profiles = s.named_memory_profiles;
             h.report(s.used, s.disk_free_mb, asked);
             h.boots_at_once = s.boots_at_once;
@@ -318,4 +319,34 @@ pub(super) async fn by_endpoint(
         st.save_after_host().await;
     }
     Ok(resp)
+}
+
+/// A lineage is a host resource, never indexed: the caller names its host on every call.
+pub(super) async fn by_lineage(
+    State(st): S,
+    Path(id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if !api::valid_id(&id) {
+        return err(StatusCode::BAD_REQUEST, "invalid", "invalid lineage id").into_response();
+    }
+    let host = uri
+        .query()
+        .and_then(|query| query.split('&').find_map(|part| part.strip_prefix("host=")));
+    let Some(host) = host.and_then(|id| st.reg.lock().unwrap().hosts.get(id).cloned()) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "lineage calls require a known host",
+        )
+        .into_response();
+    };
+    let path = match uri.query() {
+        Some(query) => format!("/v1/lineages/{id}?{query}"),
+        None => format!("/v1/lineages/{id}?host={}", host.id),
+    };
+    forward(&st, &host, method, &path, &headers, body).await
 }

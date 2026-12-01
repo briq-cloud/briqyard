@@ -397,6 +397,7 @@ async fn concurrent_assigned_volume_growths_reserve_namespace_quota_atomically()
         record.volume = Some(api::VolumeSpec {
             size_gb: 1,
             mount: "/work".into(),
+            from: None,
         });
         let entry = Entry::new(record.clone(), h.m.inner.events.clone());
         h.m.inner

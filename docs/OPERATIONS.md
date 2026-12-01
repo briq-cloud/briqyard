@@ -555,6 +555,21 @@ A host from before ADR 0014 (jails on `/`): stop the daemon and empty `jail_dir`
 first start that mounts `byard/jail` there, or the old files stay hidden on `/` and the
 machines suspended then boot cold.
 
+## Volume lineages
+
+A host keeps a lineage under `<pool>/v/<id>` and its private record under `state/lineages`.
+`POST /v1/machines` with `volume.from: {lineage, empty}` clones its head unless `empty` is
+true. A missing lineage, a deleting lineage or a head larger than the requested volume starts
+empty and records `volume_from` with no generation. These machines cannot be forked,
+snapshotted or backed up.
+
+Stop a machine cleanly before `DELETE /v1/machines/{id}?publish=<lineage>`. The answer names
+the accepted generation and its monotonic sequence, or a null publication. `briqyard lineage
+ls`, `lineage rm --host HOST` and `machine rm --publish LINEAGE` cover the same operations through
+the fleet. The caller names the lineage host; the fleet keeps no lineage index. Lineages have
+no backups and are not covered by a namespace quota. Host free-disk reports account for the
+head and each generation pinned by a reader.
+
 ## Backups
 
 With `backup.store` set, `briqyard machine backup <id>` (`POST /v1/machines/{id}/backups`)

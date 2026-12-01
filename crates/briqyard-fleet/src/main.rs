@@ -335,6 +335,7 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         memory_policy: None,
         egress_siblings_v1: false,
         named_memory_fork_v1: false,
+        volume_lineage_v1: false,
         named_memory_profiles: Vec::new(),
         warm_pool_profiles: Vec::new(),
         runtime_classes: Vec::new(),
@@ -419,6 +420,7 @@ async fn run(args: Args) -> Result<()> {
     let policy = Policy {
         require_egress_siblings: false,
         require_named_memory: false,
+        require_volume_lineage: false,
         named_memory_profile: "init-ready-v1".into(),
         runtime_class: String::new(),
         fill_ceiling: cfg.placement.fill_ceiling,
@@ -732,6 +734,8 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/v1/hosts/:id/metrics", get(scrape::host_metrics))
         .route("/v1/hosts/:id", axum::routing::delete(forget_host))
         .route("/v1/machines", get(list_machines).post(create_machine))
+        .route("/v1/lineages", get(list_lineages))
+        .route("/v1/lineages/:id", any(by_lineage))
         .route("/v1/endpoints", get(list_endpoints))
         .route("/v1/usage", get(usage))
         .route("/v1/backups", get(all_backups))
