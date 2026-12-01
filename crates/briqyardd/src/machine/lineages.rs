@@ -214,7 +214,7 @@ impl Manager {
         let team = machine.metadata.get("team").cloned().unwrap_or_default();
         let _guard = self.lineage_lock(&source.lineage).await;
         let record = self.lineage_get(&source.lineage);
-        let expired = record.is_none();
+        let expired = record.is_none() && !source.empty;
         let choice = source_choice(record.as_ref(), &team, volume.size_gb, source.empty)?;
         let (generation, reason) = match choice {
             SourceChoice::Reader(generation) => (Some(generation), None),

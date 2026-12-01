@@ -27,7 +27,7 @@
         lineage: { type: string }
         generation: { type: string, nullable: true, description: "the cloned generation; null means a fresh empty volume" }
         team: { type: string }
-        reason: { type: string, enum: [size], description: "why an empty start was required" }
+        reason: { type: string, enum: [size, expired], description: "why an empty start was required: size, the head is larger than the volume asked; expired, a non-empty request found no lineage on the host" }
     PublishedVolume:
       type: object
       required: [lineage, generation, seq]
