@@ -39,14 +39,49 @@ prop_mb() { echo $(($(zfs get -Hp -o value "$1" "$POOL/$2") / MB)); }
 alloc_mb() { echo $(($(zpool get -Hp -o value allocated "$POOL") / MB)); }
 count() { zfs list -H -t "$1" -r "$POOL/$2" 2>/dev/null | wc -l; }
 churn() {
-  local d=$1 off
+  local d=$1 ref=${2:-$DIR/ref} off
   off=$((RANDOM % (WORK_MB - CHURN_MB)))
   head -c $((CHURN_MB * MB)) /dev/urandom > "$DIR/chunk"
   dd if="$DIR/chunk" of="$d" bs=1M seek="$off" conv=notrunc,fsync status=none
-  dd if="$DIR/chunk" of="$DIR/ref" bs=1M seek="$off" conv=notrunc status=none
+  dd if="$DIR/chunk" of="$ref" bs=1M seek="$off" conv=notrunc status=none
 }
 sum_dev() { head -c $((WORK_MB * MB)) "$1" | sha256sum | cut -d' ' -f1; }
+sum_ref() { head -c $((WORK_MB * MB)) "$1" | sha256sum | cut -d' ' -f1; }
 mk() { zfs create -p -s -V 1G -b 16K -o compression=lz4 "$POOL/$1"; wait_dev "$1" >/dev/null; }
+# A publish: the machine's data disk becomes the lineage's generation named after it, sealed,
+# then promoted until its origin is outside the lineage.
+publish() {
+  local l=$1 m=$2 o
+  zfs rename "$POOL/m/$m/data" "$POOL/v/$l/$m"
+  zfs snapshot "$POOL/v/$l/$m@p-$m"
+  while o=$(zfs get -H -o value origin "$POOL/v/$l/$m") && [[ "$o" == "$POOL/v/$l/"* ]]; do
+    zfs promote "$POOL/v/$l/$m"
+  done
+}
+# The lineage's tidy, repeated until nothing goes: a non-head dataset without snapshots, then a
+# snapshot other than the head's seal that nothing clones. An empty head deletes everything.
+tidy() {
+  local l=$1 head=$2 changed=1 ds s c
+  while [ "$changed" = 1 ]; do
+    changed=0
+    for ds in $(zfs list -H -o name -t volume -r "$POOL/v/$l"); do
+      [ "$ds" = "$POOL/v/$l/$head" ] && continue
+      if [ -z "$(zfs list -H -t snapshot -o name -r "$ds" 2>/dev/null)" ]; then zfs destroy "$ds"; changed=1; fi
+    done
+    for s in $(zfs list -H -o name -t snapshot -r "$POOL/v/$l"); do
+      [ "$s" = "$POOL/v/$l/$head@p-$head" ] && continue
+      c=$(zfs get -H -o value clones "$s")
+      if [ -z "$c" ] || [ "$c" = "-" ]; then zfs destroy "$s"; changed=1; fi
+    done
+  done
+}
+attach() {
+  local l=$1 gen=$2 m=$3
+  zfs create -p "$POOL/m/$m"
+  zfs clone "$POOL/v/$l/$gen@p-$gen" "$POOL/m/$m/data"
+  wait_dev "m/$m/data" >/dev/null
+  head -c $((WORK_MB * MB)) "$(dev "m/$m/data")" > "$DIR/ref-$m"
+}
 
 truncate -s 6G "$IMG"
 printf '%s\n' "$KEY" | zpool create -o ashift=12 -O compression=lz4 -O atime=off \
@@ -85,6 +120,8 @@ echo
 # --- Lineage A: rename, seal, promote, tidy --------------------------------------------------
 echo "## Lineage with promote and tidy"
 echo
+echo "Tidy ms is the tidy alone (the reader's checksum and destroy are outside it)."
+echo
 echo "| gen | clone ms | link ms | rename ms | link ms | promote ms | tidy ms | datasets | snapshots | alloc MB |"
 echo "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
 head=r0
@@ -113,15 +150,8 @@ for i in $(seq 1 "$GENS"); do
     [ "$(sum_dev "$(dev "m/pr$old/data")")" = "${pr_sum[$old]}" ] || { echo "reader pr$old changed under later publishes" >&2; exit 1; }
     zfs destroy "$POOL/m/pr$old/data"
   fi
-  for ds in $(zfs list -H -o name -t volume -r "$POOL/v/a"); do
-    [ "$ds" = "$POOL/v/a/$r" ] && continue
-    if [ -z "$(zfs list -H -t snapshot -o name -r "$ds" 2>/dev/null)" ]; then zfs destroy "$ds"; fi
-  done
-  for s in $(zfs list -H -o name -t snapshot -r "$POOL/v/a"); do
-    [ "$s" = "$POOL/v/a/$r@p-$r" ] && continue
-    c=$(zfs get -H -o value clones "$s")
-    if [ -z "$c" ] || [ "$c" = "-" ]; then zfs destroy "$s"; fi
-  done
+  t5=$(now)
+  tidy a "$r"
   t6=$(now)
   echo "| $i | $(ms "$t0" "$t1") | $cl | $(ms "$t2" "$t3") | $rl | $(ms "$t4" "$t5") | $(ms "$t5" "$t6") | $(count volume v/a) | $(count snapshot v/a) | $(alloc_mb) |"
   head=$r
@@ -170,6 +200,59 @@ echo "## Promote over an equal snapshot name"
 echo
 if out=$(zfs promote "$POOL/v/b/x" 2>&1); then echo "- promote: succeeded"; else echo "- promote: refused (\`$(echo "$out" | head -1)\`)"; fi
 zfs destroy -r "$POOL/v/b/x"
+echo
+
+# --- Publishers of one generation, and a publisher behind with a pinned middle ----------------
+expect() { # lineage head datasets snapshots
+  local got_ds got_s
+  got_ds=$(count volume "v/$1"); got_s=$(count snapshot "v/$1")
+  [ "$(sum_dev "$(dev "v/$1/$2")")" = "$(sum_ref "$DIR/ref-$2")" ] || { echo "lineage $1: head $2 bytes differ" >&2; exit 1; }
+  echo "$got_ds datasets, $got_s snapshots, head bytes exact"
+  [ "$got_ds" = "$3" ] && [ "$got_s" = "$4" ] || { echo "lineage $1: expected $3 datasets and $4 snapshots" >&2; exit 1; }
+}
+echo "## Several publishers"
+echo
+zfs create -p "$POOL/v/c"
+mk m/c0/data
+head -c $((WORK_MB * MB)) /dev/urandom > "$DIR/ref-c0"
+dd if="$DIR/ref-c0" of="$(dev m/c0/data)" bs=1M conv=fsync status=none
+publish c c0
+for n in 2 3; do
+  base=$(zfs list -H -o name -t volume -r "$POOL/v/c" | head -1); base=${base##*/}
+  for k in $(seq 1 "$n"); do attach c "$base" "x$n$k"; churn "$(dev "m/x$n$k/data")" "$DIR/ref-x$n$k"; done
+  for k in $(seq 1 "$n"); do publish c "x$n$k"; tidy c "x$n$k"; done
+  res=$(expect c "x$n$n" 1 1)
+  echo "- $n publishers of one generation, published in turn, tidied after each: $res"
+done
+# A publisher two generations behind, with a reader pinning the middle generation.
+attach c x33 behind; churn "$(dev m/behind/data)" "$DIR/ref-behind"
+attach c x33 g1; churn "$(dev m/g1/data)" "$DIR/ref-g1"; publish c g1; tidy c g1
+attach c g1 reader; rsum=$(sum_ref "$DIR/ref-reader")
+attach c g1 g2; churn "$(dev m/g2/data)" "$DIR/ref-g2"; publish c g2; tidy c g2
+t0=$(now); publish c behind; t1=$(now); tidy c behind; t2=$(now)
+[ "$(sum_dev "$(dev m/reader/data)")" = "$rsum" ] || { echo "the reader of the middle generation changed" >&2; exit 1; }
+echo "- a publisher two generations behind (publish $(ms "$t0" "$t1") ms, tidy $(ms "$t1" "$t2") ms), a reader of the middle one still exact: $(count volume v/c) datasets, $(count snapshot v/c) snapshots"
+zfs destroy "$POOL/m/reader/data"; tidy c behind
+res=$(expect c behind 1 1)
+echo "- after the reader goes: $res"
+t0=$(now); tidy c none; t1=$(now)
+echo "- delete with no reader (the tidy with no head): $(count volume v/c) datasets, $(count snapshot v/c) snapshots left, $(ms "$t0" "$t1") ms"
+[ "$(count volume v/c)" = 0 ] && [ "$(count snapshot v/c)" = 0 ] || { echo "lineage c not empty after delete" >&2; exit 1; }
+echo
+
+# --- volmode=none on the lineages: no device nodes for disks no guest uses -----------------------
+echo "## volmode=none under v/"
+echo
+zfs create -p -o volmode=none "$POOL/v/d"
+mk m/d0/data
+t0=$(now); zfs rename "$POOL/m/d0/data" "$POOL/v/d/d0"; t1=$(now)
+udevadm settle || true
+echo "- rename into a volmode=none parent: $(ms "$t0" "$t1") ms; device node after settle: $([ -e "$(dev v/d/d0)" ] && echo present || echo absent); volmode $(zfs get -H -o value,source volmode "$POOL/v/d/d0" | tr '\t' ' ')"
+zfs snapshot "$POOL/v/d/d0@p-d0"
+zfs create -p "$POOL/m/d1"
+t0=$(now); zfs clone "$POOL/v/d/d0@p-d0" "$POOL/m/d1/data"; t1=$(now)
+link=$(wait_dev m/d1/data)
+echo "- clone into m/: $(ms "$t0" "$t1") ms, device link after $link ms; volmode $(zfs get -H -o value,source volmode "$POOL/m/d1/data" | tr '\t' ' ')"
 echo
 
 # --- Many clones of one generation written at once ---------------------------------------------
