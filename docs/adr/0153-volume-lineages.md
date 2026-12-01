@@ -19,9 +19,11 @@ Measured on an encrypted file-backed pool (ZFS 2.2.2, x86_64 runner; [research](
 |---|---|
 | A new volume (`create -s`) | `refreservation none`, 0 MB used; 403 MB used after 400 MB written |
 | A clone of it | 0 MB used; 121 MB after 120 MB rewritten |
-| Clone, rename from `m/<id>/data` into `v/`, device link | 35–36 ms, 24 ms, 55 ms (p50 of 20) |
-| Promote of the new head | 43 ms |
+| Clone, rename from `m/<id>/data` into `v/`, device link | 37 ms, 25 ms, 55 ms (p50 of 20) |
+| Promote of the new head; the tidy after it | 46 ms; 209 ms |
 | 20 publishes at 30 % churn, with promote and tidy | 1 dataset, 3 snapshots, pool 780 MB; head and every reader byte-exact |
+| Two and three publishers of one generation; a publisher two generations behind with a reader pinning the middle; a delete with no reader | 1 dataset and 1 snapshot after each; the reader exact; 0 left after the delete |
+| `volmode=none` | inherited from the parent at a rename: the device node stays; set on the volume: the node goes |
 | The same without promote or tidy | 21 datasets, 21 snapshots, pool 2852 MB; the first generation cannot be destroyed (`volume has children`) |
 | `destroy -r` of a lineage while a reader lives | refused (`dependent clones`) |
 | Promote when both sides hold a snapshot of the same name | refused (`conflicting snapshot`) |
@@ -58,7 +60,7 @@ Last publish wins on a host: the order the lineage's lock takes them.
 
 **Listing**: `GET /v1/lineages` (`team` filter), through the fleet from every host: id, host, team, size, head, used bytes (`used`), readers, state. A host that does not answer fails the listing or is named unanswered, as machine listings are (ADR 0114).
 
-**Device nodes.** `v/` is created `volmode=none`: no guest opens a lineage's disks, so they need no device, and a rename into it waits for none. A clone into `m/` inherits the default and gets its device; its link is checked by name (ADR 0046).
+**Device nodes.** No guest opens a lineage's disks, so a generation needs no device: the publish sets `volmode=none` on it after the rename (an inherited value does not remove the node at a rename; set on the volume, it does, measured). A clone into `m/` inherits the default from `m/` and gets its device; its link is checked by name (ADR 0046).
 
 **Accounting.** A lineage's `size_gb` is disk liability on its host, in admission and the pool guard, as a machine's volume is; its readers' volumes count as theirs do today. Usage reports a lineage's `used` bytes; a reader is charged its own writes (usage reads `m/`).
 
