@@ -121,10 +121,14 @@ impl Manager {
                 host::HostNet::new().await?
             }),
             cfg,
-            store,
+            store: store.clone(),
             idle_protection: Mutex::new(idle_protection),
             execution_fence: Mutex::new(execution_fence),
             zfs,
+            lineages: std::sync::Mutex::new(Self::lineage_load(&store).unwrap_or_else(|error| {
+                tracing::error!(%error, "lineage records unreadable: dataset sweep disabled");
+                lineages::Lineages::default()
+            })),
             images,
             dns,
             range,
@@ -314,6 +318,7 @@ impl Manager {
         let recovered = async {
             let phase = std::time::Instant::now();
             let (adopted, stopped, gone) = self.recover().await?;
+            self.recover_lineages().await?;
             tracing::info!(
                 phase = "adoption",
                 adopted,
