@@ -32,4 +32,6 @@ jobs:
           persist-credentials: false
       - name: Volume lineage mechanics
         if: matrix.runner == 'ubuntu-24.04'
-        run: sudo bash hack/probe-volume-lineage.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          set -o pipefail
+          sudo bash hack/probe-volume-lineage.sh | tee -a "$GITHUB_STEP_SUMMARY"

@@ -119,7 +119,8 @@ for i in $(seq 1 "$GENS"); do
   done
   for s in $(zfs list -H -o name -t snapshot -r "$POOL/v/a"); do
     [ "$s" = "$POOL/v/a/$r@p-$r" ] && continue
-    if [ "$(zfs get -H -o value clones "$s")" = "" ]; then zfs destroy "$s"; fi
+    c=$(zfs get -H -o value clones "$s")
+    if [ -z "$c" ] || [ "$c" = "-" ]; then zfs destroy "$s"; fi
   done
   t6=$(now)
   echo "| $i | $(ms "$t0" "$t1") | $cl | $(ms "$t2" "$t3") | $rl | $(ms "$t4" "$t5") | $(ms "$t5" "$t6") | $(count volume v/a) | $(count snapshot v/a) | $(alloc_mb) |"
@@ -168,7 +169,7 @@ zfs snapshot "$POOL/v/b/x@same"
 echo "## Promote over an equal snapshot name"
 echo
 if out=$(zfs promote "$POOL/v/b/x" 2>&1); then echo "- promote: succeeded"; else echo "- promote: refused (\`$(echo "$out" | head -1)\`)"; fi
-zfs destroy "$POOL/v/b/x"
+zfs destroy -r "$POOL/v/b/x"
 echo
 
 # --- Many clones of one generation written at once ---------------------------------------------
