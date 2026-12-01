@@ -83,6 +83,10 @@ trap cleanup EXIT
 trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 
 # ---- recovery helpers ----
+# Milliseconds since the epoch from bash's own clock. Never `date` with a sub-second width: uutils date
+# (Ubuntu 26.04) renders it from the unpadded nanoseconds, up to 900 ms late.
+# hack/test_subsecond_clock.py rejects it.
+now_ms() { local t=${EPOCHREALTIME/[.,]/}; echo $((t / 1000)); }
 RECOVERY_SINCE=$(date +%s)
 wait_api() {
   if ! python3 "$HERE/qualification-readiness.py" "$LOGS" "$RECOVERY_SINCE"; then
@@ -99,7 +103,7 @@ wait_api() {
 crash_daemon() {
   local pid i; pid=$(daemon_pid)
   RECOVERY_SINCE=$(date +%s)
-  sudo kill -9 "$pid" && KILLED_AT=$(date +%s%3N)
+  sudo kill -9 "$pid" && KILLED_AT=$(now_ms)
   for i in $(seq 1 50); do [ "$(daemon_pid)" != "$pid" ] && break; sleep 0.1; done
   # A `zfs send` paused by a check outlives the daemon; it must be gone before recovery runs.
   sudo pkill -KILL -f '[z]fs send -w' || true
@@ -439,7 +443,6 @@ GWP_TOKEN=qual-synthetic-gateway-token; GWP_TEAM=qual-team
 GWP_MISMATCH_REFUSAL="gateway loaded policy not verified: the loaded policy is not the gateway's binding"
 gwp_policy() { printf '{"policy_format":1,"namespace":"%s","team_id":"%s","briq_id":"qual-briq","hosts":["%s"]}' "$1" "$GWP_TEAM" "$2"; }
 gq() { python3 -I "$GWQ" "$@"; }
-now_ms() { date +%s%3N; }
 obs() { local c=$1 k=$2 cls=$3 role=$4 b=$5; shift 5; gq obs --file "$GWP_OBS" --check "$c" --criterion "$k" --cls "$cls" --role "$role" --batch "$b" "$@"; }
 mark() { obs "mark.$1" "$([ "$1" = boot ] && echo C2 || echo C5)" mark sample "$1" --set "value=$2" --set "t0=${3:-$(now_ms)}"; }
 bool() { if eval "$1"; then echo true; else echo false; fi; }
