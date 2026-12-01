@@ -19,15 +19,15 @@ Measured on an encrypted file-backed pool (ZFS 2.2.2, x86_64 runner; [research](
 |---|---|
 | A new volume (`create -s`) | `refreservation none`, 0 MB used; 403 MB used after 400 MB written |
 | A clone of it | 0 MB used; 121 MB after 120 MB rewritten |
-| Clone, rename from `m/<id>/data` into `v/`, device link | 37 ms, 25 ms, 55 ms (p50 of 20) |
-| Promote of the new head; the tidy after it | 46 ms; 209 ms |
+| Clone, rename from `m/<id>/data` into `v/`, device link | 28–37 ms, 19–25 ms, 54–55 ms (p50 of 20, two runs) |
+| Promote of the new head; the tidy after it | 35–46 ms; 160–209 ms. A publisher two generations behind: 835 ms (one sample) |
 | 20 publishes at 30 % churn, with promote and tidy | 1 dataset, 3 snapshots, pool 780 MB; head and every reader byte-exact |
 | Two and three publishers of one generation; a publisher two generations behind with a reader pinning the middle; a delete with no reader | 1 dataset and 1 snapshot after each; the reader exact; 0 left after the delete |
 | `volmode=none` | inherited from the parent at a rename: the device node stays; set on the volume: the node goes |
 | The same without promote or tidy | 21 datasets, 21 snapshots, pool 2852 MB; the first generation cannot be destroyed (`volume has children`) |
 | `destroy -r` of a lineage while a reader lives | refused (`dependent clones`) |
 | Promote when both sides hold a snapshot of the same name | refused (`conflicting snapshot`) |
-| 16 clones of one generation at once | 400 ms; 16 synced 100 MB writers, 319 MB/s in total on that runner |
+| 16 clones of one generation at once | 315–400 ms; 16 synced 100 MB writers, 144–365 MB/s in total on shared runners |
 
 ## Decisions
 
