@@ -194,6 +194,27 @@ impl Manager {
             ));
         }
         check_namespace_id(&req.namespace)?;
+        if req.volume.as_ref().is_some_and(|volume| {
+            volume
+                .from
+                .as_ref()
+                .is_some_and(|from| !api::valid_id(&from.lineage))
+        }) {
+            return Err(invalid("volume.from.lineage is not a valid id"));
+        }
+        if req
+            .volume
+            .as_ref()
+            .is_some_and(|volume| volume.from.is_some())
+            && (req.fork.is_some()
+                || req.restore.is_some()
+                || req.sandbox_seed.is_some()
+                || req.template_build.is_some()
+                || matches!(req.backup, Some(Some(_))))
+        {
+            return Err(invalid("volume.from cannot combine with a fork, restore, seed, template build or backup policy"));
+        }
+
         let requested_class = classes::normalized(&req.runtime_class);
         if !requested_class.is_empty()
             && (req.template_build.is_some() || req.sandbox_seed.is_some() || warm_slot.is_some())
@@ -460,29 +481,6 @@ impl Manager {
         } else {
             rec.image = req.image.clone();
         }
-        if rec.volume.as_ref().is_some_and(|volume| {
-            volume
-                .from
-                .as_ref()
-                .is_some_and(|from| !api::valid_id(&from.lineage))
-        }) {
-            return Err(invalid("volume.from.lineage is not a valid id"));
-        }
-        if rec
-            .volume
-            .as_ref()
-            .is_some_and(|volume| volume.from.is_some())
-        {
-            if req.fork.is_some()
-                || req.restore.is_some()
-                || req.sandbox_seed.is_some()
-                || req.template_build.is_some()
-                || matches!(req.backup, Some(Some(_)))
-            {
-                return Err(invalid("volume.from cannot combine with a fork, restore, seed, template build or backup policy"));
-            }
-            rec.backup = Schedule::default();
-        }
         self.served_class(&rec.runtime_class)?;
         self.check_policy_ownership(rec.is_cold_born(), &rec.egress, &rec.namespace)?;
         if let (true, Some(class)) = (
@@ -574,14 +572,15 @@ impl Manager {
         }
         self.freeze_sandbox_assignment(&e)?;
         let ip = e.snapshot().ip;
-        let counted = self.inner.net.count(&ip).await.context("usage counters");
-        let counted = match counted {
-            Ok(()) => self.reserve_lineage(&e).await.map_err(anyhow::Error::from),
-            Err(error) => Err(error),
+        let counted = match self.inner.net.count(&ip).await {
+            Ok(()) => self.reserve_lineage(&e).await,
+            Err(error) => Err(MError::Other(error.context("usage counters"))),
         };
         // Written before the answer: a machine the caller was told of survives a restart, and
         // a restart finds it `creating` and fails it (`recover`).
-        if let Err(err) = counted.and_then(|()| self.save_execution_publication(&e)) {
+        if let Err(err) =
+            counted.and_then(|()| self.save_execution_publication(&e).map_err(MError::from))
+        {
             if req.sandbox_seed.is_some() {
                 e.set_state(state::ERROR, |r| {
                     r.error = "sandbox assignment setup failed".into();
@@ -600,7 +599,7 @@ impl Manager {
             self.remove_machine(&e);
             let _ = self.inner.net.uncount(&ip).await;
             let _ = self.inner.store.delete("machines", &e.snapshot().id);
-            return Err(err.into());
+            return Err(err);
         }
         let how = match (restore_from, src) {
             (Some((b, key)), _) => Make::Restore(Box::new(b), key),

@@ -56,7 +56,6 @@ impl LineageRecord {
             && self.head.is_none()
             && self.readers.is_empty()
             && self.publishing.is_empty()
-            && self.published_by.is_empty()
     }
 }
 
@@ -68,22 +67,29 @@ pub(super) enum SourceChoice {
 }
 
 /// The create's durable choice under the lineage lock. A team mismatch is visible before any
-/// record is written; a missing or deleting lineage is an empty start, never an error.
+/// record is written. An explicit empty request needs no lineage; a nonempty request needs
+/// one that placement admitted. A deleting lineage always gives an empty start.
 pub(super) fn source_choice(
     existing: Option<&LineageRecord>,
     team: &str,
     size_gb: u32,
     force_empty: bool,
 ) -> Result<SourceChoice, MError> {
-    let Some(record) = existing else {
+    if force_empty {
         return Ok(SourceChoice::Empty);
+    }
+    if team.is_empty() {
+        return Err(invalid("volume.from requires a non-empty team label"));
+    }
+    let Some(record) = existing else {
+        return Err(invalid("volume.from needs a lineage placement admission"));
     };
     if record.team != team {
         return Err(invalid(
             "lineage team differs from the machine's team label",
         ));
     }
-    if record.state != LIVE || force_empty {
+    if record.state != LIVE {
         return Ok(SourceChoice::Empty);
     }
     match &record.head {
@@ -98,12 +104,21 @@ pub(super) fn next_seq(clock_micros: i64, last: u64) -> u64 {
     (clock_micros.max(0) as u64).max(last.saturating_add(1))
 }
 
-#[derive(Default)]
 pub(super) struct Lineages {
     pub(super) records: BTreeMap<String, LineageRecord>,
     locks: BTreeMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// False when one state file could not be read: no dataset sweep may infer absence.
     pub(super) sweep_safe: bool,
+}
+
+impl Default for Lineages {
+    fn default() -> Self {
+        Self {
+            records: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            sweep_safe: true,
+        }
+    }
 }
 
 impl Lineages {
@@ -116,6 +131,14 @@ impl Lineages {
 }
 
 impl Manager {
+    pub(super) fn lineages_available(&self) -> Result<(), MError> {
+        if self.inner.lineages.lock().unwrap().sweep_safe {
+            Ok(())
+        } else {
+            Err(MError::Capacity("lineage state is unreadable".into()))
+        }
+    }
+
     pub(super) async fn lineage_lock(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut lineages = self.inner.lineages.lock().unwrap();
@@ -173,6 +196,7 @@ impl Manager {
         let Some(source) = &volume.from else {
             return Ok(());
         };
+        self.lineages_available()?;
         if !api::valid_id(&source.lineage) {
             return Err(invalid("volume.from.lineage is not a valid id"));
         }
@@ -213,6 +237,9 @@ impl Manager {
         let Some(from) = &machine.volume_from else {
             return Ok(());
         };
+        if !self.inner.lineages.lock().unwrap().sweep_safe {
+            return Ok(());
+        }
         let _guard = self.lineage_lock(&from.lineage).await;
         self.lineage_drop_reader(machine)
     }
@@ -222,6 +249,7 @@ impl Manager {
     }
 
     pub(super) fn lineage_put(&self, record: LineageRecord) -> Result<()> {
+        self.lineages_available()?;
         self.inner
             .store
             .put_durable("lineages", &record.id, &record)?;
@@ -239,6 +267,7 @@ impl Manager {
         id: &str,
         f: impl FnOnce(&mut LineageRecord) -> Result<R>,
     ) -> Result<R> {
+        self.lineages_available()?;
         let previous = self.lineage_get(id);
         let mut record = previous
             .clone()
@@ -280,30 +309,6 @@ impl Manager {
             Ok(())
         })
     }
-
-    pub(super) fn lineage_admitted_gb(&self) -> u64 {
-        self.inner
-            .lineages
-            .lock()
-            .unwrap()
-            .records
-            .values()
-            .filter(|lineage| lineage.head.is_some())
-            .map(|lineage| {
-                let pinned = lineage
-                    .published_by
-                    .keys()
-                    .filter(|generation| {
-                        **generation != lineage.head.as_deref().unwrap_or_default()
-                    })
-                    .filter(|generation| {
-                        lineage.readers.values().any(|reader| reader == *generation)
-                    })
-                    .count() as u64;
-                (pinned + 1) * u64::from(lineage.size_gb)
-            })
-            .sum()
-    }
 }
 
 #[cfg(test)]
@@ -328,12 +333,13 @@ mod tests {
             source_choice(Some(&lineage), "team_one", 20, true).unwrap(),
             SourceChoice::Empty
         );
+        assert!(source_choice(None, "team_one", 20, false).is_err());
         assert_eq!(
             source_choice(Some(&lineage), "team_one", 19, false).unwrap(),
             SourceChoice::EmptySize
         );
         assert_eq!(
-            source_choice(None, "team_one", 20, false).unwrap(),
+            source_choice(None, "team_one", 20, true).unwrap(),
             SourceChoice::Empty
         );
         assert!(source_choice(Some(&lineage), "team_two", 20, false).is_err());
@@ -351,48 +357,6 @@ mod tests {
         assert_eq!(next_seq(1_000, 1_000), 1_001);
         assert_eq!(next_seq(-1, 1_000), 1_001);
         assert_eq!(next_seq(0, u64::MAX), u64::MAX);
-    }
-
-    #[test]
-    fn admission_counts_the_head_and_distinct_pinned_generations() {
-        let mut lineage = record();
-        lineage.published_by.insert(
-            "m_one".into(),
-            Published {
-                machine: "m_one".into(),
-                seq: 1,
-            },
-        );
-        lineage.published_by.insert(
-            "m_old".into(),
-            Published {
-                machine: "m_old".into(),
-                seq: 2,
-            },
-        );
-        lineage.published_by.insert(
-            "m_other".into(),
-            Published {
-                machine: "m_other".into(),
-                seq: 3,
-            },
-        );
-        lineage.readers.insert("m_a".into(), "m_old".into());
-        lineage.readers.insert("m_b".into(), "m_old".into());
-        let inner = Lineages {
-            records: BTreeMap::from([(lineage.id.clone(), lineage)]),
-            ..Default::default()
-        };
-        // Kept as a direct state-machine check; Manager's aggregate is exercised with the fake pool.
-        let value = inner.records["cache_main"].clone();
-        let pinned = value
-            .published_by
-            .keys()
-            .filter(|g| **g != value.head.clone().unwrap())
-            .filter(|g| value.readers.values().any(|r| r == *g))
-            .count();
-        assert_eq!(pinned, 1);
-        assert_eq!(u64::from(value.size_gb) * (1 + pinned as u64), 40);
     }
 
     #[test]
@@ -522,12 +486,116 @@ mod tests {
             e.snapshot().volume_from.unwrap().reason.as_deref(),
             Some("size")
         );
-        h.m.recover_lineages().await.unwrap();
+        h.m.recover_lineages().await;
         assert!(!h
             .m
             .lineage_get("cache_main")
             .unwrap()
             .readers
             .contains_key("m_orphan"));
+    }
+
+    #[test]
+    fn a_team_mismatch_is_a_typed_invalid_request() {
+        assert!(matches!(
+            source_choice(Some(&record()), "other", 20, false),
+            Err(MError::Invalid(_))
+        ));
+        assert_eq!(
+            source_choice(Some(&record()), "", 20, true).unwrap(),
+            SourceChoice::Empty
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_lineage_state_refuses_only_lineage_operations() {
+        let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
+        h.ready().await;
+        let mut request = h.request("lineage");
+        request.start = Some(false);
+        request.volume = Some(api::VolumeSpec {
+            size_gb: 1,
+            mount: "/cache".into(),
+            from: Some(Box::new(api::LineageSource {
+                lineage: "cache_main".into(),
+                empty: true,
+            })),
+        });
+        h.m.inner.lineages.lock().unwrap().sweep_safe = false;
+        assert!(matches!(
+            h.m.create_made(request).await,
+            Err(MError::Capacity(_))
+        ));
+        assert!(h.m.lineage_get("cache_main").is_none());
+        assert!(h.m.list_lineages(None).await.is_err());
+        let ordinary = h.m.create_made(h.request("ordinary")).await.unwrap();
+        h.m.destroy_machine(&ordinary.id, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lineage_sources_refuse_other_disk_origins_and_backup_policies() {
+        let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
+        #[derive(Clone, Copy)]
+        enum Extra {
+            Fork,
+            Snapshot,
+            Restore,
+            Seed,
+            Template,
+            Backup,
+        }
+        for extra in [
+            Extra::Fork,
+            Extra::Snapshot,
+            Extra::Restore,
+            Extra::Seed,
+            Extra::Template,
+            Extra::Backup,
+        ] {
+            let mut r = h.request("invalid");
+            r.volume = Some(api::VolumeSpec {
+                size_gb: 1,
+                mount: "/cache".into(),
+                from: Some(Box::new(api::LineageSource {
+                    lineage: "cache_main".into(),
+                    empty: false,
+                })),
+            });
+            match extra {
+                Extra::Fork | Extra::Snapshot => {
+                    r.fork = Some(api::ForkSpec {
+                        consistency: None,
+                        machine_id: "m_source".into(),
+                        copy: "disk".into(),
+                        snapshot: matches!(extra, Extra::Snapshot).then(|| "s_one".into()),
+                    })
+                }
+                Extra::Restore => {
+                    r.restore = Some(api::RestoreSpec {
+                        machine_id: "m_source".into(),
+                        backup: "latest".into(),
+                    })
+                }
+                Extra::Seed => {
+                    r.sandbox_seed = Some(api::SandboxSeed {
+                        machine_id: "m_source".into(),
+                        snapshot: "s_one".into(),
+                        generation: "g_one".into(),
+                        request_id: "req_one".into(),
+                    })
+                }
+                Extra::Template => r.template_build = Some("template".into()),
+                Extra::Backup => {
+                    r.backup = Some(Some(api::BackupPolicy {
+                        every: "1d".into(),
+                        keep: 1,
+                    }))
+                }
+            }
+            assert!(matches!(
+                h.m.record_with_warm_slot(r, None, None, false, false).await,
+                Err(MError::Invalid(_))
+            ));
+        }
     }
 }

@@ -32,6 +32,9 @@ impl Manager {
         lineage: &str,
     ) -> Result<bool, MError> {
         self.check_publish_request(machine, lineage)?;
+        if self.lineages_available().is_err() {
+            return Ok(false);
+        }
         let _guard = self.lineage_lock(lineage).await;
         Ok(self
             .lineage_get(lineage)
@@ -56,6 +59,9 @@ impl Manager {
     }
 
     fn publish_refusal_cleanup(&self, machine: &Record, lineage: &str) -> Result<()> {
+        if self.lineages_available().is_err() {
+            return Ok(());
+        }
         if self.lineage_get(lineage).is_some() {
             self.with_lineage(lineage, |record| {
                 record.publishing.remove(&machine.id);
@@ -79,9 +85,12 @@ impl Manager {
         let source = machine.data_dataset();
         let target = format!("v/{lineage_id}/{generation}");
         let _guard = self.lineage_lock(&lineage_id).await;
+        if self.lineages_available().is_err() {
+            return Ok(None);
+        }
 
         if let Some(lineage) = self.lineage_get(&lineage_id) {
-            if lineage.head.as_deref() == Some(&generation) {
+            if lineage.published_by.contains_key(&generation) {
                 let seq = lineage
                     .published_by
                     .get(&generation)
@@ -390,5 +399,74 @@ mod resume_tests {
         assert!(!lineage.readers.contains_key("m_late"));
         h.m.tidy_lineage("cache_main").await.unwrap();
         assert!(!h.pool.zfs.exists("v/cache_main/m_late").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn destroy_publishes_inside_its_locked_transition() {
+        let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
+        h.ready().await;
+        let e = h.add("m_publisher", state::STOPPED, 256);
+        bind(&e, "cache_main", None);
+        e.rec.lock().unwrap().publishing = None;
+        e.rec.lock().unwrap().exit = Some(api::Exit {
+            code: 0,
+            oom_killed: false,
+            vmm_oom_killed: false,
+            at: Utc::now(),
+            restarting: false,
+        });
+        h.disks(&e).await;
+        let result =
+            h.m.destroy_machine_with_publish("m_publisher", None, Some("cache_main".into()))
+                .await
+                .unwrap();
+        let published = result.published.unwrap();
+        assert_eq!(published.generation, "m_publisher");
+        let lineage = h.m.lineage_get("cache_main").unwrap();
+        assert_eq!(lineage.head.as_deref(), Some("m_publisher"));
+        assert_eq!(lineage.published_by["m_publisher"].seq, published.seq);
+        assert!(!h.pool.zfs.exists("m/m_publisher/data").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_superseded_retry_finishes_without_reclaiming_the_head() {
+        let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
+        let e = h.add("m_old", state::STOPPED, 256);
+        bind(&e, "cache_main", Some("m_older"));
+        let mut lineage = existing("cache_main", "m_new");
+        lineage.seq = 20;
+        lineage.published_by.insert(
+            "m_new".into(),
+            Published {
+                machine: "m_new".into(),
+                seq: 20,
+            },
+        );
+        lineage.published_by.insert(
+            "m_old".into(),
+            Published {
+                machine: "m_old".into(),
+                seq: 10,
+            },
+        );
+        lineage.publishing.insert("m_old".into());
+        h.m.lineage_put(lineage).unwrap();
+        h.pool
+            .zfs
+            .create("v/cache_main/m_old", 1 << 20)
+            .await
+            .unwrap();
+        h.pool
+            .zfs
+            .snapshot("v/cache_main/m_old", "p-m_old")
+            .await
+            .unwrap();
+        let published = h.m.finish_publish(&e.snapshot()).await.unwrap().unwrap();
+        assert_eq!(published.seq, 10);
+        assert_eq!(
+            h.m.lineage_get("cache_main").unwrap().head.as_deref(),
+            Some("m_new")
+        );
+        assert!(h.m.lineage_get("cache_main").unwrap().publishing.is_empty());
     }
 }

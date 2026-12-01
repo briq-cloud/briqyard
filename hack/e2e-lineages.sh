@@ -4,7 +4,7 @@ L="$T-cache"
 lineage_create() { # name lineage empty
   "${CURL[@]}" -fsS "${auth[@]}" -H 'Content-Type: application/json' \
     -d "$(jq -n --arg ns "$T" --arg name "$1" --arg lineage "$2" --argjson empty "$3" \
-      '{namespace:$ns,name:$name,image:"alpine:3.20",size:{vcpus:1,memory_mb:128},start:false,volume:{size_gb:1,mount:"/cache",from:{lineage:$lineage,empty:$empty}}}')" \
+      '{namespace:$ns,name:$name,image:"alpine:3.20",size:{vcpus:1,memory_mb:128},start:false,metadata:{team:"e2e"},volume:{size_gb:1,mount:"/cache",from:{lineage:$lineage,empty:$empty}}}')" \
     "$BRIQYARD_URL/v1/machines" | jq -er .id
 }
 lineage_start() {
@@ -13,14 +13,14 @@ lineage_start() {
 }
 lineage_clean_stop() { briqyard machine exec "$1" -- sync >/dev/null && briqyard machine stop "$1" >/dev/null; }
 L1=$(lineage_create lineage-first "$L" true)
-L2=$(lineage_create lineage-second "$L" false)
-L3=$(lineage_create lineage-third "$L" false)
 check "a missing lineage binds an empty start" '[ "$(briqyard machine get "$L1" | jq -r .volume_from.generation)" = null ]'
 lineage_start "$L1"
 briqyard machine exec "$L1" -- sh -c 'echo first > /cache/value; sync' >/dev/null
 lineage_clean_stop "$L1"
 P1=$(briqyard machine rm "$L1" --publish "$L")
 check "publish makes the machine its generation" '[ "$(echo "$P1" | jq -r .published.generation)" = "$L1" ]'
+L2=$(lineage_create lineage-second "$L" false)
+L3=$(lineage_create lineage-third "$L" false)
 check "the lineage lists that head and sequence" '[ "$(briqyard lineage ls | jq -r --arg l "$L" --arg head "$L1" ".[] | select(.id == $l) | .head")" = "$head" ] && [ "$(echo "$P1" | jq -r .published.seq)" -gt 0 ]'
 check "the next machine clones the head" '[ "$(briqyard machine get "$L2" | jq -r .volume_from.generation)" = "$L1" ]'
 lineage_start "$L2"
@@ -47,6 +47,12 @@ DATA=$(sudo sed -n 's/^data_dir: //p' $CONF); DATA=${DATA:-/var/lib/briqyard}
 sudo systemctl stop briqyardd
 jq --arg l "$L" '.state = "destroying" | .publishing = $l' "$DATA/state/machines/$LC.json" | sudo tee "$DATA/state/machines/$LC.json.tmp" >/dev/null
 sudo mv "$DATA/state/machines/$LC.json.tmp" "$DATA/state/machines/$LC.json"
+LC_TEAM=$(sudo jq -r '.metadata.team // ""' "$DATA/state/machines/$LC.json")
+sudo mkdir -p "$DATA/state/lineages"
+sudo stat -c %U "$DATA/state" | xargs -I{} sudo chown {} "$DATA/state/lineages"
+jq -n --arg l "$L" --arg id "$LC" --arg team "$LC_TEAM"   '{id:$l,team:$team,size_gb:1,state:"live",head:null,published_by:{},readers:{},publishing:[$id],floor:null,seq:0}'   | sudo tee "$DATA/state/lineages/$L.json.tmp" >/dev/null
+sudo chmod 600 "$DATA/state/lineages/$L.json.tmp"
+sudo mv "$DATA/state/lineages/$L.json.tmp" "$DATA/state/lineages/$L.json"
 sudo zfs rename "$POOL/m/$LC/data" "$POOL/v/$L/$LC"
 sudo systemctl start briqyardd
 for i in $(seq 1 60); do briqyard status >/dev/null 2>&1 && break; sleep 1; done

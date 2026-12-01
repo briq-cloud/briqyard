@@ -695,7 +695,7 @@ impl Manager {
             .map(drop)
     }
 
-    async fn destroy_machine_with_publish(
+    pub(in crate::machine) async fn destroy_machine_with_publish(
         &self,
         id: &str,
         at: Option<u64>,

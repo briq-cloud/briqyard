@@ -25,6 +25,7 @@ fn tidy_candidate(
         let generation = volume.rsplit('/').next().unwrap_or_default();
         if Some(generation) != effective_head
             && !lineage.publishing.contains(generation)
+            && !lineage.readers.values().any(|reader| reader == generation)
             && !snapped.contains(volume.as_str())
         {
             return Some(Candidate::Dataset(volume.clone()));
@@ -35,9 +36,12 @@ fn tidy_candidate(
         let pinned = lineage.readers.values().any(|reader| reader == generation);
         let is_head = effective_head == Some(generation)
             && snapshot.dataset.ends_with(&format!("/{generation}"));
-        (!is_head && !pinned && snapshot.clones.is_empty()).then(|| Candidate::Snapshot {
-            dataset: snapshot.dataset.clone(),
-            snap: snapshot.snap.clone(),
+        let publishing = lineage.publishing.contains(generation);
+        (!is_head && !publishing && !pinned && snapshot.clones.is_empty()).then(|| {
+            Candidate::Snapshot {
+                dataset: snapshot.dataset.clone(),
+                snap: snapshot.snap.clone(),
+            }
         })
     })
 }
@@ -52,7 +56,7 @@ impl Manager {
                     return Ok(());
                 };
                 if !self.inner.zfs.exists(&root).await? {
-                    return Ok(());
+                    break;
                 }
                 let volumes = self.inner.zfs.volumes_under(&root).await?;
                 let snapshots = self.inner.zfs.snapshot_tree(&root).await?;
@@ -62,7 +66,17 @@ impl Manager {
                 break;
             };
             match candidate {
-                Candidate::Dataset(dataset) => self.inner.zfs.destroy(&dataset).await?,
+                Candidate::Dataset(dataset) => {
+                    self.inner.zfs.destroy(&dataset).await?;
+                    let generation = dataset.rsplit('/').next().unwrap_or_default().to_string();
+                    let _guard = self.lineage_lock(id).await;
+                    if self.lineage_get(id).is_some() {
+                        self.with_lineage(id, |lineage| {
+                            lineage.published_by.remove(&generation);
+                            Ok(())
+                        })?;
+                    }
+                }
                 Candidate::Snapshot { dataset, snap } => {
                     self.inner.zfs.destroy_snapshot(&dataset, &snap).await?
                 }
@@ -103,8 +117,25 @@ impl Manager {
             && lineage.publishing.is_empty()
             && lineage.floor.is_none();
         if forget {
-            self.inner.store.delete_durable("lineages", id)?;
-            self.inner.lineages.lock().unwrap().records.remove(id);
+            self.lineage_put(lineage)?;
+            drop(_guard);
+            self.inner.zfs.destroy(&root).await?;
+            let _guard = self.lineage_lock(id).await;
+            let Some(current) = self.lineage_get(id) else {
+                return Ok(());
+            };
+            let empty = !self.inner.zfs.exists(&root).await?
+                || (self.inner.zfs.volumes_under(&root).await?.is_empty()
+                    && self.inner.zfs.snapshot_tree(&root).await?.is_empty());
+            if current.state == DELETING
+                && empty
+                && current.readers.is_empty()
+                && current.publishing.is_empty()
+                && current.floor.is_none()
+            {
+                self.inner.store.delete_durable("lineages", id)?;
+                self.inner.lineages.lock().unwrap().records.remove(id);
+            }
         } else if lineage != self.lineage_get(id).unwrap_or_default() {
             self.lineage_put(lineage)?;
         }
@@ -113,13 +144,21 @@ impl Manager {
 
     fn lineage_view(&self, lineage: LineageRecord, used: u64) -> api::Lineage {
         let tombstone = lineage.is_tombstone();
-        let mut readers: Vec<String> = lineage.readers.into_keys().collect();
+        let published = lineage
+            .head
+            .as_ref()
+            .and_then(|generation| lineage.published_by.get(generation));
+        let seq = published.map(|published| published.seq);
+        let published_by = published.map(|published| published.machine.clone());
+        let mut readers: Vec<String> = lineage.readers.clone().into_keys().collect();
         readers.sort();
         api::Lineage {
             id: lineage.id,
             host: String::new(),
             team: lineage.team,
             size_gb: lineage.size_gb,
+            seq,
+            published_by,
             head: lineage.head,
             used,
             readers,
@@ -131,7 +170,8 @@ impl Manager {
         }
     }
 
-    pub async fn list_lineages(&self, team: Option<&str>) -> Result<Vec<api::Lineage>> {
+    pub async fn list_lineages(&self, team: Option<&str>) -> Result<Vec<api::Lineage>, MError> {
+        self.lineages_available()?;
         let records: Vec<LineageRecord> = self
             .inner
             .lineages
@@ -155,7 +195,8 @@ impl Manager {
         Ok(views)
     }
 
-    pub async fn get_lineage(&self, id: &str) -> Result<Option<api::Lineage>> {
+    pub async fn get_lineage(&self, id: &str) -> Result<Option<api::Lineage>, MError> {
+        self.lineages_available()?;
         let Some(lineage) = self.lineage_get(id) else {
             return Ok(None);
         };
@@ -172,6 +213,7 @@ impl Manager {
         if !api::valid_id(id) {
             return Err(invalid("lineage is not a valid id"));
         }
+        self.lineages_available()?;
         {
             let _guard = self.lineage_lock(id).await;
             if self.lineage_get(id).is_some() {
@@ -188,8 +230,9 @@ impl Manager {
         Ok(())
     }
 
-    /// Startup: publish intents finish before reader cleanup, tidy or the orphan sweep.
-    pub(super) async fn recover_lineages(&self) -> Result<()> {
+    /// Startup: finish every journal it can, log the rest and let the tick retry. A lineage
+    /// anomaly never turns into a host-wide recovery failure.
+    pub(super) async fn recover_lineages(&self) {
         let publishers: Vec<String> = self
             .inner
             .machines
@@ -200,7 +243,9 @@ impl Manager {
             .map(|entry| entry.snapshot().id)
             .collect();
         for id in publishers {
-            self.destroy_machine(&id, None).await?;
+            if let Err(error) = self.destroy_machine(&id, None).await {
+                tracing::warn!(machine = id, %error, "lineage publish recovery deferred to the tick");
+            }
         }
         let records: Vec<String> = self
             .inner
@@ -219,31 +264,43 @@ impl Manager {
                     .keys()
                     .any(|machine| !self.inner.machines.lock().unwrap().contains_key(machine))
             }) {
-                self.with_lineage(id, |lineage| {
+                if let Err(error) = self.with_lineage(id, |lineage| {
                     lineage.readers.retain(|machine, _| {
                         self.inner.machines.lock().unwrap().contains_key(machine)
                     });
                     Ok(())
-                })?;
+                }) {
+                    tracing::warn!(lineage = id, %error, "lineage reader cleanup deferred");
+                }
             }
         }
         for id in records {
-            self.tidy_lineage(&id).await?;
+            if let Err(error) = self.tidy_lineage(&id).await {
+                tracing::warn!(lineage = id, %error, "lineage tidy deferred to the tick");
+            }
         }
-        self.sweep_lineage_datasets().await
+        self.sweep_lineage_datasets().await;
     }
 
-    async fn sweep_lineage_datasets(&self) -> Result<()> {
+    async fn sweep_lineage_datasets(&self) {
         if !self.inner.lineages.lock().unwrap().sweep_safe {
             tracing::warn!("lineage v/ sweep skipped: state was not completely read");
-            return Ok(());
+            return;
         }
         let root = "v".to_string();
-        if !self.inner.zfs.exists(&root).await? {
-            return Ok(());
+        if !self.inner.zfs.exists(&root).await.unwrap_or(false) {
+            return;
         }
-        let volumes = self.inner.zfs.volumes_under(&root).await?;
-        let snapshots = self.inner.zfs.snapshot_tree(&root).await?;
+        let (volumes, snapshots) = match (
+            self.inner.zfs.volumes_under(&root).await,
+            self.inner.zfs.snapshot_tree(&root).await,
+        ) {
+            (Ok(volumes), Ok(snapshots)) => (volumes, snapshots),
+            (Err(error), _) | (_, Err(error)) => {
+                tracing::warn!(%error, "lineage v/ sweep read failed");
+                return;
+            }
+        };
         for volume in volumes {
             let parts: Vec<&str> = volume.split('/').collect();
             let [_, id, generation] = parts[..] else {
@@ -262,18 +319,15 @@ impl Manager {
             }
             // Never infer ownership of a snapshot's blocks: another host-side lineage may
             // reference them after a partial re-home. Its own tidy will decide.
-            let cloned = snapshots.iter().any(|snapshot| {
-                snapshot.dataset == volume
-                    && snapshot
-                        .clones
-                        .iter()
-                        .any(|clone| !clone.starts_with(&format!("v/{id}/")))
-            });
+            let cloned = snapshots
+                .iter()
+                .any(|snapshot| snapshot.dataset == volume && !snapshot.clones.is_empty());
             if !cloned {
-                self.inner.zfs.destroy(&volume).await?;
+                if let Err(error) = self.inner.zfs.destroy(&volume).await {
+                    tracing::warn!(dataset = volume, %error, "lineage orphan destroy deferred");
+                }
             }
         }
-        Ok(())
     }
 }
 
@@ -358,9 +412,23 @@ mod tests {
         zfs.snapshot("v/cache_main/m_head", "p-m_head")
             .await
             .unwrap();
-        harness.m.lineage_put(lineage()).unwrap();
+        let mut record = lineage();
+        record.published_by.insert(
+            "m_old".into(),
+            super::lineages::Published {
+                machine: "m_old".into(),
+                seq: 1,
+            },
+        );
+        harness.m.lineage_put(record).unwrap();
         harness.m.tidy_lineage("cache_main").await.unwrap();
         assert!(!zfs.exists("v/cache_main/m_old").await.unwrap());
+        assert!(!harness
+            .m
+            .lineage_get("cache_main")
+            .unwrap()
+            .published_by
+            .contains_key("m_old"));
         assert!(zfs.exists("v/cache_main/m_head").await.unwrap());
         assert_eq!(
             zfs.snapshots("v/cache_main/m_head").await.unwrap(),
@@ -388,7 +456,7 @@ mod tests {
             .await
             .unwrap();
         h.m.inner.lineages.lock().unwrap().sweep_safe = true;
-        h.m.sweep_lineage_datasets().await.unwrap();
+        h.m.sweep_lineage_datasets().await;
         assert!(!z.exists("v/unknown/m_plain").await.unwrap());
         assert!(z.exists("v/unknown/m_cloned").await.unwrap());
         assert!(!z.exists("v/unknown/m_uncloned_seal").await.unwrap());
@@ -396,7 +464,40 @@ mod tests {
         z.create("v/unknown/m_kept_by_guard", 1 << 20)
             .await
             .unwrap();
-        h.m.sweep_lineage_datasets().await.unwrap();
+        h.m.sweep_lineage_datasets().await;
         assert!(z.exists("v/unknown/m_kept_by_guard").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_dead_floor_forgets_the_tombstone_and_its_dataset_root() {
+        let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
+        std::fs::create_dir_all(h.pool.dev().join("v/cache_main")).unwrap();
+        let mut lineage = LineageRecord::new("cache_main".into(), "one".into(), 20, None);
+        lineage.state = DELETING.into();
+        lineage.floor = Some(Utc::now());
+        h.m.lineage_put(lineage).unwrap();
+        h.m.settle_lineage_tombstone("cache_main").await.unwrap();
+        assert!(h.m.lineage_get("cache_main").is_none());
+        assert!(!h.pool.zfs.exists("v/cache_main").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_api_projects_the_current_head_publication() {
+        let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
+        let mut record = LineageRecord::new("cache_main".into(), "one".into(), 20, None);
+        record.head = Some("m_head".into());
+        record.published_by.insert(
+            "m_head".into(),
+            super::lineages::Published {
+                machine: "m_publisher".into(),
+                seq: 42,
+            },
+        );
+        let view = h.m.lineage_view(record, 20);
+        assert_eq!(
+            (view.seq, view.published_by),
+            (Some(42), Some("m_publisher".into()))
+        );
+        assert_eq!(view.state, LIVE);
     }
 }
