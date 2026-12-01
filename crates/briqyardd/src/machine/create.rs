@@ -340,6 +340,13 @@ impl Manager {
             snapshots: Vec::new(),
             restoring: None,
         };
+        if rec
+            .volume
+            .as_ref()
+            .is_some_and(|volume| volume.from.is_some())
+        {
+            rec.backup = Schedule::default();
+        }
         if let Some(birth) = template_birth {
             let service = birth.is_service();
             rec.template_birth = Some(birth);

@@ -66,30 +66,27 @@ pub(super) enum SourceChoice {
     EmptySize,
 }
 
-/// The create's durable choice under the lineage lock. A team mismatch is visible before any
-/// record is written. An explicit empty request needs no lineage; a nonempty request needs
-/// one that placement admitted. A deleting lineage always gives an empty start.
+/// The create's durable choice under the lineage lock. Ownership is checked before an empty
+/// request; a missing record means the published cache expired, and a deleted one yields an
+/// empty start. The fleet's admission fence stops unadmitted nonempty creates.
 pub(super) fn source_choice(
     existing: Option<&LineageRecord>,
     team: &str,
     size_gb: u32,
     force_empty: bool,
 ) -> Result<SourceChoice, MError> {
-    if force_empty {
-        return Ok(SourceChoice::Empty);
-    }
-    if team.is_empty() {
+    if team.trim().is_empty() {
         return Err(invalid("volume.from requires a non-empty team label"));
     }
     let Some(record) = existing else {
-        return Err(invalid("volume.from needs a lineage placement admission"));
+        return Ok(SourceChoice::Empty);
     };
     if record.team != team {
         return Err(invalid(
             "lineage team differs from the machine's team label",
         ));
     }
-    if record.state != LIVE {
+    if record.state != LIVE || force_empty {
         return Ok(SourceChoice::Empty);
     }
     match &record.head {
@@ -202,15 +199,12 @@ impl Manager {
         }
         let team = machine.metadata.get("team").cloned().unwrap_or_default();
         let _guard = self.lineage_lock(&source.lineage).await;
-        let choice = source_choice(
-            self.lineage_get(&source.lineage).as_ref(),
-            &team,
-            volume.size_gb,
-            source.empty,
-        )?;
+        let record = self.lineage_get(&source.lineage);
+        let expired = record.is_none();
+        let choice = source_choice(record.as_ref(), &team, volume.size_gb, source.empty)?;
         let (generation, reason) = match choice {
             SourceChoice::Reader(generation) => (Some(generation), None),
-            SourceChoice::Empty => (None, None),
+            SourceChoice::Empty => (None, expired.then(|| "expired".into())),
             SourceChoice::EmptySize => (None, Some("size".into())),
         };
         if let Some(generation) = &generation {
@@ -333,7 +327,10 @@ mod tests {
             source_choice(Some(&lineage), "team_one", 20, true).unwrap(),
             SourceChoice::Empty
         );
-        assert!(source_choice(None, "team_one", 20, false).is_err());
+        assert_eq!(
+            source_choice(None, "team_one", 20, false).unwrap(),
+            SourceChoice::Empty
+        );
         assert_eq!(
             source_choice(Some(&lineage), "team_one", 19, false).unwrap(),
             SourceChoice::EmptySize
@@ -501,10 +498,7 @@ mod tests {
             source_choice(Some(&record()), "other", 20, false),
             Err(MError::Invalid(_))
         ));
-        assert_eq!(
-            source_choice(Some(&record()), "", 20, true).unwrap(),
-            SourceChoice::Empty
-        );
+        assert!(source_choice(Some(&record()), "", 20, true).is_err());
     }
 
     #[tokio::test]
@@ -598,4 +592,57 @@ mod tests {
             ));
         }
     }
+
+    #[tokio::test]
+    async fn an_expired_lineage_is_an_empty_start_with_a_reason() {
+        let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
+        h.ready().await;
+        let mut request = h.request("expired");
+        request.start = Some(false);
+        request.metadata.insert("team".into(), "team_one".into());
+        request.volume = Some(api::VolumeSpec {
+            size_gb: 1,
+            mount: "/cache".into(),
+            from: Some(Box::new(api::LineageSource {
+                lineage: "cache_main".into(),
+                empty: false,
+            })),
+        });
+        let (entry, _) =
+            h.m.record_with_warm_slot(request, None, None, false, false)
+                .await
+                .unwrap();
+        h.m.reserve_lineage(&entry).await.unwrap();
+        assert_eq!(
+            entry.snapshot().volume_from.unwrap().reason.as_deref(),
+            Some("expired")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_host_backup_default_is_off_for_a_lineage_volume() {
+        let h = crate::machine::tests::harness_config(|cfg| {
+            cfg.backup.default_every = "1d".into();
+            cfg.backup.default_keep = 2;
+        })
+        .await;
+        h.ready().await;
+        let mut request = h.request("lineage");
+        request.start = Some(false);
+        request.metadata.insert("team".into(), "team_one".into());
+        request.volume = Some(api::VolumeSpec {
+            size_gb: 1,
+            mount: "/cache".into(),
+            from: Some(Box::new(api::LineageSource {
+                lineage: "cache_main".into(),
+                empty: true,
+            })),
+        });
+        let (entry, _) =
+            h.m.record_with_warm_slot(request, None, None, false, false)
+                .await
+                .unwrap();
+        assert!(entry.snapshot().backup.policy.is_none());
+    }
+
 }

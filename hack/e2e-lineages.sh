@@ -13,7 +13,9 @@ lineage_start() {
 }
 lineage_clean_stop() { briqyard machine exec "$1" -- sync >/dev/null && briqyard machine stop "$1" >/dev/null; }
 L1=$(lineage_create lineage-first "$L" true)
-check "a missing lineage binds an empty start" '[ "$(briqyard machine get "$L1" | jq -r .volume_from.generation)" = null ]'
+LE=$(lineage_create lineage-expired "$L" false)
+check "a missing lineage binds an empty start" '[ "$(briqyard machine get "$L1" | jq -r .volume_from.generation)" = null ] && [ "$(briqyard machine get "$LE" | jq -r .volume_from.reason)" = expired ]'
+briqyard machine rm "$LE" >/dev/null
 lineage_start "$L1"
 briqyard machine exec "$L1" -- sh -c 'echo first > /cache/value; sync' >/dev/null
 lineage_clean_stop "$L1"
