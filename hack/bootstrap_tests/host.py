@@ -245,3 +245,273 @@ class CpuPerformance(unittest.TestCase):
             self.assertIn("warning: the kernel refuses boost", result.stdout)
             self.assertIn("boost off, governor performance", result.stdout)
             self.assertIn("cpufreq/boost - - - - 1", conf.read_text())
+
+KERNEL = ("fail() { echo \"   $*\" >&2; exit 1; }\n" + "kernel_packages() {"
+          + SCRIPT.split("\nkernel_packages() {", 1)[1].split('\nif [ -n "$KERNEL_ONLY" ]', 1)[0])
+
+
+class HoldKernel(unittest.TestCase):
+    """A host kernel or microcode change refuses every memory template sealed before it (ADR 0154)."""
+
+    RELEASE = "7.0.0-44-generic"
+    PACKAGES = [
+        "installed\tlinux-generic\tlinux-image-generic (= 7.0.0-44.44), linux-headers-generic (= 7.0.0-44.44)",
+        "installed\tlinux-image-generic\tlinux-image-7.0.0-44-generic, linux-modules-extra-7.0.0-44-generic | other",
+        "installed\tlinux-headers-generic\tlinux-headers-7.0.0-44-generic",
+        "installed\tlinux-image-unsigned-generic\tlinux-image-unsigned-7.0.0-44-generic",
+        "installed\tlinux-image-generic-hwe-26.04\tlinux-image-generic",
+        "installed\tlinux-generic-hwe-26.04-edge\tlinux-image-generic-edge",
+        "installed\tlinux-image-generic-edge\tlinux-image-7.1.0-1-generic:amd64",
+        "installed\tlinux-image-virtual\tlinux-image-7.0.0-44-generic",
+        "installed\tlinux-virtual\tlinux-image-virtual, linux-headers-virtual",
+        "installed\tlinux-headers-virtual\tlinux-headers-7.0.0-44-generic",
+        "installed\tlinux-image-7.0.0-44-generic\tlinux-modules-7.0.0-44-generic",
+        "installed\tlinux-image-unsigned-7.0.0-44-generic\t",
+        "installed\tlinux-modules-7.0.0-44-generic\t",
+        "installed\tlinux-modules-extra-7.0.0-44-generic\tlinux-modules-7.0.0-44-generic",
+        "installed\tlinux-headers-7.0.0-44-generic\t",
+        "installed\tintel-microcode\t", "installed\tamd64-microcode\t",
+        "installed\tlinux-image-7.0.0-43-generic\tlinux-modules-7.0.0-43-generic",
+        "installed\tlinux-modules-7.0.0-43-generic\t",
+        "installed\tlinux-firmware\t", "installed\tlinux-libc-dev\t", "installed\tlinux-tools-common\t",
+        "installed\tlinux-tools-generic\tlinux-tools-7.0.0-44-generic",
+        "installed\tzfs-dkms\tlinux-headers-generic | linux-headers-686-pae", "installed\tcurl\t",
+        "config-files\tlinux-image-hwe-old\tlinux-image-6.0.0-1-generic",
+        "not-installed\tlinux-kernel-headers\t",
+    ]
+    SELECTED = [
+        "amd64-microcode", "intel-microcode", "linux-generic", "linux-generic-hwe-26.04-edge",
+        "linux-headers-7.0.0-44-generic", "linux-headers-generic", "linux-headers-virtual", "linux-image-7.0.0-44-generic",
+        "linux-image-generic", "linux-image-generic-edge", "linux-image-generic-hwe-26.04",
+        "linux-image-unsigned-7.0.0-44-generic", "linux-image-unsigned-generic", "linux-image-virtual",
+        "linux-modules-7.0.0-44-generic", "linux-modules-extra-7.0.0-44-generic", "linux-virtual",
+    ]
+
+    def run_in(self, snippet, packages=PACKAGES, kernels=(f"vmlinuz-{RELEASE}",), release=RELEASE, holds="",
+               manifest=None, dpkg_fails=False, hold_ok=None, unhold_fails=False, update_fails=False,
+               install_fails=False, updater=("inactive",), boot=True, runs=1):
+        """A snippet under set -euo pipefail, against fake dpkg-query, apt-mark, apt-get, systemctl and sleep that keep their state in files.
+
+        hold_ok: how many apt-mark hold calls succeed before the next ones fail (None: all do).
+        updater: what apt-daily-upgrade.service reports on each ask, the last one from then on."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "bin").mkdir()
+            if boot:
+                (root / "boot").mkdir()
+            for kernel in kernels:
+                (root / "boot" / kernel).write_text("")
+            (root / "packages").write_text("".join(line + "\n" for line in packages))
+            (root / "held").write_text(holds)
+            (root / "calls").write_text("")
+            (root / "updater").write_text("".join(state + "\n" for state in updater))
+            if manifest is not None:
+                (root / "holds").write_text(manifest)
+            hold = 'n=$(wc -l < "$ROOT/hold-calls"); echo >> "$ROOT/hold-calls"; ' + (
+                '' if hold_ok is None else f'[ "$n" -lt {hold_ok} ] || exit 1; ') + \
+                'for p; do grep -qx "$p" "$ROOT/held" || echo "$p" >> "$ROOT/held"; done'
+            (root / "hold-calls").write_text("")
+            scripts = {
+                "dpkg-query": "exit 2" if dpkg_fails else 'cat "$ROOT/packages"',
+                "apt-mark": 'case $1 in\n  hold) shift; ' + hold + ' ;;\n  unhold) shift; ' + ("exit 1; " if unhold_fails else "") +
+                            'echo "unhold $*" >> "$ROOT/calls"; for p; do sed -i "/^$p$/d" "$ROOT/held"; done ;;'
+                            '\n  showhold) cat "$ROOT/held" ;;\nesac',
+                "apt-get": 'echo "apt-get $*" >> "$ROOT/calls"; for a; do\n  case $a in\n    update) ' + ("exit 100" if update_fails else "true")
+                           + ' ;;\n    install) ' + ("exit 100" if install_fails else "true") + ' ;;\n  esac\ndone',
+                "systemctl": 'state=$(head -n1 "$ROOT/updater"); [ "$(wc -l < "$ROOT/updater")" = 1 ] || sed -i 1d "$ROOT/updater"; echo "$state"',
+                "sleep": 'echo sleep >> "$ROOT/calls"',
+            }
+            for name, body in scripts.items():
+                (root / "bin" / name).write_text("#!/bin/sh\n" + body + "\n")
+                (root / "bin" / name).chmod(0o755)
+            env = dict(os.environ, ROOT=str(root), PATH=f"{root / 'bin'}:{os.environ['PATH']}")
+            script = f'set -euo pipefail\n{KERNEL}\nKERNEL_HOLDS="$ROOT/holds"\n{snippet}'
+            results = [subprocess.run(["bash", "-c", script, "x", release, str(root / "boot")], env=env, text=True, capture_output=True)
+                       for _ in range(runs)]
+            kept = (root / "holds").read_text().split() if (root / "holds").exists() else None
+            return results[-1], (root / "held").read_text().split(), (root / "calls").read_text().splitlines(), kept
+
+    def test_list_prints_the_kernel_and_microcode_packages_and_nothing_else(self):
+        result, held, _, kept = self.run_in('kernel_only list "$1" "$2"')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(result.stdout.split()), self.SELECTED)
+        self.assertEqual(result.stderr.strip(), "running 7.0.0-44-generic, next boot 7.0.0-44-generic")
+        self.assertEqual((held, kept), ([], None))
+
+    def test_hold_holds_that_selection_and_a_second_run_changes_nothing(self):
+        result, held, _, kept = self.run_in('kernel_only hold "$1" "$2"', runs=2)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(held), self.SELECTED)
+        self.assertEqual(sorted(kept), self.SELECTED)
+        self.assertIn("held at 7.0.0-44-generic:", result.stdout)
+        self.assertNotIn("released", result.stdout)
+
+    def test_a_new_release_releases_the_holds_of_the_one_before_and_only_those(self):
+        old = ["linux-image-7.0.0-43-generic", "linux-modules-7.0.0-43-generic", "linux-image-generic", "linux-generic"]
+        result, held, calls, kept = self.run_in(
+            'kernel_only hold "$1" "$2"', holds="\n".join(old + ["linux-image-6.8.0-1-generic", "some-other-package"]) + "\n",
+            manifest="\n".join(old) + "\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(held), sorted(self.SELECTED + ["linux-image-6.8.0-1-generic", "some-other-package"]))
+        self.assertEqual(sorted(kept), self.SELECTED)
+        self.assertIn("unhold linux-image-7.0.0-43-generic linux-modules-7.0.0-43-generic", calls)
+        self.assertIn("released the holds this host no longer needs", result.stdout)
+
+    def test_a_release_which_cannot_be_released_keeps_its_record_for_the_next_run(self):
+        result, _, _, kept = self.run_in('kernel_only hold "$1" "$2"', holds="linux-image-7.0.0-43-generic\n",
+                                         manifest="linux-image-7.0.0-43-generic\n", unhold_fails=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("apt-mark unhold failed", result.stderr)
+        self.assertEqual(kept, ["linux-image-7.0.0-43-generic"])
+
+    def test_a_metapackage_is_selected_by_what_it_installs_not_by_its_name(self):
+        result, held, _, _ = self.run_in(
+            'kernel_only hold "$1" "$2"',
+            ["installed\tlinux-image-virtual\tlinux-image-7.0.0-44-generic", "installed\tlinux-virtual\tlinux-image-virtual",
+             "installed\tlinux-image-7.0.0-44-generic\t", "installed\tzfs-dkms\tlinux-headers-generic"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(held), ["linux-image-7.0.0-44-generic", "linux-image-virtual", "linux-virtual"])
+
+    def test_a_package_that_only_builds_against_the_kernel_is_not_selected_even_by_a_second_hop(self):
+        result, _, _, _ = self.run_in('kernel_only list "$1" "$2"', self.PACKAGES + [
+            "installed\tzfs-utils\tzfs-dkms", "installed\tsome-app\tlinux-generic, zfs-utils", "installed\tdkms\tlinux-headers-generic"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in ("zfs-dkms", "zfs-utils", "some-app", "dkms"):
+            self.assertNotIn(name, result.stdout.split())
+        self.assertEqual(sorted(result.stdout.split()), self.SELECTED)
+
+    def test_another_flavour_selects_its_own_release_packages(self):
+        result, held, _, _ = self.run_in(
+            'kernel_only hold "$1" "$2"',
+            ["installed\tlinux-image-virtual\tlinux-image-7.0.0-44-virtual", "installed\tlinux-virtual\tlinux-image-virtual",
+             "installed\tlinux-image-7.0.0-44-virtual\t", "installed\tlinux-image-7.0.0-43-virtual\t"],
+            release="7.0.0-44-virtual", kernels=["vmlinuz-7.0.0-44-virtual"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(held), ["linux-image-7.0.0-44-virtual", "linux-image-virtual", "linux-virtual"])
+
+    def test_a_hold_the_operator_made_first_is_never_recorded_or_released(self):
+        theirs = "linux-image-7.0.0-44-generic"
+        result, held, _, kept = self.run_in('kernel_only hold "$1" "$2"', holds=theirs + "\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(kept), [name for name in self.SELECTED if name != theirs])
+        result, held, calls, kept = self.run_in(
+            'kernel_only hold "$1" "$2"', holds=theirs + "\n", manifest="\n".join(kept) + "\n", release="7.0.0-45-generic",
+            kernels=["vmlinuz-7.0.0-45-generic"], packages=[line.replace("7.0.0-44", "7.0.0-45") for line in self.PACKAGES]
+            + [f"installed\t{theirs}\t"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(theirs, held)
+        self.assertNotIn(theirs, kept)
+        self.assertFalse([call for call in calls if theirs in call])
+
+    def test_a_package_taken_out_of_the_record_is_kept_by_the_next_hold(self):
+        fallback = "linux-image-7.0.0-43-generic"
+        recorded = [name for name in self.SELECTED if name != "linux-generic"]
+        result, held, calls, kept = self.run_in('kernel_only hold "$1" "$2"', holds=fallback + "\nlinux-generic\n",
+                                                manifest="\n".join(recorded) + "\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in (fallback, "linux-generic"):
+            self.assertIn(name, held)
+            self.assertFalse([call for call in calls if name in call.split()])
+            self.assertNotIn(name, kept)
+
+    def test_an_upgrade_gives_an_operators_hold_back_as_theirs(self):
+        result, held, _, kept = self.run_in('kernel_only upgrade "$1" "$2"', holds="linux-generic\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(held), self.SELECTED)
+        self.assertEqual(sorted(kept), [name for name in self.SELECTED if name != "linux-generic"])
+
+    def test_a_boot_directory_that_cannot_be_read_fails_list_and_upgrade_too(self):
+        result, _, _, _ = self.run_in('kernel_only list "$1" "$2"', boot=False, kernels=[])
+        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+        self.assertIn("cannot read", result.stderr)
+        result, held, _, _ = self.run_in('kernel_only upgrade "$1" "$2"', boot=False, kernels=[])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("cannot read", result.stderr)
+        self.assertNotIn("next reboot boots", result.stdout)
+        self.assertEqual(sorted(held), self.SELECTED)
+
+    def test_a_host_with_nothing_to_hold_passes(self):
+        result, held, _, kept = self.run_in('kernel_hold "$1"', ["installed\tlinux-firmware\t", "installed\tcurl\t"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("no kernel package to hold", result.stdout)
+        self.assertEqual((held, kept), ([], None))
+
+    def test_a_dpkg_query_that_fails_is_not_an_empty_host(self):
+        result, held, _, _ = self.run_in('kernel_hold "$1"', dpkg_fails=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("dpkg-query cannot list the installed packages", result.stderr)
+        self.assertEqual(held, [])
+
+    def test_a_hold_which_did_not_take_fails(self):
+        result, _, _, _ = self.run_in('kernel_hold "$1"', hold_ok=0)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("apt-mark hold failed", result.stderr)
+
+    def test_a_running_update_is_waited_for_and_a_stuck_one_fails(self):
+        result, held, calls, _ = self.run_in('kernel_hold "$1"', updater=("activating", "activating", "inactive"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls.count("sleep"), 2)
+        self.assertEqual(sorted(held), self.SELECTED)
+        result, held, calls, _ = self.run_in('kernel_hold "$1"', updater=("activating",))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("still running after 10 minutes", result.stderr)
+        self.assertEqual((calls.count("sleep"), held), (120, []))
+
+    def test_a_newer_installed_kernel_warns(self):
+        result, _, _, _ = self.run_in('kernel_pending "$1" "$2"', kernels=[
+            f"vmlinuz-{self.RELEASE}", "vmlinuz-7.0.0-45-generic", "vmlinuz-7.0.0-45-generic.efi.signed", "vmlinuz-7.0.0-9-generic"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("warning: kernel 7.0.0-45-generic is installed and the next reboot boots it", result.stdout)
+        self.assertIn("A host kernel change", result.stdout)
+
+    def test_hold_warns_of_a_kernel_installed_beside_the_running_one(self):
+        result, _, _, _ = self.run_in('kernel_only hold "$1" "$2"', kernels=[f"vmlinuz-{self.RELEASE}", "vmlinuz-7.0.0-45-generic"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("warning: kernel 7.0.0-45-generic is installed", result.stdout)
+
+    def test_the_running_kernel_as_the_newest_does_not_warn(self):
+        for kernels in ([f"vmlinuz-{self.RELEASE}", "vmlinuz-7.0.0-9-generic", "vmlinuz-7.0.0-44-generic.efi.signed"], []):
+            result, _, _, _ = self.run_in('kernel_pending "$1" "$2"', kernels=kernels)
+            self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+
+    def test_a_boot_directory_that_cannot_be_read_fails(self):
+        result, _, _, _ = self.run_in('kernel_pending "$1" "$2"', boot=False, kernels=[])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("cannot read", result.stderr)
+
+    def test_upgrade_installs_the_selection_by_name_and_holds_it_again(self):
+        result, held, calls, _ = self.run_in('kernel_only upgrade "$1" "$2"', holds="linux-image-generic\nlinux-generic\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(held), self.SELECTED)
+        install = [call for call in calls if call.startswith("apt-get") and " install " in call]
+        self.assertEqual(len(install), 1)
+        self.assertIn("DPkg::Lock::Timeout=", install[0])
+        self.assertEqual(sorted(install[0].split()[6:]), self.SELECTED)
+        self.assertIn("the next reboot boots 7.0.0-44-generic", result.stdout)
+
+    def test_every_failure_of_an_upgrade_leaves_the_selection_held(self):
+        held_before = "linux-generic\nlinux-image-generic\n"
+        for name, options in {"update": dict(update_fails=True), "install": dict(install_fails=True)}.items():
+            with self.subTest(name):
+                result, held, calls, _ = self.run_in('kernel_only upgrade "$1" "$2"', holds=held_before, **options)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(sorted(held), self.SELECTED)
+                self.assertEqual(any(" install " in call for call in calls), name == "install")
+
+    def test_an_upgrade_which_cannot_unhold_changes_nothing_and_holds_again(self):
+        result, held, calls, _ = self.run_in('kernel_only upgrade "$1" "$2"', holds="linux-generic\n", unhold_fails=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("apt-mark unhold failed", result.stderr)
+        self.assertEqual(sorted(held), self.SELECTED)
+        self.assertFalse([call for call in calls if call.startswith("apt-get")])
+
+    def test_a_hold_which_fails_after_the_install_fails_the_upgrade(self):
+        result, held, _, _ = self.run_in('kernel_only upgrade "$1" "$2"', holds="linux-generic\n", hold_ok=1)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("apt-mark hold failed", result.stderr)
+        self.assertEqual(held, [])
+
+    def test_an_unknown_mode_is_refused(self):
+        result, _, _, _ = self.run_in('kernel_only bogus "$1" "$2"')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("KERNEL_ONLY=bogus: list, hold or upgrade", result.stderr)
