@@ -200,12 +200,12 @@ impl Manager {
                 Ok(())
             })?;
         }
-        e.rec.lock().unwrap().volume_from = Some(api::VolumeFrom {
+        e.rec.lock().unwrap().volume_from = Some(Box::new(api::VolumeFrom {
             lineage: source.lineage.clone(),
             generation,
             team,
             reason,
-        });
+        }));
         Ok(())
     }
 
@@ -457,10 +457,10 @@ mod tests {
         request.volume = Some(api::VolumeSpec {
             size_gb: 2,
             mount: "/cache".into(),
-            from: Some(api::LineageSource {
+            from: Some(Box::new(api::LineageSource {
                 lineage: "cache_main".into(),
                 empty: false,
-            }),
+            })),
         });
         let machine = h.m.create_made(request.clone()).await.unwrap();
         assert_eq!(
@@ -501,10 +501,10 @@ mod tests {
         e.rec.lock().unwrap().volume = Some(api::VolumeSpec {
             size_gb: 1,
             mount: "/cache".into(),
-            from: Some(api::LineageSource {
+            from: Some(Box::new(api::LineageSource {
                 lineage: "cache_main".into(),
                 empty: false,
-            }),
+            })),
         });
         e.rec
             .lock()

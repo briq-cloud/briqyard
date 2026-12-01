@@ -200,12 +200,12 @@ mod tests {
     async fn prechecks_require_a_clean_stop_and_the_recorded_lineage() {
         let manager = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
         let mut record = crate::machine::tests::record();
-        record.volume_from = Some(api::VolumeFrom {
+        record.volume_from = Some(Box::new(api::VolumeFrom {
             lineage: "cache_main".into(),
             generation: None,
             team: String::new(),
             reason: None,
-        });
+        }));
         assert!(matches!(
             Manager::check_publish_request(&manager.m, &record, "cache_main"),
             Err(MError::Unclean(_))
@@ -235,12 +235,12 @@ mod tests {
             mount: "/cache".into(),
             from: None,
         });
-        machine.volume_from = Some(api::VolumeFrom {
+        machine.volume_from = Some(Box::new(api::VolumeFrom {
             lineage: "cache_main".into(),
             generation: None,
             team: "one".into(),
             reason: None,
-        });
+        }));
         let mut lineage = LineageRecord::new("cache_main".into(), "one".into(), 20, None);
         assert!(Manager::publish_allowed(&machine, &lineage));
         lineage.size_gb = 21;
@@ -270,12 +270,12 @@ mod resume_tests {
             mount: "/cache".into(),
             from: None,
         });
-        record.volume_from = Some(api::VolumeFrom {
+        record.volume_from = Some(Box::new(api::VolumeFrom {
             lineage: lineage.into(),
             generation: generation.map(str::to_string),
             team: "one".into(),
             reason: None,
-        });
+        }));
         record.publishing = Some(lineage.into());
         record.state = state::STOPPED.into();
     }

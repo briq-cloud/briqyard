@@ -259,7 +259,7 @@ pub struct Record {
     #[serde(default)]
     pub volume: Option<api::VolumeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub volume_from: Option<api::VolumeFrom>,
+    pub volume_from: Option<Box<api::VolumeFrom>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publishing: Option<String>,
     #[serde(default)]

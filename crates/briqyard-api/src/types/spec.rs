@@ -44,7 +44,7 @@ pub struct VolumeSpec {
     pub mount: String,
     /// A lineage this volume starts from and may later publish into (ADR 0153).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<LineageSource>,
+    pub from: Option<Box<LineageSource>>,
 }
 
 /// A data volume's requested lineage. `empty` skips its current head but keeps the publish binding.
