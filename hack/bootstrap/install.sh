@@ -171,6 +171,7 @@ EOF
 fi
 # One candidate contains all changed launch paths. Validate it with the staged daemon.
 runtime_config "$candidate" "$firecracker" "$jailer" "$kernel" "$init"
+runtime_disk_defaults "$candidate"
 [ "$NESTED" = 0 ] || runtime_class "$candidate" nested "$class_kernel" "$class_modules" "$class_release" "$class_versions"
 chmod 0600 "$candidate"
 daemon_sha=$(sha256sum "$new/briqyardd" | awk '{print $1}')

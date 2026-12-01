@@ -323,12 +323,54 @@ fetch() { [ "${NO_ARTIFACT_NETWORK:-0}" != 1 ] || exit 99; cp "$KERNEL_URL" "$3"
         self.assertEqual((written["root_disk_gb"], written["conditions"]), (20, {"disk_free_pct": 20}))
         self.assertEqual(yaml.safe_load((self.root / "validated").read_text()), written)
 
-    def test_an_existing_host_keeps_its_root_size_and_guard(self):
+    def upgrade_with(self, extra):
+        self.original = self.config.read_bytes() + extra.encode()
+        self.config.write_bytes(self.original)
+        self.old_config.write_bytes(self.original)
+        return self.run_install()
+
+    def test_an_existing_config_without_the_keys_gains_both_at_its_end(self):
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.config.read_text().endswith("root_disk_gb: 20\nconditions:\n  disk_free_pct: 20\n"))
         written = yaml.safe_load(self.config.read_text())
-        self.assertNotIn("root_disk_gb", written)
-        self.assertNotIn("conditions", written)
+        self.assertEqual((written["root_disk_gb"], written["conditions"]), (20, {"disk_free_pct": 20}))
+
+    def test_a_root_of_8_becomes_20_in_place_and_nothing_else_changes(self):
+        result = self.upgrade_with("root_disk_gb: 8 # keep\nconditions:\n  disk_free_pct: 10\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = self.config.read_text()
+        self.assertEqual(text.count("root_disk_gb"), 1)
+        self.assertTrue(text.endswith("root_disk_gb: 20 # keep\nconditions:\n  disk_free_pct: 10\n"))
+
+    def test_an_operators_root_and_guard_stay(self):
+        result = self.upgrade_with("root_disk_gb: 16\nconditions:\n  disk_free_pct: 0\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = yaml.safe_load(self.config.read_text())
+        self.assertEqual((written["root_disk_gb"], written["conditions"]), (16, {"disk_free_pct": 0}))
+        self.assertTrue(self.config.read_text().endswith("root_disk_gb: 16\nconditions:\n  disk_free_pct: 0\n"))
+
+    def test_a_conditions_block_with_other_keys_gains_the_guard_before_its_first_key(self):
+        result = self.upgrade_with("root_disk_gb: 20\nconditions:\n    # keep\n    memory_pct: 90\n    probes: []\nconsole_max_mb: 16\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.config.read_text().endswith(
+            "root_disk_gb: 20\nconditions:\n    # keep\n    disk_free_pct: 20\n    memory_pct: 90\n    probes: []\nconsole_max_mb: 16\n"))
+
+    def test_a_second_upgrade_changes_nothing(self):
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        first = self.config.read_bytes()
+        self.old_config.write_bytes(first)
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.config.read_bytes(), first)
+        self.assertEqual(self.config.read_text().count("root_disk_gb"), 1)
+
+    def test_shapes_that_cannot_be_edited_safely_are_refused_untouched(self):
+        for extra in ("conditions: {memory_pct: 90}\n", "root_disk_gb: &r 8\nconditions:\n  memory_pct: 90\n", "conditions:\n", "conditions: &c\n  memory_pct: 90\n",
+                      "root_disk_gb: 20\nroot_disk_gb: 8\nconditions:\n  memory_pct: 90\n"):
+            with self.subTest(extra=extra):
+                self.assert_untouched(self.upgrade_with(extra))
 
     def test_floor_can_advance_after_probes_before_copy_with_full_candidate(self):
         floor = self.root / "data/state/meta/required-assignment-protocol.json"
@@ -453,7 +495,7 @@ fetch() { [ "${NO_ARTIFACT_NETWORK:-0}" != 1 ] || exit 99; cp "$KERNEL_URL" "$3"
         for key, value in original_values.items():
             restored = restored.replace(key + ": " + json.dumps(paths[key]) + " # runtime " + key,
                                         key + ": " + value + " # runtime " + key)
-        self.assertEqual(restored.encode(), self.original)
+        self.assertEqual(restored.replace("root_disk_gb: 20\nconditions:\n  disk_free_pct: 20\n", "").encode(), self.original)
         # Existing scalar tokens, aliases and all nested content are unchanged.
         self.assertIn(unrelated.encode(), self.config.read_bytes())
 
@@ -465,7 +507,8 @@ fetch() { [ "${NO_ARTIFACT_NETWORK:-0}" != 1 ] || exit 99; cp "$KERNEL_URL" "$3"
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(self.config.read_text().startswith("token: on # keep\n"))
         self.assertTrue(self.config.read_text().endswith("...\n"))
-        self.assertEqual(set(yaml.safe_load(self.config.read_text())), {"token", "firecracker", "jailer", "kernel", "init"})
+        self.assertEqual(set(yaml.safe_load(self.config.read_text())),
+                         {"token", "firecracker", "jailer", "kernel", "init", "root_disk_gb", "conditions"})
 
     def test_ambiguous_runtime_aliases_merges_and_duplicate_keys_fail_closed(self):
         base = self.original.decode()
