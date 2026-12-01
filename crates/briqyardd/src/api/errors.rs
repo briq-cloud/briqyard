@@ -27,6 +27,7 @@ fn status_of(e: &MError) -> (StatusCode, &'static str) {
         MError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid"),
         MError::PathRefused(_) => (StatusCode::UNPROCESSABLE_ENTITY, "path_refused"),
         MError::Conflict(_) | MError::NameTaken(_) => (StatusCode::CONFLICT, "conflict"),
+        MError::Unclean(_) => (StatusCode::CONFLICT, "unclean"),
         MError::NotRunning(_) => (StatusCode::CONFLICT, "not_running"),
         MError::BadState(_) | MError::Refused(_) => (StatusCode::CONFLICT, "bad_state"),
         MError::BootFailed(_) => (StatusCode::CONFLICT, "boot_failed"),
