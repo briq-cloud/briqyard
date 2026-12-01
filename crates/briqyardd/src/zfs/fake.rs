@@ -26,6 +26,11 @@ DEV="__DEV__"
 printf '%s\n' "$*" >> "__LOG__"
 while [ -f "$DEV/hold.$1" ] && __PARENT__; do sleep 0.02; done
 for a in "$@"; do last="$a"; done
+if [ "$1" = destroy ] && [ -f "$DEV/hold-first-destroy" ]; then
+  rm "$DEV/hold-first-destroy"
+  : > "$DEV/first-destroy-waiting"
+  while [ ! -f "$DEV/release-first-destroy" ] && __PARENT__; do sleep 0.02; done
+fi
 # A send of one disk waits on `hold.<command>.<disk>` (root or data).
 d="${last%@*}"; d="${d##*/}"
 while [ -f "$DEV/hold.$1.$d" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.02; done
@@ -153,6 +158,11 @@ if [ -f "$DEV/busy" ] && [ "$(cat "$DEV/busy")" -gt 0 ]; then
 fi
 case "$last" in *boom*) echo "cannot destroy '$last': permission denied" >&2; exit 1;; esac
 [ -e "$DEV/$last" ] || missing "$last"
+if [ "$2" != "-r" ]; then
+  for child in "$DEV/$last"@* "$DEV/$last"/*; do
+    if [ -e "$child" ]; then echo "cannot destroy '$last': filesystem has children" >&2; exit 1; fi
+  done
+fi
 # Refused while a clone outside what goes depends on it, as in ZFS.
 for f in $(find "$DEV" -name '*.origin'); do
   o=$(cat "$f"); c="${f%.origin}"

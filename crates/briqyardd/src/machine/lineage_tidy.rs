@@ -118,21 +118,12 @@ impl Manager {
             && lineage.floor.is_none();
         if forget {
             self.lineage_put(lineage)?;
-            drop(_guard);
-            self.inner.zfs.destroy(&root).await?;
-            let _guard = self.lineage_lock(id).await;
-            let Some(current) = self.lineage_get(id) else {
-                return Ok(());
-            };
+            let current = self.lineage_get(id).expect("the lineage lock is held");
             let empty = !self.inner.zfs.exists(&root).await?
                 || (self.inner.zfs.volumes_under(&root).await?.is_empty()
                     && self.inner.zfs.snapshot_tree(&root).await?.is_empty());
-            if current.state == DELETING
-                && empty
-                && current.readers.is_empty()
-                && current.publishing.is_empty()
-                && current.floor.is_none()
-            {
+            if current.is_tombstone() && current.floor.is_none() && empty {
+                self.inner.zfs.destroy_shallow(&root).await?;
                 self.inner.store.delete_durable("lineages", id)?;
                 self.inner.lineages.lock().unwrap().records.remove(id);
             }
@@ -503,5 +494,56 @@ mod tests {
             (Some(42), Some("m_publisher".into()))
         );
         assert_eq!(view.state, LIVE);
+    }
+
+    #[tokio::test]
+    async fn delayed_collectors_cannot_destroy_a_reopened_lineage() {
+        use std::time::Duration;
+        let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
+        let id = "cache_main";
+        std::fs::create_dir_all(h.pool.dev().join("v/cache_main")).unwrap();
+        let mut record = LineageRecord::new(id.into(), "one".into(), 2, None);
+        record.state = DELETING.into();
+        h.m.lineage_put(record).unwrap();
+        let publisher = h.add("m_new", state::STOPPED, 256);
+        publisher.rec.lock().unwrap().publishing = Some(id.into());
+        publisher.rec.lock().unwrap().volume_from = Some(Box::new(api::VolumeFrom {
+            lineage: id.into(),
+            generation: None,
+            team: "one".into(),
+            reason: None,
+        }));
+        h.disks(&publisher).await;
+        std::fs::write(h.pool.dev().join("hold-first-destroy"), []).unwrap();
+        let manager = h.m.clone();
+        let first = tokio::spawn(async move { manager.settle_lineage_tombstone(id).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !h.pool.dev().join("first-destroy-waiting").exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let manager = h.m.clone();
+        let mut second = tokio::spawn(async move { manager.settle_lineage_tombstone(id).await });
+        let second_finished = tokio::time::timeout(Duration::from_secs(2), &mut second)
+            .await
+            .is_ok();
+        let manager = h.m.clone();
+        let record = publisher.snapshot();
+        let mut publish = tokio::spawn(async move { manager.finish_publish(&record).await });
+        let publish_finished = tokio::time::timeout(Duration::from_secs(2), &mut publish)
+            .await
+            .is_ok();
+        std::fs::write(h.pool.dev().join("release-first-destroy"), []).unwrap();
+        first.await.unwrap().unwrap();
+        if !second_finished {
+            second.await.unwrap().unwrap();
+        }
+        if !publish_finished {
+            publish.await.unwrap().unwrap();
+        }
+        assert!(h.pool.zfs.exists("v/cache_main/m_new").await.unwrap());
+        assert_eq!(h.m.lineage_get(id).unwrap().head.as_deref(), Some("m_new"));
     }
 }

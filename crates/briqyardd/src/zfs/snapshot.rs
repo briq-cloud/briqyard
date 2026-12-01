@@ -204,6 +204,15 @@ impl Zfs {
             .collect()
     }
 
+    /// Removes an empty dataset without recursion. Missing is success; children are refused.
+    pub async fn destroy_shallow(&self, name: &str) -> Result<()> {
+        match self.run(&["destroy", &self.ds(name)]).await {
+            Ok(_) => Ok(()),
+            Err(error) if Self::is_missing(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The clones of a snapshot (datasets that still share its blocks).
     pub async fn clones(&self, name: &str, snap: &str) -> Result<Vec<String>> {
         let out = self
