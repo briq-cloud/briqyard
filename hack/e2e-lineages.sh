@@ -70,7 +70,7 @@ sudo stat -c %U "$DATA/state" | xargs -I{} sudo chown {} "$DATA/state/lineages"
 jq -n --arg l "$L" --arg id "$LC" --arg team "$LC_TEAM"   '{id:$l,team:$team,size_gb:1,state:"live",head:null,published_by:{},readers:{},publishing:[$id],floor:null,seq:0}'   | sudo tee "$DATA/state/lineages/$L.json.tmp" >/dev/null
 sudo chmod 600 "$DATA/state/lineages/$L.json.tmp"
 sudo mv "$DATA/state/lineages/$L.json.tmp" "$DATA/state/lineages/$L.json"
-sudo zfs create "$POOL/v/$L"
+sudo zfs create -p "$POOL/v/$L"
 sudo zfs rename "$POOL/m/$LC/data" "$POOL/v/$L/$LC"
 sudo systemctl start briqyardd
 for i in $(seq 1 60); do briqyard status >/dev/null 2>&1 && break; sleep 1; done
