@@ -270,7 +270,7 @@ impl Manager {
             || (!sandbox && !service && a.profile != guest::INIT_READY_V1)
             || a.init_protocol != 1
             || a.recipe.root_disk_gb == 0
-            || a.recipe.root_disk_gb != r.root_disk_gb
+            || a.recipe.root_disk_gb != r.root_gb(self.inner.cfg.root_disk_gb)
             || !self
                 .inner
                 .cfg

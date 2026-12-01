@@ -539,6 +539,11 @@ available for inspection and recovery with a compatible daemon.
 Do not delete that rollback directory or its referenced runtime inputs until the rollback
 window is closed.
 
+A daemon from before per-machine root disks (ADR 0153) reads every root as the host's default size.
+Roll back to one only while no machine has another root (the machine's `root_disk_gb`, in its view, differs
+from the host's `root_disk_gb`): such a machine would start on the wrong image and geometry. Nothing
+refuses it; check first.
+
 **A reboot** (an OS or host kernel upgrade): `briqyard host drain <id>`, then on the host
 `systemctl stop briqyardd` (every machine suspended), the upgrade and the reboot; the daemon's
 start boots again each machine it stopped whose sleep window had not run out (cold, the kernel

@@ -191,7 +191,10 @@ impl Manager {
         let image = self
             .inner
             .images
-            .ensure(reference, update.target.root_disk_gb)
+            .ensure(
+                reference,
+                update.target.root_gb(self.inner.cfg.root_disk_gb),
+            )
             .await?;
         let source_guid = self.inner.zfs.guid(&update.target.root_dataset()).await?;
         anyhow::ensure!(

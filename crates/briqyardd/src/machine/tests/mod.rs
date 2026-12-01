@@ -54,7 +54,7 @@ pub(in crate::machine) fn record() -> Record {
         name: "db".into(),
         image: "postgres:17".into(),
         image_key: "deadbeef".into(),
-        root_disk_gb: 8,
+        root_disk_gb: 0,
         image_digest: "sha256:abc".into(),
         image_config_digest: String::new(),
         root_key: "deadbeef".into(),
@@ -581,7 +581,9 @@ pub(super) async fn with_volume(h: &Harness, id: &str, state: &str, gb: u32) -> 
     e.rec.lock().unwrap().volume.as_mut().unwrap().size_gb = gb;
     let r = e.snapshot();
     let z = &h.pool.zfs;
-    z.create(&r.root_dataset(), 1 << 20).await.unwrap();
+    z.create(&r.root_dataset(), u64::from(r.root_gb(8)) << 30)
+        .await
+        .unwrap();
     z.create(&r.data_dataset(), (gb as u64) << 30)
         .await
         .unwrap();

@@ -337,6 +337,10 @@ impl Manager {
         host_capacity(self.inner.cfg.capacity)
     }
 
+    pub fn default_root_disk_gb(&self) -> u32 {
+        self.inner.cfg.root_disk_gb
+    }
+
     /// Where the ingress adds the bytes it passes to and from a machine's endpoints.
     pub fn traffic(&self, id: &str) -> Option<Arc<Traffic>> {
         self.entry(id).ok().map(|e| e.traffic.clone())

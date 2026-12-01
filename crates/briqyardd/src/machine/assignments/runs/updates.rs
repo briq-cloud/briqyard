@@ -193,7 +193,10 @@ impl Manager {
             if let Some(reference) = update.change.image.as_deref() {
                 self.inner
                     .images
-                    .ensure(reference, update.target.root_disk_gb)
+                    .ensure(
+                        reference,
+                        update.target.root_gb(self.inner.cfg.root_disk_gb),
+                    )
                     .await?;
             }
         }
@@ -287,7 +290,7 @@ impl Manager {
             }
             return Ok(self.view(entry));
         };
-        self.room_on_pool(to - from).await?;
+        self.room_on_pool(u64::from(to - from)).await?;
 
         let existing = self.inner.store.get::<UpdateIntent>(UPDATES, &record.id)?;
         let (source_record, mut change, disk_limits, mut target, source_sha256, predecessor_target) =
@@ -510,7 +513,7 @@ impl Manager {
             None => None,
         };
         if let Some((from, to)) = growth {
-            self.room_on_pool(to - from).await?;
+            self.room_on_pool(u64::from(to - from)).await?;
         }
         let settlement_update = current
             .as_ref()

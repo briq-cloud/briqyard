@@ -158,14 +158,37 @@ async fn the_root_disk_made_again_keeps_the_machines_size() {
     assert_eq!(root_gb(&h, &m.id).await, u64::from(ROOT_BIG));
 }
 
-#[tokio::test]
-async fn a_record_from_before_the_field_reads_as_the_hosts_default() {
-    let mut json = serde_json::to_value(record()).unwrap();
-    json.as_object_mut().unwrap().remove("root_disk_gb");
-    let mut legacy: Record = serde_json::from_value(json).unwrap();
-    assert_eq!(legacy.root_disk_gb, 0);
-    legacy.migrate(16);
-    assert_eq!(legacy.root_disk_gb, 16);
+/// A record as the daemon wrote it before the field, from `origin/main`'s serializer.
+const BEFORE: &str = include_str!("record_before_root_disk.json");
+
+#[test]
+fn a_record_from_before_the_field_keeps_its_bytes_and_reads_the_hosts_default() {
+    // Journals fingerprint a record's serialization: the bytes of a record that names no root
+    // are the bytes of one from before, so the fingerprints stay valid across an upgrade.
+    assert_eq!(
+        hex::encode(Sha256::digest(BEFORE.as_bytes())),
+        "1d82093e63f463bb1ec9615ed3cee7018284243e87a4d6823aea9011ded8885b"
+    );
+    let old: Record = serde_json::from_str(BEFORE).unwrap();
+    assert_eq!(old.root_disk_gb, 0);
+    assert_eq!(serde_json::to_string(&old).unwrap(), BEFORE);
+    assert_eq!(serde_json::to_string(&record()).unwrap(), BEFORE);
+    assert_eq!(old.root_gb(8), 8);
+    assert_eq!(
+        old.root_gb(16),
+        16,
+        "no root named: the host's default, whatever it is"
+    );
+    let named = Record {
+        root_disk_gb: 25,
+        ..old
+    };
+    assert_eq!(named.root_gb(8), 25);
+    assert_eq!(
+        serde_json::to_value(&named).unwrap()["root_disk_gb"],
+        25,
+        "a named root is written"
+    );
 }
 
 #[tokio::test]
@@ -194,4 +217,25 @@ async fn a_create_needs_the_pool_to_hold_its_root_and_its_volume() {
         .answer("used,available", &format!("0\n{}\n", 7u64 << 30));
     let err = h.m.create_made(h.request("c")).await.unwrap_err();
     assert!(matches!(err, MError::Capacity(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn the_disks_a_create_asks_are_summed_without_wrapping() {
+    let h = sized().await;
+    h.pool
+        .answer("used,available", &format!("0\n{}\n", 30u64 << 30));
+    let mut req = h.request("a");
+    req.volume = Some(api::VolumeSpec {
+        size_gb: u32::MAX,
+        mount: "/data".into(),
+    });
+    let err = h.m.create_made(req).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "the host is full: the pool has 30.0 GB free, the disks ask {} GB",
+            u64::from(u32::MAX) + 8
+        )
+    );
+    assert!(h.m.inner.machines.lock().unwrap().is_empty());
 }

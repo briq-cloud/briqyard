@@ -43,7 +43,8 @@ impl Manager {
                 size_gb,
                 mount: "/work".into(),
             }),
-            root_disk_gb: Some(pool.artifact.recipe.root_disk_gb),
+            root_disk_gb: Some(pool.artifact.recipe.root_disk_gb)
+                .filter(|gb| *gb != self.inner.cfg.root_disk_gb),
             sleep: "never".into(),
             fork: Some(api::ForkSpec {
                 consistency: None,

@@ -240,7 +240,7 @@ impl Manager {
             p.check().map_err(invalid)?;
         }
         let restart = req.restart.clone().unwrap_or_default();
-        let root_disk_gb = self.check_root_disk(&req, unbound_factory)?;
+        self.check_root_disk(&req, unbound_factory)?;
         // A cheap early answer, before a fork's or a restore's lookups; `add_machine` checks
         // again under the map's lock, where it counts.
         if let Some(e) = self.named(&req.namespace, &req.name) {
@@ -258,7 +258,7 @@ impl Manager {
             image_config_digest: String::new(),
             image_config: ImageConfig::default(),
             root_key: String::new(),
-            root_disk_gb,
+            root_disk_gb: req.root_disk_gb.unwrap_or(0),
             entrypoint: req.entrypoint.clone(),
             cmd: req.cmd.clone(),
             env: req.env.clone(),
@@ -363,13 +363,9 @@ impl Manager {
             rec.image_digest = was.image_digest;
             rec.image_config_digest = was.image_config_digest;
             rec.image_config = was.image_config;
-            // The root disk comes from the backup: made from what it was made from, at the
-            // size it had (a backup from before the field is the host's default).
+            // The root disk comes from the backup: made from what it was made from. Its size
+            // is the disk received's (`receive_disks`), whatever the record says.
             rec.root_key = was.root_key;
-            rec.root_disk_gb = match was.root_disk_gb {
-                0 => self.inner.cfg.root_disk_gb,
-                gb => gb,
-            };
             rec.runtime_class = classes::inherited(
                 &req.runtime_class,
                 &was.runtime_class,
@@ -489,8 +485,16 @@ impl Manager {
         if rec.root_key.is_empty() {
             rec.root_key = rec.image_key.clone();
         }
-        self.room_on_pool(rec.root_disk_gb + rec.volume.as_ref().map_or(0, |v| v.size_gb))
-            .await?;
+        // A warm slot's root and volume are admitted against the pool by the warm policy
+        // (ADR 0074): only an ordinary create counts its root here.
+        let volume_gb = u64::from(rec.volume.as_ref().map_or(0, |v| v.size_gb));
+        let disks_gb = match rec.warm_slot {
+            Some(_) => volume_gb,
+            None => u64::from(rec.root_gb(self.inner.cfg.root_disk_gb)) + volume_gb,
+        };
+        if disks_gb > 0 {
+            self.room_on_pool(disks_gb).await?;
+        }
         let t = self.ensure_namespace(&req.namespace).await?;
         // A cold-born machine routed through a gateway is admitted under the namespace's turn,
         // which a gateway introduction or replacement also holds: what it was checked against is
@@ -659,7 +663,11 @@ impl Manager {
                 match self
                     .inner
                     .images
-                    .ensure_noting(&reference, e.snapshot().root_disk_gb, pulling)
+                    .ensure_noting(
+                        &reference,
+                        e.snapshot().root_gb(self.inner.cfg.root_disk_gb),
+                        pulling,
+                    )
                     .await
                 {
                     Ok(im) => Some(im),
@@ -1118,9 +1126,9 @@ impl Manager {
         &self,
         req: &api::CreateMachineRequest,
         unbound_factory: bool,
-    ) -> Result<u32, MError> {
+    ) -> Result<(), MError> {
         let Some(gb) = req.root_disk_gb else {
-            return Ok(self.inner.cfg.root_disk_gb);
+            return Ok(());
         };
         if (req.fork.is_some() && !unbound_factory) || req.restore.is_some() {
             return Err(invalid(
@@ -1133,7 +1141,7 @@ impl Manager {
                 "root_disk_gb {gb} is not offered by this host: allowed sizes are {allowed:?} GB"
             )));
         }
-        Ok(gb)
+        Ok(())
     }
 
     /// The root disk a create asks for, the host's default when it says nothing.

@@ -107,6 +107,22 @@ async fn creation_image_swap_full_startup_recovers_each_durable_boundary() {
             source_guid
         );
         assert_eq!(pending.root_swap.as_ref().unwrap().source_guid, source_guid);
+        // The journal's records name no root, as before the field: their fingerprints held, and
+        // the image it resolved is the host's default one (ADR 0153).
+        for record in [
+            &pending.target,
+            &pending.source_record,
+            &recovered.snapshot(),
+        ] {
+            let value = serde_json::to_value(record).unwrap();
+            assert!(value.get("root_disk_gb").is_none(), "boundary {boundary}");
+        }
+        assert_eq!(
+            pending.resolved_image.as_ref().unwrap().key,
+            h.m.inner
+                .images
+                .key(image.split('@').nth(1).unwrap(), h.m.inner.cfg.root_disk_gb)
+        );
         if boundary <= 1 {
             assert_eq!(h.pool.zfs.guid(&root).await.unwrap(), source_guid);
             assert_eq!(h.pool.zfs.exists(&next).await.unwrap(), boundary == 1);

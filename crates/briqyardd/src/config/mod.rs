@@ -146,7 +146,7 @@ impl Default for Config {
             egress_limits: EgressLimits::default(),
             disk_limits: DiskLimits::default(),
             ingress: Ingress::default(),
-            root_disk_gb: 8,
+            root_disk_gb: briqyard_api::DEFAULT_ROOT_DISK_GB,
             root_disk_sizes_gb: vec![],
             image_keep_days: 14,
             usage_keep_days: 90,

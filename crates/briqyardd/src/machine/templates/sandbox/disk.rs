@@ -3,9 +3,14 @@ impl Manager {
     pub(in crate::machine) fn check_sandbox_disk(&self, r: &Record, path: &Path) -> Result<()> {
         let volume = r.volume.as_ref().map(|v| v.size_gb);
         // A volume-free recipe has no data device, and no data disk reaches this check.
-        self.sandbox_recipe(&r.image, r.size, volume, r.root_disk_gb)?
-            .device()
-            .map_or(Ok(()), |expected| check_geometry(path, &expected))
+        self.sandbox_recipe(
+            &r.image,
+            r.size,
+            volume,
+            r.root_gb(self.inner.cfg.root_disk_gb),
+        )?
+        .device()
+        .map_or(Ok(()), |expected| check_geometry(path, &expected))
     }
 }
 #[cfg(target_os = "linux")]

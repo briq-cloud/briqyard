@@ -1299,6 +1299,54 @@ async fn a_seed_is_offered_only_to_a_consumer_at_its_root() {
 }
 
 #[tokio::test]
+async fn an_absent_root_is_the_hosts_default_root_and_a_seed_sealed_at_it_serves_it() {
+    let (f, ds) = fleet_in_regions(&["bhs"]).await;
+    seed_on(&f, &ds[0], "m_seed");
+    let mode = |b: &Value| b["mode"].as_str().unwrap().to_string();
+    let mut at = 0;
+    let mut admit_mode = |requirement: Value| {
+        at += 1;
+        let (f, ns) = (&f, format!("n{at}"));
+        async move {
+            let (s, b) = admit(
+                f,
+                &ns,
+                &format!("req_{ns}"),
+                body(&["bhs"], vec![requirement]),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{b}");
+            mode(&b)
+        }
+    };
+    let seed_root = |root: Option<u32>| {
+        ds[0].stub.snapshots.lock().unwrap()[0].clone_root_disk_gb = root;
+    };
+    seed_root(Some(25));
+    assert_eq!(admit_mode(with_seed("m_seed")).await, "cold");
+    seed_root(Some(8));
+    assert_eq!(admit_mode(with_seed("m_seed")).await, "sandbox-seed");
+    assert_eq!(
+        admit_mode(rooted(with_seed("m_seed"), 8)).await,
+        "sandbox-seed"
+    );
+    seed_root(None);
+    assert_eq!(admit_mode(with_seed("m_seed")).await, "sandbox-seed");
+    assert_eq!(
+        admit_mode(rooted(with_seed("m_seed"), 8)).await,
+        "sandbox-seed"
+    );
+    assert_eq!(admit_mode(rooted(with_seed("m_seed"), 25)).await, "cold");
+    // The default is the host's: a host whose default is 16 serves absent from a 16 seed only.
+    *ds[0].stub.root_disk_gb.lock().unwrap() = Some(16);
+    seed_root(Some(16));
+    assert_eq!(admit_mode(with_seed("m_seed")).await, "sandbox-seed");
+    assert_eq!(admit_mode(rooted(with_seed("m_seed"), 8)).await, "cold");
+    seed_root(Some(8));
+    assert_eq!(admit_mode(with_seed("m_seed")).await, "cold");
+}
+
+#[tokio::test]
 async fn a_create_under_the_admission_carries_the_admitted_root_and_it_reaches_the_host() {
     let (f, ds) = fleet_in_regions(&["bhs"]).await;
     let (s, b) = admit(
@@ -1349,6 +1397,20 @@ async fn a_gateway_requirement_takes_no_root_disk() {
         "ns",
         "req_one",
         body(&["bhs"], vec![rooted(gateway(), 25)]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(f.st.reg.lock().unwrap().sandbox_admissions.is_empty());
+}
+
+#[tokio::test]
+async fn a_consumer_requirement_refuses_a_zero_root_disk() {
+    let (f, _ds) = fleet_in_regions(&["bhs"]).await;
+    let (s, b) = admit(
+        &f,
+        "ns",
+        "req_one",
+        body(&["bhs"], vec![rooted(consumer(256), 0)]),
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");

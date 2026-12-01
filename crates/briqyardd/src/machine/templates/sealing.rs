@@ -225,7 +225,7 @@ impl Manager {
                 image_config_digest: r.image_config_digest.clone(),
                 image_key: r.image_key.clone(),
                 size: r.size,
-                root_disk_gb: r.root_disk_gb,
+                root_disk_gb: r.root_gb(self.inner.cfg.root_disk_gb),
                 config: if birth.is_service() {
                     let (mut cfg, _) =
                         crate::machine::start::resolved_guest_config(&r, Ipv4Addr::UNSPECIFIED)?;
@@ -245,7 +245,7 @@ impl Manager {
                             &r.image,
                             r.size,
                             r.volume.as_ref().map(|v| v.size_gb),
-                            r.root_disk_gb,
+                            r.root_gb(self.inner.cfg.root_disk_gb),
                         )?
                         .device(),
                     )

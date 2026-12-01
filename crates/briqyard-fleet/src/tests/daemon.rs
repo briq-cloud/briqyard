@@ -41,6 +41,7 @@ pub(super) struct Daemon {
     pub(super) creates: Mutex<Vec<api::CreateMachineRequest>>,
     pub(super) egress_siblings: std::sync::atomic::AtomicBool,
     pub(super) gateway_policy: std::sync::atomic::AtomicBool,
+    pub(super) root_disk_gb: Mutex<Option<u32>>,
     pub(super) sandbox_lookup: Mutex<Option<(StatusCode, serde_json::Value)>>,
     pub(super) sandbox_lookups: Mutex<Vec<api::SandboxRequestLookup>>,
     pub(super) snapshots: Mutex<Vec<api::Snapshot>>,
@@ -182,6 +183,7 @@ pub(super) async fn start_daemon_on(
         creates: Mutex::new(vec![]),
         egress_siblings: std::sync::atomic::AtomicBool::new(true),
         gateway_policy: std::sync::atomic::AtomicBool::new(true),
+        root_disk_gb: Mutex::new(None),
         sandbox_lookup: Mutex::new(None),
         sandbox_lookups: Mutex::new(vec![]),
         snapshots: Mutex::new(vec![]),
@@ -235,6 +237,7 @@ pub(super) async fn start_daemon_on(
             conditions: d.conditions.lock().unwrap().clone(),
             started: Default::default(),
             vmm_version: String::new(),
+            root_disk_gb: d.root_disk_gb.lock().unwrap().to_owned(),
             regions: Vec::new(),
         })
         .into_response()

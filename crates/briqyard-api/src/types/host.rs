@@ -330,6 +330,9 @@ impl std::fmt::Debug for HostKey {
     }
 }
 
+/// The root disk, in GB, of a host that does not say (ADR 0153): the daemon's default.
+pub const DEFAULT_ROOT_DISK_GB: u32 = 8;
+
 /// GET /v1/status.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
@@ -385,6 +388,10 @@ pub struct Status {
     /// release (ADR 0027).
     #[serde(default)]
     pub vmm_version: String,
+    /// The root disk, in GB, of a machine whose create names none (ADR 0153); absent from a
+    /// daemon from before it, whose root disks are all 8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_disk_gb: Option<u32>,
     /// A fleet's only: the room in each region, what an external scaler reads (ADR 0042).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<RegionRoom>,

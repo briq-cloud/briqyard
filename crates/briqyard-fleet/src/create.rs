@@ -843,6 +843,7 @@ pub(super) async fn check_sandbox_selector(
                 "sandbox source daemon identity unavailable",
             )
         })?;
+    let host_root = daemon.root_disk_gb.unwrap_or(api::DEFAULT_ROOT_DISK_GB);
     let valid = snapshots.iter().any(|s| {
         s.id == seed.snapshot
             && s.clone_generation.as_deref() == Some(&seed.generation)
@@ -850,7 +851,7 @@ pub(super) async fn check_sandbox_selector(
             && s.memory
             && s.clone_size
                 .is_some_and(|source| source.matches_sandbox_resources(&size))
-            && root_disk_gb.is_none_or(|root| s.clone_root_disk_gb == Some(root))
+            && s.clone_root_disk_gb.unwrap_or(host_root) == root_disk_gb.unwrap_or(host_root)
             && s.source_host.as_deref() == Some(&daemon.host_id)
     });
     if !valid {

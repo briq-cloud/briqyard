@@ -95,7 +95,7 @@ impl Manager {
             &r.image,
             r.size,
             r.volume.as_ref().map(|v| v.size_gb),
-            r.root_disk_gb,
+            r.root_gb(self.inner.cfg.root_disk_gb),
         )?;
         let birth = r.template_birth.as_ref().context("sandbox birth missing")?;
         anyhow::ensure!(
@@ -109,7 +109,11 @@ impl Manager {
                 && birth.init_sha256 == recipe.init_sha256
                 && r.image_digest == recipe.image.split('@').nth(1).unwrap_or("")
                 && r.image_config_digest == recipe.image_config_digest
-                && r.image_key == self.inner.images.key(&r.image_digest, r.root_disk_gb)
+                && r.image_key
+                    == self
+                        .inner
+                        .images
+                        .key(&r.image_digest, r.root_gb(self.inner.cfg.root_disk_gb))
                 && r.root_key == r.image_key
                 && r.image_config.volumes.is_empty()
                 && r.pending.is_none()
@@ -142,7 +146,7 @@ impl Manager {
         )?;
         anyhow::ensure!(
             a.profile == guest::SANDBOX_READY_V1
-                && a.recipe.root_disk_gb == r.root_disk_gb
+                && a.recipe.root_disk_gb == r.root_gb(self.inner.cfg.root_disk_gb)
                 && a.recipe.image == r.image
                 && a.recipe.size.matches_sandbox_resources(&r.size)
                 && a.recipe.image_digest == r.image_digest

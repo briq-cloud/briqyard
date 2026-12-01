@@ -334,7 +334,7 @@ async fn a_slot_is_claimed_only_by_a_create_at_its_own_root() {
         .unwrap()
         .is_none());
     assert!(!crate::machine::warm::ready_slot(&slot.snapshot()));
-    assert_eq!(slot.snapshot().root_disk_gb, 8);
+    assert_eq!(slot.snapshot().root_gb(8), 8);
     let mut same = destination(seed);
     same.root_disk_gb = Some(8);
     let claimed = bounded(h.m.select_unbound_assignment(&same)).await.unwrap();

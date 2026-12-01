@@ -162,6 +162,13 @@ pub(super) async fn admit(
         .check()
         .map_err(|why| err(StatusCode::BAD_REQUEST, "invalid", why))?;
     let selector = &request.sandbox_seed;
+    if request.root_disk_gb == Some(0) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "root_disk_gb must be at least 1",
+        ));
+    }
     if !api::valid_id(&selector.machine_id)
         || !api::valid_id(&selector.snapshot)
         || !api::valid_id(&selector.generation)

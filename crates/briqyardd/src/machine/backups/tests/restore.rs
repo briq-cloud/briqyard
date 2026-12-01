@@ -388,4 +388,80 @@ async fn a_restore_keeps_the_backups_root_disk_size_and_refuses_one() {
         25 << 30,
         "the stream carries the volume's size"
     );
+    // A backup of a machine at the host's default stores no root, and restores to none.
+    let d =
+        h.m.create_made({
+            let mut req = h.request("plain");
+            req.start = Some(false);
+            req
+        })
+        .await
+        .unwrap();
+    let b = h.m.backup(&d.id).await.unwrap();
+    let r =
+        h.m.create_made(restore_of(&d.id, &b.id, "plain-r"))
+            .await
+            .unwrap();
+    assert_eq!(r.root_disk_gb, 8);
+    assert_eq!(h.stored(&r.id).unwrap().root_disk_gb, 0);
+}
+
+/// A backup made before the field names no root disk; the disk received decides it, so a
+/// restore on a host whose default differs keeps the size the machine had (ADR 0153).
+#[tokio::test]
+async fn a_restore_of_a_backup_from_before_the_field_follows_the_received_root_disk() {
+    let h = harness_config(|cfg| {
+        cfg.network.range = "10.64.0.0/22".into();
+        cfg.capacity = config::Capacity {
+            memory_mb: 4096,
+            vcpus: 1000,
+            ..Default::default()
+        };
+        cfg.root_disk_sizes_gb = vec![8, 16];
+        cfg.backup.store = format!("file://{}", cfg.data_dir.join("store").display());
+    })
+    .await;
+    h.ready().await;
+    h.m.inner
+        .images
+        .seed_sized(
+            crate::machine::tests::IMAGE,
+            crate::image::ImageConfig::default(),
+            16,
+        )
+        .await
+        .unwrap();
+    let mut req = h.request("db");
+    req.root_disk_gb = Some(16);
+    req.start = Some(false);
+    let m = h.m.create_made(req).await.unwrap();
+    let b = h.m.backup(&m.id).await.unwrap();
+    let place = format!("backups/{}/{}.json", m.id, b.id);
+    let store = h.m.backup_store().unwrap();
+    let mut record: api::Backup =
+        serde_json::from_slice(&store.get_bytes(&place).await.unwrap()).unwrap();
+    let key = "0123456789abcdef".repeat(4);
+    let mut machine = spec_of(&record, Some(&key)).unwrap();
+    assert_eq!(machine["root_disk_gb"], 16);
+    machine.as_object_mut().unwrap().remove("root_disk_gb");
+    record.machine = Some(machine);
+    (record.key_id, record.sealed) = (None, None);
+    store
+        .put_bytes(&place, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let r =
+        h.m.create_made(restore_of(&m.id, &b.id, "r"))
+            .await
+            .unwrap();
+    assert_eq!(r.root_disk_gb, 16);
+    assert_eq!(h.stored(&r.id).unwrap().root_disk_gb, 16);
+    assert_eq!(
+        h.pool
+            .zfs
+            .volsize(&format!("m/{}/root", r.id))
+            .await
+            .unwrap(),
+        16 << 30
+    );
 }

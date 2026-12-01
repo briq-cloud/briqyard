@@ -169,6 +169,7 @@ fn validate(request: &Request) -> Result<(), Refusal> {
             }
             Role::Consumer => {
                 if r.sandbox_seeds.len() > MAX_SEEDS
+                    || r.root_disk_gb == Some(0)
                     || r.sandbox_seeds.iter().any(|s| {
                         !api::valid_id(&s.machine_id)
                             || !api::valid_id(&s.snapshot)

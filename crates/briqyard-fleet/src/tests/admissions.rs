@@ -962,6 +962,7 @@ async fn a_seed_admission_and_its_create_name_the_seeds_root() {
             .0
         }
     };
+    assert_eq!(admit_at(Some(0), "req_zero").await, StatusCode::BAD_REQUEST);
     // A root the seed was not sealed at is refused, and consumes no admission.
     for (root, id) in [(Some(8), "req_a"), (Some(50), "req_b")] {
         assert_eq!(admit_at(root, id).await, StatusCode::CONFLICT, "{root:?}");

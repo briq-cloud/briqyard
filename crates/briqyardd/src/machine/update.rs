@@ -312,7 +312,7 @@ impl Manager {
     /// saved; refused there, the record goes back. The guest's filesystem follows at its next
     /// start.
     pub(super) async fn grow_volume(&self, e: &Entry, from: u32, to: u32) -> Result<(), MError> {
-        self.room_on_pool(to - from).await?;
+        self.room_on_pool(u64::from(to - from)).await?;
         let namespace = e.rec.lock().unwrap().namespace.clone();
         let quota = self
             .namespace_of(&namespace)
@@ -358,14 +358,14 @@ impl Manager {
     /// Whether the pool has `gb` free for the disks, a create's (root and volume, ADR 0153) or
     /// a grow's (ADR 0040): 503 `capacity` when not. Disks are thin, so this admits, as the
     /// fleet's placement does; it reserves nothing.
-    pub(super) async fn room_on_pool(&self, gb: u32) -> Result<(), MError> {
+    pub(super) async fn room_on_pool(&self, gb: u64) -> Result<(), MError> {
         let pool = self
             .inner
             .zfs
             .pool()
             .await
             .context("the pool's free space")?;
-        if pool.free < (gb as u64) << 30 {
+        if pool.free < gb << 30 {
             let free = pool.free as f64 / (1u64 << 30) as f64;
             return Err(MError::Capacity(format!(
                 "the pool has {free:.1} GB free, the disks ask {gb} GB"

@@ -80,8 +80,14 @@ impl Builder {
         config_digest: &str,
         root_gb: u32,
     ) -> Result<Image> {
-        self.seed_at(reference, config, config_digest, root_gb, 1 << 20)
-            .await
+        self.seed_at(
+            reference,
+            config,
+            config_digest,
+            root_gb,
+            u64::from(root_gb) << 30,
+        )
+        .await
     }
 
     async fn seed_at(

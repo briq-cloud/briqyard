@@ -19,8 +19,13 @@ is optional; absent is the host's `root_disk_gb`. The daemon's `root_disk_sizes_
 variants a host builds: any other size is 400 `invalid`, naming the sizes offered. A daemon from before
 the field ignores it (the wire has no `deny_unknown_fields`), so a caller that needs the size reads
 `root_disk_gb` on the machine it got. The machine view echoes the size; a record from before the field
-reads as the host's default (`migrate`), so an upgraded host is unchanged and its image keys are the
-ones it already has.
+reads as the host's default. The record stores the size only when the create named one: `0` (absent
+on the wire, never serialized) means "the host's default", and `Record::root_gb(default)` is the one
+reading of it (image key, remake, root swap, geometry checks, sealing, the view). Nothing rewrites a
+record at start-up, so the bytes of every record, journal and fingerprint from before the field are
+unchanged, an assigned run's journal replays as written, and an upgraded host keeps the image keys it
+already has. The host's own default is in `GET /v1/status` (`root_disk_gb`; absent from a daemon from
+before it, whose default is 8).
 
 **The image is built at the size; nothing grows after the clone.** `images.ensure(image, root_gb)` and
 `key(digest, root_gb)` take the size: the key was already a hash of it, the image zvol is created and
@@ -33,8 +38,10 @@ the others when unused (`image_keep_days`).
 
 **A machine keeps its root for life.** `remake_root` (an image change, ADR 0024), the assigned root swap
 and the live creation checks use the record's size. A fork keeps its source's (a ZFS clone keeps the
-volume size) and a restore the backup's recorded size (a backup from before the field restores at the
-host's default); both refuse the field, as a named memory clone and a warm slot do.
+volume size). A restore keeps what the backup's stream carries: after the disks are received the root
+volume's size is read back, in whole GB, and the record stores it as its root unless it is the host's
+default (a backup from before the field, made on a host whose default was another, restores at the size
+it had). Both refuse the field, as a named memory clone and a warm slot do.
 
 **Seeds are sealed per root size.** ADR 0091's rule stands: the request names the shape, nothing is adapted.
 A `templates.sandbox_recipes` entry gains an optional `root_disk_gb` (default: the host's, so existing
@@ -43,13 +50,19 @@ be approved at several roots. The builder is created with `root_disk_gb` like an
 the builder record's root into `artifact.recipe.root_disk_gb`. A create against a seed names the seed's root
 (absent: the host's default); another is refused, never served cold. The fleet's seed check, the admission
 requirement and the create body carry the same `root_disk_gb`, and the host's snapshot listing says the
-sealed root (`clone_root_disk_gb`). Unbound warm slots are made at their seed's root and a slot is claimed only by
+sealed root (`clone_root_disk_gb`). The fleet compares both against the host's default when one is
+absent: a seed is offered when its root equals the requirement's, or the host's default for a requirement
+that names none, and a snapshot listing from a daemon that predates `clone_root_disk_gb` is a seed at the
+default. A requirement or an admission with `root_disk_gb: 0` is 400. Unbound warm slots are made at their seed's root and a slot is claimed only by
 a create at it; configured warm slots keep the host's default (no change to their charge, which is
 already the recipe's root, ADR 0074).
 
 **The create's pool check counts the root.** ADR 0040's check (admits, reserves nothing) now asks for the
 root plus the volume instead of the volume alone, so a create is refused 503 `capacity` when the pool's
-free space is under the sum. The root does not enter the namespace's `disk_gb` quota, the placement's disk
+free space is under the sum. A warm slot keeps the old check (its volume only): the warm policy already
+admits its full root and volume against sampled free space (ADR 0074), and the extra `zfs get` per slot
+made the parked-worker warm test miss its 5 s bound in 3 of 8 runs under load, none of 16 without it. The sum
+and the comparison are in `u64` (a volume of `u32::MAX` GB is refused for the pool, never wrapped). The root does not enter the namespace's `disk_gb` quota, the placement's disk
 need, nor `disk_pressure`.
 
 ## Consequences
@@ -61,6 +74,13 @@ it are the brake. Unmeasured: how full real workloads fill a 25 or 50 GB root; t
 25 or 50 GB (`mkfs.ext4 -d` into a larger volume, writes are of the content, not the size); the extra pool
 space of the variants; usage's `root_gb_hours` for a non-default root. No benchmark backs this ADR: the
 unit tests run on the fake ZFS, the native suites are pending (below).
+
+**Config bound.** `root_disk_gb` itself is 1 to 256, whether or not `root_disk_sizes_gb` lists it.
+
+**No daemon rollback below this ADR once a machine has a non-default root.** An older daemon reads
+every record as the host's default root, so it would boot such a machine on an image and a root swap at
+the wrong geometry. The record is the one new durable fact: a rollback is safe only while every machine
+is at the default. [OPERATIONS](../OPERATIONS.md#upgrade) says so; nothing in the code enforces it.
 
 **Reopen** if a host needs more than a few sizes (the variants multiply images), if a root must grow for a live
 machine (it would need an init change, with its rebuild), or if roots are billed or counted in quotas.

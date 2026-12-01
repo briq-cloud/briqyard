@@ -239,9 +239,10 @@ pub struct Record {
     /// makes the root disk again (ADR 0024).
     #[serde(default)]
     pub root_key: String,
-    /// The root disk's size in GB, fixed for its life (ADR 0153): the image it is made from is
-    /// built at it. 0 in a record from before: `migrate` reads it as the host's default.
-    #[serde(default)]
+    /// The root disk's size in GB when the create named one, fixed for its life (ADR 0153); 0
+    /// is the host's default and is not written, so a record from before the field keeps its
+    /// bytes (journals fingerprint them). Read it with `root_gb`.
+    #[serde(default, skip_serializing_if = "zero")]
     pub root_disk_gb: u32,
     #[serde(default)]
     pub entrypoint: Option<Vec<String>>,
@@ -412,6 +413,13 @@ impl Record {
     pub fn disk_dataset(&self, disk: &str) -> String {
         format!("m/{}/{disk}", self.id)
     }
+    /// The root disk's size in GB: its own, or the host's `default` for a record that names none.
+    pub fn root_gb(&self, default: u32) -> u32 {
+        match self.root_disk_gb {
+            0 => default,
+            gb => gb,
+        }
+    }
     /// Whether its next start makes the root disk again: a new image pending, or one applied
     /// whose root disk is not made yet (ADR 0024).
     fn remakes_root(&self) -> bool {
@@ -434,9 +442,8 @@ impl Record {
 
     /// Brings a record written by an earlier daemon to the current shape: `sleep` was `""`
     /// for never, `state_changed_at` did not exist (its best stand-in is `updated_at`), nor
-    /// `root_key` (the root disk was always made from the record's image), nor `root_disk_gb`
-    /// (every root disk was the host's `default_root_gb`).
-    fn migrate(&mut self, default_root_gb: u32) {
+    /// `root_key` (the root disk was always made from the record's image).
+    fn migrate(&mut self) {
         self.sleep = sleep_setting(&self.sleep);
         if self.state_changed_at == DateTime::<Utc>::default() {
             self.state_changed_at = self.updated_at;
@@ -444,10 +451,11 @@ impl Record {
         if self.root_key.is_empty() {
             self.root_key = self.image_key.clone();
         }
-        if self.root_disk_gb == 0 {
-            self.root_disk_gb = default_root_gb;
-        }
     }
+}
+
+fn zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// The one way a sleep window is stored: what the API said, with "" (never) as "never".

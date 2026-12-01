@@ -46,6 +46,7 @@ pub(super) async fn status(State(st): S) -> Json<api::Status> {
         conditions: st.mgr.conditions(),
         started: Some(st.mgr.started()),
         vmm_version: st.mgr.vmm_version(),
+        root_disk_gb: Some(st.mgr.default_root_disk_gb()),
         regions: Vec::new(),
     })
 }

@@ -163,7 +163,7 @@ impl Manager {
         let Some((from, to)) = growth else {
             return Ok(self.view(entry));
         };
-        self.room_on_pool(to - from).await?;
+        self.room_on_pool(u64::from(to - from)).await?;
         let creation = if let Some(update) = &existing {
             update.live_creation_source.clone().unwrap()
         } else {

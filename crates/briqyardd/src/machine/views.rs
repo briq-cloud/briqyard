@@ -80,7 +80,7 @@ impl Manager {
             hostname: r.hostname(),
             machine_host: r.machine_host(),
             size: r.size,
-            root_disk_gb: r.root_disk_gb,
+            root_disk_gb: r.root_gb(self.inner.cfg.root_disk_gb),
             runtime_class: api::class_name(&r.runtime_class).into(),
             volume: r.volume.clone(),
             ports: r.ports.clone(),

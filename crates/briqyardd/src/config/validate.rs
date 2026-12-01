@@ -97,8 +97,11 @@ impl Config {
         }
         self.key_source()?;
         self.mirrors()?;
-        if self.root_disk_gb < 1 {
-            bail!("root_disk_gb must be at least 1");
+        if !(1..=MAX_ROOT_DISK_GB).contains(&self.root_disk_gb) {
+            bail!(
+                "root_disk_gb: {} is not between 1 and {MAX_ROOT_DISK_GB}",
+                self.root_disk_gb
+            );
         }
         if !self.root_disk_sizes_gb.is_empty() {
             if !self.root_disk_sizes_gb.contains(&self.root_disk_gb) {
@@ -310,6 +313,9 @@ mod tests {
             "root_disk_sizes_gb must contain root_disk_gb (8)"
         );
         for yaml in [
+            "root_disk_gb: 0\n",
+            "root_disk_gb: 257\n",
+            "root_disk_gb: 4294967295\n",
             "root_disk_sizes_gb: [0, 8]\n",
             "root_disk_sizes_gb: [8, 257]\n",
         ] {
