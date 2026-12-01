@@ -211,6 +211,18 @@ fn decide(
         Some(age) if Duration::from_nanos(age) <= MAX_AGE => {}
         _ => return Err("the witness is stale".into()),
     }
+    // No command outlives the renewable envelope, so a later end is not what a daemon wrote.
+    let longest_ns = witness.written_at_ns.saturating_add(
+        (api::execution::MAX_OPERATION_MILLIS + CLOCK_UNCERTAINTY_MS + 1) * 1_000_000,
+    );
+    if witness
+        .protections_end_ns
+        .values()
+        .chain(witness.receipts_end_ns.values())
+        .any(|ns| *ns > longest_ns)
+    {
+        return Err("the witness carries an end past the longest command envelope".into());
+    }
     if !fence.covers(&witness.protections_end_ns) || !idle.covers(&witness.receipts_end_ns) {
         return Err("the witness does not cover the retained protections".into());
     }
@@ -541,6 +553,24 @@ mod tests {
     }
 
     #[test]
+    fn a_witness_with_an_end_past_the_envelope_is_the_full_drain() {
+        let mut f = fixture();
+        let limit = BEGAN_NS + (api::execution::MAX_OPERATION_MILLIS + 5_001) * 1_000_000;
+        let mut late = f.witness_of_now(Duration::ZERO);
+        late.protections_end_ns.insert("a".into(), limit + 1);
+        let mut last = f.witness_of_now(Duration::ZERO);
+        last.protections_end_ns.insert("a".into(), limit);
+        persist(&f.run_dir, &late).unwrap();
+        f.reload();
+        let env = f.env(secs(1));
+        assert_dropped(&mut f, &env, "past the longest");
+
+        persist(&f.run_dir, &last).unwrap();
+        f.reload();
+        assert!(f.decide(&f.env(secs(1))).is_ok());
+    }
+
+    #[test]
     fn a_witness_that_misses_a_retained_name_is_the_full_drain() {
         let mut f = fixture();
         let mut witness = f.witness_of_now(Duration::ZERO);
@@ -589,6 +619,7 @@ mod tests {
 
     /// The startup's order, on a real boot id and monotonic clock: the witness is read, the
     /// sleep is the remainder, and an unaccepted start sleeps the full 60 s.
+    #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
     async fn startup_drain_waits_the_remainder_or_the_full_sleep() {
         let mut f = fixture();
