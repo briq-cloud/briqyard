@@ -577,14 +577,14 @@ KERNEL_ONLY=upgrade bash bootstrap-host.sh # unhold, `apt-get install` them by n
 ```
 
 A host installed before ADR 0154 is held by `KERNEL_ONLY=hold`, or by its next
-`host upgrade`. The bootstrap, and `KERNEL_ONLY=list`, warn when the next reboot boots a kernel
+`host upgrade`. `hold` and `upgrade` wait for a running unattended-upgrades run (`apt-daily-upgrade.service`, up to ten minutes) before they change a hold, and `upgrade` waits for the dpkg lock. An update that starts in between is not prevented: the pending-kernel warning below is what shows it. The bootstrap, `KERNEL_ONLY=hold` and `KERNEL_ONLY=list` warn when the next reboot boots a kernel
 other than the running one: that is a move, whether or not anyone planned it. A kernel or
 microcode move is a step of its own, on one host at a time:
 
 1. `briqyard host drain <id>`, and stop the daemon (see A reboot).
 2. `KERNEL_ONLY=upgrade` (skip it when the kernel to boot is already installed and pending: the warning names it). It holds the packages again when it ends, and when it fails. Read the kernel the next reboot boots in its last line, and stop if it is not the release you intend.
 3. Reboot. Check `uname -r` is that release.
-4. `KERNEL_ONLY=hold`, which holds the new release's own packages.
+4. `KERNEL_ONLY=hold`: it holds the new release's own packages and releases the previous release's (the names it recorded in `/etc/briqyard/kernel-holds`; a package you held yourself is left alone), so apt can remove the old kernel.
 5. Seal the host's memory templates again, qualify them, and point the control plane at the new seeds (see A release that changes the boot identity). Then `briqyard host undrain <id>`.
 
 A host from before ADR 0014 (jails on `/`): stop the daemon and empty `jail_dir` before the

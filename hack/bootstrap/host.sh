@@ -388,9 +388,30 @@ kernel_packages() {
   done <<< "$installed"
 }
 
-# Holds them, and checks that each one is held. Holding a held package changes nothing.
+# An update already running planned its transaction before any hold, and would install a kernel
+# through it: wait for the unattended-upgrades run (apt-daily-upgrade.service) to end. One that
+# starts after this check reads the holds; one that starts in between is not prevented, and the
+# pending-kernel warning at the end of a run is what detects it.
+kernel_wait_updater() {
+  local i state
+  for i in $(seq 1 120); do
+    state=$(systemctl show --value --property=ActiveState apt-daily-upgrade.service) || fail "systemctl cannot read apt-daily-upgrade.service"
+    case $state in
+      activating|active|reloading) sleep 5 ;;
+      *) return 0 ;;
+    esac
+  done
+  fail "apt-daily-upgrade.service is still running after 10 minutes: its update may install a kernel. Run this again once it has ended"
+}
+
+# Holds them, and checks that each one is held. Holding a held package changes nothing. The
+# names held are kept in KERNEL_HOLDS: the next run releases the ones it no longer selects (the
+# packages of the release that ran before), so old kernels can be removed and nothing else
+# the operator held is touched.
+KERNEL_HOLDS=/etc/briqyard/kernel-holds
 kernel_hold() {
-  local packages held name
+  local packages held name stale=""
+  kernel_wait_updater
   packages=$(kernel_packages "$1") || exit 1
   if [ -z "$packages" ]; then
     echo "   no kernel package to hold: nothing here installs a newer kernel"
@@ -401,7 +422,15 @@ kernel_hold() {
   for name in $packages; do
     grep -qx "$name" <<< "$held" || fail "$name is not held after apt-mark hold"
   done
+  if [ -e "$KERNEL_HOLDS" ]; then
+    stale=$(grep -vxF -f <(echo "$packages") "$KERNEL_HOLDS" || true)
+    [ -z "$stale" ] || apt-mark unhold $stale >/dev/null || fail "apt-mark unhold failed"
+  fi
+  mkdir -p "$(dirname "$KERNEL_HOLDS")"
+  echo "$packages" > "$KERNEL_HOLDS.new"
+  mv -f "$KERNEL_HOLDS.new" "$KERNEL_HOLDS"
   echo "   held at $1: $(echo $packages)"
+  [ -z "$stale" ] || echo "   released the holds this host no longer needs: $(echo $stale)"
 }
 
 # The kernel the next reboot boots: the highest one installed in `$1`, the directory of kernels.
@@ -419,9 +448,10 @@ kernel_pending() {
 }
 
 # KERNEL_ONLY, on a host already installed: `list` prints kernel_packages (and what is running
-# and booted next on stderr); `hold` holds them; `upgrade` lets them move (unholds, installs
-# them by name, newest) and holds them again whatever happens, a failure included. `$1` is the
-# mode, `$2` the running release, `$3` the directory of kernels.
+# and booted next on stderr); `hold` holds them, and releases the holds of the release that ran
+# before (KERNEL_HOLDS); `upgrade` lets them move (unholds, installs them by name, newest) and
+# holds them again whatever happens, a failure included. `$1` is the mode, `$2` the running
+# release, `$3` the directory of kernels.
 kernel_only() {
   local packages
   kernel_release=$2
@@ -430,14 +460,18 @@ kernel_only() {
       kernel_packages "$2"
       echo "running $2, next boot $(kernel_next "$3")" >&2
       ;;
-    hold) kernel_hold "$2" ;;
+    hold)
+      kernel_hold "$2"
+      kernel_pending "$2" "$3"
+      ;;
     upgrade)
       packages=$(kernel_packages "$2") || exit 1
       [ -n "$packages" ] || fail "no kernel package is installed: nothing to upgrade"
+      kernel_wait_updater
       trap 'kernel_hold "$kernel_release"' EXIT
       apt-mark unhold $packages >/dev/null || fail "apt-mark unhold failed"
       DEBIAN_FRONTEND=noninteractive apt-get update -qq
-      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $packages >/dev/null
+      DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq $packages >/dev/null
       kernel_hold "$2"
       trap - EXIT
       echo "   running $2, the next reboot boots $(kernel_next "$3")"
