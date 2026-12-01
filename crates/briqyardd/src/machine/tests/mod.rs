@@ -8,6 +8,7 @@ mod assignment_close;
 mod balloon;
 mod boot_queue;
 mod classes;
+mod close;
 mod event_log;
 mod gateway;
 mod gateway_policy;
@@ -299,6 +300,7 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             machines: Mutex::new(HashMap::new()),
             address_holds: Mutex::new(std::collections::HashSet::new()),
             launch_holds: Mutex::new(BTreeMap::new()),
+            left_at_close: Mutex::new(BTreeMap::new()),
             namespaces: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
             endpoint_events,
