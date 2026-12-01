@@ -4,7 +4,7 @@ L="$T-cache"
 lineage_create() { # name lineage empty
   "${CURL[@]}" -fsS "${auth[@]}" -H 'Content-Type: application/json' \
     -d "$(jq -n --arg ns "$T" --arg name "$1" --arg lineage "$2" --argjson empty "$3" \
-      '{namespace:$ns,name:$name,image:"alpine:3.20",size:{vcpus:1,memory_mb:128},start:false,metadata:{team:"e2e"},volume:{size_gb:1,mount:"/cache",from:{lineage:$lineage,empty:$empty}}}')" \
+      '{namespace:$ns,name:$name,image:"alpine:3.20",size:{vcpus:1,memory_mb:128},start:false,cmd:["tail","-f","/dev/null"],metadata:{team:"e2e"},volume:{size_gb:1,mount:"/cache",from:{lineage:$lineage,empty:$empty}}}')" \
     "$BRIQYARD_URL/v1/machines" | jq -er .id
 }
 lineage_json() {
