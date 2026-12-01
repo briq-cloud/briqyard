@@ -164,4 +164,5 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0152: The vsock handshake waits 15 s for its `OK`, and guest dispatch is bounded at 20 s](0152-vsock-handshake-wait.md)
 - [0153: Volume lineages: a data disk that later machines start from](0153-volume-lineages.md)
 - [0154: The kernel and microcode packages are held; changing them is an operator step](0154-hold-the-host-kernel.md)
+- [0155: A host gets a 20 GB root and a pool guard at 80 %](0155-bootstrap-root-20-and-pool-guard-20.md)
 - [0157: The start does not hash the memory templates; clone reads wait for each template's bytes](0157-verify-templates-after-start.md)

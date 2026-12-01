@@ -91,7 +91,7 @@ fn bootstrap_config_creation_preserves_existing_operator_warm_policy() {
             .args([
                 "-c",
                 &format!(
-                    "set -eu\nruntime_config() {{ cmp -s \"$EXPECTED\" \"$1\"; }}\nruntime_assignment_compatible() {{ test \"$#\" -eq 3 && test \"$1\" = \"$new/briqyardd\" && cmp -s \"$EXPECTED\" \"$2\" && cmp -s \"$EXPECTED\" \"$3\"; }}\nfail() {{ exit 1; }}\n{script}"
+                    "set -eu\nruntime_config() {{ cmp -s \"$EXPECTED\" \"$1\"; }}\nruntime_disk_defaults() {{ cmp -s \"$EXPECTED\" \"$1\"; }}\nruntime_assignment_compatible() {{ test \"$#\" -eq 3 && test \"$1\" = \"$new/briqyardd\" && cmp -s \"$EXPECTED\" \"$2\" && cmp -s \"$EXPECTED\" \"$3\"; }}\nfail() {{ exit 1; }}\n{script}"
                 ),
             ])
             .env("new", &staged)
@@ -109,7 +109,7 @@ fn bootstrap_config_creation_preserves_existing_operator_warm_policy() {
             .unwrap()
     };
     // Exercise candidate creation and the staged daemon's validation. Runtime path
-    // rewriting itself is covered by hack/test_bootstrap.py's real installer fixture.
+    // rewriting and the disk defaults are covered by hack/test_bootstrap.py's real installer fixture.
     let preparation = block
         .split("# Retain a complete rollback set")
         .next()

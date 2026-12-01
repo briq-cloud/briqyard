@@ -530,7 +530,6 @@ RUNNER_ENVIRONMENT=github-hosted
 [ "$scenario" != outside_ci ] || RUNNER_ENVIRONMENT=offline-fixture
 timeout() { shift; shift; "$@"; }
 sleep() { SECONDS=$((SECONDS+30)); }
-date() { [ "$scenario" != missing_timestamp ] || return 1; echo 1700000000.000001; }
 sudo() {
   case "$1" in
     briqyardd) echo '{"source":"file","sha256":"original"}';;
@@ -561,7 +560,7 @@ journalctl() {
                     fake.write_text("#!/bin/sh\necho offline_guard >&2\nexit 99\n")
                     fake.chmod(0o700)
                 setup = 'export PATH="$1/bin:$PATH"\nevents=$1/events; fixture=$1/fixture; scenario=$2; seal_handover_projection=$3\n'
-                caller = "\nexport RUNNER_ENVIRONMENT events fixture scenario seal_handover_projection seal_handover_seconds\nexport -f timeout sleep date sudo systemctl journalctl seal_restore_handover\nbash -c 'seal_restore_handover old'"
+                caller = "\nexport RUNNER_ENVIRONMENT events fixture scenario seal_handover_projection seal_handover_seconds\nexport -f timeout sleep sudo systemctl journalctl seal_restore_handover\nbash -c 'unset EPOCHREALTIME; [ \"$scenario\" = missing_timestamp ] || EPOCHREALTIME=1700000000.000001; seal_restore_handover old'"
                 result = subprocess.run(["bash", "-c", setup + prelude + function + caller,
                                          "fixture", directory, scenario, str(projection_path.resolve())], capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, 1)
