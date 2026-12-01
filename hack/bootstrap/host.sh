@@ -370,22 +370,45 @@ fetch() {
 # packages where they are; it does not make a reboot safe (firmware can change the microcode,
 # and the VMM and guest kernel digests are in the identity too).
 #
-# `kernel_packages RELEASE` prints the installed packages that select a kernel or microcode,
-# one per line: the metapackages of the running flavour (`linux-<flavour>`, `linux-image-`,
-# `linux-image-unsigned-`, `linux-headers-` and `linux-modules-extra-` of it, with `-hwe-<version>`
-# and `-edge`), the running release's own packages, and the microcode packages. It is the only
-# list: the hold, KERNEL_ONLY=list and KERNEL_ONLY=upgrade all read it.
+# `kernel_packages RELEASE` prints the installed packages that select a kernel or microcode, one
+# per line: the `linux-` packages that depend on a versioned kernel package (`linux-image-<release>`,
+# `linux-image-unsigned-`, `linux-modules-`, `linux-modules-extra-` or `linux-headers-`), directly or
+# through another one of them, whatever their flavour or name (`linux-generic`, `linux-image-virtual`
+# that depends on a `-generic` image, `-hwe-`, `-edge`); the running release's own packages of
+# those kinds; and the microcode packages. A package that merely builds against the kernel
+# (`zfs-dkms`) is not one. It is the only list: the hold, KERNEL_ONLY=list and KERNEL_ONLY=upgrade
+# all read it.
 kernel_packages() {
-  local release=$1 flavour=${1##*-} installed status name
-  installed=$(dpkg-query -W -f='${db:Status-Status} ${Package}\n') || fail "dpkg-query cannot list the installed packages"
-  while read -r status name; do
-    [ "$status" = installed ] || continue
-    case $name in
-      "linux-image-$release"|"linux-image-unsigned-$release"|"linux-modules-$release"|"linux-modules-extra-$release"|"linux-headers-$release"|intel-microcode|amd64-microcode) ;;
-      *) [[ $name =~ ^linux-((image|image-unsigned|headers|modules-extra)-)?$flavour(-hwe-[0-9.]+)?(-edge)?$ ]] || continue ;;
-    esac
-    echo "$name"
-  done <<< "$installed"
+  local installed
+  installed=$(dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Depends}\n') || fail "dpkg-query cannot list the installed packages"
+  awk -F'\t' -v release="$1" '
+    function versioned(name) { return name ~ /^linux-(image|image-unsigned|modules|modules-extra|headers)-[0-9]/ }
+    $1 != "installed" { next }
+    $2 == "intel-microcode" || $2 == "amd64-microcode" { out[$2] = 1; next }
+    versioned($2) {
+      if ($2 == ("linux-image-" release) || $2 == ("linux-image-unsigned-" release) || $2 == ("linux-modules-" release) ||
+          $2 == ("linux-modules-extra-" release) || $2 == ("linux-headers-" release)) out[$2] = 1
+      next
+    }
+    $2 ~ /^linux-/ {
+      deps = $3
+      gsub(/\([^)]*\)/, "", deps)
+      gsub(/[,|]/, " ", deps)
+      gsub(/:[a-z0-9]+/, "", deps)
+      meta[$2] = deps
+    }
+    END {
+      do {
+        changed = 0
+        for (name in meta) {
+          if (name in chosen) continue
+          n = split(meta[name], words, " ")
+          for (i = 1; i <= n; i++) if (versioned(words[i]) || (words[i] in chosen)) { chosen[name] = 1; changed = 1; break }
+        }
+      } while (changed)
+      for (name in chosen) out[name] = 1
+      for (name in out) print name
+    }' <<< "$installed" | sort
 }
 
 # An update already running planned its transaction before any hold, and would install a kernel
@@ -405,29 +428,40 @@ kernel_wait_updater() {
 }
 
 # Holds them, and checks that each one is held. Holding a held package changes nothing. The
-# names held are kept in KERNEL_HOLDS: the next run releases the ones it no longer selects (the
-# packages of the release that ran before), so old kernels can be removed and nothing else
-# the operator held is touched.
+# names this run or an earlier one held are kept in KERNEL_HOLDS: the next run releases the ones
+# it no longer selects (the packages of the release that ran before), so old kernels can be
+# removed. A package held before the bootstrap came, by the operator, is not recorded and never
+# released.
 KERNEL_HOLDS=/etc/briqyard/kernel-holds
+kernel_theirs=""
 kernel_hold() {
-  local packages held name stale=""
+  local packages before held name stale="" owned=""
   kernel_wait_updater
   packages=$(kernel_packages "$1") || exit 1
   if [ -z "$packages" ]; then
     echo "   no kernel package to hold: nothing here installs a newer kernel"
     return 0
   fi
+  before=$(apt-mark showhold) || fail "apt-mark showhold failed"
   apt-mark hold $packages >/dev/null || fail "apt-mark hold failed"
   held=$(apt-mark showhold) || fail "apt-mark showhold failed"
   for name in $packages; do
     grep -qx "$name" <<< "$held" || fail "$name is not held after apt-mark hold"
+  done
+  # Ours: held by an earlier run, or not held until now. One the operator held first stays theirs,
+  # an upgrade that unholds and holds it again included (kernel_theirs remembers it).
+  for name in $packages; do
+    if grep -qx "$name" <<< "$before" && ! { [ -e "$KERNEL_HOLDS" ] && grep -qxF "$name" "$KERNEL_HOLDS"; }; then
+      kernel_theirs+=" $name"
+    fi
+    case "$kernel_theirs " in *" $name "*) ;; *) owned+="$name"$'\n' ;; esac
   done
   if [ -e "$KERNEL_HOLDS" ]; then
     stale=$(grep -vxF -f <(echo "$packages") "$KERNEL_HOLDS" || true)
     [ -z "$stale" ] || apt-mark unhold $stale >/dev/null || fail "apt-mark unhold failed"
   fi
   mkdir -p "$(dirname "$KERNEL_HOLDS")"
-  echo "$packages" > "$KERNEL_HOLDS.new"
+  printf '%s' "$owned" > "$KERNEL_HOLDS.new"
   mv -f "$KERNEL_HOLDS.new" "$KERNEL_HOLDS"
   echo "   held at $1: $(echo $packages)"
   [ -z "$stale" ] || echo "   released the holds this host no longer needs: $(echo $stale)"
@@ -453,12 +487,13 @@ kernel_pending() {
 # holds them again whatever happens, a failure included. `$1` is the mode, `$2` the running
 # release, `$3` the directory of kernels.
 kernel_only() {
-  local packages
+  local packages next
   kernel_release=$2
   case $1 in
     list)
+      next=$(kernel_next "$3") || exit 1
       kernel_packages "$2"
-      echo "running $2, next boot $(kernel_next "$3")" >&2
+      echo "running $2, next boot $next" >&2
       ;;
     hold)
       kernel_hold "$2"
@@ -467,14 +502,15 @@ kernel_only() {
     upgrade)
       packages=$(kernel_packages "$2") || exit 1
       [ -n "$packages" ] || fail "no kernel package is installed: nothing to upgrade"
-      kernel_wait_updater
+      kernel_hold "$2"
       trap 'kernel_hold "$kernel_release"' EXIT
       apt-mark unhold $packages >/dev/null || fail "apt-mark unhold failed"
       DEBIAN_FRONTEND=noninteractive apt-get update -qq
       DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq $packages >/dev/null
       kernel_hold "$2"
       trap - EXIT
-      echo "   running $2, the next reboot boots $(kernel_next "$3")"
+      next=$(kernel_next "$3") || exit 1
+      echo "   running $2, the next reboot boots $next"
       ;;
     *) fail "KERNEL_ONLY=$1: list, hold or upgrade" ;;
   esac
