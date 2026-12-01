@@ -6,7 +6,8 @@
 # Disposable: needs root and a kernel that can load zfs. Prints a markdown report on stdout.
 set -euo pipefail
 
-POOL=lineageprobe
+POOL=lineageprobe$$
+MADE=0
 DIR=$(mktemp -d)
 IMG="$DIR/pool.img"
 KEY=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -21,7 +22,7 @@ cleanup() {
   local p
   for p in $(jobs -p); do kill "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
-  zpool destroy -f "$POOL" 2>/dev/null || true
+  if [ "$MADE" = 1 ]; then zpool destroy -f "$POOL" 2>/dev/null || true; fi
   rm -rf "$DIR"
 }
 trap cleanup EXIT INT TERM HUP
@@ -97,6 +98,7 @@ attach() {
 truncate -s 6G "$IMG"
 printf '%s\n' "$KEY" | zpool create -o ashift=12 -O compression=lz4 -O atime=off \
   -O encryption=aes-256-gcm -O keyformat=hex -O keylocation=prompt "$POOL" "$IMG"
+MADE=1
 zfs create -p "$POOL/m"
 zfs create -p "$POOL/v/a"
 zfs create -p "$POOL/v/b"
@@ -291,15 +293,17 @@ echo "## $PAR clones of one generation"
 echo
 for i in $(seq 1 "$PAR"); do zfs create -p "$POOL/m/p$i"; done
 t0=$(now)
-for i in $(seq 1 "$PAR"); do zfs clone "$POOL/v/b/$head@p-$head" "$POOL/m/p$i/data" & done
-wait
+pids=()
+for i in $(seq 1 "$PAR"); do zfs clone "$POOL/v/b/$head@p-$head" "$POOL/m/p$i/data" & pids+=($!); done
+for p in "${pids[@]}"; do wait "$p" || fail "a parallel clone failed"; done
 t1=$(now)
 for i in $(seq 1 "$PAR"); do wait_dev "m/p$i/data" >/dev/null; done
 t2=$(now)
 head -c $((PAR_MB * MB)) /dev/urandom > "$DIR/chunk"
 t3=$(now)
-for i in $(seq 1 "$PAR"); do dd if="$DIR/chunk" of="$(dev "m/p$i/data")" bs=1M oflag=direct conv=fsync status=none & done
-wait
+pids=()
+for i in $(seq 1 "$PAR"); do dd if="$DIR/chunk" of="$(dev "m/p$i/data")" bs=1M oflag=direct conv=fsync status=none & pids+=($!); done
+for p in "${pids[@]}"; do wait "$p" || fail "a parallel writer failed"; done
 t4=$(now)
 total=$((PAR * PAR_MB))
 echo "- $PAR clones made at once: $(ms "$t0" "$t1") ms, every device link present after $(ms "$t0" "$t2") ms"
