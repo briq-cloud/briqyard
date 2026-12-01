@@ -13,7 +13,7 @@ OpenZFS reads the global parameter once per zvol in `zvol_alloc`. It stores the 
 ## Decision
 
 - **Enable blk-mq only on OpenZFS 2.4.1 or newer.** The bootstrap reads `/sys/module/zfs/version` and compares the numeric version, tolerating distribution suffixes. Older or unrecognized versions do not enable blk-mq and produce a warning.
-- **Keep `zvol_blk_mq_blocks_per_thread=8`.** On a 16 KiB zvol, OpenZFS limits a request to volblocksize times this value (`zvol_os.c:1192–1198`). Eight gives margin above the 32 KiB indirect-write threshold. Lower values did not remove the direct-IO regression below, and a value of 1 prevented useful merging.
+- **Keep the module's default `zvol_blk_mq_blocks_per_thread=8`; do not set it in the bootstrap.** On a 16 KiB zvol, OpenZFS limits a request to volblocksize times this value (`zvol_os.c:1192–1198`). Eight gives margin above the 32 KiB indirect-write threshold. Lower values did not remove the direct-IO regression below, and a value of 1 prevented useful merging. This value is inherited from the loaded module, not pinned by the host configuration.
 - **Apply the setting persistently and live.** A supported host gets `zvol_use_blk_mq=1` on the `options zfs` line in `/etc/modprobe.d/briqyard-zfs.conf` and in `/sys/module/zfs/parameters/zvol_use_blk_mq`. Zvols instantiated after the step use blk-mq immediately. The modprobe option applies after later module loads and reboots.
 - **Give operators a host opt-out.** `BRIQYARD_ZVOL_BLK_MQ=0` writes an explicit persistent and live `0`. Values other than `0` and `1` are refused before host changes.
 - **Leave the rest of the IO path unchanged.** Firecracker, volblocksize and the other ZFS tunables stay as they are.
@@ -29,6 +29,7 @@ The gains are not uniform. A direct-IO neighbour on the SN720 staging host regre
 - Existing zvols keep their queue mode until a reboot, a pool re-import or volume re-creation. A host can run a mix of blk-mq and non-blk-mq zvols until every old minor has been replaced.
 - Applying the bootstrap to a running host does not change an already allocated zvol's queue. This applies in both directions: the override affects only newly instantiated zvols too.
 - Rollback runs the bootstrap with `BRIQYARD_ZVOL_BLK_MQ=0`. The setting remains `0` across module loads and reboots. Supply the override on every bootstrap that must keep the host opted out; omitting it restores the default behavior on a supported module.
+- A fleet host upgrade applies the default enable during its activate phase, but its environment has no field for this override. Run `bootstrap-host.sh` directly with `BRIQYARD_ZVOL_BLK_MQ=0` to opt such a host out or to revert it after an upgrade.
 - On an older module without the override, the bootstrap leaves blk-mq out of the persistent configuration and does not write its live parameter. The ARC setting still applies.
 
 ## Encrypted pool and durability

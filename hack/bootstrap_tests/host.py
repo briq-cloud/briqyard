@@ -12,13 +12,14 @@ from .support import DROPPED, HACK, HELPERS, SCRIPT
 
 
 POOL_KEY = "pool_key() {" + SCRIPT.split("\npool_key() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
-ZFS_CACHE = 'echo "== zfs cache' + SCRIPT.split('echo "== zfs cache', 1)[1].split("# A run that does not name", 1)[0]
+ZVOL_WIRING = SCRIPT.split("ARC_GB=${BRIQYARD_ARC_GB:-}\n", 1)[1].split("KEY_FILE=", 1)[0]
+ZFS_CACHE = ZVOL_WIRING + 'echo "== zfs cache' + SCRIPT.split('echo "== zfs cache', 1)[1].split("# A run that does not name", 1)[0]
 
 
 class ZfsCache(unittest.TestCase):
     """Only a durable blk-mq implementation is enabled, persistently and live (ADR 0154)."""
 
-    def run_step(self, version, blk_mq="1", initial_blk_mq=None):
+    def run_step(self, version, blk_mq=None, initial_blk_mq=None, expect_success=True):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             conf = root / "etc/modprobe.d/briqyard-zfs.conf"
@@ -31,13 +32,18 @@ class ZfsCache(unittest.TestCase):
             code = ZFS_CACHE.replace("/etc/modprobe.d/briqyard-zfs.conf", str(conf)).replace(
                 "/sys/module/zfs/parameters", str(parameters)).replace(
                 "/sys/module/zfs/version", str(root / "sys/module/zfs/version"))
+            env = dict(os.environ, ARC_GB="2")
+            env.pop("BRIQYARD_ZVOL_BLK_MQ", None)
+            env.pop("ZVOL_BLK_MQ", None)
+            if blk_mq is not None:
+                env["BRIQYARD_ZVOL_BLK_MQ"] = blk_mq
             result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + code],
-                                    env=dict(os.environ, ARC_GB="2", ZVOL_BLK_MQ=blk_mq),
-                                    text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                                    env=env, text=True, capture_output=True)
+            if expect_success:
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             live = {name: ((parameters / name).read_text() if (parameters / name).exists() else None)
                     for name in ("zfs_arc_max", "zvol_use_blk_mq")}
-            return result, conf.read_text(), live
+            return result, conf.read_text() if conf.exists() else None, live
 
     def test_a_supported_suffixed_version_gets_the_modprobe_option_and_live_parameter(self):
         result, conf, live = self.run_step("2.4.1-1ubuntu5.1")
@@ -46,7 +52,7 @@ class ZfsCache(unittest.TestCase):
         self.assertIn("zvol blk-mq on", result.stdout)
 
     def test_an_older_version_warns_and_does_not_enable_blk_mq(self):
-        for version in ("2.2.2-0ubuntu9.5", "2.4.0"):
+        for version in ("2.2.2-0ubuntu9.5", "2.4.0", "unknown"):
             with self.subTest(version=version):
                 result, conf, live = self.run_step(version)
                 self.assertEqual(conf, "options zfs zfs_arc_max=2147483648\n")
@@ -69,12 +75,11 @@ class ZfsCache(unittest.TestCase):
                 self.assertNotIn("warning:", result.stderr)
 
     def test_the_override_rejects_other_values_before_host_changes(self):
-        result = subprocess.run(["bash", str(HACK / "bootstrap-host.sh")],
-                                env=dict(os.environ, BRIQYARD_ZVOL_BLK_MQ="off"),
-                                text=True, capture_output=True)
+        result, conf, _ = self.run_step("2.4.1", blk_mq="off", expect_success=False)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("BRIQYARD_ZVOL_BLK_MQ must be 0 or 1", result.stderr)
         self.assertNotIn("==", result.stdout)
+        self.assertIsNone(conf)
 
 
 class DroppedNestedClass(unittest.TestCase):
