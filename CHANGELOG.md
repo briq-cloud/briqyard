@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.20 — 2026-12-01
+
+### Upgrade notes
+
+- **Every host's sealed seeds and named memory templates are invalidated by this upgrade.** `host upgrade` now lifts `root_disk_gb` from absent or `8` to `20` in the candidate configuration (#287, ADR 0155), and the root size is part of every image key. Seal each host's seeds again after its upgrade, and probe them before it takes seeded creates. Machines keep the root they were made with.
+- The same migration adds `conditions.disk_free_pct: 20` where it is absent, so `disk_pressure` starts at 80 % of the pool used (was 90 % by the daemon default). Check each host's pool before the roll: a host already over 80 % used comes up under `disk_pressure`, so the fleet places no new namespace there, and the condition blocks a runtime roll. An existing `disk_free_pct` or any `root_disk_gb` other than `8` is kept. A `conditions` mapping the installer cannot edit safely (flow, empty, anchored, aliased, merge key, duplicate key) refuses the upgrade before anything is activated.
+- The bootstrap holds the kernel and microcode packages (`apt-mark hold`, recorded in `/etc/briqyard/kernel-holds`) on every run, after waiting up to ten minutes for a running unattended-upgrades transaction (#292, ADR 0154). A host gets the hold at this `host upgrade`. A kernel already installed and not yet booted is not held back: the bootstrap warns, and booting it is a planned drain, reboot, `KERNEL_ONLY=hold` and reseal. `KERNEL_ONLY=list|hold|upgrade` is the operator entry point for a planned kernel or microcode move.
+- Volume lineages (#290, ADR 0153): a data volume can start from a lineage (`volume.from`) and be published into it on destroy (`DELETE /v1/machines/{id}?publish=`), with `GET`/`DELETE /v1/lineages` and the `briqyard lineage` CLI. A host advertises `volume_lineage_v1`. The fleet's `placement.volume_lineages` ships **off**, so stored admissions never name a lineage a rolled-back host cannot read. Callers that send neither `from` nor `publish` see no change, and an older daemon ignores the new `VolumeSpec` fields.
+- The pool alert's summary now names the host's `conditions.disk_free_pct`. Reprovision `hack/monitoring/grafana/alerting.yaml` to pick up the wording.
+- The API types gained the lineage fields (`briqyard-api`). Whether the init digest changes is reported by CI's `hack/init-digest-check.sh` on this PR; this release reseals seeds anyway (first note).
+- No change to an existing wire format. Roll the fleet and every host in the usual order.
+
+### Documentation
+
+- volume lineages, a data disk later machines start from (#288) ([a4cfbfc2](https://github.com/briq-cloud/briqyard/commit/a4cfbfc2fc7901ff4f68fb4ff14c0365305f3dc0))
+
+
+### Features
+
+- volume lineages (ADR 0153) (#290) ([36d4c66c](https://github.com/briq-cloud/briqyard/commit/36d4c66cb340c119b236e5014f5f69d80e050845))
+
+- a new host gets a 20 GB root and a pool guard at 80 % (#287) ([ccb4ae4f](https://github.com/briq-cloud/briqyard/commit/ccb4ae4fdfba2e33ee1a6023ba9300267f926d39))
+
+
+### Fixes
+
+- hold the host kernel in the bootstrap (ADR 0154) (#292) ([5e2a2b73](https://github.com/briq-cloud/briqyard/commit/5e2a2b7395819bc412f89f5e141f757ebf6b7cd8))
+
 ## 0.2.19 — 2026-11-30
 
 ### Upgrade notes
