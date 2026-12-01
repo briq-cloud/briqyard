@@ -551,33 +551,41 @@ own (ADR 0050): the bootstrap keeps needrestart off `briqyardd` and `briqyard-fl
 false. The daemon picks an updated library up at its next `host upgrade` (the same release
 again is fine) or reboot. `briqyard doctor` warns when either would happen on its own.
 
-**A host kernel change** invalidates every memory template sealed on the host. A template
-records the kernel it was sealed under (the boot identity's `host_kernel`), and a clone from
-it under another is refused with 400 `memory template boot identity is incompatible` (ADR 0154).
-The daemon logs nothing for it: every create that names such a seed fails until the seed is
-sealed again. So the bootstrap holds the kernel packages (`apt-mark hold`: the metapackages of
-the running flavour, `linux-image-<release>` and `linux-modules-<release>`), and no update
-installs a kernel the host would boot at its next reboot. The bootstrap prints what it held,
-and warns when a newer kernel than the running one is already installed. A host installed
-before ADR 0154 gets the hold at its next `host upgrade`, or by hand:
+**A host kernel change** (or a microcode change) invalidates every memory template sealed on the
+host. A template records the host kernel (the boot identity's `host_kernel`) and the CPU's model,
+flags and microcode (its fingerprint). A clone from it under another is refused with 400
+`memory template boot identity is incompatible` or `memory template provenance/profile is
+incompatible` (ADR 0154). The daemon logs nothing for it: every create that names such a seed
+fails until the seed is sealed again.
+
+The bootstrap therefore holds the packages that select a kernel or microcode (`apt-mark hold`):
+the metapackages of the running flavour (GA and `-hwe-`, `-edge`), the running release's own
+image, modules and headers packages, and `intel-microcode` and `amd64-microcode`. One selection
+serves the bootstrap and `KERNEL_ONLY=list`. The hold keeps apt, apt-get and unattended-upgrades from changing
+those packages, and nothing more: a firmware update still changes the microcode, and the boot
+identity also holds the VMM and guest kernel digests. After any reboot, clone once from each
+seed of the host before it takes creates again. Security updates for other packages still land,
+and microcode and kernel fixes wait for the step below.
+
+The same script runs that selection on a host already installed (use the `bootstrap-host.sh` of
+the release it runs; `hold` and `upgrade` take the installer lock, `list` changes nothing):
 
 ```sh
-apt-mark hold linux-generic linux-image-generic linux-headers-generic "linux-image-$(uname -r)" "linux-modules-$(uname -r)"
-apt-mark showhold
+KERNEL_ONLY=list bash bootstrap-host.sh    # the packages, one per line; stderr: the running kernel and the one the next reboot boots
+KERNEL_ONLY=hold bash bootstrap-host.sh    # hold them (the full bootstrap and `host upgrade` do it too)
+KERNEL_ONLY=upgrade bash bootstrap-host.sh # unhold, `apt-get install` them by name, hold them again
 ```
 
-(Hold only the names `dpkg -l 'linux-*'` shows installed, and the flavour's, if it is not `generic`.)
-A kernel change is then a step of its own, on one host at a time:
+A host installed before ADR 0154 is held by `KERNEL_ONLY=hold`, or by its next
+`host upgrade`. The bootstrap, and `KERNEL_ONLY=list`, warn when the next reboot boots a kernel
+other than the running one: that is a move, whether or not anyone planned it. A kernel or
+microcode move is a step of its own, on one host at a time:
 
 1. `briqyard host drain <id>`, and stop the daemon (see A reboot).
-2. `apt-mark unhold` the packages `apt-mark showhold` lists under `linux-`, then `apt-get update && apt-get install linux-image-generic linux-headers-generic` (or `apt-get upgrade`).
-3. Reboot, and check `uname -r`.
-4. Run the bootstrap again (`host upgrade`, the same release is fine): it holds the new kernel.
+2. `KERNEL_ONLY=upgrade` (skip it when the kernel to boot is already installed and pending: the warning names it). It holds the packages again when it ends, and when it fails. Read the kernel the next reboot boots in its last line, and stop if it is not the release you intend.
+3. Reboot. Check `uname -r` is that release.
+4. `KERNEL_ONLY=hold`, which holds the new release's own packages.
 5. Seal the host's memory templates again, qualify them, and point the control plane at the new seeds (see A release that changes the boot identity). Then `briqyard host undrain <id>`.
-
-A kernel that was installed before the hold and not yet booted (the host warns) has the same
-effect at the next reboot: remove its packages (`apt-get remove linux-image-<release>`), or
-reseal after that reboot. A reboot on the same kernel keeps the templates valid.
 
 A host from before ADR 0014 (jails on `/`): stop the daemon and empty `jail_dir` before the
 first start that mounts `byard/jail` there, or the old files stay hidden on `/` and the

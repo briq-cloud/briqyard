@@ -46,6 +46,11 @@
 # BRIQYARD_KEY_FILE (/etc/briqyard/pool.key, 0600). Swap is turned off for good: guest memory
 # paged out would reach a disk in clear.
 #
+# The host's kernel and microcode packages are held (ADR 0154): a memory template is refused under
+# another host kernel or microcode. KERNEL_ONLY=list prints them, hold holds them again, and
+# upgrade moves them to the newest, then holds them again; it changes nothing else and does not
+# reboot (OPERATIONS.md, A host kernel change).
+#
 # BRIQYARD_RUNTIME_CLASSES=nested (x86_64, with BRIQYARD_RELEASE; set it on every run) makes the
 # host serve the `nested` runtime class (ADR 0088): the release's kernel and modules go to
 # /var/lib/briqyard/classes/nested, the class is written into the config, and KVM keeps `nested`
@@ -67,6 +72,7 @@ WIREGUARD_PEERS_SET=${WIREGUARD_PEERS+set}
 WIREGUARD_PEERS=${WIREGUARD_PEERS:-}
 WIREGUARD_PORT=${WIREGUARD_PORT:-51820}
 WIREGUARD_ONLY=${WIREGUARD_ONLY:-}
+KERNEL_ONLY=${KERNEL_ONLY:-}
 FLEET_ADDRESS=${FLEET_ADDRESS:-}
 if [ -n "$PRIVATE_ADDRESS" ]; then LISTEN=${LISTEN:-${PRIVATE_ADDRESS%/*}:7420}; else LISTEN=${LISTEN:-0.0.0.0:7420}; fi
 ALLOWED_CLIENTS=${ALLOWED_CLIENTS:-}
@@ -354,6 +360,101 @@ fetch() {
   mv "$tmp" "$dest"
 }
 
+# A memory template records the host kernel it was sealed under (the boot identity's
+# `host_kernel`) and the CPU's microcode (its fingerprint), and a clone from it is refused when
+# either differs (ADR 0154). A kernel or a microcode package installed by an update, and booted
+# at the next reboot, would refuse every template on the host. So the packages that move either
+# are held, and changing them is a step the operator takes (OPERATIONS.md, A host kernel
+# change). A hold lives in dpkg's state: apt, apt-get and unattended-upgrades all leave a held
+# package alone, and the other updates (firmware, libraries) still land. The hold keeps these
+# packages where they are; it does not make a reboot safe (firmware can change the microcode,
+# and the VMM and guest kernel digests are in the identity too).
+#
+# `kernel_packages RELEASE` prints the installed packages that select a kernel or microcode,
+# one per line: the metapackages of the running flavour (`linux-<flavour>`, `linux-image-`,
+# `linux-image-unsigned-`, `linux-headers-` and `linux-modules-extra-` of it, with `-hwe-<version>`
+# and `-edge`), the running release's own packages, and the microcode packages. It is the only
+# list: the hold, KERNEL_ONLY=list and KERNEL_ONLY=upgrade all read it.
+kernel_packages() {
+  local release=$1 flavour=${1##*-} installed status name
+  installed=$(dpkg-query -W -f='${db:Status-Status} ${Package}\n') || fail "dpkg-query cannot list the installed packages"
+  while read -r status name; do
+    [ "$status" = installed ] || continue
+    case $name in
+      "linux-image-$release"|"linux-image-unsigned-$release"|"linux-modules-$release"|"linux-modules-extra-$release"|"linux-headers-$release"|intel-microcode|amd64-microcode) ;;
+      *) [[ $name =~ ^linux-((image|image-unsigned|headers|modules-extra)-)?$flavour(-hwe-[0-9.]+)?(-edge)?$ ]] || continue ;;
+    esac
+    echo "$name"
+  done <<< "$installed"
+}
+
+# Holds them, and checks that each one is held. Holding a held package changes nothing.
+kernel_hold() {
+  local packages held name
+  packages=$(kernel_packages "$1") || exit 1
+  if [ -z "$packages" ]; then
+    echo "   no kernel package to hold: nothing here installs a newer kernel"
+    return 0
+  fi
+  apt-mark hold $packages >/dev/null || fail "apt-mark hold failed"
+  held=$(apt-mark showhold) || fail "apt-mark showhold failed"
+  for name in $packages; do
+    grep -qx "$name" <<< "$held" || fail "$name is not held after apt-mark hold"
+  done
+  echo "   held at $1: $(echo $packages)"
+}
+
+# The kernel the next reboot boots: the highest one installed in `$1`, the directory of kernels.
+kernel_next() {
+  local files
+  files=$(ls "$1") || fail "cannot read $1"
+  { sed -n 's/^vmlinuz-//p' <<< "$files" | grep -v '\.signed$' | sort -V | tail -n1; } || true
+}
+
+# Warns when the next reboot boots another kernel than the running one `$1`.
+kernel_pending() {
+  local next
+  next=$(kernel_next "$2") || exit 1
+  [ -z "$next" ] || [ "$next" = "$1" ] || echo "   warning: kernel $next is installed and the next reboot boots it: every memory template sealed under $1 would be refused. Boot it as a planned step (OPERATIONS.md, A host kernel change)"
+}
+
+# KERNEL_ONLY, on a host already installed: `list` prints kernel_packages (and what is running
+# and booted next on stderr); `hold` holds them; `upgrade` lets them move (unholds, installs
+# them by name, newest) and holds them again whatever happens, a failure included. `$1` is the
+# mode, `$2` the running release, `$3` the directory of kernels.
+kernel_only() {
+  local packages
+  kernel_release=$2
+  case $1 in
+    list)
+      kernel_packages "$2"
+      echo "running $2, next boot $(kernel_next "$3")" >&2
+      ;;
+    hold) kernel_hold "$2" ;;
+    upgrade)
+      packages=$(kernel_packages "$2") || exit 1
+      [ -n "$packages" ] || fail "no kernel package is installed: nothing to upgrade"
+      trap 'kernel_hold "$kernel_release"' EXIT
+      apt-mark unhold $packages >/dev/null || fail "apt-mark unhold failed"
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $packages >/dev/null
+      kernel_hold "$2"
+      trap - EXIT
+      echo "   running $2, the next reboot boots $(kernel_next "$3")"
+      ;;
+    *) fail "KERNEL_ONLY=$1: list, hold or upgrade" ;;
+  esac
+}
+if [ -n "$KERNEL_ONLY" ]; then
+  case $KERNEL_ONLY in
+    hold|upgrade)
+      runtime_install_lock /etc/briqyard
+      [ ! -e /etc/briqyard/prepared-upgrade ] && [ ! -L /etc/briqyard/prepared-upgrade ] || fail "prepared upgrade owns host mutation"
+      ;;
+  esac
+  kernel_only "$KERNEL_ONLY" "$(uname -r)" /boot
+  exit 0
+fi
 # Each core boosts, and every policy runs the performance governor (ADR 0150): a briq's vCPU is a
 # host thread, so the host's frequency policy is its speed. A tmpfiles rule sets both again at
 # every boot. A setting the host refuses is a warning, never a failed install: amd-pstate refuses
@@ -393,42 +494,6 @@ cpu_performance() {
   mkdir -p "$(dirname "$conf")"
   if [ -n "$rules" ]; then printf '%s' "$rules" > "$conf"; else rm -f "$conf"; fi
   echo "   boost $boost, governor $governor"
-}
-
-# A memory template records the host kernel it was sealed under (the boot identity's
-# `host_kernel`, ADR 0154), and a clone from it is refused under any other: restoring guest memory
-# beneath a different host kernel is not safe. A kernel installed on its own and booted at the next
-# reboot would refuse every template on the host, so the kernel packages are held and a kernel
-# change is a step the operator takes (OPERATIONS.md, A host kernel change). `$1` is the running
-# kernel's release, `$2` the directory of installed kernels. A hold lives in dpkg's state: apt,
-# apt-get and unattended-upgrades all leave a held package alone, and updates of everything else
-# (firmware, microcode, libraries) still land. Held again on every run, so a metapackage installed
-# since is held too; holding a held package changes nothing.
-hold_kernel() {
-  local release=$1 boot=$2 flavour=${1##*-} name newest installed held
-  local -a hold=()
-  installed=$(dpkg-query -W -f='${db:Status-Status} ${Package}\n' 'linux-*' 2>/dev/null | awk '$1 == "installed" {print $2}') || true
-  for name in $installed; do
-    case $name in
-      "linux-image-$release"|"linux-image-unsigned-$release"|"linux-modules-$release") ;;
-      *) [[ $name =~ ^linux-((image|headers)-)?$flavour(-hwe-[0-9.]+)?$ ]] || continue ;;
-    esac
-    hold+=("$name")
-  done
-  if [ "${#hold[@]}" = 0 ]; then
-    echo "   no kernel package to hold: nothing here installs a newer kernel"
-  else
-    apt-mark hold "${hold[@]}" >/dev/null
-    held=$(apt-mark showhold)
-    for name in "${hold[@]}"; do
-      grep -qx "$name" <<< "$held" || fail "$name is not held after apt-mark hold"
-    done
-    echo "   held at $release: ${hold[*]}"
-  fi
-  newest=$(ls "$boot" 2>/dev/null | sed -n 's/^vmlinuz-//p' | grep -v '\.signed$' | sort -V | tail -n1) || true
-  if [ -n "$newest" ] && [ "$newest" != "$release" ]; then
-    echo "   warning: kernel $newest is installed and the next reboot boots it: every memory template sealed under $release would be refused. Remove its packages before the reboot, or seal the templates again after it"
-  fi
 }
 
 host_provision() {
@@ -474,7 +539,8 @@ $nrconf{override_rc}{qr(^briqyard-fleet\.service$)} = 0;
 EOF
 echo "   needrestart leaves briqyardd and briqyard-fleet running"
 echo "== kernel"
-hold_kernel "$(uname -r)" /boot
+kernel_hold "$(uname -r)"
+kernel_pending "$(uname -r)" /boot
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq zfsutils-linux nftables conntrack e2fsprogs gdisk curl jq ca-certificates python3 python3-yaml >/dev/null
@@ -1513,4 +1579,5 @@ activation_pending=0
 systemctl start briqyardd
 sleep 1
 systemctl --no-pager --lines=2 status briqyardd | grep -E "Active|listening" || true
+kernel_pending "$(uname -r)" /boot
 echo "== done: $(/usr/local/bin/briqyardd --version)"

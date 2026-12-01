@@ -1,34 +1,36 @@
-# ADR 0154: The host kernel is held; a kernel change is an operator step
+# ADR 0154: The kernel and microcode packages are held; changing them is an operator step
 
 Date: 2026-12-01 · Status: proposed · Complements: [ADR 0050](0050-no-unplanned-restarts.md) (no restart or reboot outside a planned upgrade), [ADR 0087](0087-no-virtualization-extensions-in-guests.md) (the boot identity)
 
 ## Context
 
-A sealed memory template records its boot identity: the guest kernel and VMM digests, the device profile, the CPU template and the host kernel (`/proc/sys/kernel/osrelease`, `BootIdentity.host_kernel`). A clone from a template is refused unless the template's identity equals the host's current one (`memory template boot identity is incompatible`, 400). The refusal is deliberate: guest memory restored under a different host kernel is not safe. A template also names the host's CPU fingerprint and the init's digest, and a mismatch there is refused earlier (`memory template provenance/profile is incompatible`).
+A sealed memory template records its boot identity: the guest kernel and VMM digests, the device profile, the CPU template and the host kernel (`/proc/sys/kernel/osrelease`, `BootIdentity.host_kernel`). It also records the host's CPU fingerprint, a hash of the model, stepping, flags and microcode lines of `/proc/cpuinfo` (`cpu_fingerprint`), and the init's digest. A clone is refused unless all of them equal the host's current ones: `memory template provenance/profile is incompatible` for the CPU fingerprint and the init, `memory template boot identity is incompatible` for the boot identity (400). The refusal is deliberate: guest memory restored under another host kernel or CPU state is not safe.
 
-Hosts run Ubuntu with unattended upgrades on ([ADR 0050](0050-no-unplanned-restarts.md)). A kernel update lands on disk with no restart, and waits for the next reboot, which can be anyone's: a planned drain, a provider intervention, a panic. That reboot comes up on the new kernel, and every seed sealed on the host is refused. Neither the daemon nor the fleet logs the refusal, and a seed's `ready` is false either way, so it shows only as failing creates.
+Hosts run Ubuntu with unattended upgrades on ([ADR 0050](0050-no-unplanned-restarts.md)). A kernel update lands on disk with no restart, and waits for the next reboot, which can be anyone's: a planned drain, a provider intervention, a panic. That reboot comes up on the new kernel, and every seed sealed on the host is refused. A microcode package update does the same through the fingerprint: the microcode is loaded early in the boot, so the next reboot reads another revision. Neither the daemon nor the fleet logs the refusal, and a seed's `ready` is false either way, so it shows only as failing creates.
 
 On real hosts, a kernel update was installed seven days before the first reboot that moved the kernel. After that reboot, every clone from the host's seeds was refused until they were sealed again.
 
 ## Decision
 
-**The bootstrap holds the kernel packages**, on every run, before its first `apt-get`: `apt-mark hold` on the installed packages of the running flavour (`linux-<flavour>`, `linux-image-<flavour>`, `linux-headers-<flavour>`, and their `-hwe-<version>` forms) and on the running kernel's `linux-image-<release>`, `linux-image-unsigned-<release>` and `linux-modules-<release>`. It checks `apt-mark showhold` afterwards and fails if one is missing. A newer kernel already installed (`/boot/vmlinuz-*`) is a warning, because the next reboot boots it.
+**The bootstrap holds the packages that select a kernel or microcode**, on every run, before its first `apt-get` and again checked at its end: `apt-mark hold` on the installed packages of the running flavour (`linux-<flavour>`, `linux-image-<flavour>`, `linux-image-unsigned-<flavour>`, `linux-headers-<flavour>`, `linux-modules-extra-<flavour>`, with `-hwe-<version>` and `-edge`), the running release's own `linux-image-`, `linux-image-unsigned-`, `linux-modules-`, `linux-modules-extra-` and `linux-headers-` packages, and `intel-microcode` and `amd64-microcode`. It checks `apt-mark showhold` afterwards and fails if one is missing. A failure to list the packages or to read `/boot` fails the run: it is never read as an empty host. A kernel installed beyond the running one (`/boot/vmlinuz-*`) is a warning, at the start and again at the end of the run, because the next reboot boots it.
 
-**A kernel change is a planned step**, on a drained host: unhold, upgrade, reboot, bootstrap again (it holds the new kernel), then seal the host's memory templates again ([OPERATIONS.md](../OPERATIONS.md#upgrade), A host kernel change).
+**One function selects the packages, and operators use it.** `KERNEL_ONLY=list|hold|upgrade` runs that selection on a host already installed, so no second list exists in a runbook. `upgrade` unholds them, installs them by name (not `apt-get upgrade`), and holds them again whether the install succeeded or not.
+
+**A kernel or microcode change is a planned step**, on a drained host: `upgrade`, check the kernel the next reboot boots is the intended one, reboot, `hold`, then seal the host's memory templates again ([OPERATIONS.md](../OPERATIONS.md#upgrade), A host kernel change). A kernel already installed and pending is booted the same way, as a planned move; it is not removed.
 
 Why a hold, and not `Unattended-Upgrade::Package-Blacklist`:
 
-- **It covers every way a kernel arrives.** A hold is in dpkg's state, and apt, apt-get, aptitude and unattended-upgrades all keep a held package where it is. A blacklist only applies to unattended-upgrades: an `apt upgrade` run by hand would install the kernel.
+- **It covers every way a package arrives.** A hold is in dpkg's state, and apt, apt-get, aptitude and unattended-upgrades all keep a held package where it is. A blacklist only applies to unattended-upgrades: an `apt upgrade` run by hand would install the kernel.
 - **It does not depend on a configuration file.** A package update that rewrites `50unattended-upgrades`, or a drop-in that sorts after ours, can undo a blacklist. A hold changes only with `apt-mark unhold`.
-- **It blocks only the kernel.** A blacklist regex wide enough for every kernel flavour (`linux-`) also stops `linux-firmware` and `linux-libc-dev`; holding the metapackages leaves firmware, microcode and library security updates flowing.
-- **It is idempotent.** Holding a held package changes nothing, and a re-run also holds a metapackage installed since.
+- **It blocks only these packages.** A blacklist regex wide enough for every kernel flavour (`linux-`) also stops `linux-firmware` and `linux-libc-dev`; holding the selection leaves the other security updates flowing.
+- **It is idempotent.** Holding a held package changes nothing, and a re-run also holds a package installed since.
 
-Holding the metapackages is what stops the update: a new kernel is a new package name (`linux-image-7.0.0-45-generic`), installed only because the metapackage's version moved and now depends on it. The versioned packages of the running kernel are held too, so they cannot be replaced or removed by an `apt` upgrade.
+Holding the metapackages is what stops the update: a new kernel is a new package name (`linux-image-7.0.0-45-generic`), installed only because the metapackage's version moved and now depends on it.
 
 ## Consequences
 
-- A reboot, planned or not, comes up on the kernel the seeds were sealed under, and a kernel change is a step an operator takes with the reseal in it.
-- A host does not get kernel security fixes until an operator moves it. Kernel updates become part of the host maintenance, drained one host at a time, and the fleet must not wait long between them.
-- A host installed before this ADR gets the hold at its next bootstrap (`host upgrade`) or by hand (OPERATIONS.md). A kernel that is already installed and unbooted is not removed: the bootstrap warns.
+- The hold guarantees that apt, apt-get and unattended-upgrades do not change these packages. It does not guarantee that a reboot keeps the templates valid: the microcode can change with the firmware, the VMM and guest kernel digests are in the identity, and a package outside the selection that ships microcode is not held. A reseal is the remedy, and the daemon's refusal is still the only detection.
+- A host does not get kernel or microcode security fixes until an operator moves it. These become part of the host maintenance, drained one host at a time, and the fleet must not wait long between them.
+- A host installed before this ADR gets the hold at its next bootstrap (`host upgrade`) or with `KERNEL_ONLY=hold`. A kernel that is already installed and unbooted is not held back: the bootstrap warns, and the operator boots it as a planned step.
 - Not decided here: logging the refusal in the daemon, marking an incompatible seed in the fleet view, a seed-health probe in qualification, and a cold-boot fallback. They are runtime changes with their own ADRs.
-- Reopen if the boot identity stops including the host kernel, or if hosts boot a kernel that apt does not install.
+- Reopen if the boot identity stops including the host kernel or the microcode, or if hosts boot a kernel that apt does not install.
