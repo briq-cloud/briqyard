@@ -69,8 +69,8 @@ pub(super) enum SourceChoice {
 
 /// The create's durable choice under the lineage lock. A team mismatch is visible before any
 /// record is written; a missing or deleting lineage is an empty start, never an error.
-pub(super) fn source_choice<'a>(
-    existing: Option<&'a LineageRecord>,
+pub(super) fn source_choice(
+    existing: Option<&LineageRecord>,
     team: &str,
     size_gb: u32,
     force_empty: bool,

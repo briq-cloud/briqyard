@@ -139,8 +139,8 @@ impl Manager {
             .unwrap()
             .records
             .values()
+            .filter(|&record| team.is_none_or(|team| record.team == team))
             .cloned()
-            .filter(|record| team.is_none_or(|team| record.team == team))
             .collect();
         let mut views = Vec::new();
         for lineage in records {

@@ -463,7 +463,7 @@ fn decide(
             reqs,
             &st.policy,
             now,
-            reg.namespaces.get(namespace).is_none(),
+            !reg.namespaces.contains_key(namespace),
         ) {
             HostClass::Candidate => VolumeDecision {
                 hit: true,
