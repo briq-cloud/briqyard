@@ -1,4 +1,4 @@
-//! The hand-over fence witness (ADR 0155). A hand-over keeps the boot, the kernel topology
+//! The hand-over fence witness (ADR 0156). A hand-over keeps the boot, the kernel topology
 //! and every command's monotonic deadline, so the next daemon can wait the true remainder of
 //! the retained command lifetimes instead of ADR 0124's fixed 60 or 80 s. Everything after
 //! that wait is unchanged: the wall recheck, the reconstruction, its tickets.
@@ -29,10 +29,9 @@ struct Witness {
     receipts_end_ns: BTreeMap<String, u64>,
 }
 
-/// What the witness reads and writes against, so tests choose the boot, the time and the
-/// clock's state.
+/// What the witness reads and writes against, so tests choose the boot and the time. It reads
+/// no execution clock: the first anchor of ADR 0124's evidence stays where it was.
 struct Env {
-    qualified: bool,
     boot_id: String,
     now: Instant,
     now_ns: u64,
@@ -51,8 +50,6 @@ impl Env {
         );
         let now = Instant::now();
         Ok(Self {
-            qualified: api::execution::clock::ClockSample::read().is_some()
-                && !api::execution::clock::ClockSample::refused_a_sample(),
             boot_id: fc::host_boot_id().context("host boot id")?,
             now,
             now_ns: u64::try_from(ts.tv_sec)? * 1_000_000_000 + u64::try_from(ts.tv_nsec)?,
@@ -86,12 +83,13 @@ fn digests(store: &Store, idle: &Protection) -> Result<(String, String)> {
 /// or a hand-over that ran past its bound.
 fn write(
     env: &Env,
+    qualified: bool,
     run_dir: &Path,
     store: &Store,
     fence: &ExecutionFence,
     idle: &Protection,
 ) -> Result<(), String> {
-    if !env.qualified {
+    if !qualified {
         return Err("the execution clock is not qualified".into());
     }
     if !fence.handover_ready() || !idle.handover_ready() {
@@ -135,17 +133,24 @@ fn sync_dir(dir: &Path) -> Result<()> {
 /// The next daemon, before anything else: reads the witness once, removes it durably, and
 /// when it is exactly what the old daemon vouched for, seeds the loaded state with its ends
 /// and leaves the drain its remainder. Logs the decision either way.
-pub(super) fn consume(
+fn consume(
+    env: Result<Env>,
     run_dir: &Path,
     store: &Store,
     fence: &mut ExecutionFence,
     idle: &mut Protection,
 ) {
-    let decision = Env::read().map_err(|e| format!("{e:#}")).and_then(|env| {
-        decide(&env, run_dir, store, fence, idle, |p| {
+    let decision = match env {
+        Ok(env) => decide(&env, run_dir, store, fence, idle, |p| {
             std::fs::remove_file(p)
-        })
-    });
+        }),
+        Err(e) => {
+            // Whatever the reason, the file is still read once at most.
+            let _ = std::fs::remove_file(run_dir.join(FILE))
+                .and_then(|()| sync_dir(run_dir).map_err(std::io::Error::other));
+            Err(format!("{e:#}"))
+        }
+    };
     match decision {
         Ok(wait) => tracing::info!(
             wait_ms = wait.as_millis() as u64,
@@ -153,6 +158,22 @@ pub(super) fn consume(
         ),
         Err(reason) => tracing::info!(reason, "hand-over fence witness not used"),
     }
+}
+
+/// The startup's execution drain (ADR 0124) with the witness read first: the fixed sleep
+/// becomes the carried remainder when a witness is accepted, nothing else changes. Once the
+/// drain returned every retained entry is past, so a later hand-over can carry it.
+pub(super) async fn drain_at_start(
+    run_dir: &Path,
+    store: &Store,
+    fence: &mut ExecutionFence,
+    idle: &mut Protection,
+) -> Result<()> {
+    consume(Env::read(), run_dir, store, fence, idle);
+    fence.drain_at_start(idle.recovery_millis()).await?;
+    fence.settle_drained();
+    idle.settle_drained();
+    Ok(())
 }
 
 fn decide(
@@ -219,13 +240,16 @@ pub struct HandoverFence<'a> {
 }
 
 impl Manager {
-    /// The old daemon's last act of a hand-over that held every machine (ADR 0155).
+    /// The old daemon's last act of a hand-over that held every machine (ADR 0156).
     pub fn write_handover_witness(&self) -> HandoverFence<'_> {
         let fence = self.inner.execution_fence.lock().unwrap();
         let idle = self.inner.idle_protection.lock().unwrap();
+        let qualified = api::execution::clock::ClockSample::read().is_some()
+            && !api::execution::clock::ClockSample::refused_a_sample();
         let written = Env::read().map_err(|e| format!("{e:#}")).and_then(|env| {
             write(
                 &env,
+                qualified,
                 &self.inner.cfg.run_dir(),
                 &self.inner.store,
                 &fence,
@@ -300,7 +324,6 @@ mod tests {
     impl Fixture {
         fn env(&self, after: Duration) -> Env {
             Env {
-                qualified: true,
                 boot_id: "boot-a".into(),
                 now: self.began + after,
                 now_ns: BEGAN_NS + after.as_nanos() as u64,
@@ -310,6 +333,7 @@ mod tests {
         fn write(&self, after: Duration) -> Result<(), String> {
             write(
                 &self.env(after),
+                true,
                 &self.run_dir,
                 &self.store,
                 &self.fence,
@@ -530,9 +554,8 @@ mod tests {
     #[test]
     fn nothing_is_written_unless_every_condition_holds() {
         let mut f = fixture();
-        let mut unqualified = f.env(Duration::ZERO);
-        unqualified.qualified = false;
-        assert!(write(&unqualified, &f.run_dir, &f.store, &f.fence, &f.idle).is_err());
+        let env = f.env(Duration::ZERO);
+        assert!(write(&env, false, &f.run_dir, &f.store, &f.fence, &f.idle).is_err());
         assert!(!f.witness_path().exists());
 
         f.fence.poison();
@@ -549,18 +572,77 @@ mod tests {
     }
 
     #[test]
+    fn a_witness_is_removed_even_when_the_environment_cannot_be_read() {
+        let mut f = fixture();
+        f.write(Duration::ZERO).unwrap();
+        f.reload();
+        consume(
+            Err(anyhow!("no boot id")),
+            &f.run_dir,
+            &f.store,
+            &mut f.fence,
+            &mut f.idle,
+        );
+        assert!(!f.witness_path().exists());
+        assert!(!f.carried());
+    }
+
+    /// The startup's order, on a real boot id and monotonic clock: the witness is read, the
+    /// sleep is the remainder, and an unaccepted start sleeps the full 60 s.
+    #[tokio::test(start_paused = true)]
+    async fn startup_drain_waits_the_remainder_or_the_full_sleep() {
+        let mut f = fixture();
+        let env = Env::read().unwrap();
+        write(&env, true, &f.run_dir, &f.store, &f.fence, &f.idle).unwrap();
+        f.reload();
+        let start = tokio::time::Instant::now();
+        let drained = drain_at_start(&f.run_dir, &f.store, &mut f.fence, &mut f.idle).await;
+        let waited = tokio::time::Instant::now() - start;
+        // The fixture's grant ended 30 s after it was made, and 5 s of margin follow.
+        assert!(waited >= Duration::from_secs(29), "{waited:?}");
+        assert!(waited < Duration::from_secs(40), "{waited:?}");
+        assert!(!f.witness_path().exists());
+        assert!(f.carried());
+        let _ = drained;
+
+        f.reload();
+        let start = tokio::time::Instant::now();
+        let drained = drain_at_start(&f.run_dir, &f.store, &mut f.fence, &mut f.idle).await;
+        let waited = tokio::time::Instant::now() - start;
+        assert!(waited >= Duration::from_secs(60), "{waited:?}");
+        assert_eq!(drained.is_ok(), f.carried());
+    }
+
+    #[test]
+    fn a_renewable_receipt_keeps_its_80_second_end_in_the_witness() {
+        let mut f = fixture();
+        let envelope = f.began + Duration::from_secs(80);
+        f.idle.renew_until(&f.store, "adm_one", envelope).unwrap();
+        f.write(Duration::ZERO).unwrap();
+        let witness = f.read();
+        assert_eq!(
+            witness.receipts_end_ns["adm_one"],
+            BEGAN_NS + 80_000_000_000
+        );
+        f.reload();
+        let wait = f.decide(&f.env(secs(10))).unwrap();
+        // 70 s of the envelope remain, and 5 s of margin: not the 25 s the 60 s protection
+        // alone would leave.
+        assert_eq!(wait, Duration::from_millis(75_001));
+    }
+
+    #[test]
     fn nothing_retained_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("state")).unwrap();
         let fence = ExecutionFence::load(&store).unwrap();
         let idle = Protection::load(&store).unwrap();
         let env = Env {
-            qualified: true,
             boot_id: "boot-a".into(),
             now: Instant::now(),
             now_ns: BEGAN_NS,
         };
-        assert!(write(&env, dir.path(), &store, &fence, &idle).is_err());
+        assert!(write(&env, true, dir.path(), &store, &fence, &idle).is_err());
         assert!(!dir.path().join(FILE).exists());
     }
 

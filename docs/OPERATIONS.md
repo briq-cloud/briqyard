@@ -213,13 +213,13 @@ grep "mirror failed"`); `image_pulled` events say `through <mirror>` when it ser
 | `runtime_classes` | none | Kernels served besides `kernel` (the `default` class), by name (ADR 0088); see [Runtime classes](#runtime-classes-adr-0088) |
 | `kernel_args` | none | Appended to the boot arguments, which start with `console=ttyS0 quiet`: the console carries the kernel's errors and panics only, each line stamped (`printk.time=1`, which tells the kernel's lines from the program's, ADR 0115). `loglevel=7` brings every boot message back (ADR 0093) |
 | `pci` | `false` | Firecracker's PCI transport (needs a guest kernel with PCI) |
-| `root_disk_gb` | `8` | Size of every root disk (thin) |
+| `root_disk_gb` | `8` | Size of every root disk (thin). A new machine's root is this size, and an existing machine keeps its own. A new host is bootstrapped with `20`, and `host upgrade` lifts an absent or `8` to `20` (ADR 0155); any other value is yours and stays. The value is part of every image key: the first upgrade that changes it invalidates the host's sealed seeds and named templates, like a new init digest, so follow the init-digest procedure. A config that must stay at `8` needs a release or a per-host procedure that does not lift it |
 | `image_keep_days` | `14` | An image no machine uses is removed this long after it was built; under disk pressure, sooner (ADR 0021) |
 | `usage_keep_days` | `90` | Closed hours of usage (`GET /v1/usage`) are kept this long, then removed by the tick |
 | `events_keep_days` | `7` | Events (`GET /v1/events`, ADR 0019) are kept this long, and at most 100,000 lines per host; whole hours go, the newest always stays. Repeats of `session_opened`, `quota_exceeded`, `ready` and `not_ready` within 10 minutes of their line are one line with `count` (ADR 0047) |
 | `image_resolve_minutes` | `10` | A tag's digest is reused this long before the registry is asked again (a `HEAD`, which Docker Hub does not count as a pull); when the registry refuses (a rate limit), the image already on the host serves |
 | `conditions.memory_pct` | `95` | `memory_pressure` when committed memory is over this share of capacity (ADR 0021): the fleet places nothing new on the host |
-| `conditions.disk_free_pct` | `10` | `disk_pressure` when the pool's free space is under this share of its size: the fleet places nothing new, and unused images go, oldest first, until it is back. `0`: never |
+| `conditions.disk_free_pct` | `10` | `disk_pressure` when the pool's free space is under this share of its size: the fleet places nothing new, and unused images go, oldest first, until it is back. `0`: never. A new host is bootstrapped with `20` (the guard fires at 80 % of the pool used), and `host upgrade` adds `20` when the key is absent; an existing value stays |
 | `conditions.probes` | none | Local services the daemon asks (ADR 0133), each `{ name, http, interval_sec: 15, timeout_sec: 5, failures: 3 }`: `http` is a URL asked with GET (no credentials or query: the status shows it), a miss is anything but a 200. The condition `name` (a letter, then letters, digits and `_`; not one of the daemon's own) is true after `failures` misses in a row and false on the first success. It has `effect: avoid`: a new namespace goes to another host when one can take it, and namespaces already there still create. Upgrade the fleet first: an older fleet reads any true condition as a pressure |
 | `console_max_mb` | `64` | A running machine's console is rotated past this size; one previous file is kept |
 | `boot_timeout_sec` | `120` | How long a guest may take to answer after its process starts |
@@ -513,7 +513,7 @@ What the machines see:
 | Their init | The one in their root disk until it is made again (an image change); `init_version` on the machine |
 | Their Firecracker | The process they booted with until their next start; `vmm_version` on the machine, the host's in `briqyard status` |
 
-Before it serves, the new daemon waits out every command granted before the signal (ADR 0124). When the old daemon held every machine, it leaves `handed-over-fence` in the run directory (ADR 0155), and the new one waits only the remainder of the longest command, nothing on a quiet host: `hand-over fence witness accepted` with `wait_ms`. After a crash, a reboot, a hand-over past 60 s or any mismatch it waits the full 60 s (80 s with renewable receipts) plus the wall recheck, 86 to 91 s of gap measured on a staging host: `hand-over fence witness not used` says why.
+Before it serves, the new daemon waits out every command granted before the signal (ADR 0124). When the old daemon held every machine, it leaves `handed-over-fence` in the run directory (ADR 0156), and the new one waits only the remainder of the longest command, nothing on a quiet host: `hand-over fence witness accepted` with `wait_ms`. After a crash, a reboot, a hand-over past 60 s or any mismatch it waits the full 60 s (80 s with renewable receipts) plus the wall recheck: `hand-over fence witness not used` says why. On a staging host that full drain was 60.5 s of an 86 to 91 s gap, the rest being recovery and adoption.
 
 Each binary says what it is: `briqyardd --version`, `0.1.0+fdad892eeefa` (release and commit).
 The wire between versions is additive (ADR 0027): a newer daemon reads every init in use, a
@@ -1067,7 +1067,7 @@ To verify delivery without an alert, `python3 hack/monitoring-webhook-check.py` 
 |---|---|
 | Not answering | a target's `up == 0` for 2 minutes: a host down, or the fleet itself |
 | Host condition | a host condition true for a minute (`memory_pressure`, `disk_pressure`…) |
-| Pool over 80 % | for 5 minutes |
+| Pool over 80 % | for 5 minutes. On a host bootstrapped with `conditions.disk_free_pct: 20` this is also where `disk_pressure` starts, so the host condition alert fires with it |
 | Machine in a crash loop | restarted at least twice in 10 minutes by its policy (a first restart can predate the first sample), held 3 minutes after |
 | Backup failure observed | a host's `backup_failed` counter grew in 10 minutes, or is positive without a ten-minute baseline; one observed failure is enough |
 | Registry backup not published | `briqyard_fleet_registry_backup_last_ack_timestamp_seconds` is over three hours old or absent for 10 minutes on a fleet with a backup: the fleet's `registry backup` errors say why (store, credentials, the bucket's object limits) |

@@ -744,12 +744,6 @@ impl GuardedManager {
                 .map_err(|_| invalid("operation protection unavailable"))?
                 .cloned()
                 .ok_or_else(|| invalid("operation protection unavailable"))?;
-            self.inner
-                .idle_protection
-                .lock()
-                .unwrap()
-                .require_renewable(&self.inner.store, &protection.admission)
-                .map_err(|_| invalid("renewable recovery protection unavailable"))?;
             let operation_deadline = tokio::time::Instant::from_std(sample.monotonic)
                 + Duration::from_millis(
                     binding
@@ -765,7 +759,12 @@ impl GuardedManager {
                 .idle_protection
                 .lock()
                 .unwrap()
-                .note_end(&protection.admission, operation_deadline.into_std());
+                .renew_until(
+                    &self.inner.store,
+                    &protection.admission,
+                    operation_deadline.into_std(),
+                )
+                .map_err(|_| invalid("renewable recovery protection unavailable"))?;
             Some((binding, protection, operation_deadline))
         } else {
             None

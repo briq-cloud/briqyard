@@ -56,9 +56,9 @@ pub(super) struct ExecutionFence {
     record: Record,
     /// When each retained protection ends on the monotonic clock, noted at grant time. A
     /// name read from disk has none until a start proves it past or a witness carries it
-    /// (ADR 0155). Never persisted: the record stays what ADR 0124 fixed.
+    /// (ADR 0156). Never persisted: the record stays what ADR 0124 fixed.
     monotonic: BTreeMap<String, std::time::Instant>,
-    /// What an accepted hand-over witness leaves of the startup drain (ADR 0155).
+    /// What an accepted hand-over witness leaves of the startup drain (ADR 0156).
     carried_wait: Option<Duration>,
     poisoned: bool,
 }

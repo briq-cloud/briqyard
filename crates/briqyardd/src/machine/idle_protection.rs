@@ -25,7 +25,7 @@ struct Receipt {
 pub(super) struct Protection {
     receipts: BTreeMap<String, Receipt>,
     /// When each receipt's command lifetime ends on the monotonic clock, noted at grant
-    /// time (ADR 0155). A receipt read from disk has none until a start proves it past or
+    /// time (ADR 0156). A receipt read from disk has none until a start proves it past or
     /// a witness carries it. Never persisted.
     monotonic: BTreeMap<String, std::time::Instant>,
     ends: HashMap<String, u64>,
@@ -165,6 +165,19 @@ impl Protection {
             .entry(admission.into())
             .and_modify(|old| *old = (*old).max(end))
             .or_insert(end);
+    }
+
+    /// The receipt becomes renewable and its command runs until `end`, the 80 s envelope:
+    /// one call, so the end a hand-over carries cannot stay at the 60 s protection's.
+    pub(super) fn renew_until(
+        &mut self,
+        store: &Store,
+        admission: &str,
+        end: std::time::Instant,
+    ) -> Result<()> {
+        self.require_renewable(store, admission)?;
+        self.note_end(admission, end);
+        Ok(())
     }
 
     pub(super) fn handover_ready(&self) -> bool {
@@ -408,6 +421,31 @@ mod tests {
         assert!(reopened.monotonic_ends().is_none());
         reopened.settle_drained();
         assert!(reopened.monotonic_ends().is_some());
+    }
+
+    #[test]
+    fn a_renewable_receipt_carries_the_envelope_end_not_the_protection_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut protection = Protection::load(&store).unwrap();
+        let began = std::time::Instant::now();
+        protection
+            .accept(&store, "operation", &[target()], 50_000)
+            .unwrap();
+        protection.note_end("operation", began + Duration::from_secs(60));
+        protection
+            .renew_until(
+                &store,
+                "operation",
+                began + Duration::from_millis(execution::MAX_OPERATION_MILLIS),
+            )
+            .unwrap();
+        assert_eq!(
+            protection.monotonic_ends().unwrap()["operation"],
+            began + Duration::from_secs(80)
+        );
+        assert!(protection.renew_until(&store, "missing", began).is_err());
+        assert!(!protection.monotonic.contains_key("missing"));
     }
 
     #[test]
