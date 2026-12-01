@@ -170,7 +170,7 @@ Path(path).write_bytes(text.encode("utf-8"))
 PYCLASS
 }
 
-# One-time migration of the disk defaults (ADR 0153) in a candidate configuration: `root_disk_gb`
+# One-time migration of the disk defaults (ADR 0154) in a candidate configuration: `root_disk_gb`
 # becomes 20 when absent or 8, and `conditions.disk_free_pct` 20 when absent. Any other value is the
 # operator's and stays. Nothing else changes; a shape it cannot edit safely is refused.
 runtime_disk_defaults() {
