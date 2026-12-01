@@ -330,12 +330,7 @@ impl Manager {
         if self.recovery_fault().is_some() {
             return Some(0);
         }
-        self.inner
-            .zfs
-            .free()
-            .await
-            .ok()
-            .map(|free| free.saturating_sub(self.lineage_admitted_gb() << 30) >> 20)
+        self.inner.zfs.free().await.ok().map(|free| free >> 20)
     }
 
     pub fn capacity(&self) -> api::Capacity {

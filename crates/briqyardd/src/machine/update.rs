@@ -370,7 +370,7 @@ impl Manager {
             .pool()
             .await
             .context("the pool's free space")?;
-        let free = pool.free.saturating_sub(self.lineage_admitted_gb() << 30);
+        let free = pool.free;
         if free < (gb as u64) << 30 {
             let free = free as f64 / (1u64 << 30) as f64;
             return Err(MError::Capacity(format!(
