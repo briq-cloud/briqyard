@@ -33,6 +33,7 @@ fn fleet_at(mut cfg: config::Config, dir: tempfile::TempDir, state_path: PathBuf
         policy: Policy {
             require_egress_siblings: false,
             require_named_memory: false,
+            require_volume_lineage: false,
             named_memory_profile: "init-ready-v1".into(),
             runtime_class: String::new(),
             fill_ceiling: cfg.placement.fill_ceiling,
@@ -254,6 +255,7 @@ mod metrics;
 mod observation;
 mod placement;
 mod placement_admission;
+mod placement_lineage;
 mod placement_seed_spill;
 mod placement_spill;
 mod regions;

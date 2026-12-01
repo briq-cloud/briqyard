@@ -437,6 +437,7 @@ pub(super) async fn register_host(
             HostRec {
                 egress_siblings_v1: req.egress_siblings_v1,
                 named_memory_fork_v1: req.named_memory_fork_v1,
+                volume_lineage_v1: req.volume_lineage_v1,
                 named_memory_profiles: req.named_memory_profiles,
                 warm_pool_profiles: req.warm_pool_profiles,
                 runtime_classes: req.runtime_classes,
@@ -629,6 +630,7 @@ pub(super) fn new_added_host(
         memory_policy: None,
         egress_siblings_v1: false,
         named_memory_fork_v1: false,
+        volume_lineage_v1: false,
         named_memory_profiles: Vec::new(),
         warm_pool_profiles: Vec::new(),
         runtime_classes: Vec::new(),

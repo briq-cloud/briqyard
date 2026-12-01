@@ -211,6 +211,7 @@ pub(super) async fn start_daemon_on(
             egress_siblings_v1: d.egress_siblings.load(Ordering::SeqCst),
             gateway_policy_v1: d.gateway_policy.load(Ordering::SeqCst),
             named_memory_fork_v1: false,
+            volume_lineage_v1: false,
             named_memory_profiles: Vec::new(),
             warm_pool_profiles: Vec::new(),
             runtime_classes: d.runtime_classes.lock().unwrap().clone(),

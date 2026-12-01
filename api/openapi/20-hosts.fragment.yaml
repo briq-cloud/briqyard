@@ -255,6 +255,7 @@
         placement_admission_v1: { type: boolean, default: false, description: "fleet: it serves `/v1/namespaces/{namespace}/admissions/{request_id}` (ADR 0128); absent means the route is not there (404), never capacity" }
         placement_spill_v1: { type: boolean, default: false, description: "fleet: the admission body accepts `spill_when_busy` (ADR 0130); absent means it does not, and the body is refused" }
         named_memory_fork_v1: { type: boolean, default: false, description: "explicit availability of configured named memory cloning; supported profiles are listed separately; absent or stale reports are unsupported" }
+        volume_lineage_v1: { type: boolean, default: false, description: "support for volume lineage clones, durable readers, publish-on-destroy, tidy, tombstones and lineage admission; absent or stale reports are unsupported" }
         named_memory_profiles: { type: array, items: { type: string, enum: [init-ready-v1] }, description: "implemented configured profiles; init-ready does not clone already-running services" }
         warm_pool_profiles: { type: array, items: { type: string }, description: "implemented configured paused-pool profiles; absent means unsupported" }
         runtime_classes: { type: array, items: { $ref: "#/components/schemas/RuntimeClass" }, description: "the runtime classes it serves besides `default`, which every host serves (ADR 0088); a create naming one is placed only on a host that lists it" }
@@ -345,6 +346,7 @@
       properties:
         egress_siblings_v1: { type: boolean, default: false, description: "explicit support for via-mode sibling access; absent means unsupported, never inferred from version" }
         named_memory_fork_v1: { type: boolean, default: false, description: "explicit availability of configured named memory cloning; supported profiles are listed separately; absent or stale reports are unsupported" }
+        volume_lineage_v1: { type: boolean, default: false, description: "support for volume lineage clones, durable readers, publish-on-destroy, tidy, tombstones and lineage admission; absent or stale reports are unsupported" }
         named_memory_profiles: { type: array, items: { type: string, enum: [init-ready-v1] }, description: "implemented configured profiles; init-ready does not clone already-running services" }
         warm_pool_profiles: { type: array, items: { type: string }, description: "implemented configured paused-pool profiles; absent means unsupported" }
         runtime_classes: { type: array, items: { $ref: "#/components/schemas/RuntimeClass" }, description: "the runtime classes it serves besides `default`, which every host serves (ADR 0088); a create naming one is placed only on a host that lists it" }
@@ -434,6 +436,7 @@
       properties:
         egress_siblings_v1: { type: boolean, default: false, description: "explicit support for via-mode sibling access; absent means unsupported, never inferred from version" }
         named_memory_fork_v1: { type: boolean, default: false, description: "explicit availability of configured named memory cloning; supported profiles are listed separately; absent or stale reports are unsupported" }
+        volume_lineage_v1: { type: boolean, default: false, description: "support for volume lineage clones, durable readers, publish-on-destroy, tidy, tombstones and lineage admission; absent or stale reports are unsupported" }
         named_memory_profiles: { type: array, items: { type: string, enum: [init-ready-v1] }, description: "implemented configured profiles; init-ready does not clone already-running services" }
         warm_pool_profiles: { type: array, items: { type: string }, description: "implemented configured paused-pool profiles; absent means unsupported" }
         runtime_classes: { type: array, items: { $ref: "#/components/schemas/RuntimeClass" }, description: "the runtime classes it serves besides `default`, which every host serves (ADR 0088); a create naming one is placed only on a host that lists it" }

@@ -136,7 +136,12 @@ pub(super) async fn create_machine(
     // callers can provide an explicit strict/open policy to restore on a legacy host.
     let needs_siblings = req.egress.as_ref().is_some_and(|egress| egress.siblings)
         || (req.restore.is_some() && req.egress.is_none());
+    let needs_lineage = req
+        .volume
+        .as_ref()
+        .is_some_and(|volume| volume.from.is_some());
     let placement = registry::Policy {
+        require_volume_lineage: needs_lineage,
         require_egress_siblings: needs_siblings,
         require_named_memory: needs_named_memory,
         named_memory_profile: if sandbox_profile {
@@ -255,6 +260,13 @@ pub(super) async fn create_machine(
             };
             if needs_siblings {
                 require_siblings(&host)?;
+            }
+            if needs_lineage && !host.volume_lineage_v1 {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "capability_unsupported",
+                    "host has no volume lineage capability",
+                ));
             }
             if needs_named_memory {
                 require_memory_profile(
