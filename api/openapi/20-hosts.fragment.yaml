@@ -212,6 +212,7 @@
         role: { type: string, enum: [gateway, consumer] }
         size: { $ref: "#/components/schemas/Size" }
         volume_gb: { type: integer }
+        root_disk_gb: { type: integer, minimum: 1, description: "`consumer` only: the root disk its create carries (ADR 0153); the create must carry the same, and a seed sealed at another root is not used. Absent: the host's default" }
         runtime_class: { type: string }
         memory_profile: { type: string }
         egress_siblings: { type: boolean }

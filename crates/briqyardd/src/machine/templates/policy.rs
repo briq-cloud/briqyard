@@ -228,7 +228,7 @@ impl Manager {
                 && r.image_digest == ALPINE.split('@').nth(1).unwrap_or("")
                 && r.image_config_digest == ALPINE_CONFIG_DIGEST
                 && birth.init_sha256 == self.inner.images.init_sha256()
-                && r.image_key == self.inner.images.key(&r.image_digest)
+                && r.image_key == self.inner.images.key(&r.image_digest, r.root_disk_gb)
                 && cfg.entrypoint.is_empty()
                 && cfg.cmd == ["/bin/sh"]
                 && cfg.env == BTreeMap::from([("PATH".into(), PATH.into())])

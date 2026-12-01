@@ -469,6 +469,9 @@ pub(super) fn describe(m: &api::Machine, evs: &[api::Event]) -> String {
         format!("{} vCPU, {} MB", m.size.vcpus, m.size.memory_mb),
     ));
     lines.push(("CPU reserved", format!("{}m", m.size.cpu_millis())));
+    if m.root_disk_gb > 0 {
+        lines.push(("Root disk", format!("{} GB", m.root_disk_gb)));
+    }
     if let Some(v) = &m.volume {
         lines.push(("Volume", format!("{} GB at {}", v.size_gb, v.mount)));
     }

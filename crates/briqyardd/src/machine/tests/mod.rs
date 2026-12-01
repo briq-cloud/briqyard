@@ -26,6 +26,7 @@ mod probing;
 mod quotas;
 mod recovery;
 mod retirement;
+mod root_disk;
 mod scoped_exec;
 mod sessions;
 mod siblings;
@@ -53,6 +54,7 @@ pub(in crate::machine) fn record() -> Record {
         name: "db".into(),
         image: "postgres:17".into(),
         image_key: "deadbeef".into(),
+        root_disk_gb: 8,
         image_digest: "sha256:abc".into(),
         image_config_digest: String::new(),
         root_key: "deadbeef".into(),
@@ -257,7 +259,7 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
     cfg.storage.key = format!("file:{}", dir.path().join("pool.key").display());
     f(&mut cfg);
     let zfs = fake.zfs.clone();
-    let mut images = Builder::new(zfs.clone(), cfg.image_dir(), init, 8, vec![]).unwrap();
+    let mut images = Builder::new(zfs.clone(), cfg.image_dir(), init, vec![]).unwrap();
     let store = Store::open(&cfg.state_dir()).unwrap();
     let events = Events::open(&store.dir("events")).unwrap();
     images.events = Some(events.clone());

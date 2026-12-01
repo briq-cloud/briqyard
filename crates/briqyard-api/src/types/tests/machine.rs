@@ -514,3 +514,32 @@ fn stopped_update_probes_omitted_preserve_the_legacy_commitment_shape() {
     .unwrap();
     assert!(clear.probes.unwrap().is_empty());
 }
+
+#[test]
+fn root_disk_gb_is_optional_on_a_create_and_echoed_by_a_machine() {
+    let req: CreateMachineRequest = serde_json::from_value(json!({
+        "namespace": "team_one", "name": "big", "image": "alpine:3.22",
+        "size": {"vcpus": 1, "memory_mb": 256}, "root_disk_gb": 25
+    }))
+    .unwrap();
+    assert_eq!(req.root_disk_gb, Some(25));
+    assert_eq!(serde_json::to_value(&req).unwrap()["root_disk_gb"], 25);
+    // Absent stays absent on the wire: a request from a client that never sends it is unchanged.
+    let req: CreateMachineRequest = serde_json::from_value(json!({
+        "namespace": "team_one", "name": "plain", "image": "alpine:3.22"
+    }))
+    .unwrap();
+    assert_eq!(req.root_disk_gb, None);
+    assert!(serde_json::to_value(&req)
+        .unwrap()
+        .get("root_disk_gb")
+        .is_none());
+    let m = Machine {
+        root_disk_gb: 25,
+        ..Default::default()
+    };
+    assert_eq!(serde_json::to_value(&m).unwrap()["root_disk_gb"], 25);
+    let old: Machine =
+        serde_json::from_value(serde_json::to_value(Machine::default()).unwrap()).unwrap();
+    assert_eq!(old.root_disk_gb, 0, "a daemon from before says nothing");
+}

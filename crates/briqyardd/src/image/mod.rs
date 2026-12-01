@@ -77,7 +77,6 @@ pub struct Builder {
     pub zfs: Zfs,
     pub dir: PathBuf,
     pub init: PathBuf,
-    pub root_gb: u32,
     /// Credentials by registry host; anything else is pulled anonymously.
     pub registries: Vec<(String, String, String)>,
     /// Pull-through mirrors, at most one per registry (ADR 0036).
@@ -108,13 +107,7 @@ impl Builder {
         &self.init_hash
     }
 
-    pub fn new(
-        zfs: Zfs,
-        dir: PathBuf,
-        init: PathBuf,
-        root_gb: u32,
-        mirrors: Vec<Mirror>,
-    ) -> Result<Self> {
+    pub fn new(zfs: Zfs, dir: PathBuf, init: PathBuf, mirrors: Vec<Mirror>) -> Result<Self> {
         let data =
             std::fs::read(&init).with_context(|| format!("init binary {}", init.display()))?;
         let init_hash = hex::encode(Sha256::digest(&data));
@@ -130,7 +123,6 @@ impl Builder {
             zfs,
             dir,
             init,
-            root_gb,
             registries: vec![],
             mirrors,
             init_hash,
@@ -154,8 +146,10 @@ impl Builder {
             .unwrap_or(RegistryAuth::Anonymous)
     }
 
-    pub(crate) fn key(&self, digest: &str) -> String {
-        let h = Sha256::digest(format!("{digest}|{}|{}", self.init_hash, self.root_gb).as_bytes());
+    /// The image's key: its digest, the init's hash and the root disk's size, so one image
+    /// built at two sizes is two images (ADR 0153).
+    pub(crate) fn key(&self, digest: &str, root_gb: u32) -> String {
+        let h = Sha256::digest(format!("{digest}|{}|{root_gb}", self.init_hash).as_bytes());
         hex::encode(h)[..20].to_string()
     }
 

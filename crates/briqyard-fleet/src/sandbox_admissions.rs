@@ -17,6 +17,9 @@ pub(super) struct Selector {
 pub(super) struct Request {
     region: String,
     size: api::Size,
+    /// The seed's root disk; left out of the body, so of its fingerprint, unless set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_disk_gb: Option<u32>,
     sandbox_seed: Selector,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -182,7 +185,9 @@ pub(super) async fn admit(
         generation: selector.generation.clone(),
         request_id: id.clone(),
     };
-    let validated_host = crate::create::check_sandbox_selector(&st, &seed, request.size).await?;
+    let validated_host =
+        crate::create::check_sandbox_selector(&st, &seed, request.size, request.root_disk_gb)
+            .await?;
     let mode = {
         let mut reg = st.reg.lock().unwrap();
         if let Some(mode) = replay(&reg, &namespace, &id, &fingerprint)? {
@@ -338,7 +343,11 @@ pub(super) fn check_dispatch(
         .request
         .as_ref()
         .ok_or_else(|| conflict("admission cancelled"))?;
-    if a.phase == Phase::Cancelled || request.region != req.region || request.size != req.size {
+    if a.phase == Phase::Cancelled
+        || request.region != req.region
+        || request.size != req.size
+        || request.root_disk_gb != req.root_disk_gb
+    {
         return Err(conflict("create placement admission mismatch"));
     }
     match (&req.sandbox_seed, a.mode) {

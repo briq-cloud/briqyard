@@ -59,14 +59,20 @@ pub(super) struct Source {
 
 impl Builder {
     /// Returns the built image for `reference`, pulling and building it when the host has not
-    /// seen it. Concurrent calls for one image share a build.
-    pub async fn ensure(&self, reference: &str) -> Result<Image> {
-        self.ensure_noting(reference, || {}).await
+    /// seen it, with a root disk of `root_gb`. Concurrent calls for one image and size share
+    /// a build.
+    pub async fn ensure(&self, reference: &str, root_gb: u32) -> Result<Image> {
+        self.ensure_noting(reference, root_gb, || {}).await
     }
 
     /// `ensure`, calling `pulling` once when this call waits for a pull: its own, a turn for
     /// one, or another call's of the same image (a create's `pulling` event, ADR 0048).
-    pub async fn ensure_noting(&self, reference: &str, pulling: impl Fn()) -> Result<Image> {
+    pub async fn ensure_noting(
+        &self,
+        reference: &str,
+        root_gb: u32,
+        pulling: impl Fn(),
+    ) -> Result<Image> {
         #[cfg(test)]
         self.ensure_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -76,14 +82,14 @@ impl Builder {
             .parse()
             .map_err(|e| anyhow!("image {reference:?}: {e}"))?;
         let auth = self.auth_for(&r);
-        let digest = self.resolve(&r, reference, &auth).await?;
-        let key = self.key(&digest);
+        let digest = self.resolve(&r, reference, root_gb, &auth).await?;
+        let key = self.key(&digest, root_gb);
         // One build at a time per key.
         loop {
             match take(&self.building, &key) {
                 Turn::Build(_slot) => {
                     return self
-                        .ensure_locked(&r, reference, &digest, &key, pulling)
+                        .ensure_locked(&r, reference, &digest, &key, root_gb, pulling)
                         .await;
                 }
                 Turn::Wait(mut rx) => {
@@ -113,6 +119,7 @@ impl Builder {
         &self,
         r: &Reference,
         reference: &str,
+        root_gb: u32,
         auth: &RegistryAuth,
     ) -> Result<String> {
         if let Some(d) = r.digest() {
@@ -145,7 +152,7 @@ impl Builder {
                     .ok()
                     .and_then(|d| serde_json::from_slice(&d).ok());
                 match last {
-                    Some(rec) if self.load(&self.key(&rec.digest)).is_some() => {
+                    Some(rec) if self.load(&self.key(&rec.digest, root_gb)).is_some() => {
                         tracing::warn!(
                             image = reference,
                             digest = rec.digest,
@@ -167,6 +174,7 @@ impl Builder {
         reference: &str,
         digest: &str,
         key: &str,
+        root_gb: u32,
         pulling: impl Fn(),
     ) -> Result<Image> {
         if let Some(cached) = self.load(key) {
@@ -193,7 +201,7 @@ impl Builder {
             config_digest: manifest.config.digest.clone(),
             key: key.to_string(),
             config,
-            size_gb: self.root_gb,
+            size_gb: root_gb,
             built_at: Utc::now(),
         };
         if let Err(e) = self.build(&mut sources, &manifest, &image).await {
@@ -299,7 +307,7 @@ impl Builder {
         tokio::task::spawn_blocking(move || prepare_root(&root2, &init)).await??;
         let dev = self
             .zfs
-            .create(&image.dataset(), (self.root_gb as u64) << 30)
+            .create(&image.dataset(), (u64::from(image.size_gb)) << 30)
             .await?;
         let out = crate::host_process::command("mkfs.ext4")
             .args([

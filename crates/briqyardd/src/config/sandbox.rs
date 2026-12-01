@@ -10,8 +10,14 @@ pub struct SandboxRecipe {
     pub size: api::Size,
     /// Capacity of the `/work` data volume; `0` is a recipe without one (two-drive topology).
     pub volume_gb: u32,
+    /// The root disk of the seed, one the host lists; absent: the host's `root_disk_gb`. Part of
+    /// the recipe: one image, size and volume may be approved at several roots (ADR 0153).
+    pub root_disk_gb: Option<u32>,
 }
 impl SandboxRecipe {
+    pub fn root_disk_gb(&self, host_default: u32) -> u32 {
+        self.root_disk_gb.unwrap_or(host_default)
+    }
     pub fn volume(&self) -> Option<u32> {
         (self.volume_gb > 0).then_some(self.volume_gb)
     }
@@ -61,7 +67,11 @@ impl Config {
                     recipe.size.memory_mb,
                     recipe.size.cpu_millis(),
                     recipe.volume_gb,
+                    recipe.root_disk_gb(self.root_disk_gb),
                 ))
+                || !self
+                    .root_disk_sizes()
+                    .contains(&recipe.root_disk_gb(self.root_disk_gb))
             {
                 bail!("sandbox recipes require configured API authentication and unique pinned public image/config/init/size/volume inputs without registry credentials");
             }
@@ -120,5 +130,33 @@ mod tests {
         );
         assert_eq!(load(&both).unwrap().templates.sandbox_recipes.len(), 2);
         assert!(load(&format!("{}{entry}", yaml("admin"))).is_err());
+    }
+    #[test]
+    fn a_recipes_root_is_the_hosts_default_unless_it_names_one_the_host_lists() {
+        let base = yaml("admin");
+        let recipe = &load(&base).unwrap().templates.sandbox_recipes[0];
+        assert_eq!(recipe.root_disk_gb, None);
+        assert_eq!(recipe.root_disk_gb(8), 8);
+        let at = |root: &str| {
+            base.replace(
+                "volume_gb: 2",
+                &format!("volume_gb: 2\n      root_disk_gb: {root}"),
+            )
+        };
+        // Unlisted: refused. Listed: kept, and one shape may be approved at several roots.
+        assert!(load(&at("25")).is_err());
+        let listed = format!("root_disk_sizes_gb: [8, 25]\n{}", at("25"));
+        assert_eq!(
+            load(&listed).unwrap().templates.sandbox_recipes[0].root_disk_gb(8),
+            25
+        );
+        let entry = at("25")
+            .split_once("    - image")
+            .map(|(_, rest)| format!("    - image{rest}"))
+            .unwrap();
+        let both = format!("root_disk_sizes_gb: [8, 25]\n{}{entry}", base);
+        assert_eq!(load(&both).unwrap().templates.sandbox_recipes.len(), 2);
+        let twice = format!("root_disk_sizes_gb: [8, 25]\n{}{entry}", at("25"));
+        assert!(load(&twice).is_err());
     }
 }

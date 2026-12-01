@@ -191,7 +191,10 @@ impl Manager {
         // written later by ensure_assigned_root_update under the entry lock.
         if update.resolved_image.is_none() {
             if let Some(reference) = update.change.image.as_deref() {
-                self.inner.images.ensure(reference).await?;
+                self.inner
+                    .images
+                    .ensure(reference, update.target.root_disk_gb)
+                    .await?;
             }
         }
         Ok(())

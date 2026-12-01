@@ -24,6 +24,7 @@ impl Manager {
         image: &str,
         size: api::Size,
         volume_gb: Option<u32>,
+        root_gb: u32,
     ) -> Result<&crate::config::SandboxRecipe, MError> {
         if !self.sandbox_available() {
             return Err(invalid("operator sandbox seed profile unavailable"));
@@ -37,9 +38,10 @@ impl Manager {
                 r.image == image
                     && r.size.matches_sandbox_resources(&size)
                     && r.volume() == volume_gb
+                    && r.root_disk_gb(self.inner.cfg.root_disk_gb) == root_gb
                     && r.init_sha256 == self.inner.images.init_sha256()
             })
-            .ok_or_else(|| invalid("sandbox image/size/volume/init is not operator approved"))
+            .ok_or_else(|| invalid("sandbox image/size/volume/root/init is not operator approved"))
     }
     pub(in crate::machine) fn sandbox_birth(
         &self,
@@ -49,8 +51,12 @@ impl Manager {
         if req.volume.as_ref().is_some_and(|v| v.mount != "/work") {
             return Err(invalid("sandbox builder data volume must mount at /work"));
         }
-        let recipe =
-            self.sandbox_recipe(&req.image, req.size, req.volume.as_ref().map(|v| v.size_gb))?;
+        let recipe = self.sandbox_recipe(
+            &req.image,
+            req.size,
+            req.volume.as_ref().map(|v| v.size_gb),
+            self.requested_root(req),
+        )?;
         if role.is_some()
             || req.fork.is_some()
             || req.restore.is_some()
@@ -85,7 +91,12 @@ impl Manager {
         })
     }
     pub(in crate::machine) fn check_sandbox_builder(&self, r: &Record) -> Result<()> {
-        let recipe = self.sandbox_recipe(&r.image, r.size, r.volume.as_ref().map(|v| v.size_gb))?;
+        let recipe = self.sandbox_recipe(
+            &r.image,
+            r.size,
+            r.volume.as_ref().map(|v| v.size_gb),
+            r.root_disk_gb,
+        )?;
         let birth = r.template_birth.as_ref().context("sandbox birth missing")?;
         anyhow::ensure!(
             r.clone_origin.is_none()
@@ -98,7 +109,7 @@ impl Manager {
                 && birth.init_sha256 == recipe.init_sha256
                 && r.image_digest == recipe.image.split('@').nth(1).unwrap_or("")
                 && r.image_config_digest == recipe.image_config_digest
-                && r.image_key == self.inner.images.key(&r.image_digest)
+                && r.image_key == self.inner.images.key(&r.image_digest, r.root_disk_gb)
                 && r.root_key == r.image_key
                 && r.image_config.volumes.is_empty()
                 && r.pending.is_none()
@@ -127,9 +138,11 @@ impl Manager {
             &a.recipe.image,
             a.recipe.size,
             a.recipe.config.sandbox_device.as_ref().map(|d| d.gb()),
+            a.recipe.root_disk_gb,
         )?;
         anyhow::ensure!(
             a.profile == guest::SANDBOX_READY_V1
+                && a.recipe.root_disk_gb == r.root_disk_gb
                 && a.recipe.image == r.image
                 && a.recipe.size.matches_sandbox_resources(&r.size)
                 && a.recipe.image_digest == r.image_digest

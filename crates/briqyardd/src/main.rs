@@ -239,7 +239,6 @@ async fn run(args: Args) -> Result<()> {
         zfs.clone(),
         cfg.image_dir(),
         cfg.init.clone(),
-        cfg.root_disk_gb,
         cfg.mirrors()?,
     )?;
     images.resolve_ttl = std::time::Duration::from_secs(cfg.image_resolve_minutes as u64 * 60);

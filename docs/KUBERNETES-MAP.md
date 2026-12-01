@@ -14,7 +14,7 @@ Legend: ✓ equivalent · ◐ partial · ✗ missing · ★ briqyard goes furthe
 | Node | a host (`briqyardd`) | heartbeat, capacity, drain |
 | Namespace | a namespace | isolated by default: its own bridge, /24 and DNS |
 | Pod | a machine | one microVM: a kernel of its own, one main process, exec for the rest |
-| Container image | an OCI image, turned into a root disk once per digest | |
+| Container image | an OCI image, turned into a root disk once per digest and root size (ADR 0153) | |
 | PersistentVolume + claim | a machine's volume (a zvol, honest `fsync`) | one per machine |
 | Service DNS | `<name>.internal`, `<id>.vm.internal` | per machine, no load balancing |
 | Ingress / Gateway | endpoints (TCP port, HTTP host) on the host, briq's router in front | |

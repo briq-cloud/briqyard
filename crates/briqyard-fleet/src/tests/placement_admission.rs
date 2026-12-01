@@ -911,6 +911,7 @@ pub(super) fn seed_on(f: &Fleet, d: &Running, machine: &str) {
         memory: true,
         clone_profile: Some("sandbox-ready-v1".into()),
         source_host: Some(host),
+        clone_root_disk_gb: None,
         clone_size: Some(api::Size {
             vcpus: 1,
             memory_mb: 256,
@@ -1223,4 +1224,153 @@ async fn invalid_bodies_are_400_and_store_nothing() {
         );
     }
     assert_eq!(snapshot(&f), before);
+}
+
+fn rooted(mut requirement: Value, root_disk_gb: u32) -> Value {
+    requirement["root_disk_gb"] = root_disk_gb.into();
+    requirement
+}
+async fn create_rooted(
+    f: &Fleet,
+    id: &str,
+    root_disk_gb: Option<u32>,
+) -> (StatusCode, HeaderMap, String) {
+    let mut b = create_body("ns", "sandbox", 256);
+    b["region"] = "bhs".into();
+    b["volume"] = json!({"size_gb": 2, "mount": "/work"});
+    if let Some(root) = root_disk_gb {
+        b["root_disk_gb"] = root.into();
+    }
+    call_with(
+        &f.st,
+        "127.0.0.1".parse().unwrap(),
+        &[(crate::sandbox_admissions::HEADER, id)],
+        "POST",
+        "/v1/machines",
+        "api",
+        Some(b),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_seed_is_offered_only_to_a_consumer_at_its_root() {
+    let (f, ds) = fleet_in_regions(&["bhs"]).await;
+    seed_on(&f, &ds[0], "m_seed");
+    ds[0].stub.snapshots.lock().unwrap()[0].clone_root_disk_gb = Some(25);
+    let mode = |b: &Value| b["mode"].as_str().unwrap().to_string();
+    let (s, b) = admit(
+        &f,
+        "a",
+        "req_a",
+        body(&["bhs"], vec![rooted(with_seed("m_seed"), 25)]),
+    )
+    .await;
+    assert_eq!(
+        (s, mode(&b).as_str()),
+        (StatusCode::OK, "sandbox-seed"),
+        "{b}"
+    );
+    // Another root is a seed that does not fit: the placement is cold, never an error.
+    for (ns, root) in [("b", 8), ("c", 50)] {
+        let (s, b) = admit(
+            &f,
+            ns,
+            &format!("req_{ns}"),
+            body(&["bhs"], vec![rooted(with_seed("m_seed"), root)]),
+        )
+        .await;
+        assert_eq!(
+            (s, mode(&b).as_str()),
+            (StatusCode::OK, "cold"),
+            "{root}: {b}"
+        );
+    }
+    // A seed from a daemon that does not say its root serves no explicit root.
+    ds[0].stub.snapshots.lock().unwrap()[0].clone_root_disk_gb = None;
+    let (s, b) = admit(
+        &f,
+        "d",
+        "req_d",
+        body(&["bhs"], vec![rooted(with_seed("m_seed"), 25)]),
+    )
+    .await;
+    assert_eq!((s, mode(&b).as_str()), (StatusCode::OK, "cold"), "{b}");
+}
+
+#[tokio::test]
+async fn a_create_under_the_admission_carries_the_admitted_root_and_it_reaches_the_host() {
+    let (f, ds) = fleet_in_regions(&["bhs"]).await;
+    let (s, b) = admit(
+        &f,
+        "ns",
+        "req_one",
+        body(&["bhs"], vec![rooted(consumer(256), 25)]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    for root in [None, Some(8), Some(50)] {
+        let (s, _, text) = create_rooted(&f, "req_one", root).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{root:?}: {text}");
+    }
+    assert!(ds[0].stub.creates.lock().unwrap().is_empty());
+    let (s, _, text) = create_rooted(&f, "req_one", Some(25)).await;
+    assert_eq!(s, StatusCode::CREATED, "{text}");
+    {
+        let creates = ds[0].stub.creates.lock().unwrap();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0].root_disk_gb, Some(25));
+    }
+    // An admission with no root takes a create with none, and refuses one that names a root.
+    let (s, b) = admit(&f, "ns2", "req_two", body(&["bhs"], vec![consumer(256)])).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let mut named = create_body("ns2", "sandbox", 256);
+    named["region"] = "bhs".into();
+    named["volume"] = json!({"size_gb": 2, "mount": "/work"});
+    named["root_disk_gb"] = 25.into();
+    let (s, _, text) = call_with(
+        &f.st,
+        "127.0.0.1".parse().unwrap(),
+        &[(crate::sandbox_admissions::HEADER, "req_two")],
+        "POST",
+        "/v1/machines",
+        "api",
+        Some(named),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{text}");
+}
+
+#[tokio::test]
+async fn a_gateway_requirement_takes_no_root_disk() {
+    let (f, _ds) = fleet_in_regions(&["bhs"]).await;
+    let (s, b) = admit(
+        &f,
+        "ns",
+        "req_one",
+        body(&["bhs"], vec![rooted(gateway(), 25)]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(f.st.reg.lock().unwrap().sandbox_admissions.is_empty());
+}
+
+#[tokio::test]
+async fn a_create_forwards_its_root_and_a_fork_forwards_none() {
+    let (f, ds) = fleet_in_regions(&["bhs"]).await;
+    let mut b = create_body("ns", "big", 256);
+    b["root_disk_gb"] = 25.into();
+    let (s, _, text) = call(&f.st, "POST", "/v1/machines", "api", Some(b)).await;
+    assert_eq!(s, StatusCode::CREATED, "{text}");
+    let source = ds[0].stub.creates.lock().unwrap()[0].clone();
+    assert_eq!(source.root_disk_gb, Some(25));
+    let id = json(&text)["id"].as_str().unwrap().to_string();
+    let mut fork = create_body("ns", "copy", 256);
+    fork["image"] = "".into();
+    fork["fork"] = json!({"machine_id": id, "copy": "disk"});
+    let (s, _, text) = call(&f.st, "POST", "/v1/machines", "api", Some(fork)).await;
+    assert_eq!(s, StatusCode::CREATED, "{text}");
+    let forked = ds[0].stub.creates.lock().unwrap()[1].clone();
+    assert!(forked.fork.is_some());
+    assert_eq!(forked.root_disk_gb, None);
 }

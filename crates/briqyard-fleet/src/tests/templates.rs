@@ -37,6 +37,7 @@ async fn named_clone_inherits_omitted_or_default_size_and_refuses_mismatch() {
                 memory: true,
                 clone_profile: Some(profile.into()),
                 source_host: Some(intrinsic),
+                clone_root_disk_gb: None,
                 clone_size: Some(api::Size {
                     vcpus: 1,
                     memory_mb: 256,
@@ -195,6 +196,7 @@ async fn sandbox_selector_pins_source_host_generation_and_existing_namespace_pla
         memory: true,
         clone_profile: Some("sandbox-ready-v1".into()),
         source_host: Some(daemon_id.clone()),
+        clone_root_disk_gb: None,
         clone_size: Some(api::Size {
             vcpus: 1,
             memory_mb: 256,
@@ -478,6 +480,7 @@ async fn new_request_after_namespace_cleanup_may_use_another_host_without_replay
         memory: true,
         clone_profile: Some("sandbox-ready-v1".into()),
         source_host: Some(new_id.clone()),
+        clone_root_disk_gb: None,
         clone_size: Some(api::Size {
             vcpus: 1,
             memory_mb: 256,
@@ -560,6 +563,7 @@ fn approve_sandbox_host(st: &Arc<AppState>, daemon: &Arc<daemon::Daemon>) {
         memory: true,
         clone_profile: Some("sandbox-ready-v1".into()),
         source_host: Some(id),
+        clone_root_disk_gb: None,
         clone_size: Some(api::Size {
             vcpus: 1,
             memory_mb: 256,

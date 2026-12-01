@@ -240,6 +240,7 @@ impl Manager {
             p.check().map_err(invalid)?;
         }
         let restart = req.restart.clone().unwrap_or_default();
+        let root_disk_gb = self.check_root_disk(&req, unbound_factory)?;
         // A cheap early answer, before a fork's or a restore's lookups; `add_machine` checks
         // again under the map's lock, where it counts.
         if let Some(e) = self.named(&req.namespace, &req.name) {
@@ -257,6 +258,7 @@ impl Manager {
             image_config_digest: String::new(),
             image_config: ImageConfig::default(),
             root_key: String::new(),
+            root_disk_gb,
             entrypoint: req.entrypoint.clone(),
             cmd: req.cmd.clone(),
             env: req.env.clone(),
@@ -361,8 +363,13 @@ impl Manager {
             rec.image_digest = was.image_digest;
             rec.image_config_digest = was.image_config_digest;
             rec.image_config = was.image_config;
-            // The root disk comes from the backup: made from what it was made from.
+            // The root disk comes from the backup: made from what it was made from, at the
+            // size it had (a backup from before the field is the host's default).
             rec.root_key = was.root_key;
+            rec.root_disk_gb = match was.root_disk_gb {
+                0 => self.inner.cfg.root_disk_gb,
+                gb => gb,
+            };
             rec.runtime_class = classes::inherited(
                 &req.runtime_class,
                 &was.runtime_class,
@@ -436,6 +443,7 @@ impl Manager {
                 rec.image_digest = sr.image_digest.clone();
                 rec.image_config_digest = sr.image_config_digest.clone();
                 rec.image_config = sr.image_config.clone();
+                rec.root_disk_gb = sr.root_disk_gb;
                 // A fork runs what its source ran unless the request says otherwise (ADR 0097).
                 inherit_run_config(&mut rec, &sr);
                 match (&req.volume, &sr.volume) {
@@ -481,9 +489,8 @@ impl Manager {
         if rec.root_key.is_empty() {
             rec.root_key = rec.image_key.clone();
         }
-        if let Some(v) = &rec.volume {
-            self.room_on_pool(v.size_gb).await?;
-        }
+        self.room_on_pool(rec.root_disk_gb + rec.volume.as_ref().map_or(0, |v| v.size_gb))
+            .await?;
         let t = self.ensure_namespace(&req.namespace).await?;
         // A cold-born machine routed through a gateway is admitted under the namespace's turn,
         // which a gateway introduction or replacement also holds: what it was checked against is
@@ -649,7 +656,12 @@ impl Manager {
                             .data(json!({ "image": reference })),
                     )
                 };
-                match self.inner.images.ensure_noting(&reference, pulling).await {
+                match self
+                    .inner
+                    .images
+                    .ensure_noting(&reference, e.snapshot().root_disk_gb, pulling)
+                    .await
+                {
                     Ok(im) => Some(im),
                     Err(err) => {
                         let why = format!("pull {reference}: {err:#}");
@@ -1097,6 +1109,36 @@ impl Manager {
             }
         }
         Ok(())
+    }
+
+    /// What the request's root disk is: the size it asks for when the host lists it, else the
+    /// host's default. A fork keeps its source's root disk and a restore the backup's, so
+    /// neither takes the field (ADR 0153); the unbound factory's own fork says its pool's.
+    fn check_root_disk(
+        &self,
+        req: &api::CreateMachineRequest,
+        unbound_factory: bool,
+    ) -> Result<u32, MError> {
+        let Some(gb) = req.root_disk_gb else {
+            return Ok(self.inner.cfg.root_disk_gb);
+        };
+        if (req.fork.is_some() && !unbound_factory) || req.restore.is_some() {
+            return Err(invalid(
+                "root_disk_gb is refused on a fork and a restore: the root disk keeps its source's size",
+            ));
+        }
+        let allowed = self.inner.cfg.root_disk_sizes();
+        if !allowed.contains(&gb) {
+            return Err(invalid(format!(
+                "root_disk_gb {gb} is not offered by this host: allowed sizes are {allowed:?} GB"
+            )));
+        }
+        Ok(gb)
+    }
+
+    /// The root disk a create asks for, the host's default when it says nothing.
+    pub(in crate::machine) fn requested_root(&self, req: &api::CreateMachineRequest) -> u32 {
+        req.root_disk_gb.unwrap_or(self.inner.cfg.root_disk_gb)
     }
 
     pub(super) fn check_host_size(&self, size: &api::Size) -> Result<(), MError> {

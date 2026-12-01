@@ -338,3 +338,54 @@ async fn a_base_is_deleted_only_with_what_continues_from_it() {
     assert_eq!(ev["backups"], json!([made[1], made[0]]));
     assert_eq!(h.stored(&m.id).unwrap().backup_bytes, next.bytes);
 }
+
+/// A restore keeps the root disk the backup was made from, at the size its record says, and
+/// refuses a size in the request (ADR 0153).
+#[tokio::test]
+async fn a_restore_keeps_the_backups_root_disk_size_and_refuses_one() {
+    let h = harness_config(|cfg| {
+        cfg.network.range = "10.64.0.0/22".into();
+        cfg.capacity = config::Capacity {
+            memory_mb: 4096,
+            vcpus: 1000,
+            ..Default::default()
+        };
+        cfg.root_disk_sizes_gb = vec![8, 25];
+        cfg.backup.store = format!("file://{}", cfg.data_dir.join("store").display());
+    })
+    .await;
+    h.ready().await;
+    h.m.inner
+        .images
+        .seed_sized(
+            crate::machine::tests::IMAGE,
+            crate::image::ImageConfig::default(),
+            25,
+        )
+        .await
+        .unwrap();
+    let mut req = h.request("db");
+    req.root_disk_gb = Some(25);
+    req.start = Some(false);
+    let m = h.m.create_made(req).await.unwrap();
+    let b = h.m.backup(&m.id).await.unwrap();
+    let mut asked = restore_of(&m.id, &b.id, "asked");
+    asked.root_disk_gb = Some(25);
+    let err = h.m.create_made(asked).await.unwrap_err();
+    assert!(err.to_string().contains("fork and a restore"), "{err}");
+    let r =
+        h.m.create_made(restore_of(&m.id, &b.id, "r"))
+            .await
+            .unwrap();
+    assert_eq!(r.root_disk_gb, 25);
+    assert_eq!(h.stored(&r.id).unwrap().root_disk_gb, 25);
+    assert_eq!(
+        h.pool
+            .zfs
+            .volsize(&format!("m/{}/root", r.id))
+            .await
+            .unwrap(),
+        25 << 30,
+        "the stream carries the volume's size"
+    );
+}

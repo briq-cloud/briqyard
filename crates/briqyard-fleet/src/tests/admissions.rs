@@ -26,6 +26,7 @@ fn source(f: &Fleet, d: &Running, machine: &str) {
         memory: true,
         clone_profile: Some("sandbox-ready-v1".into()),
         source_host: Some(host),
+        clone_root_disk_gb: None,
         clone_size: Some(api::Size {
             vcpus: 1,
             memory_mb: 256,
@@ -936,4 +937,66 @@ async fn an_admission_saved_before_placement_admission_loads_as_a_seed() {
         .prune(Utc::now() + Duration::hours(25));
     let (s, _, b) = create_admitted(&f, "destination", "req_one", Some("m_seed")).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
+}
+
+#[tokio::test]
+async fn a_seed_admission_and_its_create_name_the_seeds_root() {
+    let (f, ds) = fleet_with_daemons(1).await;
+    source(&f, &ds[0], "m_seed");
+    ds[0].stub.snapshots.lock().unwrap()[0].clone_root_disk_gb = Some(25);
+    let admit_at = |root: Option<u32>, id: &'static str| {
+        let f = &f;
+        async move {
+            let mut body = admission_body("m_seed");
+            if let Some(root) = root {
+                body["root_disk_gb"] = root.into();
+            }
+            call(
+                &f.st,
+                "PUT",
+                &admission_path("destination", id),
+                "api",
+                Some(body),
+            )
+            .await
+            .0
+        }
+    };
+    // A root the seed was not sealed at is refused, and consumes no admission.
+    for (root, id) in [(Some(8), "req_a"), (Some(50), "req_b")] {
+        assert_eq!(admit_at(root, id).await, StatusCode::CONFLICT, "{root:?}");
+    }
+    assert!(f.st.reg.lock().unwrap().sandbox_admissions.is_empty());
+    assert_eq!(admit_at(Some(25), "req_one").await, StatusCode::OK);
+    // The create under it carries the same root; another one is not the admitted create.
+    let create = |root: Option<u32>| {
+        let f = &f;
+        async move {
+            let mut body = create_body("destination", "sandbox", 256);
+            body["region"] = "fsn".into();
+            body["sandbox_seed"] = serde_json::json!({"machine_id":"m_seed","snapshot":"s_one","generation":"g_one","request_id":"req_one"});
+            body["start"] = true.into();
+            body["volume"] = serde_json::json!({"size_gb":2,"mount":"/work"});
+            if let Some(root) = root {
+                body["root_disk_gb"] = root.into();
+            }
+            call_with(
+                &f.st,
+                "127.0.0.1".parse().unwrap(),
+                &[(crate::sandbox_admissions::HEADER, "req_one")],
+                "POST",
+                "/v1/machines",
+                "api",
+                Some(body),
+            )
+            .await
+            .0
+        }
+    };
+    for root in [None, Some(8)] {
+        assert_eq!(create(root).await, StatusCode::CONFLICT, "{root:?}");
+    }
+    assert!(ds[0].stub.creates.lock().unwrap().is_empty());
+    assert_eq!(create(Some(25)).await, StatusCode::CREATED);
+    assert_eq!(ds[0].stub.creates.lock().unwrap()[0].root_disk_gb, Some(25));
 }

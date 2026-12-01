@@ -267,7 +267,6 @@ async fn builder(dir: &Path, origin: &str, mirror: &str) -> Builder {
         fake.zfs.clone(),
         dir.join("images"),
         init,
-        8,
         vec![mirror.clone()],
     )
     .unwrap();
@@ -284,7 +283,9 @@ async fn pull(
     dir: &Path,
 ) -> Result<(String, Vec<u8>, Option<String>)> {
     let r: Reference = reference.parse()?;
-    let digest = b.resolve(&r, reference, &RegistryAuth::Anonymous).await?;
+    let digest = b
+        .resolve(&r, reference, 8, &RegistryAuth::Anonymous)
+        .await?;
     let mut sources = b.sources(&r, &digest);
     let (manifest, _) = b.pull_manifest(&mut sources, reference).await?;
     let file = dir.join("layer");

@@ -76,8 +76,12 @@ pub struct Config {
     /// (ADR 0030).
     pub disk_limits: DiskLimits,
     pub ingress: Ingress,
-    /// The size of every root disk (thin: only written blocks take space).
+    /// The size of a root disk unless the machine asks for another (thin: only written blocks
+    /// take space).
     pub root_disk_gb: u32,
+    /// The root disk sizes a machine may ask for (ADR 0153); empty: only `root_disk_gb`. It
+    /// holds `root_disk_gb`; each size is an image variant a host builds.
+    pub root_disk_sizes_gb: Vec<u32>,
     /// An image no machine uses is removed this many days after it was built.
     pub image_keep_days: u32,
     /// Closed hours of usage are kept this many days (ADR 0017).
@@ -143,6 +147,7 @@ impl Default for Config {
             disk_limits: DiskLimits::default(),
             ingress: Ingress::default(),
             root_disk_gb: 8,
+            root_disk_sizes_gb: vec![],
             image_keep_days: 14,
             usage_keep_days: 90,
             events_keep_days: 7,
@@ -159,7 +164,18 @@ impl Default for Config {
     }
 }
 
+/// The largest root disk a host may list (ADR 0153).
+pub const MAX_ROOT_DISK_GB: u32 = 256;
+
 impl Config {
+    /// The root disk sizes a machine may ask for: the host's list, or its default alone.
+    pub fn root_disk_sizes(&self) -> Vec<u32> {
+        match self.root_disk_sizes_gb.is_empty() {
+            true => vec![self.root_disk_gb],
+            false => self.root_disk_sizes_gb.clone(),
+        }
+    }
+
     /// Reads a YAML file over the defaults. An empty path is the defaults.
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let cfg = match path {

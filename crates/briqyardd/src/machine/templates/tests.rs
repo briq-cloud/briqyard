@@ -260,7 +260,7 @@ async fn reviewed_builder_with_warm(warm: bool) -> (Harness, api::Machine) {
     };
     h.m.inner
         .images
-        .seed_with_config_digest(ALPINE, config, ALPINE_CONFIG_DIGEST)
+        .seed_with_config_digest(ALPINE, config, ALPINE_CONFIG_DIGEST, 8)
         .await
         .unwrap();
     let mut req = h.request("template");

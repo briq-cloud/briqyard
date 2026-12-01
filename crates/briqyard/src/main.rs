@@ -438,6 +438,9 @@ struct RunArgs {
     /// Data volume, SIZE:MOUNT (10G:/data)
     #[arg(long)]
     volume: Option<String>,
+    /// Root disk size in GB, one the host lists (its default when left out)
+    #[arg(long)]
+    root_disk_gb: Option<u32>,
     /// K=V, repeatable
     #[arg(long = "env", short = 'e')]
     envs: Vec<String>,

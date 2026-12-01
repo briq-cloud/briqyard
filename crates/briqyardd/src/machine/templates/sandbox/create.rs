@@ -13,8 +13,13 @@ impl Manager {
             .ok_or_else(|| invalid("sandbox selector missing"))?;
         // The request names the seed's shape exactly: its /work volume of the sealed capacity,
         // or none for a volume-free seed. Anything else is refused, never adapted.
-        let recipe =
-            self.sandbox_recipe(&req.image, req.size, req.volume.as_ref().map(|v| v.size_gb))?;
+        let root_gb = self.requested_root(req);
+        let recipe = self.sandbox_recipe(
+            &req.image,
+            req.size,
+            req.volume.as_ref().map(|v| v.size_gb),
+            root_gb,
+        )?;
         if req.volume.as_ref().is_some_and(|v| v.mount != "/work") {
             return Err(invalid("sandbox destination volume must mount at /work"));
         }
@@ -28,8 +33,9 @@ impl Manager {
         if artifact.generation != seed.generation
             || !artifact.recipe.size.matches_sandbox_resources(&req.size)
             || artifact.recipe.image != req.image
+            || artifact.recipe.root_disk_gb != root_gb
         {
-            return Err(invalid("sandbox seed generation/image/size mismatch"));
+            return Err(invalid("sandbox seed generation/image/size/root mismatch"));
         }
         if artifact.recipe.config.sandbox_device != recipe.device() {
             return Err(invalid(
@@ -45,6 +51,7 @@ impl Manager {
         rec.image = artifact.recipe.image.clone();
         rec.image_key = artifact.recipe.image_key.clone();
         rec.root_key = rec.image_key.clone();
+        rec.root_disk_gb = artifact.recipe.root_disk_gb;
         rec.image_digest = artifact.recipe.image_digest.clone();
         rec.image_config_digest = artifact.recipe.image_config_digest.clone();
         rec.image_config = source.image_config.clone();

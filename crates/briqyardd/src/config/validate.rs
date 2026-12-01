@@ -100,6 +100,21 @@ impl Config {
         if self.root_disk_gb < 1 {
             bail!("root_disk_gb must be at least 1");
         }
+        if !self.root_disk_sizes_gb.is_empty() {
+            if !self.root_disk_sizes_gb.contains(&self.root_disk_gb) {
+                bail!(
+                    "root_disk_sizes_gb must contain root_disk_gb ({})",
+                    self.root_disk_gb
+                );
+            }
+            if let Some(gb) = self
+                .root_disk_sizes_gb
+                .iter()
+                .find(|gb| !(1..=MAX_ROOT_DISK_GB).contains(*gb))
+            {
+                bail!("root_disk_sizes_gb: {gb} is not between 1 and {MAX_ROOT_DISK_GB}");
+            }
+        }
         if self.usage_keep_days < 1 {
             bail!("usage_keep_days must be at least 1");
         }
@@ -274,6 +289,34 @@ mod tests {
             assert!(
                 format!("{err:#}").contains("plain HTTP to an address"),
                 "{bad}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn root_disk_sizes_hold_the_default_and_stay_in_bounds() {
+        // Left out, a host offers its default alone, whatever that is.
+        let c = load("root_disk_gb: 16\n").unwrap();
+        assert!(c.root_disk_sizes_gb.is_empty());
+        assert_eq!(c.root_disk_sizes(), [16]);
+        assert_eq!(load("").unwrap().root_disk_sizes(), [8]);
+        let c = load("root_disk_sizes_gb: [8, 25, 50]\n").unwrap();
+        assert_eq!(c.root_disk_sizes(), [8, 25, 50]);
+        let c = load("root_disk_gb: 25\nroot_disk_sizes_gb: [8, 25, 256]\n").unwrap();
+        assert_eq!(c.root_disk_gb, 25);
+        let err = load("root_disk_sizes_gb: [25, 50]\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "root_disk_sizes_gb must contain root_disk_gb (8)"
+        );
+        for yaml in [
+            "root_disk_sizes_gb: [0, 8]\n",
+            "root_disk_sizes_gb: [8, 257]\n",
+        ] {
+            let err = load(yaml).unwrap_err();
+            assert!(
+                err.to_string().contains("between 1 and 256"),
+                "{yaml}: {err}"
             );
         }
     }

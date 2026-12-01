@@ -355,9 +355,9 @@ impl Manager {
         Ok(())
     }
 
-    /// Whether the pool has `gb` free for a volume, a create's or a grow's (ADR 0040): 503
-    /// `capacity` when not. Volumes are thin, so this admits, as the fleet's placement does;
-    /// it reserves nothing.
+    /// Whether the pool has `gb` free for the disks, a create's (root and volume, ADR 0153) or
+    /// a grow's (ADR 0040): 503 `capacity` when not. Disks are thin, so this admits, as the
+    /// fleet's placement does; it reserves nothing.
     pub(super) async fn room_on_pool(&self, gb: u32) -> Result<(), MError> {
         let pool = self
             .inner
@@ -368,7 +368,7 @@ impl Manager {
         if pool.free < (gb as u64) << 30 {
             let free = pool.free as f64 / (1u64 << 30) as f64;
             return Err(MError::Capacity(format!(
-                "the pool has {free:.1} GB free, the volume asks {gb} GB"
+                "the pool has {free:.1} GB free, the disks ask {gb} GB"
             )));
         }
         Ok(())

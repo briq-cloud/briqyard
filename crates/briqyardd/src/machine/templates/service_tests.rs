@@ -31,7 +31,7 @@ async fn harness(service: bool) -> Harness {
     };
     h.m.inner
         .images
-        .seed_with_config_digest(ALPINE, config, ALPINE_CONFIG_DIGEST)
+        .seed_with_config_digest(ALPINE, config, ALPINE_CONFIG_DIGEST, 8)
         .await
         .unwrap();
     h

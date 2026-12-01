@@ -114,6 +114,9 @@ impl Manager {
                 Err(MError::Invalid(_) | MError::Conflict(_) | MError::NotFound) => continue,
                 Err(error) => return Err(error),
             }
+            if pool.artifact.recipe.root_disk_gb != self.requested_root(request) {
+                continue;
+            }
             if pool.artifact.recipe.image != request.image
                 || !pool
                     .artifact

@@ -32,6 +32,9 @@ pub(crate) struct Requirement {
     size: api::Size,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume_gb: Option<u32>,
+    /// A consumer's root disk, as its create carries it; absent: the host's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_disk_gb: Option<u32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     runtime_class: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,6 +162,7 @@ fn validate(request: &Request) -> Result<(), Refusal> {
                     || r.memory_profile.is_some()
                     || r.egress_siblings
                     || !r.sandbox_seeds.is_empty()
+                    || r.root_disk_gb.is_some()
                 {
                     return Err(invalid("a gateway requirement takes a size and a volume"));
                 }
@@ -669,11 +673,11 @@ pub(crate) async fn admit(
         .iter()
         .find(|r| r.role == Role::Consumer)
         .map_or(&[], |r| r.sandbox_seeds.as_slice());
-    let size = request
+    let (size, root_disk_gb) = request
         .requirements
         .iter()
         .find(|r| r.role == Role::Consumer)
-        .map(|r| r.size)
+        .map(|r| (r.size, r.root_disk_gb))
         .unwrap_or_default();
     let checks = offered.iter().map(|selector| {
         let st = &st;
@@ -685,7 +689,7 @@ pub(crate) async fn admit(
                 generation: selector.generation.clone(),
                 request_id: id.clone(),
             };
-            crate::create::check_sandbox_selector(st, &seed, size)
+            crate::create::check_sandbox_selector(st, &seed, size, root_disk_gb)
                 .await
                 .ok()
                 .map(|host| (selector.clone(), host))
@@ -760,6 +764,7 @@ pub(super) fn check_create(
     if req.region != decision.region
         || req.size != want.size
         || req.volume.as_ref().map(|v| v.size_gb) != want.volume_gb
+        || req.root_disk_gb != want.root_disk_gb
         || api::class_name(&req.runtime_class) != api::class_name(&want.runtime_class)
         || req.egress.as_ref().is_some_and(|e| e.siblings) != want.egress_siblings
         || (!seeded && req.template_build.as_deref() != want.memory_profile.as_deref())

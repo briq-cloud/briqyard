@@ -52,7 +52,11 @@ impl Manager {
         req.spec().check().map_err(invalid)?;
         self.check_host_size(&req.size)?;
         // Pulled before the namespace's lock: a pull may take minutes.
-        let im = self.inner.images.ensure(&req.image).await?;
+        let im = self
+            .inner
+            .images
+            .ensure(&req.image, self.inner.cfg.root_disk_gb)
+            .await?;
         let _admission = self.inner.namespace_lifecycle.read().await;
         let _policy_turn = self
             .inner

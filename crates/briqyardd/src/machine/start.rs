@@ -157,7 +157,7 @@ impl Manager {
         // A pending change's image is pulled and built before anything moves (ADR 0024): a
         // failure is the boot's, and the change waits for the next start.
         let image = match rec.pending.as_ref().and_then(|p| p.image.clone()) {
-            Some(reference) => match self.inner.images.ensure(&reference).await {
+            Some(reference) => match self.inner.images.ensure(&reference, rec.root_disk_gb).await {
                 Ok(im) => Some(im),
                 Err(err) => {
                     self.inner.stats.starts_failed.fetch_add(1, Relaxed);
@@ -588,7 +588,11 @@ impl Manager {
     /// machines whose snapshots the old root disk was cloned from, to tidy.
     async fn remake_root(&self, e: &Entry) -> Result<Vec<String>> {
         self.check_clone_readers(&e.snapshot().id, None)?;
-        let im = self.inner.images.ensure(&e.snapshot().image).await?;
+        let (image, root_gb) = {
+            let r = e.snapshot();
+            (r.image, r.root_disk_gb)
+        };
+        let im = self.inner.images.ensure(&image, root_gb).await?;
         let base = im.dataset();
         {
             let mut r = e.rec.lock().unwrap();

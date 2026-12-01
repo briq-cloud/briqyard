@@ -59,7 +59,18 @@ impl Builder {
     /// An image as if built, for tests of what clones one: its record, its dataset and the
     /// snapshot machines clone. `reference` pins a digest, so `ensure` asks no registry.
     pub(crate) async fn seed(&self, reference: &str, config: ImageConfig) -> Result<Image> {
-        self.seed_with_config_digest(reference, config, "").await
+        self.seed_with_config_digest(reference, config, "", 8).await
+    }
+
+    /// `seed` at a root disk size: the image's volume is that size, as a build makes it.
+    pub(crate) async fn seed_sized(
+        &self,
+        reference: &str,
+        config: ImageConfig,
+        root_gb: u32,
+    ) -> Result<Image> {
+        self.seed_at(reference, config, "", root_gb, u64::from(root_gb) << 30)
+            .await
     }
 
     pub(crate) async fn seed_with_config_digest(
@@ -67,6 +78,19 @@ impl Builder {
         reference: &str,
         config: ImageConfig,
         config_digest: &str,
+        root_gb: u32,
+    ) -> Result<Image> {
+        self.seed_at(reference, config, config_digest, root_gb, 1 << 20)
+            .await
+    }
+
+    async fn seed_at(
+        &self,
+        reference: &str,
+        config: ImageConfig,
+        config_digest: &str,
+        root_gb: u32,
+        bytes: u64,
     ) -> Result<Image> {
         let r: Reference = reference.parse()?;
         let digest = r.digest().context("the reference pins no digest")?;
@@ -74,12 +98,12 @@ impl Builder {
             r#ref: reference.to_string(),
             digest: digest.to_string(),
             config_digest: config_digest.into(),
-            key: self.key(digest),
+            key: self.key(digest, root_gb),
             config,
-            size_gb: self.root_gb,
+            size_gb: root_gb,
             built_at: Utc::now(),
         };
-        self.zfs.create(&image.dataset(), 1 << 20).await?;
+        self.zfs.create(&image.dataset(), bytes).await?;
         self.zfs.snapshot(&image.dataset(), SNAP).await?;
         write_private(&self.meta_path(&image.key), &serde_json::to_vec(&image)?)?;
         Ok(image)

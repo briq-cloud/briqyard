@@ -188,7 +188,11 @@ impl Manager {
                 .is_none_or(|current| current.reference.phase == Phase::Settled),
             "assigned image update requires a settled source"
         );
-        let image = self.inner.images.ensure(reference).await?;
+        let image = self
+            .inner
+            .images
+            .ensure(reference, update.target.root_disk_gb)
+            .await?;
         let source_guid = self.inner.zfs.guid(&update.target.root_dataset()).await?;
         anyhow::ensure!(
             source_guid

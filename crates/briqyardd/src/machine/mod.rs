@@ -239,6 +239,10 @@ pub struct Record {
     /// makes the root disk again (ADR 0024).
     #[serde(default)]
     pub root_key: String,
+    /// The root disk's size in GB, fixed for its life (ADR 0153): the image it is made from is
+    /// built at it. 0 in a record from before: `migrate` reads it as the host's default.
+    #[serde(default)]
+    pub root_disk_gb: u32,
     #[serde(default)]
     pub entrypoint: Option<Vec<String>>,
     #[serde(default)]
@@ -430,14 +434,18 @@ impl Record {
 
     /// Brings a record written by an earlier daemon to the current shape: `sleep` was `""`
     /// for never, `state_changed_at` did not exist (its best stand-in is `updated_at`), nor
-    /// `root_key` (the root disk was always made from the record's image).
-    fn migrate(&mut self) {
+    /// `root_key` (the root disk was always made from the record's image), nor `root_disk_gb`
+    /// (every root disk was the host's `default_root_gb`).
+    fn migrate(&mut self, default_root_gb: u32) {
         self.sleep = sleep_setting(&self.sleep);
         if self.state_changed_at == DateTime::<Utc>::default() {
             self.state_changed_at = self.updated_at;
         }
         if self.root_key.is_empty() {
             self.root_key = self.image_key.clone();
+        }
+        if self.root_disk_gb == 0 {
+            self.root_disk_gb = default_root_gb;
         }
     }
 }

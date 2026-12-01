@@ -32,6 +32,7 @@ impl Manager {
                 .sandbox_device
                 .as_ref()
                 .map(|d| d.gb()),
+            pool.artifact.recipe.root_disk_gb,
         )?;
         let request = api::CreateMachineRequest {
             namespace: pool.namespace.clone(),
@@ -42,6 +43,7 @@ impl Manager {
                 size_gb,
                 mount: "/work".into(),
             }),
+            root_disk_gb: Some(pool.artifact.recipe.root_disk_gb),
             sleep: "never".into(),
             fork: Some(api::ForkSpec {
                 consistency: None,

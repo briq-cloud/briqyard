@@ -323,3 +323,20 @@ async fn volume_free_pool_slot_is_claimed_by_a_volume_free_create_only() {
     assert_eq!(current.launch_identity, before.launch_identity);
     assert_eq!(bounded(h.m.create(request)).await.unwrap().id, accepted.id);
 }
+
+#[tokio::test]
+async fn a_slot_is_claimed_only_by_a_create_at_its_own_root() {
+    let (h, seed, slot) = bounded(pool()).await;
+    let mut other = destination(seed.clone());
+    other.root_disk_gb = Some(25);
+    assert!(bounded(h.m.select_unbound_assignment(&other))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!crate::machine::warm::ready_slot(&slot.snapshot()));
+    assert_eq!(slot.snapshot().root_disk_gb, 8);
+    let mut same = destination(seed);
+    same.root_disk_gb = Some(8);
+    let claimed = bounded(h.m.select_unbound_assignment(&same)).await.unwrap();
+    assert_eq!(claimed.unwrap().snapshot().id, slot.snapshot().id);
+}

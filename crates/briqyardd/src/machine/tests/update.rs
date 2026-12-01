@@ -223,7 +223,7 @@ async fn a_root_disk_is_made_from_the_image_the_cache_has_for_it_now() {
     // it): the root disk comes from the image as the cache answers for its reference.
     let h = harness("10.64.0.0/22", 4096).await;
     h.ready().await;
-    let im = h.m.inner.images.ensure(IMAGE).await.unwrap();
+    let im = h.m.inner.images.ensure(IMAGE, 8).await.unwrap();
     let e = h.add("m_y", state::STOPPED, 256);
     h.disks(&e).await;
     {
@@ -274,7 +274,7 @@ async fn a_root_disk_is_made_again_only_once_no_backup_runs() {
         (up.state.as_str(), up.image.as_str()),
         (state::RUNNING, IMAGE2)
     );
-    let key = h.m.inner.images.ensure(IMAGE2).await.unwrap().key;
+    let key = h.m.inner.images.ensure(IMAGE2, 8).await.unwrap().key;
     assert_eq!(h.stored("m_x").unwrap().root_key, key);
 }
 
@@ -481,7 +481,7 @@ async fn a_volume_never_shrinks_and_grows_within_the_quota_and_the_pool() {
         .answer("used,available", &format!("0\n{}\n", 1u64 << 30));
     assert_eq!(
         refused(h.m.update("m_v", grow_to(4), None).await),
-        "the host is full: the pool has 1.0 GB free, the volume asks 2 GB"
+        "the host is full: the pool has 1.0 GB free, the disks ask 2 GB"
     );
     h.pool
         .answer("used,available", &format!("0\n{}\n", 1u64 << 40));

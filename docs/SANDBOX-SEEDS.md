@@ -8,9 +8,13 @@ private registry credentials are rejected for its registry. The operator builder
 `template_build: sandbox-ready-v1` without caller configuration. Its internal raw data
 device is never mounted and is charged to the operator namespace. It is not a team source.
 
-A recipe is image, size, init and volume. The same image and size may be approved with and
+A recipe is image, size, init, volume and root disk. The same image and size may be approved with and
 without a volume (`volume_gb: 2` and `volume_gb: 0`); each shape is its own builder, seed and
-pool (ADR 0091). The builder names its shape as a create does: `volume: {size_gb, mount: "/work"}`
+pool (ADR 0091). `root_disk_gb` is optional and defaults to the host's `root_disk_gb`; it must be one of
+`root_disk_sizes_gb`, and the same shape may be approved at several roots (ADR 0153). The builder asks for its
+root as a create does (`root_disk_gb`) and the seal records it. A create names the seed's root (absent: the
+host's default) and is refused for another; a root disk is never grown after the clone. Unbound warm slots are
+made at their seed's root and claimed only by a create at it. The builder names its shape as a create does: `volume: {size_gb, mount: "/work"}`
 for the recipe with a volume, no `volume` for the volume-free one. A volume-free seed has two
 drives (root, config) and its guest has no `/dev/vdc`.
 

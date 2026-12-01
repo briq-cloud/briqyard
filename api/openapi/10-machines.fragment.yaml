@@ -148,6 +148,7 @@
         files: { type: array, items: { $ref: "#/components/schemas/File" }, description: "empty: for a restore, the backup's; a disk fork keeps its disk's copy (ADR 0097)" }
         size: { allOf: [{ $ref: "#/components/schemas/Size" }], description: "absent or all-zero: inherit a named memory template's or backup's size; ordinary creates require a valid size. An explicit empty object is invalid" }
         volume: { $ref: "#/components/schemas/VolumeSpec" }
+        root_disk_gb: { type: integer, minimum: 1, description: "the root disk's size in GB, one of the host's `root_disk_sizes_gb` (ADR 0153); absent: the host's `root_disk_gb`. 400 `invalid` naming the sizes the host offers for another size, and for a fork or a restore, which keep their source's root disk. A sandbox seed create names the seed's root (absent: the host's default) and is refused for another. A daemon from before the field ignores it and makes the default root disk; a client reads the machine's `root_disk_gb` to see which it got" }
         ports: { type: array, items: { type: integer }, description: "empty: for a disk fork and a restore, the source's" }
         sleep: { type: string, description: '"30m", "2h", "7d" or "never"; stops the machine after that long without use' }
         restart: { $ref: "#/components/schemas/RestartPolicy" }
@@ -206,6 +207,7 @@
         hostname: { type: string, description: "`<name>.internal`, follows the name" }
         machine_host: { type: string, description: "`<id>.vm.internal`, this exact machine" }
         size: { $ref: "#/components/schemas/Size" }
+        root_disk_gb: { type: integer, description: "the root disk's size in GB, fixed for its life (ADR 0153); absent from a daemon from before the field, whose root disks are all the host's default" }
         runtime_class: { type: string, description: "`default`, or the class it was created under (ADR 0088); a `nested` machine is stopped the plain way when a stop asks to suspend (the event says `suspend: refused (runtime class nested)`)" }
         volume: { $ref: "#/components/schemas/VolumeSpec" }
         ports: { type: array, items: { type: integer } }
@@ -406,6 +408,7 @@
         clone_profile: { type: string, description: "present only on an immutable sealed template; init-ready-v1 holds before the first workload exec" }
         source_host: { type: string }
         clone_size: { $ref: "#/components/schemas/Size" }
+        clone_root_disk_gb: { type: integer, description: "the sealed seed's root disk in GB (ADR 0153); absent from a daemon from before the field" }
         clone_ram_marker: { type: string, description: "init RAM marker inherited and checked on memory restore" }
         clone_generation: { type: string, description: "immutable sealed artifact generation" }
     MachineStats:

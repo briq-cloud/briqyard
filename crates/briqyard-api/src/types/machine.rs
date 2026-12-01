@@ -27,6 +27,11 @@ pub struct CreateMachineRequest {
     pub size: Size,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<VolumeSpec>,
+    /// The root disk's size in GB: one the host lists (`root_disk_sizes_gb`), absent the
+    /// host's default. A fork keeps its source's root and a restore the backup's: both refuse
+    /// the field. A daemon from before the field ignores it and makes the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_disk_gb: Option<u32>,
     #[serde(default)]
     pub ports: Vec<u16>,
     /// How long without use before the machine stops: "30m", "2h", "7d", or "never"/"".
@@ -98,6 +103,10 @@ pub struct SandboxSeed {
     pub snapshot: String,
     pub generation: String,
     pub request_id: String,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl CreateMachineRequest {
@@ -249,6 +258,10 @@ pub struct Machine {
     pub hostname: String,
     pub machine_host: String,
     pub size: Size,
+    /// The root disk's size in GB, fixed for its life (ADR 0153); 0 from a daemon that does
+    /// not say.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub root_disk_gb: u32,
     /// The runtime class it runs under: `default`, or one the host's configuration names
     /// (ADR 0088). Fixed for its life.
     #[serde(default, skip_serializing_if = "String::is_empty")]

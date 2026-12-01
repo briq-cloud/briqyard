@@ -372,6 +372,9 @@ pub struct Snapshot {
     pub source_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clone_size: Option<Size>,
+    /// The sealed seed's root disk in GB (ADR 0153); absent from a daemon from before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_root_disk_gb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clone_ram_marker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

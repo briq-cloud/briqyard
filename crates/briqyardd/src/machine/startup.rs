@@ -405,7 +405,7 @@ impl Manager {
             records
         };
         for mut r in records {
-            r.migrate();
+            r.migrate(self.inner.cfg.root_disk_gb);
             self.inner.events.floor(r.version);
             let id = r.id.clone();
             self.inner

@@ -17,7 +17,21 @@ async fn source_shaped(
     enabled: bool,
     volume: Option<u32>,
 ) -> (Harness, Arc<Entry>, api::SandboxSeed) {
+    source_rooted(enabled, volume, None).await
+}
+/// `source_shaped` with the seed's recipe at `root` GB (none: the host's default, 8).
+async fn source_rooted(
+    enabled: bool,
+    volume: Option<u32>,
+    root: Option<u32>,
+) -> (Harness, Arc<Entry>, api::SandboxSeed) {
+    // A seed at another root is approved beside the host's default one.
+    let roots = match root {
+        Some(_) => vec![root, None],
+        None => vec![None],
+    };
     let h = harness_config(|c| {
+        c.root_disk_sizes_gb = vec![8, 25, 50];
         c.token = "test-admin".into();
         c.jailer = "/mock/jailer".into();
         c.capacity.memory_mb = 8192;
@@ -30,16 +44,21 @@ async fn source_shaped(
         // volume (none, or 2 GiB at /work) is what picks one.
         c.templates.sandbox_recipes = [2, 0]
             .into_iter()
-            .map(|volume_gb| crate::config::SandboxRecipe {
-                image: ALPINE.into(),
-                image_config_digest: ALPINE_CONFIG_DIGEST.into(),
-                init_sha256: hex::encode(Sha256::digest(b"init")),
-                size: api::Size {
-                    vcpus: 1,
-                    memory_mb: 256,
-                    cpu_millis: None,
-                },
-                volume_gb,
+            .flat_map(|volume_gb| {
+                roots
+                    .iter()
+                    .map(move |&root_disk_gb| crate::config::SandboxRecipe {
+                        image: ALPINE.into(),
+                        image_config_digest: ALPINE_CONFIG_DIGEST.into(),
+                        init_sha256: hex::encode(Sha256::digest(b"init")),
+                        size: api::Size {
+                            vcpus: 1,
+                            memory_mb: 256,
+                            cpu_millis: None,
+                        },
+                        volume_gb,
+                        root_disk_gb,
+                    })
             })
             .collect();
     })
@@ -65,6 +84,7 @@ async fn source_shaped(
                     ..Default::default()
                 },
                 ALPINE_CONFIG_DIGEST,
+                root.unwrap_or(8),
             )
             .await
             .unwrap();
@@ -81,6 +101,7 @@ async fn source_shaped(
                     size_gb,
                     mount: "/work".into(),
                 }),
+                root_disk_gb: root,
                 ..Default::default()
             },
             None,
@@ -369,7 +390,7 @@ async fn sandbox_recipe_artifact_and_create_match_full_cpu_representations_only(
         cpu_millis: Some(1000),
         ..implicit
     };
-    assert!(h.m.sandbox_recipe(ALPINE, explicit, Some(2)).is_ok());
+    assert!(h.m.sandbox_recipe(ALPINE, explicit, Some(2), 8).is_ok());
     let record = source.snapshot();
     let artifact = record.snapshots[0].clone_artifact.as_ref().unwrap();
     let mut represented = artifact.clone();
@@ -403,7 +424,7 @@ async fn sandbox_recipe_artifact_and_create_match_full_cpu_representations_only(
             ..explicit
         },
     ] {
-        assert!(h.m.sandbox_recipe(ALPINE, size, Some(2)).is_err());
+        assert!(h.m.sandbox_recipe(ALPINE, size, Some(2), 8).is_err());
         let mut changed = artifact.clone();
         changed.recipe.size = size;
         assert!(h.m.check_sandbox_artifact(&record, &changed).is_err());
@@ -481,7 +502,7 @@ async fn volume_seed_refuses_volume_free_and_misshapen_creates() {
     let (h, _, seed) = source().await;
     // Both shapes are approved for this image and size, so only the seed's own device decides.
     let free = volume_free(destination(seed.clone()));
-    assert!(h.m.sandbox_recipe(ALPINE, free.size, None).is_ok());
+    assert!(h.m.sandbox_recipe(ALPINE, free.size, None, 8).is_ok());
     let Err(error) = h.m.record(free, None).await else {
         panic!("a volume-free create must not claim a volume seed");
     };
@@ -543,4 +564,81 @@ async fn both_seed_shapes_sync_before_sealing() {
             .unwrap();
         assert!(sync < pause);
     }
+}
+
+#[tokio::test]
+async fn a_seed_sealed_at_a_root_serves_only_creates_at_that_root() {
+    let (h, source, seed) = source_rooted(false, Some(2), Some(25)).await;
+    let record = source.snapshot();
+    assert_eq!(record.root_disk_gb, 25);
+    let artifact = record.snapshots[0].clone_artifact.as_ref().unwrap();
+    assert_eq!(
+        artifact.recipe.root_disk_gb, 25,
+        "sealed at the builder's root"
+    );
+    // The host default is approved too, so 8 is refused by the seed itself; 50 is listed but
+    // not approved for this image. Neither consumes a destination.
+    for (root, why) in [
+        (None, "root mismatch"),
+        (Some(8), "root mismatch"),
+        (Some(50), "not operator approved"),
+    ] {
+        let mut request = destination(seed.clone());
+        request.root_disk_gb = root;
+        let Err(error) = h.m.record(request, None).await else {
+            panic!("root {root:?} must not claim a 25 GB seed");
+        };
+        assert!(error.to_string().contains(why), "{root:?}: {error}");
+    }
+    assert_eq!(h.m.inner.machines.lock().unwrap().len(), 1);
+    let mut request = destination(seed);
+    request.root_disk_gb = Some(25);
+    let (e, _) = h.m.record(request, None).await.unwrap();
+    assert_eq!(e.snapshot().root_disk_gb, 25);
+    assert_eq!(e.snapshot().image_key, artifact.recipe.image_key);
+}
+
+#[tokio::test]
+async fn a_default_seed_refuses_another_root_and_still_serves_the_default() {
+    let (h, _, seed) = source().await;
+    for root in [Some(25), Some(50)] {
+        let mut request = destination(seed.clone());
+        request.root_disk_gb = root;
+        assert!(h.m.record(request, None).await.is_err(), "{root:?}");
+    }
+    assert_eq!(h.m.inner.machines.lock().unwrap().len(), 1);
+    let mut request = destination(seed);
+    request.root_disk_gb = Some(8);
+    assert!(h.m.record(request, None).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_builder_is_approved_at_its_recipes_root_only() {
+    let (h, _, _) = source_rooted(false, Some(2), Some(25)).await;
+    h.namespace("other");
+    let builder = |root: Option<u32>| api::CreateMachineRequest {
+        namespace: "other".into(),
+        name: "builder".into(),
+        image: ALPINE.into(),
+        size: image_size(),
+        template_build: Some(guest::SANDBOX_READY_V1.into()),
+        start: Some(true),
+        volume: Some(api::VolumeSpec {
+            size_gb: 2,
+            mount: "/work".into(),
+        }),
+        root_disk_gb: root,
+        ..Default::default()
+    };
+    // 30 is not a root the host lists, 50 is listed but no recipe is approved at it.
+    for root in [Some(30), Some(50)] {
+        let Err(error) = h.m.record(builder(root), None).await else {
+            panic!("a builder at {root:?} has no recipe");
+        };
+        assert!(
+            error.to_string().contains("not operator approved"),
+            "{error}"
+        );
+    }
+    assert!(h.m.record(builder(Some(25)), None).await.is_ok());
 }

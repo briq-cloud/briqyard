@@ -290,22 +290,26 @@ fn records_from_before_are_migrated() {
     r.sleep = String::new();
     r.state_changed_at = DateTime::<Utc>::default();
     r.root_key.clear();
-    r.migrate();
+    r.root_disk_gb = 0;
+    r.migrate(8);
     assert_eq!(r.sleep, "never");
     assert_eq!(r.state_changed_at, r.updated_at);
     assert_eq!(
         r.root_key, r.image_key,
         "the root disk was made from its image"
     );
+    assert_eq!(r.root_disk_gb, 8, "every root disk was the host's default");
     // A current record is left alone.
     let mut r = record();
     r.state_changed_at = r.updated_at + chrono::Duration::seconds(5);
     r.root_key = "older".into();
+    r.root_disk_gb = 25;
     let before = r.clone();
-    r.migrate();
+    r.migrate(8);
     assert_eq!(r.sleep, before.sleep);
     assert_eq!(r.state_changed_at, before.state_changed_at);
     assert_eq!(r.root_key, "older");
+    assert_eq!(r.root_disk_gb, 25);
     // One representation of "never", whatever the API was sent.
     assert_eq!(sleep_setting(""), "never");
     assert_eq!(sleep_setting("  "), "never");

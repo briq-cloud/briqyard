@@ -616,7 +616,7 @@ async fn assigned_image_root_swap_recovers_each_zfs_rename_boundary() {
         assert!(update.root_swap.is_none());
         let root = update.target.root_dataset();
         let next = format!("{root}.next");
-        let resolved_image = h.m.inner.images.ensure(&image).await.unwrap();
+        let resolved_image = h.m.inner.images.ensure(&image, 8).await.unwrap();
         let source_guid = h.pool.zfs.guid(&root).await.unwrap();
         let suffix = sha(format!(
             "{}:{}:{}",

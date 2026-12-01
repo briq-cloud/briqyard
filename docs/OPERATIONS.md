@@ -213,7 +213,8 @@ grep "mirror failed"`); `image_pulled` events say `through <mirror>` when it ser
 | `runtime_classes` | none | Kernels served besides `kernel` (the `default` class), by name (ADR 0088); see [Runtime classes](#runtime-classes-adr-0088) |
 | `kernel_args` | none | Appended to the boot arguments, which start with `console=ttyS0 quiet`: the console carries the kernel's errors and panics only, each line stamped (`printk.time=1`, which tells the kernel's lines from the program's, ADR 0115). `loglevel=7` brings every boot message back (ADR 0093) |
 | `pci` | `false` | Firecracker's PCI transport (needs a guest kernel with PCI) |
-| `root_disk_gb` | `8` | Size of every root disk (thin) |
+| `root_disk_gb` | `8` | Size of a root disk unless the create asks for another (thin: only written blocks take space) |
+| `root_disk_sizes_gb` | `[root_disk_gb]` | The root disk sizes a create may ask for with `root_disk_gb` (`briqyard create --root-disk-gb`), 1 to 256, holding `root_disk_gb`; any other size is 400, naming these. Each size is an image variant the host builds on first use, a seed per size (below), and a pool check that counts the root with the volume (ADR 0153). Roots stay thin, unbilled and out of namespace quotas |
 | `image_keep_days` | `14` | An image no machine uses is removed this long after it was built; under disk pressure, sooner (ADR 0021) |
 | `usage_keep_days` | `90` | Closed hours of usage (`GET /v1/usage`) are kept this long, then removed by the tick |
 | `events_keep_days` | `7` | Events (`GET /v1/events`, ADR 0019) are kept this long, and at most 100,000 lines per host; whole hours go, the newest always stays. Repeats of `session_opened`, `quota_exceeded`, `ready` and `not_ready` within 10 minutes of their line are one line with `count` (ADR 0047) |
@@ -321,7 +322,7 @@ A connection to a sleeping machine wakes it, and waits for its boot.
 | `byard/jail` | A filesystem mounted at `jail_dir`: `zfs list byard/jail` is what the jails and the suspended machines hold |
 | `byard/state`, `byard/run`, `byard/images` | Filesystems mounted at `<data_dir>/state`, `run`, `images`: nothing the daemon writes about a machine is on `/` (ADR 0026). Never mounted over files: a directory that already holds some is refused at start |
 | `/etc/briqyard/config.yaml` | The config (`0600`: the host's token is in it); `pool.key` beside it on a host with a file key |
-| `byard/images/<key>` | A root disk per image, with its `@base` snapshot |
+| `byard/images/<key>` | A root disk per image and root size (ADR 0153), with its `@base` snapshot |
 | `byard/m/<machine>/root`, `.../data` | A machine's disks |
 | `byard/m/<machine>/root.r_<n>`, `.../data.r_<n>` | Disks a restore retired, kept while a newer snapshot or a fork needs them (ADR 0031) |
 

@@ -71,6 +71,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                         cpu_millis: a.cpu_millis,
                     },
                     volume,
+                    root_disk_gb: a.root_disk_gb,
                     ports: a.ports.clone(),
                     sleep: a.sleep.clone(),
                     restart: None,

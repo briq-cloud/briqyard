@@ -43,7 +43,7 @@ async fn creation_image_swap_full_startup_recovers_each_durable_boundary() {
         let mut update: UpdateIntent = h.m.inner.store.get(UPDATES, &id).unwrap().unwrap();
         let root = before.root_dataset();
         let next = format!("{root}.next");
-        let resolved = h.m.inner.images.ensure(&image).await.unwrap();
+        let resolved = h.m.inner.images.ensure(&image, 8).await.unwrap();
         let source_guid = h.pool.zfs.guid(&root).await.unwrap();
         assert_eq!(
             update.creation_source.as_ref().unwrap().root.guid,

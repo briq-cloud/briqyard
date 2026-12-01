@@ -56,7 +56,7 @@ pub(super) async fn create_machine(
         }
     }
     if let Some(seed) = &req.sandbox_seed {
-        check_sandbox_selector(&st, seed, req.size).await?;
+        check_sandbox_selector(&st, seed, req.size, req.root_disk_gb).await?;
     }
     if req.fork.is_some() && req.restore.is_some() {
         return Err(err(
@@ -778,6 +778,7 @@ pub(super) async fn check_sandbox_selector(
     st: &Arc<AppState>,
     seed: &api::SandboxSeed,
     size: api::Size,
+    root_disk_gb: Option<u32>,
 ) -> Result<String, Refusal> {
     let host = st
         .reg
@@ -849,13 +850,14 @@ pub(super) async fn check_sandbox_selector(
             && s.memory
             && s.clone_size
                 .is_some_and(|source| source.matches_sandbox_resources(&size))
+            && root_disk_gb.is_none_or(|root| s.clone_root_disk_gb == Some(root))
             && s.source_host.as_deref() == Some(&daemon.host_id)
     });
     if !valid {
         return Err(err(
             StatusCode::CONFLICT,
             "capability_unsupported",
-            "sandbox snapshot generation/profile/size/source-host mismatch",
+            "sandbox snapshot generation/profile/size/root/source-host mismatch",
         ));
     }
     Ok(host.id)
