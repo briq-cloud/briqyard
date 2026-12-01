@@ -315,3 +315,17 @@ async fn sealed_create_requires_explicit_start_and_accepts_a_null_volume() {
     request.start = Some(true);
     assert_eq!(request.check_sandbox_seed(), Ok(()));
 }
+
+#[test]
+fn placement_lineages_are_in_the_openapi_schema() {
+    let doc: serde_yaml::Value = serde_yaml::from_str(api::OPENAPI).unwrap();
+    let schemas = &doc["components"]["schemas"];
+    assert_eq!(
+        schemas["PlacementRequirement"]["properties"]["volume_from"]["$ref"].as_str(),
+        Some("#/components/schemas/PlacementVolumeSource")
+    );
+    assert_eq!(
+        schemas["PlacementDecision"]["properties"]["volume"]["$ref"].as_str(),
+        Some("#/components/schemas/PlacementVolumeDecision")
+    );
+}

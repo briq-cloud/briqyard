@@ -212,10 +212,25 @@
         role: { type: string, enum: [gateway, consumer] }
         size: { $ref: "#/components/schemas/Size" }
         volume_gb: { type: integer }
+        volume_from: { $ref: "#/components/schemas/PlacementVolumeSource" }
         runtime_class: { type: string }
         memory_profile: { type: string }
         egress_siblings: { type: boolean }
         sandbox_seeds: { type: array, items: { $ref: "#/components/schemas/PlacementSeed" }, description: "`consumer` only: a seed that is on a host of a region walked and passes its check is used there, else the placement is `cold`" }
+    PlacementVolumeSource:
+      type: object
+      additionalProperties: false
+      required: [lineage, host]
+      properties:
+        lineage: { type: string, description: "lineage identifier on `host`" }
+        host: { type: string, description: "host of that lineage" }
+    PlacementVolumeDecision:
+      type: object
+      additionalProperties: false
+      required: [hit]
+      properties:
+        hit: { type: boolean, description: "whether the chosen host has the lineage" }
+        reason: { type: string, enum: [capacity, busy, host_unavailable, namespace], description: "why the preferred lineage host was missed" }
     PlacementSeed:
       type: object
       additionalProperties: false
@@ -233,6 +248,7 @@
         binding: { type: string, enum: [new, existing], description: "`new`: the admission pinned the namespace; `existing`: it already was" }
         mode: { type: string, enum: [cold, sandbox-seed] }
         seed: { $ref: "#/components/schemas/PlacementSeed" }
+        volume: { $ref: "#/components/schemas/PlacementVolumeDecision" }
         regions:
           type: array
           description: "the outcome of each region walked: evidence, not a promise"
