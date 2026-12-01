@@ -26,3 +26,10 @@ jobs:
           sudo zpool create nativeprobe "$RUNNER_TEMP/probe.img"
           sudo zpool status nativeprobe | tee -a "$GITHUB_STEP_SUMMARY"
           sudo zpool destroy nativeprobe
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: matrix.runner == 'ubuntu-24.04'
+        with:
+          persist-credentials: false
+      - name: Volume lineage mechanics
+        if: matrix.runner == 'ubuntu-24.04'
+        run: sudo bash hack/probe-volume-lineage.sh | tee -a "$GITHUB_STEP_SUMMARY"
