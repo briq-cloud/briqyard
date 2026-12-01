@@ -18,6 +18,9 @@ PAR=${PAR:-16}
 PAR_MB=${PAR_MB:-100}
 
 cleanup() {
+  local p
+  for p in $(jobs -p); do kill "$p" 2>/dev/null || true; done
+  wait 2>/dev/null || true
   zpool destroy -f "$POOL" 2>/dev/null || true
   rm -rf "$DIR"
 }
@@ -33,11 +36,15 @@ wait_dev() {
     if [ -e "$(dev "$1")" ]; then t=$(now); ms "$t0" "$t"; return; fi
     sleep 0.05
   done
-  echo "timeout"
+  echo "no device link for $1 after 10 s" >&2
+  exit 1
 }
+fail() { echo "FAILED: $*" >&2; exit 1; }
+check() { local what=$1; shift; "$@" || fail "$what"; }
+has_seal() { zfs list -H -t snapshot -o name -r "$POOL/v/$1" | grep -q "@p-$2$"; }
 prop_mb() { echo $(($(zfs get -Hp -o value "$1" "$POOL/$2") / MB)); }
 alloc_mb() { echo $(($(zpool get -Hp -o value allocated "$POOL") / MB)); }
-count() { zfs list -H -t "$1" -r "$POOL/$2" 2>/dev/null | wc -l; }
+count() { zfs list -H -t "$1" -r "$POOL/$2" | wc -l; }
 churn() {
   local d=$1 ref=${2:-$DIR/ref} off
   off=$((RANDOM % (WORK_MB - CHURN_MB)))
@@ -59,9 +66,10 @@ publish() {
   done
 }
 # The lineage's tidy, repeated until nothing goes: a non-head dataset without snapshots, then a
-# snapshot other than the head's seal that nothing clones. An empty head deletes everything.
+# snapshot other than the head's seal and the generations readers named that nothing clones.
+# An empty head deletes everything.
 tidy() {
-  local l=$1 head=$2 changed=1 ds s c
+  local l=$1 head=$2 keep=${3:-} changed=1 ds s c
   while [ "$changed" = 1 ]; do
     changed=0
     for ds in $(zfs list -H -o name -t volume -r "$POOL/v/$l"); do
@@ -70,15 +78,18 @@ tidy() {
     done
     for s in $(zfs list -H -o name -t snapshot -r "$POOL/v/$l"); do
       [ "$s" = "$POOL/v/$l/$head@p-$head" ] && continue
+      [ -n "$keep" ] && [[ "$s" == *"@p-$keep" ]] && continue
       c=$(zfs get -H -o value clones "$s")
       if [ -z "$c" ] || [ "$c" = "-" ]; then zfs destroy "$s"; changed=1; fi
     done
   done
 }
+# A clone of a generation, found by its seal's name wherever promotes moved the seal.
 attach() {
-  local l=$1 gen=$2 m=$3
+  local l=$1 gen=$2 m=$3 seal
+  seal=$(zfs list -H -o name -t snapshot -r "$POOL/v/$l" | grep "@p-$gen$") || fail "no seal of $gen in lineage $l"
   zfs create -p "$POOL/m/$m"
-  zfs clone "$POOL/v/$l/$gen@p-$gen" "$POOL/m/$m/data"
+  zfs clone "$seal" "$POOL/m/$m/data"
   wait_dev "m/$m/data" >/dev/null
   head -c $((WORK_MB * MB)) "$(dev "m/$m/data")" > "$DIR/ref-$m"
 }
@@ -99,21 +110,28 @@ echo
 echo "## Footprint"
 echo
 mk m/r0/data
-echo "- new 1 GiB volume: refreservation $(zfs get -H -o value refreservation "$POOL/m/r0/data"), used $(prop_mb used m/r0/data) MB"
+rr=$(zfs get -H -o value refreservation "$POOL/m/r0/data"); u0=$(prop_mb used m/r0/data)
+echo "- new 1 GiB volume: refreservation $rr, used $u0 MB"
+check "a new volume is sparse" [ "$rr" = none ] && check "a new volume uses nothing" [ "$u0" -le 1 ]
 head -c $((WORK_MB * MB)) /dev/urandom > "$DIR/ref"
 dd if="$DIR/ref" of="$(dev m/r0/data)" bs=1M conv=fsync status=none
-echo "- after $WORK_MB MB written: used $(prop_mb used m/r0/data) MB, referenced $(prop_mb referenced m/r0/data) MB"
+u1=$(prop_mb used m/r0/data)
+echo "- after $WORK_MB MB written: used $u1 MB, referenced $(prop_mb referenced m/r0/data) MB"
+check "a volume uses what was written" [ "$u1" -ge "$WORK_MB" ] && check "and not more" [ "$u1" -le $((WORK_MB + 16)) ]
 t0=$(now); zfs rename "$POOL/m/r0/data" "$POOL/v/a/r0"; t1=$(now)
 link=$(wait_dev v/a/r0)
 zfs snapshot "$POOL/v/a/r0@p-r0"
 zfs create -p "$POOL/m/f"
 zfs clone "$POOL/v/a/r0@p-r0" "$POOL/m/f/data"; wait_dev m/f/data >/dev/null
-echo "- clone of it, nothing written: used $(prop_mb used m/f/data) MB, written $(prop_mb written m/f/data) MB"
-churn "$(dev m/f/data)"
-head -c $((WORK_MB * MB)) "$DIR/ref" > /dev/null
-echo "- clone after $CHURN_MB MB rewritten: used $(prop_mb used m/f/data) MB, written $(prop_mb written m/f/data) MB; pool $(alloc_mb) MB allocated"
+u2=$(prop_mb used m/f/data)
+echo "- clone of it, nothing written: used $u2 MB, written $(prop_mb written m/f/data) MB"
+check "a fresh clone uses nothing" [ "$u2" -le 1 ]
+cp "$DIR/ref" "$DIR/ref-f"
+churn "$(dev m/f/data)" "$DIR/ref-f"
+u3=$(prop_mb used m/f/data)
+echo "- clone after $CHURN_MB MB rewritten: used $u3 MB, written $(prop_mb written m/f/data) MB; pool $(alloc_mb) MB allocated"
+check "a clone uses only what it rewrote" [ "$u3" -ge "$CHURN_MB" ] && check "and not more" [ "$u3" -le $((CHURN_MB + 16)) ]
 zfs destroy "$POOL/m/f/data"
-dd if="$(dev v/a/r0)" of="$DIR/ref" bs=1M count="$WORK_MB" status=none
 echo "- first publish (rename from the machine into the lineage): $(ms "$t0" "$t1") ms, device link after $link ms"
 echo
 
@@ -169,7 +187,7 @@ echo
 # --- Deleting a lineage while a reader lives ---------------------------------------------
 echo "## Delete with a live reader"
 echo
-if out=$(zfs destroy -r "$POOL/v/a" 2>&1); then echo "- \`destroy -r\` of the lineage with a live reader: succeeded"; else echo "- \`destroy -r\` of the lineage with a live reader: refused (\`$(echo "$out" | head -1)\`)"; fi
+if out=$(zfs destroy -r "$POOL/v/a" 2>&1); then fail "destroy -r of a lineage with a live reader succeeded"; else echo "- \`destroy -r\` of the lineage with a live reader: refused (\`$(echo "$out" | head -1)\`)"; fi
 for m in $(zfs list -H -o name -t volume -r "$POOL/m"); do zfs destroy "$m"; done
 t0=$(now); zfs destroy -r "$POOL/v/a"; t1=$(now)
 echo "- after its readers are destroyed: \`destroy -r\` in $(ms "$t0" "$t1") ms; pool $(alloc_mb) MB allocated"
@@ -189,7 +207,7 @@ done
 echo "## Control without promote or tidy"
 echo
 echo "After $GENS publishes: $(count volume v/b) datasets, $(count snapshot v/b) snapshots, pool $(alloc_mb) MB allocated."
-if out=$(zfs destroy "$POOL/v/b/c0" 2>&1); then echo "- destroy of the first generation: succeeded"; else echo "- destroy of the first generation: refused (\`$(echo "$out" | head -1)\`)"; fi
+if out=$(zfs destroy "$POOL/v/b/c0" 2>&1); then fail "the first generation of an untidied chain was destroyed"; else echo "- destroy of the first generation: refused (\`$(echo "$out" | head -1)\`)"; fi
 echo
 
 # --- Promote with a snapshot name collision --------------------------------------------------
@@ -198,7 +216,7 @@ zfs clone "$POOL/v/b/$head@same" "$POOL/v/b/x"; wait_dev v/b/x >/dev/null
 zfs snapshot "$POOL/v/b/x@same"
 echo "## Promote over an equal snapshot name"
 echo
-if out=$(zfs promote "$POOL/v/b/x" 2>&1); then echo "- promote: succeeded"; else echo "- promote: refused (\`$(echo "$out" | head -1)\`)"; fi
+if out=$(zfs promote "$POOL/v/b/x" 2>&1); then fail "a promote over an equal snapshot name succeeded"; else echo "- promote: refused (\`$(echo "$out" | head -1)\`)"; fi
 zfs destroy -r "$POOL/v/b/x"
 echo
 
@@ -227,11 +245,20 @@ done
 # A publisher two generations behind, with a reader pinning the middle generation.
 attach c x33 behind; churn "$(dev m/behind/data)" "$DIR/ref-behind"
 attach c x33 g1; churn "$(dev m/g1/data)" "$DIR/ref-g1"; publish c g1; tidy c g1
+attach c g1 g2; churn "$(dev m/g2/data)" "$DIR/ref-g2"; publish c g2
+# A reader admitted on g1 before g2's publish, not yet cloned: the tidy keeps its generation.
+tidy c g2 g1
+check "the tidy keeps a named reader's generation" has_seal c g1
+# Its clone then finds g1's seal where g2's promote moved it.
 attach c g1 reader; rsum=$(sum_ref "$DIR/ref-reader")
-attach c g1 g2; churn "$(dev m/g2/data)" "$DIR/ref-g2"; publish c g2; tidy c g2
+check "a clone from a moved seal has g1's bytes" [ "$rsum" = "$(sum_ref "$DIR/ref-g1")" ]
+tidy c g2
 t0=$(now); publish c behind; t1=$(now); tidy c behind; t2=$(now)
 [ "$(sum_dev "$(dev m/reader/data)")" = "$rsum" ] || { echo "the reader of the middle generation changed" >&2; exit 1; }
-echo "- a publisher two generations behind (publish $(ms "$t0" "$t1") ms, tidy $(ms "$t1" "$t2") ms), a reader of the middle one still exact: $(count volume v/c) datasets, $(count snapshot v/c) snapshots"
+mid_ds=$(count volume v/c); mid_s=$(count snapshot v/c)
+echo "- a publisher two generations behind (publish $(ms "$t0" "$t1") ms, tidy $(ms "$t1" "$t2") ms), a reader of the middle one still exact: $mid_ds datasets, $mid_s snapshots"
+check "the pinned middle keeps 2 datasets and 3 snapshots" [ "$mid_ds" = 2 ] && check "(snapshots)" [ "$mid_s" = 3 ]
+check "the behind publisher is the head" [ "$(sum_dev "$(dev v/c/behind)")" = "$(sum_ref "$DIR/ref-behind")" ]
 zfs destroy "$POOL/m/reader/data"; tidy c behind
 res=$(expect c behind 1 1)
 echo "- after the reader goes: $res"
@@ -250,11 +277,13 @@ udevadm settle || true
 echo "- rename into a volmode=none parent: $(ms "$t0" "$t1") ms; device node after settle: $([ -e "$(dev v/d/d0)" ] && echo present || echo absent); volmode $(zfs get -H -o value,source volmode "$POOL/v/d/d0" | tr '\t' ' ')"
 zfs set volmode=none "$POOL/v/d/d0"; udevadm settle || true
 echo "- volmode=none set on the renamed volume itself: device node after settle: $([ -e "$(dev v/d/d0)" ] && echo present || echo absent)"
+check "volmode=none set on a volume removes its node" [ ! -e "$(dev v/d/d0)" ]
 zfs snapshot "$POOL/v/d/d0@p-d0"
 zfs create -p "$POOL/m/d1"
 t0=$(now); zfs clone "$POOL/v/d/d0@p-d0" "$POOL/m/d1/data"; t1=$(now)
 link=$(wait_dev m/d1/data)
 echo "- clone into m/: $(ms "$t0" "$t1") ms, device link after $link ms; volmode $(zfs get -H -o value,source volmode "$POOL/m/d1/data" | tr '\t' ' ')"
+check "a clone of a volmode=none volume into m/ has its device" [ -e "$(dev m/d1/data)" ]
 echo
 
 # --- Many clones of one generation written at once ---------------------------------------------
