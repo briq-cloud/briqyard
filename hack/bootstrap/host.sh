@@ -78,6 +78,8 @@ if [ -n "$PRIVATE_ADDRESS" ]; then LISTEN=${LISTEN:-${PRIVATE_ADDRESS%/*}:7420};
 ALLOWED_CLIENTS=${ALLOWED_CLIENTS:-}
 ALLOW_PUBLIC=${ALLOW_PUBLIC:-}
 ARC_GB=${BRIQYARD_ARC_GB:-}
+ZVOL_BLK_MQ=${BRIQYARD_ZVOL_BLK_MQ:-1}
+[ "$ZVOL_BLK_MQ" = 0 ] || [ "$ZVOL_BLK_MQ" = 1 ] || { echo "BRIQYARD_ZVOL_BLK_MQ must be 0 or 1" >&2; exit 1; }
 KEY_FILE=${BRIQYARD_KEY_FILE:-/etc/briqyard/pool.key}
 ARCH=$(uname -m)
 CLASSES=${BRIQYARD_RUNTIME_CLASSES:-}
@@ -638,10 +640,17 @@ if [[ $ZFS_VERSION =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
   fi
 fi
 ZFS_OPTIONS="zfs_arc_max=$((ARC_GB << 30))"
-[ "$ZFS_BLK_MQ" = 0 ] || ZFS_OPTIONS="$ZFS_OPTIONS zvol_use_blk_mq=1"
+if [ "$ZVOL_BLK_MQ" = 0 ]; then
+  ZFS_OPTIONS="$ZFS_OPTIONS zvol_use_blk_mq=0"
+elif [ "$ZFS_BLK_MQ" = 1 ]; then
+  ZFS_OPTIONS="$ZFS_OPTIONS zvol_use_blk_mq=1"
+fi
 echo "options zfs $ZFS_OPTIONS" > /etc/modprobe.d/briqyard-zfs.conf
 echo "$((ARC_GB << 30))" > /sys/module/zfs/parameters/zfs_arc_max
-if [ "$ZFS_BLK_MQ" = 1 ]; then
+if [ "$ZVOL_BLK_MQ" = 0 ]; then
+  echo 0 > /sys/module/zfs/parameters/zvol_use_blk_mq
+  echo "   at most $ARC_GB GB, zvol blk-mq off"
+elif [ "$ZFS_BLK_MQ" = 1 ]; then
   echo 1 > /sys/module/zfs/parameters/zvol_use_blk_mq
   echo "   at most $ARC_GB GB, zvol blk-mq on"
 else

@@ -28,7 +28,7 @@ The script:
 4. installs the briqyard binaries, each checked against the release's checksums;
 5. writes `/etc/briqyard/config.yaml` and the systemd unit, and starts `briqyardd`.
 
-On an existing host, zvols keep their previous queue mode until a reboot, a pool re-import or volume re-creation. See [ADR 0154](adr/0154-zvol-blk-mq.md).
+On an existing host, zvols keep their previous queue mode until a reboot, a pool re-import or volume re-creation. Set `BRIQYARD_ZVOL_BLK_MQ=0` to write an explicit persistent and live `0` instead. See [ADR 0156](adr/0156-zvol-blk-mq.md).
 
 Run it again with another release to upgrade: the running daemon hands its machines over to the new one, and nothing stops.
 
@@ -36,6 +36,7 @@ Run it again with another release to upgrade: the running daemon hands its machi
 |---|---|
 | `BRIQYARD_RELEASE` | Where the binaries come from. Unset, they are read from `./bin` (built with `make`) |
 | `BRIQYARD_POOL_DEVICE` | One device, or two comma-separated for a mirror. A device already in use is refused: nothing is overwritten |
+| `BRIQYARD_ZVOL_BLK_MQ` | `0` opts out of blk-mq and writes `zvol_use_blk_mq=0` persistently and live. Default: `1`, enabled only on OpenZFS 2.4.1 or newer. Supply `0` on each bootstrap that must preserve the opt-out |
 | `BRIQYARD_TOKEN` | The API's token: what the CLI and a control plane present |
 | `ALLOWED_CLIENTS` | Comma-separated networks that may reach the API and the endpoints. Without it (or `PRIVATE_ADDRESS`, or `ALLOW_PUBLIC=1`), both listen on loopback only, in plain HTTP |
 | `PRIVATE_ADDRESS`, `PRIVATE_INTERFACE` | Put the API and the endpoints on a private network, and close the public interface to all but SSH (and `PUBLIC_TCP_PORTS`) |

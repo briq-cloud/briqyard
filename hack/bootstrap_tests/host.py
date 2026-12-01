@@ -18,7 +18,7 @@ ZFS_CACHE = 'echo "== zfs cache' + SCRIPT.split('echo "== zfs cache', 1)[1].spli
 class ZfsCache(unittest.TestCase):
     """Only a durable blk-mq implementation is enabled, persistently and live (ADR 0154)."""
 
-    def run_step(self, version):
+    def run_step(self, version, blk_mq="1", initial_blk_mq=None):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             conf = root / "etc/modprobe.d/briqyard-zfs.conf"
@@ -26,11 +26,14 @@ class ZfsCache(unittest.TestCase):
             conf.parent.mkdir(parents=True)
             parameters.mkdir(parents=True)
             (root / "sys/module/zfs/version").write_text(version + "\n")
+            if initial_blk_mq is not None:
+                (parameters / "zvol_use_blk_mq").write_text(initial_blk_mq)
             code = ZFS_CACHE.replace("/etc/modprobe.d/briqyard-zfs.conf", str(conf)).replace(
                 "/sys/module/zfs/parameters", str(parameters)).replace(
                 "/sys/module/zfs/version", str(root / "sys/module/zfs/version"))
             result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + code],
-                                    env=dict(os.environ, ARC_GB="2"), text=True, capture_output=True)
+                                    env=dict(os.environ, ARC_GB="2", ZVOL_BLK_MQ=blk_mq),
+                                    text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             live = {name: ((parameters / name).read_text() if (parameters / name).exists() else None)
                     for name in ("zfs_arc_max", "zvol_use_blk_mq")}
@@ -55,6 +58,23 @@ class ZfsCache(unittest.TestCase):
         _, conf, live = self.run_step("2.10.0")
         self.assertIn("zvol_use_blk_mq=1", conf)
         self.assertEqual(live["zvol_use_blk_mq"], "1\n")
+
+    def test_the_operator_override_writes_zero_persistently_and_live(self):
+        for version in ("2.4.1-1ubuntu5.1", "2.2.2-0ubuntu9.5"):
+            with self.subTest(version=version):
+                result, conf, live = self.run_step(version, blk_mq="0", initial_blk_mq="1\n")
+                self.assertEqual(conf, "options zfs zfs_arc_max=2147483648 zvol_use_blk_mq=0\n")
+                self.assertEqual(live, {"zfs_arc_max": "2147483648\n", "zvol_use_blk_mq": "0\n"})
+                self.assertIn("zvol blk-mq off", result.stdout)
+                self.assertNotIn("warning:", result.stderr)
+
+    def test_the_override_rejects_other_values_before_host_changes(self):
+        result = subprocess.run(["bash", str(HACK / "bootstrap-host.sh")],
+                                env=dict(os.environ, BRIQYARD_ZVOL_BLK_MQ="off"),
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("BRIQYARD_ZVOL_BLK_MQ must be 0 or 1", result.stderr)
+        self.assertNotIn("==", result.stdout)
 
 
 class DroppedNestedClass(unittest.TestCase):
