@@ -108,12 +108,12 @@ async fn a_pass_in_progress_ends_when_the_process_stops_and_leaves_templates_unv
         .await
         .expect("the pass ends once the process stops")
         .unwrap();
-    assert!(!h.m.inner.template_verification.load(Relaxed));
+    assert!(h.m.inner.template_verification.load(Relaxed));
     assert!(h.m.inner.verified_templates.lock().unwrap().is_empty());
     assert!(matches!(
         h.m.reserve_named_clone("m_template", &snapshot, "m_clone", &e.snapshot().namespace)
             .await,
-        Err(MError::Invalid(_))
+        Err(MError::Conflict(_))
     ));
     let files =
         h.m.artifact_files("m_template", &snapshot, "g_one")

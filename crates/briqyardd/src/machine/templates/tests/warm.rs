@@ -449,6 +449,22 @@ async fn a_pass_waits_for_template_verification_instead_of_draining_slots_of_an_
 }
 
 #[tokio::test]
+async fn a_stopped_verification_pass_keeps_slots_of_the_templates_it_did_not_reach() {
+    let (h, _) = pool(1).await;
+    let id = fill(&h).await.snapshot().id;
+    h.m.inner.verified_templates.lock().unwrap().clear();
+    let (release, held) = std::sync::mpsc::channel();
+    *h.m.inner.template_verification_hold.lock().unwrap() = Some(held);
+    let verifying = h.m.verify_clone_artifacts_in_background();
+    h.m.stop_template_verification();
+    drop(release);
+    verifying.await.unwrap();
+    h.m.warm_step().await;
+    assert!(h.m.entry(&id).is_ok());
+    assert!(h.m.warm_pools("t1").unwrap()[0].error.is_empty());
+}
+
+#[tokio::test]
 async fn warm_root_disk_charge_is_admitted_before_record_and_survives_claim_and_destroy() {
     let (h, _) = pool(2).await;
     let root = h.m.inner.cfg.root_disk_gb;

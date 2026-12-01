@@ -325,19 +325,24 @@ impl Manager {
         self.inner.template_verification.store(true, Relaxed);
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
-            manager.verify_clone_artifacts();
-            manager.inner.template_verification.store(false, Relaxed);
+            if manager.verify_clone_artifacts() {
+                manager.inner.template_verification.store(false, Relaxed);
+            }
         })
     }
 
     /// The process is stopping: the pass ends at the next chunk it reads and leaves the rest
     /// of the templates unverified, because runtime teardown waits for a blocking task and the
     /// next daemon verifies them again. Never reset: a stopping process does not start again.
+    /// A stopped pass keeps `template_verification` set: the templates it did not reach are
+    /// unverified, not failed, and the ticks that run until the process ends must not drain
+    /// their warm slots.
     pub fn stop_template_verification(&self) {
         self.inner.template_verification_stop.store(true, Relaxed);
     }
 
-    pub(super) fn verify_clone_artifacts(&self) {
+    /// False when the pass was stopped before it reached every template.
+    pub(super) fn verify_clone_artifacts(&self) -> bool {
         let phase = std::time::Instant::now();
         let (mut templates, mut verified, mut stopped) = (0, 0, false);
         let stop = &self.inner.template_verification_stop;
@@ -422,6 +427,7 @@ impl Manager {
             elapsed_ms = phase.elapsed().as_millis() as u64,
             "startup phase"
         );
+        !stopped
     }
 
     /// A closed watcher channel is not proof of process exit. Backing references survive
