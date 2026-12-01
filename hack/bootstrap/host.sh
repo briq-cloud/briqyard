@@ -628,9 +628,10 @@ if [ -z "$ARC_GB" ]; then
   [ "$ARC_GB" -ge 1 ] || ARC_GB=1
   [ "$ARC_GB" -le 16 ] || ARC_GB=16
 fi
-echo "options zfs zfs_arc_max=$((ARC_GB << 30))" > /etc/modprobe.d/briqyard-zfs.conf
+echo "options zfs zfs_arc_max=$((ARC_GB << 30)) zvol_use_blk_mq=1" > /etc/modprobe.d/briqyard-zfs.conf
 echo "$((ARC_GB << 30))" > /sys/module/zfs/parameters/zfs_arc_max
-echo "   at most $ARC_GB GB"
+echo 1 > /sys/module/zfs/parameters/zvol_use_blk_mq
+echo "   at most $ARC_GB GB, zvol blk-mq on"
 
 # A run that does not name the nested class must not turn it off for a host whose configuration
 # serves it: KVM would load with `nested` off at the next boot and the daemon would refuse to

@@ -81,7 +81,7 @@ PRIVATE_ADDRESS=10.42.0.11/16 ALLOWED_CLIENTS=10.42.0.0/16 \
 bash bootstrap-host.sh
 ```
 
-It installs the packages (ZFS, nftables, conntrack-tools, e2fsprogs, gdisk) and checks for `choom` (util-linux, ADR 0111), caps the ZFS cache, loads KVM with `nested` off from the next boot (ADR 0087, on for a host that serves the `nested` class, ADR 0088; `briqyard doctor` warns while it is on, the daemon logs `kvm_nested`), turns swap off
+It installs the packages (ZFS, nftables, conntrack-tools, e2fsprogs, gdisk) and checks for `choom` (util-linux, ADR 0111), caps the ZFS cache and enables blk-mq for newly instantiated zvols (ADR 0154), loads KVM with `nested` off from the next boot (ADR 0087, on for a host that serves the `nested` class, ADR 0088; `briqyard doctor` warns while it is on, the daemon logs `kvm_nested`), turns swap off
 for good, puts the API on the private network and closes the public interface when
 `PRIVATE_ADDRESS` is set, makes the pool encrypted (on the devices given, or on a file for a
 trial; ADR 0026), downloads Firecracker, its jailer and a guest kernel, installs the binaries
@@ -399,6 +399,8 @@ stopped and masked, `zfs_arc_max` set. A binary replaced without it (by hand) le
 `memory_protection` true (`supervisor_oom_preference_unset`, `host_swap_enabled`,
 `arc_ceiling_unverified`, …): the host serves its machines, takes nothing new, and the fleet
 places nothing there. Run the bootstrap, or the missing step, and the condition clears on the next tick.
+
+`== zfs cache` also writes `zvol_use_blk_mq=1` to `/etc/modprobe.d/briqyard-zfs.conf` and to the live module parameter. OpenZFS reads the parameter when it allocates a zvol's block-device minor, not when the drive opens. Existing zvols keep their old mode until a reboot, a pool re-import or volume re-creation, so a host can run both modes temporarily. Rollback writes `0` live and removes the modprobe option; it likewise affects only zvols instantiated afterward. See [ADR 0154](adr/0154-zvol-blk-mq.md).
 
 A preparation failure leaves admission unchanged and returns its reason. After admission withdrawal, a failure leaves the host `draining` with the reason in its note: fix it, then
 `briqyard host undrain <id>`. `--all` stops at the first failure and names the hosts left. One

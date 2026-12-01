@@ -12,6 +12,27 @@ from .support import DROPPED, HACK, HELPERS, SCRIPT
 
 
 POOL_KEY = "pool_key() {" + SCRIPT.split("\npool_key() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+ZFS_CACHE = 'echo "== zfs cache' + SCRIPT.split('echo "== zfs cache', 1)[1].split("# A run that does not name", 1)[0]
+
+
+class ZfsCache(unittest.TestCase):
+    """The ZFS cache step persists and applies the zvol blk-mq mode (ADR 0154)."""
+
+    def test_the_modprobe_option_and_live_parameter_are_enabled(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            conf = root / "etc/modprobe.d/briqyard-zfs.conf"
+            parameters = root / "sys/module/zfs/parameters"
+            conf.parent.mkdir(parents=True)
+            parameters.mkdir(parents=True)
+            code = ZFS_CACHE.replace("/etc/modprobe.d/briqyard-zfs.conf", str(conf)).replace(
+                "/sys/module/zfs/parameters", str(parameters))
+            result = subprocess.run(["bash", "-c", code], env=dict(os.environ, ARC_GB="2"),
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(conf.read_text(), "options zfs zfs_arc_max=2147483648 zvol_use_blk_mq=1\n")
+            self.assertEqual((parameters / "zfs_arc_max").read_text(), "2147483648\n")
+            self.assertEqual((parameters / "zvol_use_blk_mq").read_text(), "1\n")
 
 
 class DroppedNestedClass(unittest.TestCase):

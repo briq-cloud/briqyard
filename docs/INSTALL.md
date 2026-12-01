@@ -22,11 +22,13 @@ bash bootstrap-host.sh
 
 The script:
 
-1. installs ZFS and nftables, caps the ZFS cache and turns swap off;
+1. installs ZFS and nftables, caps the ZFS cache, enables blk-mq for newly instantiated zvols and turns swap off;
 2. makes the encrypted pool on the device (on a file when `BRIQYARD_POOL_DEVICE` is not set, for a trial);
 3. downloads Firecracker, the jailer and a guest kernel, and checks each against its pinned digest;
 4. installs the briqyard binaries, each checked against the release's checksums;
 5. writes `/etc/briqyard/config.yaml` and the systemd unit, and starts `briqyardd`.
+
+On an existing host, zvols keep their previous queue mode until a reboot, a pool re-import or volume re-creation. See [ADR 0154](adr/0154-zvol-blk-mq.md).
 
 Run it again with another release to upgrade: the running daemon hands its machines over to the new one, and nothing stops.
 
