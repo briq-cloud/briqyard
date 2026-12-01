@@ -245,3 +245,87 @@ class CpuPerformance(unittest.TestCase):
             self.assertIn("warning: the kernel refuses boost", result.stdout)
             self.assertIn("boost off, governor performance", result.stdout)
             self.assertIn("cpufreq/boost - - - - 1", conf.read_text())
+
+HOLD_KERNEL = ("fail() { echo \"   $*\" >&2; exit 1; }\n" + "hold_kernel() {"
+               + SCRIPT.split("\nhold_kernel() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n")
+
+
+class HoldKernel(unittest.TestCase):
+    """A host kernel change refuses every memory template sealed under the old one (ADR 0154)."""
+
+    RELEASE = "7.0.0-44-generic"
+    PACKAGES = [
+        "installed linux-generic", "installed linux-image-generic", "installed linux-headers-generic",
+        "installed linux-image-7.0.0-44-generic", "installed linux-modules-7.0.0-44-generic",
+        "installed linux-headers-7.0.0-44-generic", "installed linux-image-generic-hwe-26.04",
+        "installed linux-image-virtual", "installed linux-firmware", "installed linux-libc-dev",
+        "config-files linux-image-7.0.0-40-generic",
+    ]
+    HELD = ["linux-generic", "linux-image-generic", "linux-headers-generic", "linux-image-7.0.0-44-generic",
+            "linux-modules-7.0.0-44-generic", "linux-image-generic-hwe-26.04"]
+
+    def run_in(self, packages, kernels, release=RELEASE, holds="", broken=False):
+        """hold_kernel under set -euo pipefail, against a dpkg-query and an apt-mark that keep their state in files."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "bin").mkdir()
+            (root / "boot").mkdir()
+            for kernel in kernels:
+                (root / "boot" / kernel).write_text("")
+            (root / "packages").write_text("".join(line + "\n" for line in packages))
+            (root / "held").write_text(holds)
+            (root / "calls").write_text("")
+            record = "true" if broken else 'for p; do grep -qx "$p" "$ROOT/held" || echo "$p" >> "$ROOT/held"; done'
+            apt_mark = ('case $1 in\n  hold) shift; echo "hold $*" >> "$ROOT/calls"; ' + record
+                        + ' ;;\n  showhold) cat "$ROOT/held" ;;\nesac')
+            for name, body in {"dpkg-query": 'cat "$ROOT/packages"; [ -s "$ROOT/packages" ]', "apt-mark": apt_mark}.items():
+                (root / "bin" / name).write_text("#!/bin/sh\n" + body + "\n")
+                (root / "bin" / name).chmod(0o755)
+            env = dict(os.environ, ROOT=str(root), PATH=f"{root / 'bin'}:{os.environ['PATH']}")
+            run = lambda: subprocess.run(["bash", "-c", "set -euo pipefail\n" + HOLD_KERNEL + 'hold_kernel "$1" "$2"', "x",
+                                          release, str(root / "boot")], env=env, text=True, capture_output=True)
+            result = run()
+            again = run()
+            return result, again, (root / "held").read_text().split(), (root / "calls").read_text()
+
+    def test_the_metapackages_and_the_running_kernel_are_held_and_nothing_else(self):
+        result, _, held, _ = self.run_in(self.PACKAGES, [f"vmlinuz-{self.RELEASE}"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(held), sorted(self.HELD))
+        self.assertIn("held at 7.0.0-44-generic:", result.stdout)
+        self.assertNotIn("warning", result.stdout)
+
+    def test_a_second_run_holds_the_same_packages(self):
+        result, again, _, calls = self.run_in(self.PACKAGES, [f"vmlinuz-{self.RELEASE}"])
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(again.stdout, result.stdout)
+        self.assertEqual(len(set(calls.splitlines())), 1)
+
+    def test_a_host_with_no_kernel_package_to_hold_passes(self):
+        result, _, held, calls = self.run_in(["installed linux-firmware"], [])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("no kernel package to hold", result.stdout)
+        self.assertEqual((held, calls), ([], ""))
+
+    def test_a_host_with_no_linux_package_at_all_passes(self):
+        result, _, _, _ = self.run_in([], [])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("no kernel package to hold", result.stdout)
+
+    def test_another_flavour_holds_its_own_metapackages(self):
+        result, _, held, _ = self.run_in(
+            ["installed linux-image-virtual", "installed linux-virtual", "installed linux-image-generic",
+             "installed linux-image-7.0.0-44-virtual"], [], release="7.0.0-44-virtual")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(held), ["linux-image-7.0.0-44-virtual", "linux-image-virtual", "linux-virtual"])
+
+    def test_a_newer_installed_kernel_warns_and_the_install_goes_on(self):
+        result, _, _, _ = self.run_in(self.PACKAGES, [f"vmlinuz-{self.RELEASE}", "vmlinuz-7.0.0-45-generic",
+                                                      "vmlinuz-7.0.0-45-generic.efi.signed", "vmlinuz-7.0.0-9-generic"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("warning: kernel 7.0.0-45-generic is installed and the next reboot boots it", result.stdout)
+
+    def test_a_hold_which_did_not_take_fails_the_install(self):
+        result, _, _, _ = self.run_in(self.PACKAGES, [], broken=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("is not held after apt-mark hold", result.stderr)

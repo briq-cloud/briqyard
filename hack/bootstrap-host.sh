@@ -395,6 +395,42 @@ cpu_performance() {
   echo "   boost $boost, governor $governor"
 }
 
+# A memory template records the host kernel it was sealed under (the boot identity's
+# `host_kernel`, ADR 0154), and a clone from it is refused under any other: restoring guest memory
+# beneath a different host kernel is not safe. A kernel installed on its own and booted at the next
+# reboot would refuse every template on the host, so the kernel packages are held and a kernel
+# change is a step the operator takes (OPERATIONS.md, A host kernel change). `$1` is the running
+# kernel's release, `$2` the directory of installed kernels. A hold lives in dpkg's state: apt,
+# apt-get and unattended-upgrades all leave a held package alone, and updates of everything else
+# (firmware, microcode, libraries) still land. Held again on every run, so a metapackage installed
+# since is held too; holding a held package changes nothing.
+hold_kernel() {
+  local release=$1 boot=$2 flavour=${1##*-} name newest installed held
+  local -a hold=()
+  installed=$(dpkg-query -W -f='${db:Status-Status} ${Package}\n' 'linux-*' 2>/dev/null | awk '$1 == "installed" {print $2}') || true
+  for name in $installed; do
+    case $name in
+      "linux-image-$release"|"linux-image-unsigned-$release"|"linux-modules-$release") ;;
+      *) [[ $name =~ ^linux-((image|headers)-)?$flavour(-hwe-[0-9.]+)?$ ]] || continue ;;
+    esac
+    hold+=("$name")
+  done
+  if [ "${#hold[@]}" = 0 ]; then
+    echo "   no kernel package to hold: nothing here installs a newer kernel"
+  else
+    apt-mark hold "${hold[@]}" >/dev/null
+    held=$(apt-mark showhold)
+    for name in "${hold[@]}"; do
+      grep -qx "$name" <<< "$held" || fail "$name is not held after apt-mark hold"
+    done
+    echo "   held at $release: ${hold[*]}"
+  fi
+  newest=$(ls "$boot" 2>/dev/null | sed -n 's/^vmlinuz-//p' | grep -v '\.signed$' | sort -V | tail -n1) || true
+  if [ -n "$newest" ] && [ "$newest" != "$release" ]; then
+    echo "   warning: kernel $newest is installed and the next reboot boots it: every memory template sealed under $release would be refused. Remove its packages before the reboot, or seal the templates again after it"
+  fi
+}
+
 host_provision() {
 # Read-only safety checks before maintenance which could reclaim host memory.
 # Memory ancestor policy preflight.
@@ -437,6 +473,8 @@ $nrconf{override_rc}{qr(^briqyardd\.service$)} = 0;
 $nrconf{override_rc}{qr(^briqyard-fleet\.service$)} = 0;
 EOF
 echo "   needrestart leaves briqyardd and briqyard-fleet running"
+echo "== kernel"
+hold_kernel "$(uname -r)" /boot
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq zfsutils-linux nftables conntrack e2fsprogs gdisk curl jq ca-certificates python3 python3-yaml >/dev/null
