@@ -929,6 +929,11 @@ struct Inner {
     #[cfg(test)]
     warm_probe_override: Mutex<Option<Option<warm::Sample>>>,
     verified_templates: Mutex<std::collections::HashSet<(String, String, String)>>,
+    /// True while the startup hashing of the memory templates runs (templates.rs): until it
+    /// ends, a template missing from `verified_templates` is unverified, not corrupt.
+    template_verification: AtomicBool,
+    #[cfg(test)]
+    template_verification_hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     cfg: Config,
     store: Store,
     idle_protection: Mutex<idle_protection::Protection>,

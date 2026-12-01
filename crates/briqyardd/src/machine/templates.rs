@@ -294,9 +294,14 @@ impl Manager {
             s.id.clone(),
             a.generation.clone(),
         )) {
-            return Err(invalid(
-                "memory template has not passed artifact recovery verification",
-            ));
+            return Err(if self.inner.template_verification.load(Relaxed) {
+                MError::Conflict(
+                    "memory template is still being verified after the daemon's start; retry"
+                        .into(),
+                )
+            } else {
+                invalid("memory template has not passed artifact recovery verification")
+            });
         }
         let current = self
             .inner
@@ -313,7 +318,21 @@ impl Manager {
 
     /// Recovery verifies bytes before enabling clone reads. Corruption retains its files
     /// and readers, while leaving the artifact unavailable; unrelated machines can recover.
+    /// Hashing gigabytes is slow, so the start does not wait for it: the gate on
+    /// `verified_templates` refuses each template's clone reads until its own bytes pass, and
+    /// nothing else at start reads the set (adoption checks the reader records, not the set).
+    pub(super) fn verify_clone_artifacts_in_background(&self) -> tokio::task::JoinHandle<()> {
+        self.inner.template_verification.store(true, Relaxed);
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || {
+            manager.verify_clone_artifacts();
+            manager.inner.template_verification.store(false, Relaxed);
+        })
+    }
+
     pub(super) fn verify_clone_artifacts(&self) {
+        let phase = std::time::Instant::now();
+        let (mut templates, mut verified) = (0, 0);
         let entries: Vec<_> = self
             .inner
             .machines
@@ -328,6 +347,13 @@ impl Manager {
                 let Some(a) = &s.clone_artifact else {
                     continue;
                 };
+                templates += 1;
+                #[cfg(test)]
+                let held = self.inner.template_verification_hold.lock().unwrap().take();
+                #[cfg(test)]
+                if let Some(release) = held {
+                    let _ = release.recv();
+                }
                 let checked = (|| -> Result<()> {
                     let files = self.artifact_files(&r.id, &s.id, &a.generation)?;
                     anyhow::ensure!(
@@ -342,6 +368,7 @@ impl Manager {
                 })();
                 match checked {
                     Ok(()) => {
+                        verified += 1;
                         self.inner.verified_templates.lock().unwrap().insert((
                             r.id.clone(),
                             s.id.clone(),
@@ -349,11 +376,35 @@ impl Manager {
                         ));
                     }
                     Err(error) => {
-                        tracing::error!(machine = r.id, snapshot = s.id, err = %error, "memory template unavailable; backing retained")
+                        // A delete while the bytes were read removes the files: not corruption.
+                        let listed =
+                            self.inner
+                                .machines
+                                .lock()
+                                .unwrap()
+                                .get(&r.id)
+                                .is_some_and(|e| {
+                                    e.snapshot().snapshots.iter().any(|x| {
+                                        x.id == s.id
+                                            && x.clone_artifact
+                                                .as_ref()
+                                                .is_some_and(|c| c.generation == a.generation)
+                                    })
+                                });
+                        if listed {
+                            tracing::error!(machine = r.id, snapshot = s.id, err = %error, "memory template unavailable; backing retained");
+                        }
                     }
                 }
             }
         }
+        tracing::info!(
+            phase = "verify_clone_artifacts",
+            templates,
+            verified,
+            elapsed_ms = phase.elapsed().as_millis() as u64,
+            "startup phase"
+        );
     }
 
     /// A closed watcher channel is not proof of process exit. Backing references survive

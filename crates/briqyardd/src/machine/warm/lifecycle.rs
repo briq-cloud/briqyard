@@ -35,6 +35,10 @@ impl Manager {
         let Ok(_turn) = self.inner.warm_lock.try_write() else {
             return;
         };
+        // An unverified template fails `pool_current`, and that destroys the unused slots.
+        if self.inner.template_verification.load(Relaxed) {
+            return;
+        }
         let enabled = self.require_warm_pools().is_ok();
         let _ = self.warm_probe().await;
         let pools = match self.inner.store.list::<Pool>(POOLS) {

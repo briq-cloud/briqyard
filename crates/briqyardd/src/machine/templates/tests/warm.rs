@@ -434,6 +434,21 @@ async fn draining_unused_slots_releases_capacity_and_readers() {
 }
 
 #[tokio::test]
+async fn a_pass_waits_for_template_verification_instead_of_draining_slots_of_an_unverified_template(
+) {
+    let (h, _) = pool(1).await;
+    let id = fill(&h).await.snapshot().id;
+    h.m.inner.verified_templates.lock().unwrap().clear();
+    h.m.inner.template_verification.store(true, Relaxed);
+    h.m.warm_step().await;
+    assert!(h.m.entry(&id).is_ok());
+    assert!(h.m.warm_pools("t1").unwrap()[0].error.is_empty());
+    h.m.inner.template_verification.store(false, Relaxed);
+    h.m.warm_step().await;
+    assert!(h.m.entry(&id).is_err());
+}
+
+#[tokio::test]
 async fn warm_root_disk_charge_is_admitted_before_record_and_survives_claim_and_destroy() {
     let (h, _) = pool(2).await;
     let root = h.m.inner.cfg.root_disk_gb;
