@@ -392,6 +392,10 @@ pub struct Status {
     /// daemon from before it, whose root disks are all 8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_disk_gb: Option<u32>,
+    /// The root disk sizes a create may name (`root_disk_sizes_gb`, ADR 0153), always holding the
+    /// default; empty from a daemon from before it, whose sizes are unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_disk_sizes_gb: Vec<u32>,
     /// A fleet's only: the room in each region, what an external scaler reads (ADR 0042).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<RegionRoom>,

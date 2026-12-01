@@ -274,6 +274,7 @@
         started: { $ref: "#/components/schemas/DaemonStart" }
         vmm_version: { type: string, description: "what a machine booted now runs under: Firecracker's version and the host kernel's release" }
         root_disk_gb: { type: integer, description: "the root disk, in GB, of a create that names none (ADR 0153); absent from a daemon from before it, whose default is 8. The fleet compares a seed's root with it" }
+        root_disk_sizes_gb: { type: array, items: { type: integer }, description: "the root disk sizes a create may name, always holding `root_disk_gb` (ADR 0153); absent from a daemon from before it, whose sizes are unknown. The fleet places a create naming a root only on a host that lists it" }
         regions: { type: array, items: { $ref: "#/components/schemas/RegionRoom" }, description: "fleet only: each region's room and the creates refused for want of it (ADR 0042)" }
     RegionRoom:
       type: object

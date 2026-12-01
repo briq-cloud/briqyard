@@ -194,6 +194,7 @@ fn requirement_policy(base: &Policy, r: &Requirement) -> Policy {
             .clone()
             .unwrap_or_else(|| "init-ready-v1".into()),
         runtime_class: r.runtime_class.clone(),
+        root_disk_gb: r.root_disk_gb,
         ..base.clone()
     }
 }

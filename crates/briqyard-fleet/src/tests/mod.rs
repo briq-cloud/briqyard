@@ -35,6 +35,7 @@ fn fleet_at(mut cfg: config::Config, dir: tempfile::TempDir, state_path: PathBuf
             require_named_memory: false,
             named_memory_profile: "init-ready-v1".into(),
             runtime_class: String::new(),
+            root_disk_gb: None,
             fill_ceiling: cfg.placement.fill_ceiling,
             down_after: Duration::seconds(cfg.placement.down_after_sec as i64),
             admission_hold: Duration::seconds(cfg.placement.admission_hold_sec as i64),

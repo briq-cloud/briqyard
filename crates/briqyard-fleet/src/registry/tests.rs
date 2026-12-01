@@ -10,6 +10,8 @@ fn host(id: &str, cap: u32, used: u32, machines: usize) -> HostRec {
         named_memory_profiles: Vec::new(),
         warm_pool_profiles: Vec::new(),
         runtime_classes: Vec::new(),
+        root_disk_gb: None,
+        root_disk_sizes_gb: Vec::new(),
         id: id.into(),
         url: format!("http://{id}:7420"),
         ssh: String::new(),

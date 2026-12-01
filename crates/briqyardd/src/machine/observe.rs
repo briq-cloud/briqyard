@@ -341,6 +341,10 @@ impl Manager {
         self.inner.cfg.root_disk_gb
     }
 
+    pub fn root_disk_sizes_gb(&self) -> Vec<u32> {
+        self.inner.cfg.root_disk_sizes()
+    }
+
     /// Where the ingress adds the bytes it passes to and from a machine's endpoints.
     pub fn traffic(&self, id: &str) -> Option<Arc<Traffic>> {
         self.entry(id).ok().map(|e| e.traffic.clone())

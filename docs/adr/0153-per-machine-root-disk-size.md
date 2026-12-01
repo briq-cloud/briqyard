@@ -83,6 +83,16 @@ it are the brake. Unmeasured: how full real workloads fill a 25 or 50 GB root; t
 space of the variants; usage's `root_gb_hours` for a non-default root. No benchmark backs this ADR: the
 unit tests run on the fake ZFS, the native suites are pending (below).
 
+**The fleet places a root only where the host lists it.** `GET /v1/status` also reports `root_disk_sizes_gb`
+(the host's list, always holding its default). The fleet keeps both per host and a placement (a create, a
+requirement, a legacy admission; cold or seeded) considers only hosts that list the root it names, so a
+host without the size is skipped like any other unfit host (503 `capacity` when none lists it) instead
+of answering 400 and being chosen again. A daemon from before the field reports no list and no default,
+ignores a root it is asked, and so takes only a create that names none. A namespace already bound to a
+host that lacks the size gets the daemon's 400, which names the sizes it offers. A host's sizes are an
+operator setting (`root_disk_sizes_gb` in its config, added through the runtime operation before a caller
+starts naming roots); bootstrap leaves the list unset, which offers the default alone.
+
 **Config bound.** `root_disk_gb` itself is 1 to 256, whether or not `root_disk_sizes_gb` lists it.
 
 **No daemon rollback below this ADR once a machine has a non-default root.** An older daemon reads

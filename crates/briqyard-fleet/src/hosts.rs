@@ -440,6 +440,8 @@ pub(super) async fn register_host(
                 named_memory_profiles: req.named_memory_profiles,
                 warm_pool_profiles: req.warm_pool_profiles,
                 runtime_classes: req.runtime_classes,
+                root_disk_gb: None,
+                root_disk_sizes_gb: Vec::new(),
                 id: id.clone(),
                 url: req.url,
                 ssh: String::new(),
@@ -632,6 +634,8 @@ pub(super) fn new_added_host(
         named_memory_profiles: Vec::new(),
         warm_pool_profiles: Vec::new(),
         runtime_classes: Vec::new(),
+        root_disk_gb: None,
+        root_disk_sizes_gb: Vec::new(),
         id,
         url,
         ssh: if address == req.ssh {
@@ -821,6 +825,8 @@ pub(super) async fn poll_static_hosts_once(st: &AppState) -> bool {
             rec.named_memory_profiles = s.named_memory_profiles;
             rec.warm_pool_profiles = s.warm_pool_profiles;
             rec.runtime_classes = s.runtime_classes;
+            rec.root_disk_gb = s.root_disk_gb;
+            rec.root_disk_sizes_gb = s.root_disk_sizes_gb;
             rec.capacity = s.capacity;
             rec.used = s.used;
             rec.memory_policy = s.memory_policy;

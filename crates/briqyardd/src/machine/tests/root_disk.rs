@@ -239,3 +239,16 @@ async fn the_disks_a_create_asks_are_summed_without_wrapping() {
     );
     assert!(h.m.inner.machines.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn the_status_gives_the_default_root_and_the_sizes_the_host_lists() {
+    let h = sized().await;
+    assert_eq!(h.m.default_root_disk_gb(), 8);
+    assert_eq!(h.m.root_disk_sizes_gb(), [8, ROOT_BIG]);
+    let plain = harness_config(|_| {}).await;
+    assert_eq!(
+        plain.m.root_disk_sizes_gb(),
+        [8],
+        "the default alone when none is listed"
+    );
+}

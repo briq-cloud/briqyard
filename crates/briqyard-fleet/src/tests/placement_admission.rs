@@ -1477,3 +1477,87 @@ async fn a_create_forwards_its_root_and_a_fork_forwards_none() {
     assert!(forked.fork.is_some());
     assert_eq!(forked.root_disk_gb, None);
 }
+
+async fn create_in(f: &Fleet, ns: &str, root_disk_gb: Option<u32>) -> StatusCode {
+    let mut b = create_body(ns, "m", 256);
+    b["region"] = "bhs".into();
+    if let Some(root) = root_disk_gb {
+        b["root_disk_gb"] = root.into();
+    }
+    call(&f.st, "POST", "/v1/machines", "api", Some(b)).await.0
+}
+
+fn created(d: &Running) -> usize {
+    d.stub.creates.lock().unwrap().len()
+}
+
+/// A host answers 400 to a root it does not list, so the fleet places a create naming one only
+/// on a host that reports it among its sizes: the create and the requirement both (ADR 0153).
+#[tokio::test]
+async fn a_root_is_placed_only_on_a_host_that_lists_it() {
+    let (f, ds) = fleet_in_regions(&["bhs", "bhs"]).await;
+    *ds[1].stub.root_disk_gb.lock().unwrap() = Some(8);
+    *ds[1].stub.root_disk_sizes_gb.lock().unwrap() = vec![8];
+    // d1 is the fuller host: a create naming no root goes to d2.
+    ds[0].stub.add("t0", "big", 10_000);
+    poll_static_hosts_once(&f.st).await;
+    assert_eq!(create_in(&f, "a", None).await, StatusCode::CREATED);
+    assert_eq!((created(&ds[0]), created(&ds[1])), (0, 1));
+    assert_eq!(create_in(&f, "b", Some(25)).await, StatusCode::CREATED);
+    assert_eq!((created(&ds[0]), created(&ds[1])), (1, 1));
+    assert_eq!(create_in(&f, "c", Some(8)).await, StatusCode::CREATED);
+    let (s, b) = admit(
+        &f,
+        "ns",
+        "req_one",
+        body(&["bhs"], vec![rooted(consumer(256), 25)]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // No host lists it: the same refusal as for any other unfit host, and nothing is created.
+    *ds[0].stub.root_disk_sizes_gb.lock().unwrap() = vec![8, 16];
+    poll_static_hosts_once(&f.st).await;
+    let before = (created(&ds[0]), created(&ds[1]));
+    assert_eq!(
+        create_in(&f, "d", Some(25)).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (s, b) = admit(
+        &f,
+        "ns2",
+        "req_two",
+        body(&["bhs"], vec![rooted(consumer(256), 25)]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!((created(&ds[0]), created(&ds[1])), before);
+}
+
+/// A daemon from before the fields reports no default and no sizes, and ignores the root it is
+/// asked: it takes creates naming none, never one naming a root.
+#[tokio::test]
+async fn a_host_that_lists_no_sizes_takes_only_a_create_naming_no_root() {
+    let (f, ds) = fleet_in_regions(&["bhs"]).await;
+    *ds[0].stub.root_disk_gb.lock().unwrap() = None;
+    ds[0].stub.root_disk_sizes_gb.lock().unwrap().clear();
+    poll_static_hosts_once(&f.st).await;
+    assert_eq!(create_in(&f, "a", None).await, StatusCode::CREATED);
+    for (ns, root) in [("b", 8), ("c", 25)] {
+        assert_eq!(
+            create_in(&f, ns, Some(root)).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{root}"
+        );
+    }
+    let (s, b) = admit(&f, "ns", "req_one", body(&["bhs"], vec![consumer(256)])).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = admit(
+        &f,
+        "ns2",
+        "req_two",
+        body(&["bhs"], vec![rooted(consumer(256), 8)]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(created(&ds[0]), 1);
+}

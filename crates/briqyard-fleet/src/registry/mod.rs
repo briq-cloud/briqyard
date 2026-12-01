@@ -64,6 +64,12 @@ pub struct HostRec {
     /// The runtime classes it serves besides `default`, as its last heartbeat said (ADR 0088).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtime_classes: Vec<api::RuntimeClassInfo>,
+    /// The root disk of a create that names none, and the sizes a create may name, as its last
+    /// heartbeat said (ADR 0153). A daemon from before them says neither: unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_disk_gb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_disk_sizes_gb: Vec<u32>,
     pub id: String,
     pub url: String,
     /// The address the bootstrap reaches the server at over SSH, when it is not the API's
@@ -390,6 +396,13 @@ impl HostRec {
         })
     }
 
+    /// Whether a create naming root disk `wanted` GB may be placed here (ADR 0153): one of the sizes
+    /// it lists. A daemon from before them lists none and ignores the field, so it takes no
+    /// explicit root: its default is unknown to the fleet. No root named: any host.
+    pub fn offers_root(&self, wanted: Option<u32>) -> bool {
+        wanted.is_none_or(|gb| self.root_disk_sizes_gb.contains(&gb))
+    }
+
     /// Whether its machines may see the CPU's virtualization extensions (ADR 0088).
     pub fn serves_nested(&self) -> bool {
         self.runtime_classes.iter().any(|c| c.nested)
@@ -416,6 +429,7 @@ impl HostRec {
                         .iter()
                         .any(|p| p == &policy.named_memory_profile)))
             && api::serves_class(&self.runtime_classes, &policy.runtime_class)
+            && self.offers_root(policy.root_disk_gb)
     }
 
     /// Whether `physical_mb` of memory, `need_disk_mb` of disk and `need_cpu_millis` of CPU are
@@ -480,6 +494,8 @@ pub struct Policy {
     pub named_memory_profile: String,
     /// The runtime class the placement serves (ADR 0088); empty: `default`.
     pub runtime_class: String,
+    /// The root disk the placement's machine names (ADR 0153); none: the host's default.
+    pub root_disk_gb: Option<u32>,
     /// A host above this share of its memory takes no new namespace.
     pub fill_ceiling: f64,
     /// A host silent for this long is down.
@@ -499,6 +515,7 @@ impl Default for Policy {
             require_named_memory: false,
             named_memory_profile: "init-ready-v1".into(),
             runtime_class: String::new(),
+            root_disk_gb: None,
             fill_ceiling: 0.85,
             down_after: Duration::seconds(60),
             admission_hold: Duration::minutes(4),
@@ -632,6 +649,8 @@ impl Registry {
         entry.named_memory_profiles = h.named_memory_profiles;
         entry.warm_pool_profiles = h.warm_pool_profiles;
         entry.runtime_classes = h.runtime_classes;
+        entry.root_disk_gb = h.root_disk_gb;
+        entry.root_disk_sizes_gb = h.root_disk_sizes_gb;
         entry.conditions = h.conditions.clone();
         entry.started = h.started;
         entry.last_seen = now;

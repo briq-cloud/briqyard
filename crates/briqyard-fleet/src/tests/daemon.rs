@@ -42,6 +42,7 @@ pub(super) struct Daemon {
     pub(super) egress_siblings: std::sync::atomic::AtomicBool,
     pub(super) gateway_policy: std::sync::atomic::AtomicBool,
     pub(super) root_disk_gb: Mutex<Option<u32>>,
+    pub(super) root_disk_sizes_gb: Mutex<Vec<u32>>,
     pub(super) sandbox_lookup: Mutex<Option<(StatusCode, serde_json::Value)>>,
     pub(super) sandbox_lookups: Mutex<Vec<api::SandboxRequestLookup>>,
     pub(super) snapshots: Mutex<Vec<api::Snapshot>>,
@@ -184,6 +185,7 @@ pub(super) async fn start_daemon_on(
         egress_siblings: std::sync::atomic::AtomicBool::new(true),
         gateway_policy: std::sync::atomic::AtomicBool::new(true),
         root_disk_gb: Mutex::new(Some(api::DEFAULT_ROOT_DISK_GB)),
+        root_disk_sizes_gb: Mutex::new(vec![api::DEFAULT_ROOT_DISK_GB, 16, 25, 50]),
         sandbox_lookup: Mutex::new(None),
         sandbox_lookups: Mutex::new(vec![]),
         snapshots: Mutex::new(vec![]),
@@ -238,6 +240,7 @@ pub(super) async fn start_daemon_on(
             started: Default::default(),
             vmm_version: String::new(),
             root_disk_gb: d.root_disk_gb.lock().unwrap().to_owned(),
+            root_disk_sizes_gb: d.root_disk_sizes_gb.lock().unwrap().clone(),
             regions: Vec::new(),
         })
         .into_response()

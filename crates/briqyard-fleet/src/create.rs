@@ -145,6 +145,7 @@ pub(super) async fn create_machine(
             named_memory_profile
         },
         runtime_class: req.runtime_class.clone(),
+        root_disk_gb: req.root_disk_gb,
         ..st.policy.clone()
     };
     let ask = Ask {
