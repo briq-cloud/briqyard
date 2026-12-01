@@ -67,7 +67,7 @@ seal_restore_handover() {
   expected=$(seal_restore_call 5 sudo briqyardd --config /etc/briqyard/config.yaml check-config 2>/dev/null) || { seal_restore_failure check_config "$?"; return 1; }
   old_pid=$(seal_restore_call 3 systemctl show -p MainPID --value briqyardd 2>/dev/null) || { seal_restore_failure old_pid_query "$?"; return 1; }
   [[ "$old_pid" =~ ^[1-9][0-9]*$ ]] || { seal_restore_failure old_pid_invalid; return 1; }
-  signal_since=$(timeout --kill-after=1 2s date +%s.%6N 2>/dev/null) || signal_since=
+  signal_since=${EPOCHREALTIME/,/.}
   signal_attempted=1
   seal_restore_call 5 sudo kill -USR2 "$old_pid" >/dev/null 2>&1 || { seal_restore_failure signal "$?"; return 1; }
   # Preserve start/readiness/evidence time even if admission and shutdown use their caps.
