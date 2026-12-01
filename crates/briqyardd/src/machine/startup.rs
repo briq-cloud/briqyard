@@ -121,10 +121,11 @@ impl Manager {
                 host::HostNet::new().await?
             }),
             cfg,
-            store,
+            store: store.clone(),
             idle_protection: Mutex::new(idle_protection),
             execution_fence: Mutex::new(execution_fence),
             zfs,
+            lineages: std::sync::Mutex::new(lineages::Lineages::load(&store)),
             images,
             dns,
             range,
@@ -314,6 +315,7 @@ impl Manager {
         let recovered = async {
             let phase = std::time::Instant::now();
             let (adopted, stopped, gone) = self.recover().await?;
+            self.recover_lineages().await;
             tracing::info!(
                 phase = "adoption",
                 adopted,
@@ -620,7 +622,7 @@ impl Manager {
     }
 
     /// Admission precedes partial-disk cleanup; closed startup work leaves its source alone.
-    async fn recover_create(&self, e: &Arc<Entry>) {
+    pub(in crate::machine) async fn recover_create(&self, e: &Arc<Entry>) {
         let scope = match self.inner.zfs.io_scope() {
             Ok(scope) => scope,
             Err(error) => {

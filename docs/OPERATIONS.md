@@ -213,7 +213,7 @@ grep "mirror failed"`); `image_pulled` events say `through <mirror>` when it ser
 | `runtime_classes` | none | Kernels served besides `kernel` (the `default` class), by name (ADR 0088); see [Runtime classes](#runtime-classes-adr-0088) |
 | `kernel_args` | none | Appended to the boot arguments, which start with `console=ttyS0 quiet`: the console carries the kernel's errors and panics only, each line stamped (`printk.time=1`, which tells the kernel's lines from the program's, ADR 0115). `loglevel=7` brings every boot message back (ADR 0093) |
 | `pci` | `false` | Firecracker's PCI transport (needs a guest kernel with PCI) |
-| `root_disk_gb` | `8` | Size of every root disk (thin). A new machine's root is this size, and an existing machine keeps its own. A new host is bootstrapped with `20`, and `host upgrade` lifts an absent or `8` to `20` (ADR 0154); any other value is yours and stays. The value is part of every image key: the first upgrade that changes it invalidates the host's sealed seeds and named templates, like a new init digest, so follow the init-digest procedure. A config that must stay at `8` needs a release or a per-host procedure that does not lift it |
+| `root_disk_gb` | `8` | Size of every root disk (thin). A new machine's root is this size, and an existing machine keeps its own. A new host is bootstrapped with `20`, and `host upgrade` lifts an absent or `8` to `20` (ADR 0155); any other value is yours and stays. The value is part of every image key: the first upgrade that changes it invalidates the host's sealed seeds and named templates, like a new init digest, so follow the init-digest procedure. A config that must stay at `8` needs a release or a per-host procedure that does not lift it |
 | `image_keep_days` | `14` | An image no machine uses is removed this long after it was built; under disk pressure, sooner (ADR 0021) |
 | `usage_keep_days` | `90` | Closed hours of usage (`GET /v1/usage`) are kept this long, then removed by the tick |
 | `events_keep_days` | `7` | Events (`GET /v1/events`, ADR 0019) are kept this long, and at most 100,000 lines per host; whole hours go, the newest always stays. Repeats of `session_opened`, `quota_exceeded`, `ready` and `not_ready` within 10 minutes of their line are one line with `count` (ADR 0047) |
@@ -538,7 +538,7 @@ available for inspection and recovery with a compatible daemon.
 Do not delete that rollback directory or its referenced runtime inputs until the rollback
 window is closed.
 
-**A reboot** (an OS or host kernel upgrade): `briqyard host drain <id>`, then on the host
+**A reboot** (an OS upgrade; a host kernel upgrade is its own step, see A host kernel change below): `briqyard host drain <id>`, then on the host
 `systemctl stop briqyardd` (every machine suspended), the upgrade and the reboot; the daemon's
 start boots again each machine it stopped whose sleep window had not run out (cold, the kernel
 changed), and `briqyard host undrain <id>`. `systemctl restart briqyardd` by hand does the same
@@ -551,9 +551,60 @@ own (ADR 0050): the bootstrap keeps needrestart off `briqyardd` and `briqyard-fl
 false. The daemon picks an updated library up at its next `host upgrade` (the same release
 again is fine) or reboot. `briqyard doctor` warns when either would happen on its own.
 
+**A host kernel change** (or a microcode change) invalidates every memory template sealed on the
+host. A template records the host kernel (the boot identity's `host_kernel`) and the CPU's model,
+flags and microcode (its fingerprint). A clone from it under another is refused with 400
+`memory template boot identity is incompatible` or `memory template provenance/profile is
+incompatible` (ADR 0154). The daemon logs nothing for it: every create that names such a seed
+fails until the seed is sealed again.
+
+The bootstrap therefore holds the packages that select a kernel or microcode (`apt-mark hold`):
+every installed `linux-` metapackage that depends on a versioned kernel package, directly or through another one (GA, `-hwe-`, `-edge`, and `-virtual` whatever kernel it pulls; a package that only builds against the kernel, such as `zfs-dkms`, is not one), the running release's own
+image, modules and headers packages, and `intel-microcode` and `amd64-microcode`. One selection
+serves the bootstrap and `KERNEL_ONLY=list`. The hold keeps apt, apt-get and unattended-upgrades from changing
+those packages, and nothing more: a firmware update still changes the microcode, and the boot
+identity also holds the VMM and guest kernel digests. After any reboot, clone once from each
+seed of the host before it takes creates again. Security updates for other packages still land,
+and microcode and kernel fixes wait for the step below.
+
+The same script runs that selection on a host already installed (use the `bootstrap-host.sh` of
+the release it runs; `hold` and `upgrade` take the installer lock, `list` changes nothing):
+
+```sh
+KERNEL_ONLY=list bash bootstrap-host.sh    # the packages, one per line; stderr: the running kernel and the one the next reboot boots
+KERNEL_ONLY=hold bash bootstrap-host.sh    # hold them (the full bootstrap and `host upgrade` do it too)
+KERNEL_ONLY=upgrade bash bootstrap-host.sh # unhold, `apt-get install` them by name, hold them again
+```
+
+A host installed before ADR 0154 is held by `KERNEL_ONLY=hold`, or by its next
+`host upgrade`. `hold` and `upgrade` wait for a running unattended-upgrades run (`apt-daily-upgrade.service`, up to ten minutes) before they change a hold, and `upgrade` waits for the dpkg lock. An update that starts in between is not prevented: the pending-kernel warning below is what shows it. The bootstrap, `KERNEL_ONLY=hold` and `KERNEL_ONLY=list` warn when the next reboot boots a kernel
+other than the running one: that is a move, whether or not anyone planned it. A kernel or
+microcode move is a step of its own, on one host at a time:
+
+1. `briqyard host drain <id>`, and stop the daemon (see A reboot).
+2. `KERNEL_ONLY=upgrade` (skip it when the kernel to boot is already installed and pending: the warning names it). It holds the packages again when it ends, and when it fails. Read the kernel the next reboot boots in its last line, and stop if it is not the release you intend.
+3. Reboot. Check `uname -r` is that release.
+4. `KERNEL_ONLY=hold`: it holds the new release's own packages and releases the previous release's (the names it recorded in `/etc/briqyard/kernel-holds`; a package you had held before the bootstrap came, a fallback kernel for instance, is never recorded and is left alone. A hold is only a flag, so one you make after the bootstrap recorded the package looks like its own: to keep an old kernel, delete its line from that file before this step), so apt can remove the old kernel.
+5. Seal the host's memory templates again, qualify them, and point the control plane at the new seeds (see A release that changes the boot identity). Then `briqyard host undrain <id>`.
+
 A host from before ADR 0014 (jails on `/`): stop the daemon and empty `jail_dir` before the
 first start that mounts `byard/jail` there, or the old files stay hidden on `/` and the
 machines suspended then boot cold.
+
+## Volume lineages
+
+A host keeps a lineage under `<pool>/v/<id>` and its private record under `state/lineages`.
+`POST /v1/machines` with `volume.from: {lineage, empty}` clones its head unless `empty` is
+true. A missing lineage, a deleting lineage or a head larger than the requested volume starts
+empty and records `volume_from` with no generation. These machines cannot be forked,
+snapshotted or backed up.
+
+Stop a machine cleanly before `DELETE /v1/machines/{id}?publish=<lineage>`. The answer names
+the accepted generation and its monotonic sequence, or a null publication. `briqyard lineage
+ls`, `lineage rm --host HOST` and `machine rm --publish LINEAGE` cover the same operations through
+the fleet. The caller names the lineage host; the fleet keeps no lineage index. Lineages have
+no backups and are not covered by a namespace quota. Host free-disk reports account for the
+head and each generation pinned by a reader.
 
 ## Backups
 

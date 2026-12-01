@@ -47,6 +47,8 @@ use update::*;
 pub(in crate::machine) fn record() -> Record {
     let now = Utc.with_ymd_and_hms(2026, 10, 18, 22, 0, 0).unwrap();
     Record {
+        volume_from: None,
+        publishing: None,
         id: "m_abc123".into(),
         namespace: "t1".into(),
         role: None,
@@ -81,6 +83,7 @@ pub(in crate::machine) fn record() -> Record {
         volume: Some(api::VolumeSpec {
             size_gb: 2,
             mount: "/data".into(),
+            from: None,
         }),
         ports: vec![5432],
         sleep: "30m".into(),
@@ -284,6 +287,7 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             execution_fence: Mutex::new(execution_fence::ExecutionFence::load(&store).unwrap()),
             store,
             zfs,
+            lineages: std::sync::Mutex::new(lineages::Lineages::default()),
             images,
             dns: Resolver::new(&["127.0.0.1".into()]),
             vmm: host.clone(),

@@ -36,6 +36,7 @@ impl Manager {
             volume: spec.volume_gb.map(|size_gb| api::VolumeSpec {
                 size_gb,
                 mount: "/data".into(),
+                from: None,
             }),
             ports: vec![spec.port],
             probes: Some(spec.probes),

@@ -103,11 +103,14 @@ paths:
         "409": { $ref: "#/components/responses/Moved" }
         "503": { description: "`capacity`: the pool has less free than a volume's growth" }
     delete:
-      summary: Destroy a machine, its endpoints and its disks
-      parameters: [{ $ref: "#/components/parameters/ifMatch" }]
+      summary: Destroy a machine, its endpoints and its disks, optionally publishing its data volume into a lineage
+      parameters:
+        - { $ref: "#/components/parameters/ifMatch" }
+        - { name: publish, in: query, required: false, schema: { type: string }, description: "the lineage named by the machine's volume_from; requires a stopped filesystem-clean machine" }
       responses:
+        "200": { description: "destroy result when publish was requested; publication checks that happen later may return a null publication", content: { application/json: { schema: { $ref: "#/components/schemas/DestroyResult" } } } }
         "204": { description: destroyed (or already gone) }
-        "409": { $ref: "#/components/responses/Moved" }
+        "409": { description: "unclean: the machine is running, suspended or has no clean-stop proof; conflict: publish names another lineage; moved: If-Match is stale" }
   /v1/machines/{id}/stopped-update:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:
@@ -840,6 +843,28 @@ paths:
       responses:
         "204": { description: forgotten }
         "409": { description: "the host holds a pool key (`pool_key`): retire it, or force" }
+  /v1/lineages:
+    get:
+      summary: List volume lineages; the fleet aggregates every host and stamps each lineage's host
+      parameters: [{ name: team, in: query, schema: { type: string } }]
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Lineage" } }
+  /v1/lineages/{id}:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: A lineage on its host; a fleet request requires ?host=
+      parameters: [{ name: host, in: query, schema: { type: string }, description: fleet only }]
+      responses:
+        "200": { description: lineage, content: { application/json: { schema: { $ref: "#/components/schemas/Lineage" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      summary: Start deleting a lineage, retaining its floor as a tombstone while readers remain
+      parameters: [{ name: host, in: query, schema: { type: string }, description: fleet only }]
+      responses:
+        "200": { description: deleting with its readers, or deleted/missing, content: { application/json: { schema: { $ref: "#/components/schemas/Lineage" } } } }
 components:
   parameters:
     id:

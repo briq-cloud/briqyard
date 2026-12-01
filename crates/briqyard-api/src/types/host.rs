@@ -128,6 +128,8 @@ pub struct Host {
     pub egress_siblings_v1: bool,
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub named_memory_fork_v1: bool,
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub volume_lineage_v1: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_memory_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -259,6 +261,8 @@ pub struct RegisterHostRequest {
     pub egress_siblings_v1: bool,
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub named_memory_fork_v1: bool,
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub volume_lineage_v1: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_memory_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -348,6 +352,8 @@ pub struct Status {
     pub gateway_policy_v1: bool,
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub named_memory_fork_v1: bool,
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub volume_lineage_v1: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_memory_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

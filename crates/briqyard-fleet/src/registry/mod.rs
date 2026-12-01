@@ -57,6 +57,8 @@ pub struct HostRec {
     pub egress_siblings_v1: bool,
     #[serde(default)]
     pub named_memory_fork_v1: bool,
+    #[serde(default)]
+    pub volume_lineage_v1: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_memory_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -331,6 +333,7 @@ impl HostRec {
             memory_policy: self.memory_policy,
             egress_siblings_v1: self.egress_siblings_v1,
             named_memory_fork_v1: self.named_memory_fork_v1,
+            volume_lineage_v1: self.volume_lineage_v1,
             named_memory_profiles: self.named_memory_profiles.clone(),
             warm_pool_profiles: self.warm_pool_profiles.clone(),
             runtime_classes: self.runtime_classes.clone(),
@@ -408,7 +411,8 @@ impl HostRec {
     /// Whether the host offers what `policy` requires of a placement: the egress sibling
     /// capability, the named-memory profile, the runtime class.
     pub fn has_capabilities(&self, policy: &Policy) -> bool {
-        (!policy.require_egress_siblings || self.egress_siblings_v1)
+        (!policy.require_volume_lineage || self.volume_lineage_v1)
+            && (!policy.require_egress_siblings || self.egress_siblings_v1)
             && (!policy.require_named_memory
                 || (self.named_memory_fork_v1
                     && self
@@ -477,6 +481,7 @@ pub struct Policy {
     /// This placement requires the explicit namespace sibling capability.
     pub require_egress_siblings: bool,
     pub require_named_memory: bool,
+    pub require_volume_lineage: bool,
     pub named_memory_profile: String,
     /// The runtime class the placement serves (ADR 0088); empty: `default`.
     pub runtime_class: String,
@@ -497,6 +502,7 @@ impl Default for Policy {
         Self {
             require_egress_siblings: false,
             require_named_memory: false,
+            require_volume_lineage: false,
             named_memory_profile: "init-ready-v1".into(),
             runtime_class: String::new(),
             fill_ceiling: 0.85,

@@ -1,4 +1,4 @@
-# ADR 0154: A host gets a 20 GB root and a pool guard at 80 %
+# ADR 0155: A host gets a 20 GB root and a pool guard at 80 %
 
 2026-12-01 · Accepted
 

@@ -42,6 +42,45 @@ impl Size {
 pub struct VolumeSpec {
     pub size_gb: u32,
     pub mount: String,
+    /// A lineage this volume starts from and may later publish into (ADR 0153).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Box<LineageSource>>,
+}
+
+/// A data volume's requested lineage. `empty` skips its current head but keeps the publish binding.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineageSource {
+    pub lineage: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty: bool,
+}
+
+/// The lineage binding recorded on a machine. A null generation means a fresh volume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeFrom {
+    pub lineage: String,
+    pub generation: Option<String>,
+    pub team: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A generation accepted by a publish.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedVolume {
+    pub lineage: String,
+    pub generation: String,
+    /// Host time in microseconds, strictly increasing within the lineage.
+    pub seq: u64,
+}
+
+/// A machine destroy's optional lineage publish result.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestroyResult {
+    #[serde(default)]
+    pub published: Option<PublishedVolume>,
 }
 
 /// A volume's new size, as a PATCH grows it (ADR 0040): its mount is fixed.
@@ -125,4 +164,16 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(d).map(Some)
+}
+
+#[cfg(test)]
+mod lineage_destroy_tests {
+    use super::*;
+    #[test]
+    fn an_unpublished_destroy_names_a_null_publication() {
+        assert_eq!(
+            serde_json::to_value(DestroyResult::default()).unwrap(),
+            serde_json::json!({"published": null})
+        );
+    }
 }

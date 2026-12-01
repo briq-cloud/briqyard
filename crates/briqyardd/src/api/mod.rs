@@ -24,6 +24,7 @@ mod exec;
 pub mod execution;
 mod files;
 mod images;
+mod lineages;
 mod machines;
 mod namespaces;
 mod observe;
@@ -37,6 +38,7 @@ use endpoints::*;
 use errors::*;
 use exec::*;
 use images::*;
+use lineages::*;
 use machines::*;
 use namespaces::*;
 use observe::*;
@@ -107,6 +109,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(warm_catalog_eligibility),
         )
         .route("/v1/machines", get(list_machines).post(create_machine))
+        .route("/v1/lineages", get(list_lineages))
+        .route("/v1/lineages/:id", get(get_lineage).delete(delete_lineage))
         .route("/v1/sandbox-requests/lookup", post(sandbox_request_lookup))
         .route(
             "/v1/machines/:id",

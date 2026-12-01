@@ -119,6 +119,8 @@ impl<'de> Deserialize<'de> for Tls {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Placement {
+    /// Advertise lineage admission only after this release's stored decisions are deployed.
+    pub volume_lineages: bool,
     pub fill_ceiling: f64,
     pub down_after_sec: u64,
     /// How long a placement admission holds capacity for a requirement not dispatched yet (ADR
@@ -135,6 +137,7 @@ pub struct Placement {
 impl Default for Placement {
     fn default() -> Self {
         Self {
+            volume_lineages: false,
             fill_ceiling: 0.85,
             down_after_sec: 60,
             admission_hold_sec: 240,
@@ -534,6 +537,7 @@ mod tests {
         assert_eq!(cfg.placement.down_after_sec, 60);
         assert_eq!(cfg.placement.admission_hold_sec, 240);
         assert_eq!(cfg.placement.spill_waves, 2);
+        assert!(!cfg.placement.volume_lineages);
         assert_eq!(cfg.placement.busy_read_ms, 300);
         let b = &cfg.bootstrap;
         assert!(!b.enabled);

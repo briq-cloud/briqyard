@@ -37,7 +37,7 @@ fn machine_lifecycle_commands() {
             MachineCmd::Wake { id } if id == "m1" => "wake",
             MachineCmd::Touch { id } if id == "m1" => "touch",
             MachineCmd::Wait { id, until } if id == "m1" && until == "ready" => "wait",
-            MachineCmd::Rm { id } if id == "m1" => "rm",
+            MachineCmd::Rm { id, .. } if id == "m1" => "rm",
             MachineCmd::Stats { id } if id == "m1" => "stats",
             MachineCmd::Restart { id } if id == "m1" => "restart",
             _ => "?",

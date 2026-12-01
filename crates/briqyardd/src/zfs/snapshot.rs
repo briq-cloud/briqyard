@@ -63,6 +63,14 @@ impl Zfs {
         }
     }
 
+    /// Renames without a device wait: lineage generations have no guest device. The caller
+    /// sets volmode=none immediately after the rename under the same lock.
+    pub async fn rename_lineage(&self, name: &str, to: &str) -> Result<()> {
+        self.ensure_parent(to).await?;
+        self.run(&["rename", &self.ds(name), &self.ds(to)]).await?;
+        Ok(())
+    }
+
     /// Takes a dataset back to its newest snapshot: what was written since is freed.
     pub async fn rollback(&self, name: &str, snap: &str) -> Result<()> {
         self.run(&["rollback", &format!("{}@{snap}", self.ds(name))])
@@ -82,6 +90,20 @@ impl Zfs {
             .await?;
         }
         self.wait_device(dest).await
+    }
+
+    /// Clones while the caller holds the lineage lock; the device wait is deliberately outside it.
+    pub async fn clone_lineage(&self, name: &str, snap: &str, dest: &str) -> Result<()> {
+        if !self.exists(dest).await? {
+            self.ensure_parent(dest).await?;
+            self.run(&[
+                "clone",
+                &format!("{}@{snap}", self.ds(name)),
+                &self.ds(dest),
+            ])
+            .await?;
+        }
+        Ok(())
     }
 
     /// Removes a volume with its snapshots and children. Missing is success.
@@ -180,6 +202,15 @@ impl Zfs {
                 })
             })
             .collect()
+    }
+
+    /// Removes an empty dataset without recursion. Missing is success; children are refused.
+    pub async fn destroy_shallow(&self, name: &str) -> Result<()> {
+        match self.run(&["destroy", &self.ds(name)]).await {
+            Ok(_) => Ok(()),
+            Err(error) if Self::is_missing(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// The clones of a snapshot (datasets that still share its blocks).

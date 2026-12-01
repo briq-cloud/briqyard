@@ -193,6 +193,7 @@ async fn quotas_hold_a_namespace_at_create_fork_and_start() {
     v.volume = Some(api::VolumeSpec {
         size_gb: 6,
         mount: "/data".into(),
+        from: None,
     });
     let err = h.m.create_made(v).await.unwrap_err();
     assert_eq!(

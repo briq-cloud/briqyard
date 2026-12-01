@@ -194,6 +194,27 @@ impl Manager {
             ));
         }
         check_namespace_id(&req.namespace)?;
+        if req.volume.as_ref().is_some_and(|volume| {
+            volume
+                .from
+                .as_ref()
+                .is_some_and(|from| !api::valid_id(&from.lineage))
+        }) {
+            return Err(invalid("volume.from.lineage is not a valid id"));
+        }
+        if req
+            .volume
+            .as_ref()
+            .is_some_and(|volume| volume.from.is_some())
+            && (req.fork.is_some()
+                || req.restore.is_some()
+                || req.sandbox_seed.is_some()
+                || req.template_build.is_some()
+                || matches!(req.backup, Some(Some(_))))
+        {
+            return Err(invalid("volume.from cannot combine with a fork, restore, seed, template build or backup policy"));
+        }
+
         let requested_class = classes::normalized(&req.runtime_class);
         if !requested_class.is_empty()
             && (req.template_build.is_some() || req.sandbox_seed.is_some() || warm_slot.is_some())
@@ -264,6 +285,8 @@ impl Manager {
             size: req.size,
             runtime_class: requested_class.to_string(),
             volume: req.volume.clone(),
+            volume_from: None,
+            publishing: None,
             ports: req.ports.clone(),
             sleep: sleep_setting(&req.sleep),
             restart,
@@ -317,6 +340,13 @@ impl Manager {
             snapshots: Vec::new(),
             restoring: None,
         };
+        if rec
+            .volume
+            .as_ref()
+            .is_some_and(|volume| volume.from.is_some())
+        {
+            rec.backup = Schedule::default();
+        }
         if let Some(birth) = template_birth {
             let service = birth.is_service();
             rec.template_birth = Some(birth);
@@ -549,10 +579,15 @@ impl Manager {
         }
         self.freeze_sandbox_assignment(&e)?;
         let ip = e.snapshot().ip;
-        let counted = self.inner.net.count(&ip).await.context("usage counters");
+        let counted = match self.inner.net.count(&ip).await {
+            Ok(()) => self.reserve_lineage(&e).await,
+            Err(error) => Err(MError::Other(error.context("usage counters"))),
+        };
         // Written before the answer: a machine the caller was told of survives a restart, and
         // a restart finds it `creating` and fails it (`recover`).
-        if let Err(err) = counted.and_then(|()| self.save_execution_publication(&e)) {
+        if let Err(err) =
+            counted.and_then(|()| self.save_execution_publication(&e).map_err(MError::from))
+        {
             if req.sandbox_seed.is_some() {
                 e.set_state(state::ERROR, |r| {
                     r.error = "sandbox assignment setup failed".into();
@@ -565,14 +600,18 @@ impl Manager {
                 self.finish_execution_mutation(&publication)?;
                 return Ok((e, Make::Existing));
             }
+            if let Err(error) = self.release_lineage_reader(&e.snapshot()).await {
+                tracing::warn!(machine = ip, %error, "lineage reader rollback");
+            }
             self.remove_machine(&e);
             let _ = self.inner.net.uncount(&ip).await;
             let _ = self.inner.store.delete("machines", &e.snapshot().id);
-            return Err(err.into());
+            return Err(err);
         }
         let how = match (restore_from, src) {
             (Some((b, key)), _) => Make::Restore(Box::new(b), key),
             (None, Some((s, fork))) => Make::Fork(s, fork),
+            (None, None) if e.snapshot().volume_from.is_some() => Make::Lineage,
             (None, None) => Make::Image,
         };
         self.finish_execution_mutation(&publication)?;
@@ -642,7 +681,7 @@ impl Manager {
         }
         let reference = e.snapshot().image;
         let image = match how {
-            Make::Image => {
+            Make::Image | Make::Lineage => {
                 let pulling = || {
                     e.note(
                         Ev::normal(reason::PULLING, format!("pulling {reference}"))
@@ -687,7 +726,7 @@ impl Manager {
         let made = match &how {
             Make::Restore(b, key) => self.receive_disks(e, b, key.as_deref()).await,
             Make::Fork(src, fork) => self.make_disks(e, Some(src.as_ref()), Some(fork)).await,
-            Make::Image => self.make_disks(e, None, None).await,
+            Make::Image | Make::Lineage => self.make_disks(e, None, None).await,
             Make::Existing | Make::Assigned => return Ok(()),
         };
         // A fork's or a restore's volume larger than its source's: its disk grows to it (ADR
@@ -724,6 +763,10 @@ impl Manager {
                 .data(json!({ "from": from, "fork": r.fork }))
             }
             Make::Existing | Make::Assigned => return Ok(()),
+            Make::Lineage => Ev::normal(
+                reason::CREATED,
+                "created with a fresh root and its lineage's data disk",
+            ),
             Make::Image => Ev::normal(reason::CREATED, format!("created from {}", r.image))
                 .data(json!({ "image": r.image, "digest": r.image_digest })),
         };
@@ -1053,6 +1096,14 @@ impl Manager {
             .await?;
         }
         if let Some(v) = &r.volume {
+            if let Some(generation) = r
+                .volume_from
+                .as_ref()
+                .and_then(|from| from.generation.as_deref())
+            {
+                self.clone_lineage_volume(&r, generation).await?;
+                return Ok(());
+            }
             let dev = z
                 .create(&r.data_dataset(), (v.size_gb as u64) << 30)
                 .await?;

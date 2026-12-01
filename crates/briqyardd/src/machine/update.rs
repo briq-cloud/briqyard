@@ -50,6 +50,11 @@ impl Manager {
         }
         check_limits(req.limits.as_ref())?;
         check_disk_limits(req.disk_limits.as_ref())?;
+        if e.snapshot().volume_from.is_some() && matches!(req.backup, Some(Some(_))) {
+            return Err(invalid(
+                "a machine with a lineage volume cannot be backed up",
+            ));
+        }
         backups::check_update(&req.backup)?;
         if let Some(p) = &req.probes {
             p.check().map_err(invalid)?;
@@ -365,8 +370,9 @@ impl Manager {
             .pool()
             .await
             .context("the pool's free space")?;
-        if pool.free < (gb as u64) << 30 {
-            let free = pool.free as f64 / (1u64 << 30) as f64;
+        let free = pool.free;
+        if free < (gb as u64) << 30 {
+            let free = free as f64 / (1u64 << 30) as f64;
             return Err(MError::Capacity(format!(
                 "the pool has {free:.1} GB free, the volume asks {gb} GB"
             )));

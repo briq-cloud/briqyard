@@ -470,6 +470,7 @@ fn sandbox_seed_volume_is_absent_or_a_work_volume() {
         request.volume = Some(VolumeSpec {
             size_gb,
             mount: mount.into(),
+            from: None,
         });
         assert_eq!(
             request.check_sandbox_seed().is_ok(),
@@ -513,4 +514,25 @@ fn stopped_update_probes_omitted_preserve_the_legacy_commitment_shape() {
     )
     .unwrap();
     assert!(clear.probes.unwrap().is_empty());
+}
+
+#[test]
+fn a_volume_lineage_binding_round_trips() {
+    let input = json!({
+        "size_gb": 20,
+        "mount": "/cache",
+        "from": {"lineage": "cache_main", "empty": true}
+    });
+    let volume: VolumeSpec = serde_json::from_value(input.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&volume).unwrap(), input);
+    let from = VolumeFrom {
+        lineage: "cache_main".into(),
+        generation: None,
+        team: "team_one".into(),
+        reason: Some("size".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&from).unwrap()["generation"],
+        json!(null)
+    );
 }

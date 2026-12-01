@@ -255,6 +255,8 @@ pub struct Machine {
     pub runtime_class: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<VolumeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_from: Option<VolumeFrom>,
     #[serde(default)]
     pub ports: Vec<u16>,
     pub sleep: String,

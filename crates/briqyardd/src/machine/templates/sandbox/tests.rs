@@ -80,6 +80,7 @@ async fn source_shaped(
                 volume: volume.map(|size_gb| api::VolumeSpec {
                     size_gb,
                     mount: "/work".into(),
+                    from: None,
                 }),
                 ..Default::default()
             },
@@ -141,6 +142,7 @@ fn destination(seed: api::SandboxSeed) -> api::CreateMachineRequest {
         volume: Some(api::VolumeSpec {
             size_gb: 2,
             mount: "/work".into(),
+            from: None,
         }),
         cmd: Some(vec!["-ec".into(), "cd /work; sleep infinity".into()]),
         env: BTreeMap::from([("DESTINATION".into(), "installed".into())]),
@@ -491,6 +493,7 @@ async fn volume_seed_refuses_volume_free_and_misshapen_creates() {
         *request.volume.as_mut().unwrap() = api::VolumeSpec {
             size_gb,
             mount: mount.into(),
+            from: None,
         };
         assert!(
             h.m.record(request, None).await.is_err(),
@@ -515,6 +518,7 @@ async fn builder_names_its_volume_exactly() {
         volume: volume.map(|(size_gb, mount)| api::VolumeSpec {
             size_gb,
             mount: mount.into(),
+            from: None,
         }),
         ..Default::default()
     };

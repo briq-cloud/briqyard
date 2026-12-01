@@ -50,7 +50,7 @@ pub(super) async fn status(State(st): S) -> Json<serde_json::Value> {
     }
     // The daemon's Status, plus what only a fleet knows.
     Json(serde_json::json!({
-        "version": briqyard_version::VERSION, "host_id": "fleet", "egress_siblings_v1": true, "gateway_policy_v1": true, "placement_admission_v1": true, "placement_spill_v1": true,
+        "version": briqyard_version::VERSION, "host_id": "fleet", "egress_siblings_v1": true, "gateway_policy_v1": true, "placement_admission_v1": true, "placement_spill_v1": true, "volume_lineage_v1": st.cfg.placement.volume_lineages,
         "prepared_upgrade_v1": st.cfg.bootstrap.script.as_os_str().is_empty(),
         "observation": st.observation,
         "capacity": cap, "used": used, "machines": machines, "running": machines,
@@ -437,6 +437,7 @@ pub(super) async fn register_host(
             HostRec {
                 egress_siblings_v1: req.egress_siblings_v1,
                 named_memory_fork_v1: req.named_memory_fork_v1,
+                volume_lineage_v1: req.volume_lineage_v1,
                 named_memory_profiles: req.named_memory_profiles,
                 warm_pool_profiles: req.warm_pool_profiles,
                 runtime_classes: req.runtime_classes,
@@ -629,6 +630,7 @@ pub(super) fn new_added_host(
         memory_policy: None,
         egress_siblings_v1: false,
         named_memory_fork_v1: false,
+        volume_lineage_v1: false,
         named_memory_profiles: Vec::new(),
         warm_pool_profiles: Vec::new(),
         runtime_classes: Vec::new(),

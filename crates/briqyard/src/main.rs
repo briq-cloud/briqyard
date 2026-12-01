@@ -61,6 +61,9 @@ enum Cmd {
     /// Machines
     #[command(subcommand, alias = "m")]
     Machine(Box<MachineCmd>),
+    /// Host-local data-volume lineages
+    #[command(subcommand)]
+    Lineage(LineageCmd),
     /// Endpoints: ways in from outside
     #[command(subcommand, alias = "ep")]
     Endpoint(EndpointCmd),
@@ -123,6 +126,21 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum LineageCmd {
+    /// List lineages on every host.
+    Ls {
+        #[arg(long)]
+        team: Option<String>,
+    },
+    /// Delete a lineage on its host.
+    Rm {
+        id: String,
+        #[arg(long)]
+        host: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum MachineCmd {
     /// List machines: briqyard machine ls [--namespace NAME] [-l app=web] [-l tier]
     Ls {
@@ -171,6 +189,9 @@ enum MachineCmd {
     #[command(alias = "destroy")]
     Rm {
         id: String,
+        /// Publish this machine's data volume as the lineage's new head.
+        #[arg(long)]
+        publish: Option<String>,
     },
     /// Run a command inside: briqyard machine exec [-it] ID -- cmd... (wakes a sleeping machine)
     Exec {

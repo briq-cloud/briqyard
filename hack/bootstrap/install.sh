@@ -282,4 +282,5 @@ activation_pending=0
 systemctl start briqyardd
 sleep 1
 systemctl --no-pager --lines=2 status briqyardd | grep -E "Active|listening" || true
+kernel_pending "$(uname -r)" /boot
 echo "== done: $(/usr/local/bin/briqyardd --version)"
