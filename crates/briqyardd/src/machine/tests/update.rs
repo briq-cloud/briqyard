@@ -837,3 +837,27 @@ async fn stopped_same_values_need_no_exit_proof_but_pending_cancellation_does() 
     assert!(matches!(result, Err(MError::Conflict(_))), "{result:?}");
     assert_eq!(serde_json::to_value(e.snapshot()).unwrap(), before);
 }
+
+#[tokio::test]
+async fn a_lineage_reader_refuses_a_new_backup_policy() {
+    let h = harness("10.68.0.0/22", 4096).await;
+    let e = h.add("m_reader", state::CREATED, 256);
+    e.rec.lock().unwrap().volume_from = Some(Box::new(api::VolumeFrom {
+        lineage: "cache_main".into(),
+        generation: Some("m_head".into()),
+        team: "one".into(),
+        reason: None,
+    }));
+    let req = api::UpdateMachineRequest {
+        backup: Some(Some(api::BackupPolicy {
+            every: "1d".into(),
+            keep: 1,
+        })),
+        ..Default::default()
+    };
+    assert!(matches!(
+        h.m.update("m_reader", req, None).await,
+        Err(MError::Invalid(_))
+    ));
+    assert!(e.snapshot().backup.policy.is_none());
+}
