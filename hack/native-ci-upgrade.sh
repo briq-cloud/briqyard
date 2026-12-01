@@ -452,8 +452,8 @@ if [ "$rrc" = 0 ]; then
   for _ in $(seq 1 90); do briqyard status >/dev/null 2>&1 && break; sleep 1; done
   check "rollback installs the retained daemon" '[ "$(daemon_version)" = "$PREV_VER" ]'
   check "rollback hands over to a new daemon" '[ "$(systemctl show -p MainPID --value briqyardd)" != "$HEAD_PID" ]'
-  # Paths may be canonicalized to immutable files; all other settings and input bytes must match.
-  check "rollback restores retained configuration and runtime identity" 'sudo python3 - "$WORK/retained-config.yaml" /etc/briqyard/config.yaml <<'\''PY'\''
+  # Paths may be canonicalized to immutable files; all other settings and input bytes must match, and the rollback adds nothing beyond the installer's disk defaults.
+  check "rollback restores the retained configuration, with the installer's disk defaults applied, and runtime identity" 'sudo python3 - "$WORK/retained-config.yaml" /etc/briqyard/config.yaml <<'\''PY'\''
 import hashlib, sys
 from pathlib import Path
 import yaml
@@ -479,7 +479,7 @@ if [ "$rrc" = 0 ]; then
   timeout 900 sudo env BRIQYARD_RELEASE="file://$HEAD_DIR" BRIQYARD_RUNTIME_CLASSES="$CLASSES" BRIQYARD_POOL_FILE_GB=40 BRIQYARD_ARC_GB=1 LISTEN=127.0.0.1:7420 \
     bash "$HARNESS/bootstrap-host.sh" > "$WORK/return-to-head.log" 2>&1 || die "return to head after supported rollback"
   for _ in $(seq 1 90); do briqyard status >/dev/null 2>&1 && break; sleep 1; done
-  check "the candidate serves again after rollback" '[ "$(daemon_version)" = "$HEAD_VER" ] && briqyard status >/dev/null && sudo cmp -s "$WORK/head-config.yaml" /etc/briqyard/config.yaml && sudo sha256sum -c --quiet "$WORK/head-binaries.sums"'
+  check "the candidate serves again after rollback" '[ "$(daemon_version)" = "$HEAD_VER" ] && briqyard status >/dev/null && sudo sha256sum -c --quiet "$WORK/head-binaries.sums"'
   check "rolling forward again leaves the configuration byte-identical" 'sudo cmp -s "$WORK/head-config.yaml" /etc/briqyard/config.yaml'
   for id in $RUNNING; do
     was=$(awk -v i="$id" '$1 == i {print $2}' "$WORK/before")
