@@ -77,7 +77,7 @@ fn the_machine_table() {
     assert!(out.ends_with('\n'));
     assert_eq!(
         lines[0],
-        "ID               NAMESPACE    NAME           IMAGE                    CLASS    STATE              READY IP           SIZE      CPU m   SLEEP  EGRESS             LIMITS                   DISK             BACKUP   PENDING      HOST"
+        "ID               NAMESPACE    NAME           IMAGE                    CLASS    STATE              READY IP           SIZE      CPU m   SLEEP  EGRESS             LIMITS                   DISK             BACKUP   PENDING      FROM                 HOST"
     );
     // Every column starts where its header does.
     let cols = [
@@ -97,6 +97,7 @@ fn the_machine_table() {
         (186, 16),
         (203, 8),
         (212, 12),
+        (225, 20),
     ];
     let heads: Vec<String> = cols.iter().map(|(at, w)| col(lines[0], *at, *w)).collect();
     assert_eq!(
@@ -117,7 +118,8 @@ fn the_machine_table() {
             "LIMITS",
             "DISK",
             "BACKUP",
-            "PENDING"
+            "PENDING",
+            "FROM"
         ]
     );
     let row: Vec<String> = cols.iter().map(|(at, w)| col(lines[2], *at, *w)).collect();
@@ -139,7 +141,8 @@ fn the_machine_table() {
             "25,465 600/min 100Mbit",
             "64MB/s 8000io",
             "6h/4",
-            "image,env"
+            "image,env",
+            "-"
         ],
         "the stop reason is shown with the state; an empty ip is an empty column; \
          a via policy in the form set-egress takes; the limits and the disk's short; the schedule as \
@@ -147,8 +150,8 @@ fn the_machine_table() {
     );
     assert_eq!(
         lines[2].len(),
-        212 + 12 + 1,
-        "no host: nothing after the pending fields"
+        212 + 12 + 1 + 20 + 1,
+        "no host: nothing after the FROM column"
     );
     assert_eq!(col(lines[1], 186, 16), "-", "no disk limit");
     assert_eq!(col(lines[1], 203, 8), "-", "no schedule");
@@ -223,6 +226,7 @@ fn the_host_table() {
         memory_policy: Some(api::MemoryPolicy::CURRENT),
         egress_siblings_v1: false,
         named_memory_fork_v1: false,
+        volume_lineage_v1: false,
         named_memory_profiles: Vec::new(),
         warm_pool_profiles: Vec::new(),
         runtime_classes: Vec::new(),
@@ -465,6 +469,7 @@ fn a_rolling_upgrade_goes_host_by_host_over_those_in_service() {
         memory_policy: None,
         egress_siblings_v1: false,
         named_memory_fork_v1: false,
+        volume_lineage_v1: false,
         named_memory_profiles: Vec::new(),
         warm_pool_profiles: Vec::new(),
         runtime_classes: Vec::new(),
