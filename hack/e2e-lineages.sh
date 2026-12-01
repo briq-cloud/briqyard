@@ -62,9 +62,9 @@ CONF=/etc/briqyard/config.yaml
 POOL=$(sudo sed -n 's/^  pool: //p' $CONF); POOL=${POOL:-byard}
 DATA=$(sudo sed -n 's/^data_dir: //p' $CONF); DATA=${DATA:-/var/lib/briqyard}
 sudo systemctl stop briqyardd
-jq --arg l "$L" '.state = "destroying" | .publishing = $l' "$DATA/state/machines/$LC.json" | sudo tee "$DATA/state/machines/$LC.json.tmp" >/dev/null
+sudo jq --arg l "$L" '.state = "destroying" | .publishing = $l' "$DATA/state/machines/$LC.json" | sudo tee "$DATA/state/machines/$LC.json.tmp" >/dev/null
 sudo mv "$DATA/state/machines/$LC.json.tmp" "$DATA/state/machines/$LC.json"
-LC_TEAM=$(sudo jq -r '.metadata.team // ""' "$DATA/state/machines/$LC.json")
+LC_TEAM=$(briqyard machine get "$LC" | jq -r '.metadata.team // ""')
 sudo mkdir -p "$DATA/state/lineages"
 sudo stat -c %U "$DATA/state" | xargs -I{} sudo chown {} "$DATA/state/lineages"
 jq -n --arg l "$L" --arg id "$LC" --arg team "$LC_TEAM"   '{id:$l,team:$team,size_gb:1,state:"live",head:null,published_by:{},readers:{},publishing:[$id],floor:null,seq:0}'   | sudo tee "$DATA/state/lineages/$L.json.tmp" >/dev/null
