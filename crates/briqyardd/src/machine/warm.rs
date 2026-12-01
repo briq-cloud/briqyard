@@ -281,6 +281,8 @@ impl Manager {
         name: &str,
         request: api::PutWarmPoolRequest,
     ) -> Result<api::WarmPool, MError> {
+        self.verify_template_now(&request.source_machine, &request.snapshot)
+            .await?;
         let _turn = self.inner.warm_lock.write().await;
         self.require_warm_pools()?;
         let pool_key = key(namespace, name)?;

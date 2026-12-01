@@ -99,6 +99,10 @@ impl Manager {
         role: Option<Role>,
     ) -> Result<(Arc<Entry>, Make), MError> {
         self.check_cold_born_request(&req, false)?;
+        if let Some(seed) = &req.sandbox_seed {
+            self.verify_template_now(&seed.machine_id, &seed.snapshot)
+                .await?;
+        }
         let (exclusive, _warm) = match &req.sandbox_seed {
             Some(seed) => {
                 let (exclusive, held) = self.seed_warm_admission(seed).await;

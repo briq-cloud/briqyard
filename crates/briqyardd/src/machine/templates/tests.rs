@@ -74,7 +74,7 @@ async fn source() -> (Harness, Arc<Entry>, String, CloneArtifact) {
 }
 
 #[tokio::test]
-async fn startup_does_not_wait_for_template_hashing_and_clone_reads_wait_for_it() {
+async fn a_clone_read_during_the_pass_verifies_its_template_without_waiting_for_the_pass() {
     let (h, e, snapshot, _) = source().await;
     let namespace = e.snapshot().namespace;
     let (release, held) = std::sync::mpsc::channel();
@@ -82,18 +82,62 @@ async fn startup_does_not_wait_for_template_hashing_and_clone_reads_wait_for_it(
     let verifying = h.m.verify_clone_artifacts_in_background();
     assert!(!verifying.is_finished());
     assert!(h.m.inner.template_verification.load(Relaxed));
+    h.m.reserve_named_clone("m_template", &snapshot, "m_clone", &namespace)
+        .await
+        .unwrap();
+    assert!(!verifying.is_finished());
+    assert!(h.m.inner.template_verification.load(Relaxed));
+    assert_eq!(h.m.inner.verified_templates.lock().unwrap().len(), 1);
+    drop(release);
+    verifying.await.unwrap();
+    assert!(!h.m.inner.template_verification.load(Relaxed));
+    assert_eq!(h.m.inner.template_hashes.load(Relaxed), 1);
+}
+
+#[tokio::test]
+async fn concurrent_clone_reads_and_the_pass_hash_a_template_once() {
+    let (h, _, snapshot, _) = source().await;
+    let (release, held) = std::sync::mpsc::channel();
+    *h.m.inner.template_verification_hold.lock().unwrap() = Some(held);
+    let verifying = h.m.verify_clone_artifacts_in_background();
+    let (first, second, third) = tokio::join!(
+        h.m.verify_template_now("m_template", &snapshot),
+        h.m.verify_template_now("m_template", &snapshot),
+        h.m.verify_template_now("m_template", &snapshot),
+    );
+    first.unwrap();
+    second.unwrap();
+    third.unwrap();
+    drop(release);
+    verifying.await.unwrap();
+    assert_eq!(h.m.inner.template_hashes.load(Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_corrupt_template_is_refused_during_and_after_the_pass() {
+    let (h, e, snapshot, _) = source().await;
+    let namespace = e.snapshot().namespace;
+    let files =
+        h.m.artifact_files("m_template", &snapshot, "g_one")
+            .unwrap();
+    std::fs::set_permissions(&files[1], std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&files[1], b"memory marker!").unwrap();
+    let (release, held) = std::sync::mpsc::channel();
+    *h.m.inner.template_verification_hold.lock().unwrap() = Some(held);
+    let verifying = h.m.verify_clone_artifacts_in_background();
     assert!(matches!(
         h.m.reserve_named_clone("m_template", &snapshot, "m_clone", &namespace)
             .await,
-        Err(MError::Conflict(_))
+        Err(MError::Invalid(_))
     ));
     assert!(h.m.clone_readers().unwrap().is_empty());
     drop(release);
     verifying.await.unwrap();
-    assert!(!h.m.inner.template_verification.load(Relaxed));
-    h.m.reserve_named_clone("m_template", &snapshot, "m_clone", &namespace)
-        .await
-        .unwrap();
+    assert!(matches!(
+        h.m.reserve_named_clone("m_template", &snapshot, "m_clone", &namespace)
+            .await,
+        Err(MError::Invalid(_))
+    ));
 }
 
 #[tokio::test]
@@ -113,7 +157,7 @@ async fn a_pass_in_progress_ends_when_the_process_stops_and_leaves_templates_unv
     assert!(matches!(
         h.m.reserve_named_clone("m_template", &snapshot, "m_clone", &e.snapshot().namespace)
             .await,
-        Err(MError::Conflict(_))
+        Err(MError::Invalid(_))
     ));
     let files =
         h.m.artifact_files("m_template", &snapshot, "g_one")
@@ -123,23 +167,6 @@ async fn a_pass_in_progress_ends_when_the_process_stops_and_leaves_templates_unv
         fingerprint_until(&files[1], &AtomicBool::new(false)).unwrap(),
         a.memory
     );
-}
-
-#[tokio::test]
-async fn a_template_that_fails_verification_stays_refused_after_the_background_pass() {
-    let (h, e, snapshot, _) = source().await;
-    let namespace = e.snapshot().namespace;
-    let files =
-        h.m.artifact_files("m_template", &snapshot, "g_one")
-            .unwrap();
-    std::fs::set_permissions(&files[1], std::fs::Permissions::from_mode(0o644)).unwrap();
-    std::fs::write(&files[1], b"memory marker!").unwrap();
-    h.m.verify_clone_artifacts_in_background().await.unwrap();
-    assert!(matches!(
-        h.m.reserve_named_clone("m_template", &snapshot, "m_clone", &namespace)
-            .await,
-        Err(MError::Invalid(_))
-    ));
 }
 
 #[tokio::test]

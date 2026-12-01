@@ -6,6 +6,11 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 pub(super) const READERS: &str = "clone-readers";
 
+/// A template's machine, snapshot and artifact generation.
+pub(super) type TemplateKey = (String, String, String);
+/// The result of one hashing of a template, shared with whoever waited for it.
+pub(super) type TemplateFlight = Arc<Mutex<Option<Result<(), String>>>>;
+
 mod policy;
 pub(super) mod sandbox;
 pub(super) use policy::*;
@@ -197,6 +202,7 @@ impl Manager {
         if !api::valid_id(destination) {
             return Err(invalid("invalid clone destination"));
         }
+        self.verify_template_now(source, snapshot).await?;
         let e = self.own_entry(source)?;
         let _source_lock = e.lock.lock().await;
         let r = e.snapshot();
@@ -294,14 +300,9 @@ impl Manager {
             s.id.clone(),
             a.generation.clone(),
         )) {
-            return Err(if self.inner.template_verification.load(Relaxed) {
-                MError::Conflict(
-                    "memory template is still being verified after the daemon's start; retry"
-                        .into(),
-                )
-            } else {
-                invalid("memory template has not passed artifact recovery verification")
-            });
+            return Err(invalid(
+                "memory template has not passed artifact recovery verification",
+            ));
         }
         let current = self
             .inner
@@ -319,8 +320,9 @@ impl Manager {
     /// Recovery verifies bytes before enabling clone reads. Corruption retains its files
     /// and readers, while leaving the artifact unavailable; unrelated machines can recover.
     /// Hashing gigabytes is slow, so the start does not wait for it: the gate on
-    /// `verified_templates` refuses each template's clone reads until its own bytes pass, and
-    /// nothing else at start reads the set (adoption checks the reader records, not the set).
+    /// `verified_templates` refuses each template's clone reads until its own bytes pass, a
+    /// clone read verifies its own template at once (`verify_template_now`), and nothing else at
+    /// start reads the set (adoption checks the reader records, not the set).
     pub(super) fn verify_clone_artifacts_in_background(&self) -> tokio::task::JoinHandle<()> {
         self.inner.template_verification.store(true, Relaxed);
         let manager = self.clone();
@@ -371,27 +373,8 @@ impl Manager {
                 if let Some(release) = held {
                     let _ = release.recv();
                 }
-                let checked = (|| -> Result<()> {
-                    let files = self.artifact_files(&r.id, &s.id, &a.generation)?;
-                    anyhow::ensure!(
-                        a.state.matches(&fingerprint_until(&files[0], stop)?),
-                        "template state differs from manifest"
-                    );
-                    anyhow::ensure!(
-                        a.memory.matches(&fingerprint_until(&files[1], stop)?),
-                        "template memory differs from manifest"
-                    );
-                    Ok(())
-                })();
-                match checked {
-                    Ok(()) => {
-                        verified += 1;
-                        self.inner.verified_templates.lock().unwrap().insert((
-                            r.id.clone(),
-                            s.id.clone(),
-                            a.generation.clone(),
-                        ));
-                    }
+                match self.verify_template((r.id.clone(), s.id.clone(), a.generation.clone()), a) {
+                    Ok(()) => verified += 1,
                     Err(_) if stop.load(Relaxed) => {
                         stopped = true;
                         break 'templates;
@@ -428,6 +411,95 @@ impl Manager {
             "startup phase"
         );
         !stopped
+    }
+
+    /// Hashes one template's files and, when they match the manifest, adds it to
+    /// `verified_templates`. One thread hashes a template at a time: the pass and any clone
+    /// reads that arrive meanwhile wait for that thread and share its result. Blocking.
+    fn verify_template(&self, key: TemplateKey, a: &CloneArtifact) -> Result<(), String> {
+        if self.inner.verified_templates.lock().unwrap().contains(&key) {
+            return Ok(());
+        }
+        let flight = self
+            .inner
+            .template_flights
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let mut shared = flight.lock().unwrap();
+        if let Some(result) = shared.clone() {
+            return result;
+        }
+        #[cfg(test)]
+        self.inner.template_hashes.fetch_add(1, Relaxed);
+        let stop = &self.inner.template_verification_stop;
+        let result = (|| -> Result<()> {
+            let files = self.artifact_files(&key.0, &key.1, &a.generation)?;
+            anyhow::ensure!(
+                a.state.matches(&fingerprint_until(&files[0], stop)?),
+                "template state differs from manifest"
+            );
+            anyhow::ensure!(
+                a.memory.matches(&fingerprint_until(&files[1], stop)?),
+                "template memory differs from manifest"
+            );
+            Ok(())
+        })()
+        .map_err(|error| format!("{error:#}"));
+        if result.is_ok() {
+            self.inner
+                .verified_templates
+                .lock()
+                .unwrap()
+                .insert(key.clone());
+        }
+        *shared = Some(result.clone());
+        self.inner.template_flights.lock().unwrap().remove(&key);
+        result
+    }
+
+    /// The template of `source`'s snapshot (an id or a name) while the pass has not verified
+    /// it; none once it is verified, when the pass is over or when it names no template.
+    pub(super) fn unverified_template(
+        &self,
+        source: &str,
+        snapshot: &str,
+    ) -> Option<(TemplateKey, CloneArtifact)> {
+        if !self.inner.template_verification.load(Relaxed) {
+            return None;
+        }
+        let r = self.entry(source).ok()?.snapshot();
+        let s = r
+            .snapshots
+            .iter()
+            .find(|s| s.id == snapshot || s.name.as_deref() == Some(snapshot))?;
+        let a = s.clone_artifact.as_ref()?;
+        let key = (r.id.clone(), s.id.clone(), a.generation.clone());
+        (!self.inner.verified_templates.lock().unwrap().contains(&key)).then(|| (key, a.clone()))
+    }
+
+    /// A clone read of a template the pass has not reached verifies that template itself, off
+    /// the async runtime, so a request that arrives while the pass runs is served as one that
+    /// waited for the start was, and waits only for its own template. Call it before taking any
+    /// lock. A mismatch is the refusal the gate gives after the pass.
+    pub(super) async fn verify_template_now(
+        &self,
+        source: &str,
+        snapshot: &str,
+    ) -> Result<(), MError> {
+        let Some((key, artifact)) = self.unverified_template(source, snapshot) else {
+            return Ok(());
+        };
+        let manager = self.clone();
+        let verified = tokio::task::spawn_blocking(move || manager.verify_template(key, &artifact))
+            .await
+            .map_err(|error| MError::Other(anyhow!("template verification task: {error}")))?;
+        verified.map_err(|error| {
+            tracing::error!(machine = source, snapshot, err = %error, "memory template unavailable; backing retained");
+            invalid("memory template has not passed artifact recovery verification")
+        })
     }
 
     /// A closed watcher channel is not proof of process exit. Backing references survive

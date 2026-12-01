@@ -465,6 +465,26 @@ async fn a_stopped_verification_pass_keeps_slots_of_the_templates_it_did_not_rea
 }
 
 #[tokio::test]
+async fn a_claim_during_the_pass_misses_when_fail_fast_and_verifies_the_template_otherwise() {
+    let (h, _) = pool(1).await;
+    fill(&h).await;
+    h.m.inner.verified_templates.lock().unwrap().clear();
+    h.m.inner.template_verification.store(true, Relaxed);
+    assert!(matches!(
+        h.m.claim_warm_pool("t1", "tools", claim("worker", "missed"))
+            .await,
+        Err(MError::PoolEmpty)
+    ));
+    assert!(h.m.inner.verified_templates.lock().unwrap().is_empty());
+    let waiting = api::ClaimWarmPoolRequest {
+        fail_fast: false,
+        ..claim("worker", "waited")
+    };
+    h.m.claim_warm_pool("t1", "tools", waiting).await.unwrap();
+    assert_eq!(h.m.inner.verified_templates.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn warm_root_disk_charge_is_admitted_before_record_and_survives_claim_and_destroy() {
     let (h, _) = pool(2).await;
     let root = h.m.inner.cfg.root_disk_gb;

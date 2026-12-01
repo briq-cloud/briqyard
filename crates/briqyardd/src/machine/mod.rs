@@ -932,7 +932,10 @@ struct Inner {
     /// True while the startup hashing of the memory templates runs (templates.rs): until it
     /// ends, a template missing from `verified_templates` is unverified, not corrupt.
     template_verification: AtomicBool,
-    /// Set when the process starts to stop: the hashing ends at its next chunk (ADR 0156).
+    template_flights: Mutex<HashMap<templates::TemplateKey, templates::TemplateFlight>>,
+    #[cfg(test)]
+    template_hashes: AtomicUsize,
+    /// Set when the process starts to stop: the hashing ends at its next chunk (ADR 0157).
     template_verification_stop: AtomicBool,
     #[cfg(test)]
     template_verification_hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,

@@ -154,6 +154,7 @@ impl Manager {
         if self.recovery_fault().is_some() {
             return Err(MError::Conflict("host recovery is unresolved".into()));
         }
+        self.verify_template_now(id, snapshot).await?;
         let entry = self.own_entry(id)?;
         let _source = tokio::time::timeout(Duration::from_secs(5), entry.lock.lock())
             .await
