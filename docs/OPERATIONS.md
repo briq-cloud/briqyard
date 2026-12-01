@@ -513,6 +513,8 @@ What the machines see:
 | Their init | The one in their root disk until it is made again (an image change); `init_version` on the machine |
 | Their Firecracker | The process they booted with until their next start; `vmm_version` on the machine, the host's in `briqyard status` |
 
+Before it serves, the new daemon waits out every command granted before the signal (ADR 0124). When the old daemon held every machine, it leaves `handed-over-fence` in the run directory (ADR 0155), and the new one waits only the remainder of the longest command, nothing on a quiet host: `hand-over fence witness accepted` with `wait_ms`. After a crash, a reboot, a hand-over past 60 s or any mismatch it waits the full 60 s (80 s with renewable receipts) plus the wall recheck, 86 to 91 s of gap measured on a staging host: `hand-over fence witness not used` says why.
+
 Each binary says what it is: `briqyardd --version`, `0.1.0+fdad892eeefa` (release and commit).
 The wire between versions is additive (ADR 0027): a newer daemon reads every init in use, a
 newer fleet every host one version behind. A caller uses a field new in a release once

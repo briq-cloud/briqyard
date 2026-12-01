@@ -300,7 +300,8 @@ impl GuardedManager {
             request.resource_revision,
             ledger.instance(),
         )?;
-        self.inner
+        let ends = self
+            .inner
             .execution_fence
             .lock()
             .unwrap()
@@ -311,12 +312,14 @@ impl GuardedManager {
                 execution_mutations::execution_now_ms()?,
             )
             .map_err(|_| MError::Conflict("execution namespace protection unresolved".into()))?;
-        self.inner
-            .idle_protection
-            .lock()
-            .unwrap()
-            .accept(&self.inner.store, request.admission, targets, expires_at_ms)
-            .map_err(|_| MError::Conflict("execution protection persistence unresolved".into()))?;
+        {
+            let mut idle = self.inner.idle_protection.lock().unwrap();
+            idle.accept(&self.inner.store, request.admission, targets, expires_at_ms)
+                .map_err(|_| {
+                    MError::Conflict("execution protection persistence unresolved".into())
+                })?;
+            idle.note_end(request.admission, ends);
+        }
         // A successful fsync is followed by a final live identity check while every
         // lifecycle turn remains held. No ACK can refer to a replaced run.
         for (target, entry) in ordered.iter().zip(&entries) {
@@ -758,6 +761,11 @@ impl GuardedManager {
                         )
                         .ok_or_else(|| invalid("operation envelope elapsed"))?,
                 );
+            self.inner
+                .idle_protection
+                .lock()
+                .unwrap()
+                .note_end(&protection.admission, operation_deadline.into_std());
             Some((binding, protection, operation_deadline))
         } else {
             None

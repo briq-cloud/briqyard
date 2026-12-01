@@ -4,13 +4,14 @@
 //! mutation is evidence of an uncertain effect after a crash, never work to replay.
 use super::*;
 use crate::store::InspectionBudget;
+use sha2::Digest;
 
 const KIND: &str = "execution-namespace-fence";
 const KEY: &str = "state";
 const MAX_NAMESPACES: usize = 16_384;
 const MAX_PENDING: usize = 4_096;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
-const CLOCK_UNCERTAINTY_MS: u64 = 5_000;
+pub(super) const CLOCK_UNCERTAINTY_MS: u64 = 5_000;
 
 /// A namespace's network cannot change yet: a command granted through it may still run.
 /// Expected and short (the command deadline plus the clock margin), so the API answers
@@ -53,6 +54,12 @@ struct Record {
 
 pub(super) struct ExecutionFence {
     record: Record,
+    /// When each retained protection ends on the monotonic clock, noted at grant time. A
+    /// name read from disk has none until a start proves it past or a witness carries it
+    /// (ADR 0155). Never persisted: the record stays what ADR 0124 fixed.
+    monotonic: BTreeMap<String, std::time::Instant>,
+    /// What an accepted hand-over witness leaves of the startup drain (ADR 0155).
+    carried_wait: Option<Duration>,
     poisoned: bool,
 }
 
@@ -71,10 +78,11 @@ impl ExecutionFence {
         }
         // Retained receipts distinguish the 60s legacy bound from the 80s
         // renewable envelope. Never trust a wall step to shorten either drain.
-        // A wall forward step cannot shorten this retained command lifetime.
-        tokio::time::sleep(Duration::from_millis(
+        // A wall forward step cannot shorten this retained command lifetime. Only a
+        // same-boot witness replaces the fixed sleep, by the monotonic remainder.
+        tokio::time::sleep(self.carried_wait.unwrap_or(Duration::from_millis(
             runtime_millis.max(api::execution::MAX_COMMAND_SECONDS * 1000),
-        ))
+        )))
         .await;
         let delay = self.startup_delay(execution_mutations::execution_now_ms()?)?;
         if !delay.is_zero() {
@@ -139,8 +147,50 @@ impl ExecutionFence {
         validate(&record)?;
         Ok(Self {
             record,
+            monotonic: BTreeMap::new(),
+            carried_wait: None,
             poisoned: false,
         })
+    }
+
+    pub(super) fn handover_ready(&self) -> bool {
+        !self.poisoned && self.record.pending.is_empty()
+    }
+
+    /// The retained protections' monotonic ends, when every one has an end.
+    pub(super) fn monotonic_ends(&self) -> Option<BTreeMap<String, std::time::Instant>> {
+        self.covers(&self.monotonic).then(|| self.monotonic.clone())
+    }
+
+    /// Whether `ends` name exactly the retained protections.
+    pub(super) fn covers<T>(&self, ends: &BTreeMap<String, T>) -> bool {
+        ends.keys().eq(self.record.protected_until_ms.keys())
+    }
+
+    /// Takes the ends of a witness that `covers` the retained names, and the wait it leaves.
+    pub(super) fn carry(&mut self, ends: BTreeMap<String, std::time::Instant>, wait: Duration) {
+        self.monotonic = ends;
+        self.carried_wait = Some(wait);
+    }
+
+    /// The bytes of the durable record, as the witness vouches for them.
+    pub(super) fn state_sha256(store: &Store) -> Result<String> {
+        let path = store.dir(KIND).join("state.json");
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(hex::encode(sha2::Sha256::digest(bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(hex::encode(sha2::Sha256::digest([])))
+            }
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    /// Once the start's drain returned, every retained protection is past.
+    pub(super) fn settle_drained(&mut self) {
+        let now = std::time::Instant::now();
+        for name in self.record.protected_until_ms.keys() {
+            self.monotonic.entry(name.clone()).or_insert(now);
+        }
     }
 
     /// Seed never-before-seen names durably. A later deletion cannot reset a name's generation.
@@ -169,13 +219,15 @@ impl ExecutionFence {
     }
 
     /// Persist protection of the exact previously observed generations in one write.
+    /// Answers where the protection ends on the monotonic clock: `now_ms` is a lower
+    /// bound of the wall time, so the end is never early.
     pub(super) fn protect(
         &mut self,
         store: &Store,
         expected: &GenerationSnapshot,
         deadline_ms: u64,
         now_ms: u64,
-    ) -> Result<()> {
+    ) -> Result<std::time::Instant> {
         self.check_clock(now_ms)?;
         let names = names_of(expected)?;
         self.ensure_clear(&names)?;
@@ -195,14 +247,22 @@ impl ExecutionFence {
             "invalid namespace protection deadline"
         );
         let mut next = self.record.clone();
-        for name in names {
+        for name in &names {
             next.protected_until_ms
-                .entry(name)
+                .entry(name.clone())
                 .and_modify(|end| *end = (*end).max(deadline_ms))
                 .or_insert(deadline_ms);
         }
         next.max_observed_ms = next.max_observed_ms.max(now_ms);
-        self.commit(store, next)
+        self.commit(store, next)?;
+        let ends = std::time::Instant::now() + Duration::from_millis(deadline_ms - now_ms);
+        for name in names {
+            self.monotonic
+                .entry(name)
+                .and_modify(|end| *end = (*end).max(ends))
+                .or_insert(ends);
+        }
+        Ok(ends)
     }
 
     /// Reserve named mutations before any lifecycle effect begins. Names first seen by
@@ -530,6 +590,39 @@ mod tests {
                     .contains("qualified execution clock unavailable")
         );
         assert!(fence.startup_delay(now).unwrap() > Duration::ZERO);
+    }
+
+    #[test]
+    fn protect_notes_the_latest_monotonic_end_and_a_loaded_name_has_none() {
+        let (_dir, store) = open();
+        let mut fence = ExecutionFence::load(&store).unwrap();
+        let snapshot = fence.snapshot(&store, &names(&["a"]), 10_000).unwrap();
+        let first = fence.protect(&store, &snapshot, 40_000, 10_000).unwrap();
+        let shorter = fence.protect(&store, &snapshot, 20_000, 10_000).unwrap();
+        assert!(shorter < first);
+        assert_eq!(fence.monotonic_ends().unwrap()["a"], first);
+        let mut reopened = ExecutionFence::load(&store).unwrap();
+        assert!(reopened.monotonic_ends().is_none());
+        reopened.settle_drained();
+        assert!(reopened.monotonic_ends().unwrap()["a"] <= std::time::Instant::now());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carried_wait_replaces_only_the_fixed_sleep() {
+        let (_dir, store) = open();
+        let mut fence = ExecutionFence::load(&store).unwrap();
+        let now = execution_mutations::execution_now_ms().unwrap_or(10_000);
+        let snapshot = fence.snapshot(&store, &names(&["a"]), now).unwrap();
+        let end = fence.protect(&store, &snapshot, now + 30_000, now).unwrap();
+        let ends = BTreeMap::from([("a".to_string(), end)]);
+        assert!(fence.covers(&ends));
+        fence.carry(ends, Duration::from_secs(7));
+        let start = tokio::time::Instant::now();
+        // The wall recheck still runs: without a qualified clock the drain refuses.
+        let _ = fence.drain_at_start(80_000).await;
+        let waited = tokio::time::Instant::now() - start;
+        assert!(waited >= Duration::from_secs(7), "{waited:?}");
+        assert!(waited < Duration::from_secs(60), "{waited:?}");
     }
 
     #[test]

@@ -58,15 +58,23 @@ impl Manager {
         let backups = Backups::open(&cfg.backup, &store)?;
         let (endpoint_events, _) = broadcast::channel(64);
         let ledger = Ledger::load(&store, Utc::now()).context("usage")?;
-        let idle_protection =
+        let mut idle_protection =
             idle_protection::Protection::load(&store).context("execution idle protection")?;
-        let execution_fence =
+        let mut execution_fence =
             execution_fence::ExecutionFence::load(&store).context("execution namespace fences")?;
+        handover_witness::consume(
+            &cfg.run_dir(),
+            &store,
+            &mut execution_fence,
+            &mut idle_protection,
+        );
         // Keep native startup ownership, existing VMMs and kernel networking intact.
         // Backing recovery can reconcile processes, so the barrier precedes it too.
         execution_fence
             .drain_at_start(idle_protection.recovery_millis())
             .await?;
+        execution_fence.settle_drained();
+        idle_protection.settle_drained();
         let events = Events::open(&store.dir("events")).context("events")?;
         images.events = Some(events.clone());
         let advertise = advertise_address(

@@ -62,6 +62,7 @@ impl ClockEvidence {
         Some(())
     }
 }
+static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 impl ClockSample {
     /// The peer's qualified UTC interval must intersect the time that could actually
     /// have elapsed between two compatible local kernel observations.
@@ -138,11 +139,19 @@ impl ClockSample {
         static EVIDENCE: std::sync::Mutex<Option<ClockEvidence>> = std::sync::Mutex::new(None);
         let mut evidence = EVIDENCE.lock().ok()?;
         if let Some(previous) = evidence.as_mut() {
-            previous.admit(&sample)?;
+            if previous.admit(&sample).is_none() {
+                REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
         } else {
             *evidence = Some(ClockEvidence::first(&sample)?);
         }
         Some(sample)
+    }
+    /// Whether this process ever refused a sample as contradicting the retained evidence.
+    /// ADR 0124: that state ends only at a restart.
+    pub fn refused_a_sample() -> bool {
+        REFUSED.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub(super) fn follows(&self, previous: &Self) -> bool {
         let Some(elapsed) = self.monotonic.checked_duration_since(previous.monotonic) else {
