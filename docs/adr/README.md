@@ -163,3 +163,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0151: The churn of creates and deletes is written to the registry backup every ten minutes](0151-registry-backup-counter-throttle.md)
 - [0152: The vsock handshake waits 15 s for its `OK`, and guest dispatch is bounded at 20 s](0152-vsock-handshake-wait.md)
 - [0153: Volume lineages: a data disk that later machines start from](0153-volume-lineages.md)
+- [0154: A bootstrapped host gets a 20 GB root and a pool guard at 80 %](0154-bootstrap-root-20-and-pool-guard-20.md)

@@ -145,7 +145,9 @@ firecracker: $firecracker
 jailer: $jailer
 kernel: $kernel
 init: $init
-root_disk_gb: 8
+root_disk_gb: 20
+conditions:
+  disk_free_pct: 20
 storage:
   backend: zfs
   pool: $POOL

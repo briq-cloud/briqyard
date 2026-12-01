@@ -44,7 +44,7 @@ if os.environ.get("MUTATE_DAEMON"):
     with Path(__file__).open("a") as changed:
         changed.write("# changed after capability probe\\n")
 live = Path(os.environ["LIVE_CONFIG"])
-assert live.read_bytes() == Path(os.environ["OLD_CONFIG"]).read_bytes()
+assert os.environ.get("FRESH_HOST") or live.read_bytes() == Path(os.environ["OLD_CONFIG"]).read_bytes()
 candidate = yaml.safe_load(Path(sys.argv[2]).read_text())
 for key in ("firecracker", "jailer", "kernel", "init"):
     assert Path(candidate[key]).is_file(), key
@@ -311,6 +311,24 @@ fetch() { [ "${NO_ARTIFACT_NETWORK:-0}" != 1 ] || exit 99; cp "$KERNEL_URL" "$3"
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("runtime_classes", yaml.safe_load(self.config.read_text()))
         self.assertFalse((self.root / "var/lib/briqyard/classes").exists())
+
+    def test_a_new_host_gets_a_20_gb_root_and_the_20_percent_pool_guard(self):
+        self.config.unlink()
+        self.original = b""
+        result = self.run_install(FRESH_HOST="1", LISTEN="127.0.0.1:7420", bind="127.0.0.1", advertise="http://127.0.0.1:7420",
+                                  API_TOKEN="test", POOL="byard", KEY_FILE="/etc/briqyard/pool.key", FLEET_URL="",
+                                  clients="", PUBLIC_TCP_PORTS="")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = yaml.safe_load(self.config.read_text())
+        self.assertEqual((written["root_disk_gb"], written["conditions"]), (20, {"disk_free_pct": 20}))
+        self.assertEqual(yaml.safe_load((self.root / "validated").read_text()), written)
+
+    def test_an_existing_host_keeps_its_root_size_and_guard(self):
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = yaml.safe_load(self.config.read_text())
+        self.assertNotIn("root_disk_gb", written)
+        self.assertNotIn("conditions", written)
 
     def test_floor_can_advance_after_probes_before_copy_with_full_candidate(self):
         floor = self.root / "data/state/meta/required-assignment-protocol.json"
