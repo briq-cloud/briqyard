@@ -622,7 +622,7 @@ impl Manager {
     }
 
     /// Admission precedes partial-disk cleanup; closed startup work leaves its source alone.
-    async fn recover_create(&self, e: &Arc<Entry>) {
+    pub(in crate::machine) async fn recover_create(&self, e: &Arc<Entry>) {
         let scope = match self.inner.zfs.io_scope() {
             Ok(scope) => scope,
             Err(error) => {

@@ -196,6 +196,7 @@ impl Manager {
             .await?;
         drop(_guard);
         self.inner.zfs.device(&machine.data_dataset()).await?;
+        self.fit_volume(machine).await?;
         Ok(())
     }
 
@@ -767,5 +768,52 @@ mod tests {
             .unwrap();
         std::fs::write(store.dir("lineages").join("cache_main.json"), "{").unwrap();
         assert!(!Lineages::load(&store).sweep_safe);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_lineage_create_fits_the_clone_to_its_record() {
+        let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
+        h.ready().await;
+        h.pool
+            .zfs
+            .create("m/publisher/data", 1 << 30)
+            .await
+            .unwrap();
+        h.pool
+            .zfs
+            .rename_lineage("m/publisher/data", "v/cache_main/m_publisher")
+            .await
+            .unwrap();
+        h.pool
+            .zfs
+            .snapshot("v/cache_main/m_publisher", "p-m_publisher")
+            .await
+            .unwrap();
+        let entry = h.add("m_restart", state::CREATING, 256);
+        entry.rec.lock().unwrap().image = h.request("restart").image;
+        entry.rec.lock().unwrap().volume_from = Some(Box::new(api::VolumeFrom {
+            lineage: "cache_main".into(),
+            generation: Some("m_publisher".into()),
+            team: "one".into(),
+            reason: None,
+        }));
+        h.pool
+            .zfs
+            .create("m/m_restart/root", 1 << 20)
+            .await
+            .unwrap();
+        h.m.recover_create(&entry).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while entry.snapshot().state == state::CREATING {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("recovery did not finish: {:?}", entry.snapshot()));
+        assert_eq!(entry.snapshot().state, state::CREATED);
+        assert_eq!(
+            h.pool.zfs.volsize("m/m_restart/data").await.unwrap(),
+            2u64 << 30
+        );
     }
 }
