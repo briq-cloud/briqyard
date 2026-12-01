@@ -16,23 +16,45 @@ ZFS_CACHE = 'echo "== zfs cache' + SCRIPT.split('echo "== zfs cache', 1)[1].spli
 
 
 class ZfsCache(unittest.TestCase):
-    """The ZFS cache step persists and applies the zvol blk-mq mode (ADR 0154)."""
+    """Only a durable blk-mq implementation is enabled, persistently and live (ADR 0154)."""
 
-    def test_the_modprobe_option_and_live_parameter_are_enabled(self):
+    def run_step(self, version):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             conf = root / "etc/modprobe.d/briqyard-zfs.conf"
             parameters = root / "sys/module/zfs/parameters"
             conf.parent.mkdir(parents=True)
             parameters.mkdir(parents=True)
+            (root / "sys/module/zfs/version").write_text(version + "\n")
             code = ZFS_CACHE.replace("/etc/modprobe.d/briqyard-zfs.conf", str(conf)).replace(
-                "/sys/module/zfs/parameters", str(parameters))
-            result = subprocess.run(["bash", "-c", code], env=dict(os.environ, ARC_GB="2"),
-                                    text=True, capture_output=True)
+                "/sys/module/zfs/parameters", str(parameters)).replace(
+                "/sys/module/zfs/version", str(root / "sys/module/zfs/version"))
+            result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + code],
+                                    env=dict(os.environ, ARC_GB="2"), text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(conf.read_text(), "options zfs zfs_arc_max=2147483648 zvol_use_blk_mq=1\n")
-            self.assertEqual((parameters / "zfs_arc_max").read_text(), "2147483648\n")
-            self.assertEqual((parameters / "zvol_use_blk_mq").read_text(), "1\n")
+            live = {name: ((parameters / name).read_text() if (parameters / name).exists() else None)
+                    for name in ("zfs_arc_max", "zvol_use_blk_mq")}
+            return result, conf.read_text(), live
+
+    def test_a_supported_suffixed_version_gets_the_modprobe_option_and_live_parameter(self):
+        result, conf, live = self.run_step("2.4.1-1ubuntu5.1")
+        self.assertEqual(conf, "options zfs zfs_arc_max=2147483648 zvol_use_blk_mq=1\n")
+        self.assertEqual(live, {"zfs_arc_max": "2147483648\n", "zvol_use_blk_mq": "1\n"})
+        self.assertIn("zvol blk-mq on", result.stdout)
+
+    def test_an_older_version_warns_and_keeps_blk_mq_off(self):
+        for version in ("2.2.2-0ubuntu9.5", "2.4.0"):
+            with self.subTest(version=version):
+                result, conf, live = self.run_step(version)
+                self.assertEqual(conf, "options zfs zfs_arc_max=2147483648\n")
+                self.assertEqual(live, {"zfs_arc_max": "2147483648\n", "zvol_use_blk_mq": None})
+                self.assertIn("warning:", result.stderr)
+                self.assertIn("zvol blk-mq stays off", result.stderr)
+
+    def test_version_comparison_is_numeric(self):
+        _, conf, live = self.run_step("2.10.0")
+        self.assertIn("zvol_use_blk_mq=1", conf)
+        self.assertEqual(live["zvol_use_blk_mq"], "1\n")
 
 
 class DroppedNestedClass(unittest.TestCase):

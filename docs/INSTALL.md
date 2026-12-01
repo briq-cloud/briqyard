@@ -22,7 +22,7 @@ bash bootstrap-host.sh
 
 The script:
 
-1. installs ZFS and nftables, caps the ZFS cache, enables blk-mq for newly instantiated zvols and turns swap off;
+1. installs ZFS and nftables, caps the ZFS cache, enables blk-mq for newly instantiated zvols on OpenZFS 2.4.1 or newer and turns swap off;
 2. makes the encrypted pool on the device (on a file when `BRIQYARD_POOL_DEVICE` is not set, for a trial);
 3. downloads Firecracker, the jailer and a guest kernel, and checks each against its pinned digest;
 4. installs the briqyard binaries, each checked against the release's checksums;

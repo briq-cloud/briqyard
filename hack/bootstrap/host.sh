@@ -628,10 +628,26 @@ if [ -z "$ARC_GB" ]; then
   [ "$ARC_GB" -ge 1 ] || ARC_GB=1
   [ "$ARC_GB" -le 16 ] || ARC_GB=16
 fi
-echo "options zfs zfs_arc_max=$((ARC_GB << 30)) zvol_use_blk_mq=1" > /etc/modprobe.d/briqyard-zfs.conf
+ZFS_VERSION=$(cat /sys/module/zfs/version)
+ZFS_BLK_MQ=0
+if [[ $ZFS_VERSION =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+  if ((10#${BASH_REMATCH[1]} > 2 ||
+      (10#${BASH_REMATCH[1]} == 2 && 10#${BASH_REMATCH[2]} > 4) ||
+      (10#${BASH_REMATCH[1]} == 2 && 10#${BASH_REMATCH[2]} == 4 && 10#${BASH_REMATCH[3]} >= 1))); then
+    ZFS_BLK_MQ=1
+  fi
+fi
+ZFS_OPTIONS="zfs_arc_max=$((ARC_GB << 30))"
+[ "$ZFS_BLK_MQ" = 0 ] || ZFS_OPTIONS="$ZFS_OPTIONS zvol_use_blk_mq=1"
+echo "options zfs $ZFS_OPTIONS" > /etc/modprobe.d/briqyard-zfs.conf
 echo "$((ARC_GB << 30))" > /sys/module/zfs/parameters/zfs_arc_max
-echo 1 > /sys/module/zfs/parameters/zvol_use_blk_mq
-echo "   at most $ARC_GB GB, zvol blk-mq on"
+if [ "$ZFS_BLK_MQ" = 1 ]; then
+  echo 1 > /sys/module/zfs/parameters/zvol_use_blk_mq
+  echo "   at most $ARC_GB GB, zvol blk-mq on"
+else
+  echo "   at most $ARC_GB GB"
+  echo "   warning: OpenZFS $ZFS_VERSION is below 2.4.1 or unrecognized; zvol blk-mq stays off" >&2
+fi
 
 # A run that does not name the nested class must not turn it off for a host whose configuration
 # serves it: KVM would load with `nested` off at the next boot and the daemon would refuse to
