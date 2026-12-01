@@ -449,15 +449,6 @@ fn decide(
                 reason: Some("namespace".into()),
             };
         }
-        if st.policy.spill_waves > 0
-            && host.boot_queue.is_some()
-            && host.waves() >= st.policy.spill_waves
-        {
-            return VolumeDecision {
-                hit: false,
-                reason: Some("busy".into()),
-            };
-        }
         match classify(
             host,
             reqs,
@@ -465,6 +456,16 @@ fn decide(
             now,
             !reg.namespaces.contains_key(namespace),
         ) {
+            HostClass::Candidate
+                if st.policy.spill_waves > 0
+                    && host.boot_queue.is_some()
+                    && host.waves() >= st.policy.spill_waves =>
+            {
+                VolumeDecision {
+                    hit: false,
+                    reason: Some("busy".into()),
+                }
+            }
             HostClass::Candidate => VolumeDecision {
                 hit: true,
                 reason: None,
@@ -893,6 +894,7 @@ pub(super) fn check_create(
         req.volume.as_ref().and_then(|volume| volume.from.as_ref()),
     ) {
         (None, None) => {}
+        (None, Some(from)) if from.empty => {}
         (Some(source), Some(from))
             if from.lineage == source.lineage
                 && if decision.volume.as_ref().is_some_and(|volume| volume.hit) {
@@ -1126,5 +1128,110 @@ mod tests {
         assert_eq!(pick(hosts.iter(), false, |_| false, None).id, "fuller");
         let all = [host("empty", 0, true), host("fuller", 90_000, true)];
         assert_eq!(pick(all.iter(), false, |_| false, None).id, "empty");
+    }
+
+    fn admitted(volume_from: Option<VolumeSource>, hit: bool) -> (Registry, Admission) {
+        let mut registry = Registry::default();
+        registry.pin("ns", "h1");
+        let requirement = Requirement {
+            role: Role::Consumer,
+            size: api::Size {
+                vcpus: 1,
+                memory_mb: 256,
+                cpu_millis: None,
+            },
+            volume_gb: Some(1),
+            volume_from,
+            runtime_class: String::new(),
+            memory_profile: None,
+            egress_siblings: false,
+            sandbox_seeds: Vec::new(),
+        };
+        let record = Record {
+            request: Request {
+                regions: vec!["bhs".into()],
+                requirements: vec![requirement],
+                spill_when_busy: false,
+            },
+            decision: Decision {
+                volume: Some(VolumeDecision { hit, reason: None }),
+                region: "bhs".into(),
+                host: "h1".into(),
+                binding: Binding::New,
+                mode: Mode::Cold,
+                seed: None,
+                regions: Vec::new(),
+            },
+            dispatched: Vec::new(),
+        };
+        let admission = Admission {
+            namespace: "ns".into(),
+            request_id: "req_one".into(),
+            fingerprint: String::new(),
+            request: None,
+            mode: Mode::Cold,
+            host: None,
+            phase: Phase::Pending,
+            at: Some(Utc::now()),
+            kind: Kind::Placement,
+            placement: Some(record),
+        };
+        (registry, admission)
+    }
+
+    fn create_source(lineage: &str, empty: bool) -> api::CreateMachineRequest {
+        api::CreateMachineRequest {
+            namespace: "ns".into(),
+            name: "machine".into(),
+            image: "image".into(),
+            region: "bhs".into(),
+            size: api::Size {
+                vcpus: 1,
+                memory_mb: 256,
+                cpu_millis: None,
+            },
+            volume: Some(api::VolumeSpec {
+                size_gb: 1,
+                mount: "/cache".into(),
+                from: Some(Box::new(api::LineageSource {
+                    lineage: lineage.into(),
+                    empty,
+                })),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn create_matches_only_its_admitted_lineage_or_an_admitted_empty_fallback() {
+        let source = VolumeSource {
+            lineage: "cache_main".into(),
+            host: "h1".into(),
+        };
+        let (reg, miss) = admitted(None, false);
+        assert!(check_create(&reg, &miss, &create_source("cache_main", true)).is_ok());
+        assert!(check_create(&reg, &miss, &create_source("cache_main", false)).is_err());
+
+        let (reg, hit) = admitted(Some(source.clone()), true);
+        assert!(check_create(
+            &reg,
+            &hit,
+            &api::CreateMachineRequest {
+                volume: Some(api::VolumeSpec {
+                    size_gb: 1,
+                    mount: "/cache".into(),
+                    from: None
+                }),
+                ..create_source("cache_main", false)
+            }
+        )
+        .is_err());
+        assert!(check_create(&reg, &hit, &create_source("cache_main", false)).is_ok());
+        assert!(check_create(&reg, &hit, &create_source("cache_main", true)).is_err());
+        assert!(check_create(&reg, &hit, &create_source("another", false)).is_err());
+
+        let (reg, miss) = admitted(Some(source), false);
+        assert!(check_create(&reg, &miss, &create_source("cache_main", true)).is_ok());
+        assert!(check_create(&reg, &miss, &create_source("cache_main", false)).is_err());
     }
 }

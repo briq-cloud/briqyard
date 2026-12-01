@@ -290,6 +290,12 @@ A quota `PUT` with the id is checked the same way and consumes no requirement.
 `DELETE` on the route cancels the admission and releases its holds, only before any dispatch
 (409 after, the gateway's included). The pin stays and follows the heartbeat's rule.
 
+- **Lineages (ADR 0153).** `placement.volume_lineages` (default `false`) controls the
+  `volume_lineage_v1` capability in `GET /v1/status`. Enable it after every fleet in the rollout
+  reads `volume_from` in stored placement admissions; this release retains that compatibility.
+  A nonempty `volume.from` create needs the matching placement admission. An explicit
+  `empty: true` is also accepted for an admitted capability miss.
+
 - **Spill (ADR 0130).** A body with `"spill_when_busy": true` accepts a later region when the
   first is queueing boots. `GET /v1/status` says the fleet takes the field
   (`placement_spill_v1: true`); an older fleet answers 400 to it, so send it only to a fleet that

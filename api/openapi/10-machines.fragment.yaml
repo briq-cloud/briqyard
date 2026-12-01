@@ -48,6 +48,8 @@
         team: { type: string }
         size_gb: { type: integer }
         head: { type: string, nullable: true }
+        seq: { type: integer, format: int64, maximum: 9007199254740991, description: "publication sequence of the current head" }
+        published_by: { type: string, description: "machine that published the current head" }
         used: { type: integer, format: int64 }
         readers: { type: array, items: { type: string } }
         state: { type: string, enum: [live, deleting, deleted] }

@@ -169,6 +169,18 @@ pub(super) async fn create_machine(
         let mut reg = st.reg.lock().unwrap();
         let admission_id =
             crate::sandbox_admissions::effective_id(&reg, &req, admission_id.as_deref());
+        if admission_id.is_none()
+            && req
+                .volume
+                .as_ref()
+                .is_some_and(|volume| volume.from.as_ref().is_some_and(|from| !from.empty))
+        {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "non-empty volume.from requires a placement admission",
+            ));
+        }
         crate::sandbox_admissions::check_dispatch(&reg, &req, admission_id.as_deref())?;
         let concurrent = if req.sandbox_seed.is_some() {
             crate::create_replay::existing_route(&reg, &req)?

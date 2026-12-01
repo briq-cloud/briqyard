@@ -161,3 +161,36 @@ async fn an_ordinary_walk_back_on_the_lineage_host_is_a_hit() {
     assert_eq!(answer["host"], "h1");
     assert_eq!(answer["volume"], json!({"hit": true}));
 }
+
+#[tokio::test]
+async fn a_lineage_host_outside_the_region_allowlist_is_unavailable() {
+    let fleet = world();
+    let mut requirement = consumer(256);
+    requirement["volume_from"] = from("h1");
+    let (status, answer) = admit(&fleet, "ns", "region", body(&["gra"], vec![requirement])).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["region"], "gra");
+    assert_eq!(
+        answer["volume"],
+        json!({"hit": false, "reason": "host_unavailable"})
+    );
+}
+
+#[tokio::test]
+async fn a_failed_host_fails_the_whole_lineage_listing() {
+    let (fleet, _daemons) = fleet_with_daemons(1).await;
+    let (status, _, body) = call(&fleet.st, "GET", "/v1/lineages", "api", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn a_nonempty_lineage_source_requires_an_admission() {
+    let fleet = world();
+    let body = json!({
+        "namespace": "ns", "name": "machine", "image": "alpine:3.20",
+        "size": {"vcpus": 1, "memory_mb": 256},
+        "volume": {"size_gb": 2, "mount": "/cache", "from": {"lineage": "cache_main", "empty": false}}
+    });
+    let (status, _, body) = call(&fleet.st, "POST", "/v1/machines", "api", Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}

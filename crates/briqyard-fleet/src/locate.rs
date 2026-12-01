@@ -330,6 +330,9 @@ pub(super) async fn by_lineage(
     uri: Uri,
     body: Bytes,
 ) -> Response {
+    if !api::valid_id(&id) {
+        return err(StatusCode::BAD_REQUEST, "invalid", "invalid lineage id").into_response();
+    }
     let host = uri
         .query()
         .and_then(|query| query.split('&').find_map(|part| part.strip_prefix("host=")));

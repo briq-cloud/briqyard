@@ -12,6 +12,12 @@ pub struct Lineage {
     pub size_gb: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// Host-time publication sequence of the current head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// The machine that published the current head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_by: Option<String>,
     pub used: u64,
     #[serde(default)]
     pub readers: Vec<String>,
