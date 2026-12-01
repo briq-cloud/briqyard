@@ -372,6 +372,14 @@ class HoldKernel(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(sorted(held), ["linux-image-7.0.0-44-generic", "linux-image-virtual", "linux-virtual"])
 
+    def test_a_package_that_only_builds_against_the_kernel_is_not_selected_even_by_a_second_hop(self):
+        result, _, _, _ = self.run_in('kernel_only list "$1" "$2"', self.PACKAGES + [
+            "installed\tzfs-utils\tzfs-dkms", "installed\tsome-app\tlinux-generic, zfs-utils", "installed\tdkms\tlinux-headers-generic"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in ("zfs-dkms", "zfs-utils", "some-app", "dkms"):
+            self.assertNotIn(name, result.stdout.split())
+        self.assertEqual(sorted(result.stdout.split()), self.SELECTED)
+
     def test_another_flavour_selects_its_own_release_packages(self):
         result, held, _, _ = self.run_in(
             'kernel_only hold "$1" "$2"',
