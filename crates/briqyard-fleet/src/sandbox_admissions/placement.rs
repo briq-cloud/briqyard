@@ -785,6 +785,18 @@ pub(crate) async fn admit(
     }
     // A seed is asked of its host over the network, so before the lock. One that fails is
     // left out: the placement is cold, never a refusal.
+    if !st.cfg.placement.volume_lineages
+        && request
+            .requirements
+            .iter()
+            .any(|requirement| requirement.volume_from.is_some())
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "volume_from requires the fleet volume lineage capability",
+        ));
+    }
     let offered: &[Selector] = request
         .requirements
         .iter()

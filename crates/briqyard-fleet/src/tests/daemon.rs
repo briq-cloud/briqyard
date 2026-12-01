@@ -18,6 +18,7 @@ pub(super) struct Daemon {
     pub(super) keep_namespace: String,
     /// When set, the machine list answers this status and body instead of the machines.
     pub(super) list_answer: Mutex<Option<(StatusCode, String)>>,
+    pub(super) lineage_answer: Mutex<Option<(StatusCode, String)>>,
     /// Its event log, and the `If-Match` of each request that had one.
     pub(super) events: Mutex<Vec<api::Event>>,
     pub(super) if_match: Mutex<Vec<String>>,
@@ -164,6 +165,7 @@ pub(super) async fn start_daemon_on(
         next: AtomicUsize::new(0),
         keep_namespace: "kept".into(),
         list_answer: Mutex::new(None),
+        lineage_answer: Mutex::new(None),
         events: Mutex::new(vec![]),
         if_match: Mutex::new(vec![]),
         patches: Mutex::new(vec![]),
@@ -753,12 +755,19 @@ pub(super) async fn start_daemon_on(
         machine.name = request.name;
         Json(machine.clone()).into_response()
     }
+    async fn lineages(State(d): D) -> Response {
+        if let Some((status, body)) = d.lineage_answer.lock().unwrap().clone() {
+            return (status, body).into_response();
+        }
+        Json(Vec::<api::Lineage>::new()).into_response()
+    }
     let app = Router::new()
         .route(
             "/v1/namespaces/:id/warm-pools/:pool/claims",
             post(warm_claim),
         )
         .route("/v1/status", get(status))
+        .route("/v1/lineages", get(lineages))
         .route("/v1/sandbox-requests/lookup", post(sandbox_lookup))
         .route("/v1/namespaces", get(namespaces))
         // What the fleet polls, as every daemon serves it (ADR 0055).

@@ -294,7 +294,8 @@ A quota `PUT` with the id is checked the same way and consumes no requirement.
   `volume_lineage_v1` capability in `GET /v1/status`. Enable it after every fleet in the rollout
   reads `volume_from` in stored placement admissions; this release retains that compatibility.
   A nonempty `volume.from` create needs the matching placement admission. An explicit
-  `empty: true` is also accepted for an admitted capability miss.
+  `empty: true` is also accepted for an admitted capability miss. While disabled, a new
+  admission that names `volume_from` is 400 and stores nothing; a stored decision still replays.
 
 - **Spill (ADR 0130).** A body with `"spill_when_busy": true` accepts a later region when the
   first is queueing boots. `GET /v1/status` says the fleet takes the field

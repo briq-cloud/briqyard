@@ -5,7 +5,13 @@ use super::*;
 use serde_json::json;
 
 fn world() -> Fleet {
-    let fleet = fleet(cfg());
+    world_with_lineages(true)
+}
+
+fn world_with_lineages(enabled: bool) -> Fleet {
+    let mut cfg = cfg();
+    cfg.placement.volume_lineages = enabled;
+    let fleet = fleet(cfg);
     for (id, region) in [("h1", "bhs"), ("h2", "bhs"), ("h3", "gra"), ("h4", "gra")] {
         put_host(&fleet, id, region, 10_000, 1_000);
         fleet
@@ -178,9 +184,13 @@ async fn a_lineage_host_outside_the_region_allowlist_is_unavailable() {
 
 #[tokio::test]
 async fn a_failed_host_fails_the_whole_lineage_listing() {
-    let (fleet, _daemons) = fleet_with_daemons(1).await;
+    let (fleet, daemons) = fleet_with_daemons(1).await;
+    *daemons[0].stub.lineage_answer.lock().unwrap() = Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        r#"{"code":"host_unavailable","error":"lineage state is unreadable"}"#.into(),
+    ));
     let (status, _, body) = call(&fleet.st, "GET", "/v1/lineages", "api", None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
 }
 
 #[tokio::test]
@@ -193,4 +203,48 @@ async fn a_nonempty_lineage_source_requires_an_admission() {
     });
     let (status, _, body) = call(&fleet.st, "POST", "/v1/machines", "api", Some(body)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn the_fleet_capability_gates_only_new_lineage_admissions() {
+    let mut fleet = world_with_lineages(false);
+    assert_eq!(
+        crate::hosts::status(State(fleet.st.clone())).await.0["volume_lineage_v1"],
+        false
+    );
+    let mut requirement = consumer(256);
+    requirement["volume_from"] = from("h1");
+    let (status, answer) = admit(
+        &fleet,
+        "ns",
+        "off",
+        body(&["bhs"], vec![requirement.clone()]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(fleet.st.reg.lock().unwrap().sandbox_admissions.is_empty());
+    Arc::get_mut(&mut fleet.st)
+        .unwrap()
+        .cfg
+        .placement
+        .volume_lineages = true;
+    assert_eq!(
+        crate::hosts::status(State(fleet.st.clone())).await.0["volume_lineage_v1"],
+        true
+    );
+    let (status, answer) = admit(
+        &fleet,
+        "ns",
+        "on",
+        body(&["bhs"], vec![requirement.clone()]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    Arc::get_mut(&mut fleet.st)
+        .unwrap()
+        .cfg
+        .placement
+        .volume_lineages = false;
+    let replay = admit(&fleet, "ns", "on", body(&["bhs"], vec![requirement])).await;
+    assert_eq!(replay.0, StatusCode::OK, "{}", replay.1);
 }

@@ -678,6 +678,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_reports_lineage_capability_only_while_state_is_readable() {
+        use tower::ServiceExt;
+        let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
+        for (available, expected) in [(true, true), (false, false)] {
+            h.m.inner.lineages.lock().unwrap().sweep_safe = available;
+            let state = Arc::new(crate::api::AppState {
+                mgr: h.m.clone(),
+                token: "api".into(),
+                metrics_token: String::new(),
+                loopback: false,
+                openapi: api::OPENAPI,
+                tls_fingerprint: String::new(),
+            });
+            let response = crate::api::router(state)
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/v1/status")
+                        .header("authorization", "Bearer api")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                status["volume_lineage_v1"].as_bool().unwrap_or(false),
+                expected
+            );
+        }
+        let e = h.add("m_publisher", state::STOPPED, 256);
+        e.rec.lock().unwrap().volume_from = Some(Box::new(api::VolumeFrom {
+            lineage: "cache_main".into(),
+            generation: None,
+            team: "one".into(),
+            reason: None,
+        }));
+        e.rec.lock().unwrap().exit = Some(api::Exit {
+            code: 0,
+            oom_killed: false,
+            vmm_oom_killed: false,
+            at: Utc::now(),
+            restarting: false,
+        });
+        assert!(!h
+            .m
+            .accept_publish(&e.snapshot(), "cache_main")
+            .await
+            .unwrap());
+        assert!(h.m.lineage_get("cache_main").is_none());
+    }
+
+    #[tokio::test]
     async fn a_tidy_error_does_not_keep_a_destroyed_machine() {
         let h = crate::machine::tests::harness("10.68.0.0/22", 4096).await;
         h.ready().await;
