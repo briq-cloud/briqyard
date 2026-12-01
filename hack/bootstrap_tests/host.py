@@ -406,11 +406,13 @@ class HoldKernel(unittest.TestCase):
     def test_a_package_taken_out_of_the_record_is_kept_by_the_next_hold(self):
         fallback = "linux-image-7.0.0-43-generic"
         recorded = [name for name in self.SELECTED if name != "linux-generic"]
-        result, held, calls, kept = self.run_in('kernel_only hold "$1" "$2"', holds=fallback + "\n", manifest="\n".join(recorded) + "\n")
+        result, held, calls, kept = self.run_in('kernel_only hold "$1" "$2"', holds=fallback + "\nlinux-generic\n",
+                                                manifest="\n".join(recorded) + "\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(fallback, held)
-        self.assertFalse([call for call in calls if fallback in call])
-        self.assertNotIn(fallback, kept)
+        for name in (fallback, "linux-generic"):
+            self.assertIn(name, held)
+            self.assertFalse([call for call in calls if name in call.split()])
+            self.assertNotIn(name, kept)
 
     def test_an_upgrade_gives_an_operators_hold_back_as_theirs(self):
         result, held, _, kept = self.run_in('kernel_only upgrade "$1" "$2"', holds="linux-generic\n")
