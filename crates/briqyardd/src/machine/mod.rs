@@ -41,6 +41,8 @@ mod execution_mutations;
 mod execution_resources;
 mod gateway;
 mod gateway_policy;
+mod handover_witness;
+pub use handover_witness::HandoverFence;
 mod idle_protection;
 mod launch_identity;
 mod leaves;
@@ -960,6 +962,8 @@ struct Inner {
     /// Destination slots reserved by moves before their record commits. Allocated under machines.
     address_holds: Mutex<std::collections::HashSet<(u32, u8)>>,
     launch_holds: Mutex<BTreeMap<String, launch_identity::LaunchIdentity>>,
+    /// Why a stop of the daemon left a machine running, by machine (see `close`).
+    left_at_close: Mutex<BTreeMap<String, String>>,
     namespaces: Mutex<HashMap<String, Namespace>>,
     endpoints: Mutex<HashMap<String, EndpointRec>>,
     endpoint_events: broadcast::Sender<(EndpointRec, bool)>,

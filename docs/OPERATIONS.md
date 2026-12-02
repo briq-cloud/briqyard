@@ -513,6 +513,8 @@ What the machines see:
 | Their init | The one in their root disk until it is made again (an image change); `init_version` on the machine |
 | Their Firecracker | The process they booted with until their next start; `vmm_version` on the machine, the host's in `briqyard status` |
 
+Before it serves, the new daemon waits out every command granted before the signal (ADR 0124). When the old daemon held every machine, it leaves `handed-over-fence` in the run directory (ADR 0156), and the new one waits only the remainder of the longest command, nothing on a quiet host: `hand-over fence witness accepted` with `wait_ms`. After a crash, a reboot, a hand-over past 60 s or any mismatch it waits the full 60 s (80 s with renewable receipts) plus the wall recheck: `hand-over fence witness not used` says why. On a staging host that full drain was 60.5 s of an 86 to 91 s gap, the rest being recovery and adoption.
+
 Each binary says what it is: `briqyardd --version`, `0.1.0+fdad892eeefa` (release and commit).
 The wire between versions is additive (ADR 0027): a newer daemon reads every init in use, a
 newer fleet every host one version behind. A caller uses a field new in a release once
@@ -539,7 +541,7 @@ Do not delete that rollback directory or its referenced runtime inputs until the
 window is closed.
 
 **A reboot** (an OS upgrade; a host kernel upgrade is its own step, see A host kernel change below): `briqyard host drain <id>`, then on the host
-`systemctl stop briqyardd` (every machine suspended), the upgrade and the reboot; the daemon's
+`systemctl stop briqyardd` (every machine suspended; one the stop could not end, or ran out of its 60 s for, is named with its reason in the `host_stopped` warning event and one `machines left running at shutdown` log line, and the next daemon adopts it when its process is still up and answering, ends it and marks it stopped when the process is up but does not answer or its record was `stopping` or `starting`, and marks it stopped when the reboot already killed the process), the upgrade and the reboot; the daemon's
 start boots again each machine it stopped whose sleep window had not run out (cold, the kernel
 changed), and `briqyard host undrain <id>`. `systemctl restart briqyardd` by hand does the same
 without the reboot: a quarter-second pause per machine. A daemon that crashes leaves its

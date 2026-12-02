@@ -3,6 +3,7 @@
 use super::*;
 use crate::store::InspectionBudget;
 use briqyard_api::execution::{self, Target};
+use sha2::Digest;
 
 const KIND: &str = "execution-idle-protection";
 // Store::inspect admits at most 4096 directory entries, including stray files.
@@ -23,6 +24,10 @@ struct Receipt {
 #[derive(Default)]
 pub(super) struct Protection {
     receipts: BTreeMap<String, Receipt>,
+    /// When each receipt's command lifetime ends on the monotonic clock, noted at grant
+    /// time (ADR 0156). A receipt read from disk has none until a start proves it past or
+    /// a witness carries it. Never persisted.
+    monotonic: BTreeMap<String, std::time::Instant>,
     ends: HashMap<String, u64>,
     bytes: usize,
     poisoned: bool,
@@ -39,6 +44,7 @@ impl Protection {
         );
         let mut result = Self {
             receipts,
+            monotonic: BTreeMap::new(),
             ends: HashMap::new(),
             bytes: 0,
             poisoned: false,
@@ -151,6 +157,68 @@ impl Protection {
         self.receipts.insert(admission.into(), receipt);
         self.bytes += bytes.len();
         Ok(())
+    }
+
+    /// Notes where the receipt's lifetime ends on the monotonic clock; the latest end wins.
+    pub(super) fn note_end(&mut self, admission: &str, end: std::time::Instant) {
+        self.monotonic
+            .entry(admission.into())
+            .and_modify(|old| *old = (*old).max(end))
+            .or_insert(end);
+    }
+
+    /// The receipt becomes renewable and its command runs until `end`, the 80 s envelope:
+    /// one call, so the end a hand-over carries cannot stay at the 60 s protection's.
+    pub(super) fn renew_until(
+        &mut self,
+        store: &Store,
+        admission: &str,
+        end: std::time::Instant,
+    ) -> Result<()> {
+        self.require_renewable(store, admission)?;
+        self.note_end(admission, end);
+        Ok(())
+    }
+
+    pub(super) fn handover_ready(&self) -> bool {
+        !self.poisoned
+    }
+
+    /// The receipts' monotonic ends, when every receipt has one.
+    pub(super) fn monotonic_ends(&self) -> Option<BTreeMap<String, std::time::Instant>> {
+        self.covers(&self.monotonic).then(|| self.monotonic.clone())
+    }
+
+    /// Whether `ends` name exactly the receipts.
+    pub(super) fn covers<T>(&self, ends: &BTreeMap<String, T>) -> bool {
+        ends.keys().eq(self.receipts.keys())
+    }
+
+    /// Takes the ends of a witness that `covers` the receipts.
+    pub(super) fn carry(&mut self, ends: BTreeMap<String, std::time::Instant>) {
+        self.monotonic = ends;
+    }
+
+    /// The bytes of the durable receipts, as the witness vouches for them.
+    pub(super) fn state_sha256(&self, store: &Store) -> Result<String> {
+        let mut digest = sha2::Sha256::new();
+        for admission in self.receipts.keys() {
+            let path = store.dir(KIND).join(format!("{admission}.json"));
+            let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            digest.update((admission.len() as u64).to_be_bytes());
+            digest.update(admission.as_bytes());
+            digest.update((bytes.len() as u64).to_be_bytes());
+            digest.update(bytes);
+        }
+        Ok(hex::encode(digest.finalize()))
+    }
+
+    /// Once the start's drain returned, every retained receipt is past.
+    pub(super) fn settle_drained(&mut self) {
+        let now = std::time::Instant::now();
+        for admission in self.receipts.keys() {
+            self.monotonic.entry(admission.clone()).or_insert(now);
+        }
     }
 
     pub(super) fn recovery_millis(&self) -> u64 {
@@ -333,6 +401,51 @@ mod tests {
         let restored = Protection::load(&store).unwrap();
         assert_eq!(restored.receipts.len(), 2);
         assert_eq!(restored.ends["m_test"], end + 1000);
+    }
+
+    #[test]
+    fn note_end_keeps_the_latest_and_a_loaded_receipt_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut protection = Protection::load(&store).unwrap();
+        protection
+            .accept(&store, "a_one", &[target()], 50_000)
+            .unwrap();
+        assert!(protection.monotonic_ends().is_none());
+        let soon = std::time::Instant::now() + Duration::from_secs(60);
+        let later = soon + Duration::from_secs(20);
+        protection.note_end("a_one", later);
+        protection.note_end("a_one", soon);
+        assert_eq!(protection.monotonic_ends().unwrap()["a_one"], later);
+        let mut reopened = Protection::load(&store).unwrap();
+        assert!(reopened.monotonic_ends().is_none());
+        reopened.settle_drained();
+        assert!(reopened.monotonic_ends().is_some());
+    }
+
+    #[test]
+    fn a_renewable_receipt_carries_the_envelope_end_not_the_protection_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut protection = Protection::load(&store).unwrap();
+        let began = std::time::Instant::now();
+        protection
+            .accept(&store, "operation", &[target()], 50_000)
+            .unwrap();
+        protection.note_end("operation", began + Duration::from_secs(60));
+        protection
+            .renew_until(
+                &store,
+                "operation",
+                began + Duration::from_millis(execution::MAX_OPERATION_MILLIS),
+            )
+            .unwrap();
+        assert_eq!(
+            protection.monotonic_ends().unwrap()["operation"],
+            began + Duration::from_secs(80)
+        );
+        assert!(protection.renew_until(&store, "missing", began).is_err());
+        assert!(!protection.monotonic.contains_key("missing"));
     }
 
     #[test]
