@@ -371,7 +371,7 @@ impl Manager {
                 let held = self.inner.template_verification_hold.lock().unwrap().take();
                 #[cfg(test)]
                 if let Some(release) = held {
-                    let _ = release.recv();
+                    let _ = release.recv_timeout(Duration::from_secs(10));
                 }
                 match self.verify_template((r.id.clone(), s.id.clone(), a.generation.clone()), a) {
                     Ok(()) => verified += 1,

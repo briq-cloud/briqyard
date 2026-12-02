@@ -104,7 +104,11 @@ impl Manager {
             (None, Some(fork)) => fork.snapshot.as_ref().map(|s| (&fork.machine_id, s)),
             (None, None) => None,
         };
-        if let Some((source, snapshot)) = template {
+        // An accepted seed create replays without reading the source, so only a request with no
+        // receipt needs its template verified (ADR 0117).
+        if let (Some((source, snapshot)), Ok(None)) =
+            (template, templates::sandbox::replay(self, &req))
+        {
             self.verify_template_now(source, snapshot).await?;
         }
         let (exclusive, _warm) = match &req.sandbox_seed {
