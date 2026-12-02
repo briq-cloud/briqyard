@@ -539,7 +539,7 @@ Do not delete that rollback directory or its referenced runtime inputs until the
 window is closed.
 
 **A reboot** (an OS upgrade; a host kernel upgrade is its own step, see A host kernel change below): `briqyard host drain <id>`, then on the host
-`systemctl stop briqyardd` (every machine suspended; one the stop could not end, or ran out of its 60 s for, is named with its reason in the `host_stopped` warning event and one `machines left running at shutdown` log line, and the next daemon adopts it when its process is still up and answering, ends it and marks it stopped when the process is up but does not answer or its record was `stopping` or `starting`, and marks it stopped when the reboot already killed the process), the upgrade and the reboot; the daemon's
+`systemctl stop briqyardd` (every machine suspended), the upgrade and the reboot; the daemon's
 start boots again each machine it stopped whose sleep window had not run out (cold, the kernel
 changed), and `briqyard host undrain <id>`. `systemctl restart briqyardd` by hand does the same
 without the reboot: a quarter-second pause per machine. A daemon that crashes leaves its
