@@ -41,8 +41,6 @@ mod execution_mutations;
 mod execution_resources;
 mod gateway;
 mod gateway_policy;
-mod handover_witness;
-pub use handover_witness::HandoverFence;
 mod idle_protection;
 mod launch_identity;
 mod leaves;
