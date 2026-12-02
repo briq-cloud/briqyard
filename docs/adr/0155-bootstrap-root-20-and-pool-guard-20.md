@@ -29,6 +29,7 @@ The runtime receiver refuses a host whose configuration file differs from what i
 
 - `root_disk_gb` is part of every image key (digest, init, root size). The upgrade that lifts it invalidates the host's sealed seeds and named templates, like a new init digest. Follow the init-digest procedure around that release. A machine keeps the root it was made with.
 - The migration lifts only an absent or `8` value. A host that must stay at 8 needs a release, or a per-host procedure, that does not lift it.
+- A rollback through the current bootstrap keeps the two keys: it prepares the live configuration, which already carries them, and a retained daemon reads both. The upgrade test compares the restored configuration with the retained one after `runtime_disk_defaults`, the installer's own function, so every other difference still fails, and a roll forward again leaves the file byte-identical.
 - The host condition blocks a runtime roll while true, so the pool's use is measured before one.
 
 ## Verification
