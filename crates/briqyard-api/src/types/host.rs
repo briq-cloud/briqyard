@@ -350,6 +350,11 @@ pub struct Status {
     /// is false, never inferred from a version.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub gateway_policy_v1: bool,
+    /// A quota `PUT` takes `If-Match` and answers a `version` (ADR 0161); absent is false, never
+    /// inferred from a version: a host without it would write a conditional request
+    /// unchecked.
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub quota_version_v1: bool,
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub named_memory_fork_v1: bool,
     #[serde(default, skip_serializing_if = "super::limits::is_false")]

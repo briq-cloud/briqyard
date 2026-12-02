@@ -345,6 +345,20 @@ async fn every_write_moves_the_version_and_a_stale_conditional_one_is_refused() 
 }
 
 #[tokio::test]
+async fn version_zero_is_never_a_quota_version_and_is_refused_before_anything_is_looked_at() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let before = h.m.quota("t1").unwrap();
+    let e = h.m.set_quota("t1", limits(9), Some(0)).await;
+    assert!(matches!(e, Err(MError::Invalid(_))), "{e:?}");
+    assert_eq!(h.m.quota("t1").unwrap(), before, "nothing written");
+    // Not a missing namespace's 404 either: the request is wrong, whatever it names.
+    let e = h.m.set_quota("ghost", limits(9), Some(0)).await;
+    assert!(matches!(e, Err(MError::Invalid(_))), "{e:?}");
+    assert!(h.m.quota("ghost").is_err());
+}
+
+#[tokio::test]
 async fn a_conditional_write_to_a_missing_namespace_is_not_found_and_makes_nothing() {
     let h = harness("10.64.0.0/22", 4096).await;
     serve_all(&h);

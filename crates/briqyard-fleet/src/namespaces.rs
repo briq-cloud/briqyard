@@ -340,6 +340,16 @@ pub(super) async fn set_quota(
 ) -> Result<Response, Refusal> {
     serde_json::from_slice::<api::Quota>(&body)
         .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", format!("body: {e}")))?;
+    if let Some(at) = headers.get(header::IF_MATCH) {
+        let text = at.to_str().unwrap_or("").trim().trim_matches('"');
+        if text.parse::<u64>().ok().is_none_or(|version| version == 0) {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                format!("If-Match {text:?}: want a quota's version, a number above 0"),
+            ));
+        }
+    }
     put_on_namespace(&st, &id, "quota", &q, None, (0, 0, 0), &headers, body).await
 }
 

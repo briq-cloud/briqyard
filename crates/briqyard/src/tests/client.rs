@@ -62,6 +62,11 @@ async fn a_write_on_a_version_sends_if_match_and_another_does_not() {
         (
             StatusCode::OK,
             JSON.to_vec(),
+            r#"{"quota_version_v1":true}"#,
+        ),
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
             r#"{"namespace":"t1","version":42}"#,
         ),
         (
@@ -88,8 +93,43 @@ async fn a_write_on_a_version_sends_if_match_and_another_does_not() {
         .unwrap();
     }
     let seen = stub.seen.lock().unwrap().clone();
-    assert_eq!(seen[0].if_match.as_deref(), Some("41"));
-    assert_eq!(seen[1].if_match, None);
+    assert_eq!(
+        seen.len(),
+        3,
+        "a status read before the conditional write only"
+    );
+    assert_eq!(seen[0].path, "/v1/status");
+    assert_eq!(seen[1].if_match.as_deref(), Some("41"));
+    assert_eq!(seen[2].if_match, None);
+}
+
+#[tokio::test]
+async fn a_write_on_a_version_is_refused_by_a_server_that_would_ignore_it() {
+    let (url, stub) = stub(vec![(
+        StatusCode::OK,
+        JSON.to_vec(),
+        r#"{"version":"0.2.21"}"#,
+    )])
+    .await;
+    let c = client(&url, None);
+    let q = api::Quota {
+        machines: Some(1),
+        ..Default::default()
+    };
+    let e = c
+        .send_at(
+            reqwest::Method::PUT,
+            "/v1/namespaces/t1/quota",
+            Some(&q),
+            None,
+            Some(41),
+        )
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("conditional quota writes"), "{e}");
+    let seen = stub.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "no write was sent");
+    assert_eq!(seen[0].method, "GET");
 }
 
 #[tokio::test]

@@ -84,6 +84,18 @@ fn labels_regions_and_quotas_from_the_command_line() {
         fails(&["namespace", "quota", "t1", "--machines", "-1"]),
         ErrorKind::UnknownArgument
     );
+    assert_eq!(
+        fails(&[
+            "namespace",
+            "quota",
+            "t1",
+            "--machines",
+            "1",
+            "--if-match",
+            "0"
+        ]),
+        ErrorKind::ValueValidation
+    );
     match parse(&[
         "namespace",
         "quota",

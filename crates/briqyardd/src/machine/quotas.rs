@@ -162,6 +162,11 @@ impl Manager {
         if_match: Option<u64>,
     ) -> Result<api::NamespaceQuota, MError> {
         check_namespace_id(namespace)?;
+        if if_match == Some(0) {
+            return Err(MError::Invalid(
+                "If-Match 0: no quota is at version 0, read it for its version".into(),
+            ));
+        }
         let _admission = self.inner.namespace_lifecycle.read().await;
         let _write = self.inner.quota_writes.lock().await;
         let mut t = match if_match {

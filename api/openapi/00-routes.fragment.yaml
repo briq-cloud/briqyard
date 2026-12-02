@@ -665,9 +665,9 @@ paths:
             schema: { $ref: "#/components/schemas/Quota" }
       responses:
         "200": { description: quota, content: { application/json: { schema: { $ref: "#/components/schemas/NamespaceQuota" } } } }
-        "400": { description: "`invalid`: an `If-Match` that is not a version" }
+        "400": { description: "`invalid`: an `If-Match` that is not a version; 0 never is one" }
         "404": { description: "`not_found`: with `If-Match`, a namespace that does not exist; nothing was made" }
-        "409": { description: "`conflict`: with `If-Match`, the quota is at another version; `quota` is the quota as it is, nothing was written", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
+        "409": { description: "`conflict`: with `If-Match`, the quota is at another version; `quota` is the quota as it is, nothing was written. Through the fleet, `capability_unsupported`: the namespace's host does not say it takes versions (`quota_version_v1`), and nothing was forwarded", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
         "503": { description: "`capacity` (fleet): no host (of `region`) takes a new namespace" }
   /v1/namespaces/{id}/unpin:
     parameters: [{ $ref: "#/components/parameters/id" }]

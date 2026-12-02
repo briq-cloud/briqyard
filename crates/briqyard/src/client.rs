@@ -216,6 +216,23 @@ impl Client {
                 }
             }
         }
+        if if_match.is_some() {
+            let mut check = self
+                .http
+                .get(format!("{}/v1/status", self.base))
+                .timeout(Duration::from_secs(10));
+            if let Some(token) = &self.token {
+                check = check.bearer_auth(token);
+            }
+            let response = check.send().await?;
+            if !response.status().is_success() {
+                return Err(refusal(response).await);
+            }
+            let status: serde_json::Value = response.json().await?;
+            if status["quota_version_v1"] != true {
+                bail!("server does not support conditional quota writes (If-Match)");
+            }
+        }
         let mut req = self.http.request(method, format!("{}{}", self.base, path));
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);

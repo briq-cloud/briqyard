@@ -704,7 +704,7 @@ enum NamespaceCmd {
         cpu_millis: Option<u32>,
         /// Put only if the quota is still at this version (`version` of a read): a moved one
         /// is refused with the quota as it is, a namespace that does not exist is not made
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         if_match: Option<u64>,
     },
 }

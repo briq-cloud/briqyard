@@ -72,6 +72,11 @@ pub(super) async fn forward(
             return refusal.into_response();
         }
     }
+    if needs_quota_version(&method, path, headers) {
+        if let Err(refusal) = require_quota_version(st, host).await {
+            return refusal.into_response();
+        }
+    }
     let req = match to_host(st, host, method, path, headers) {
         Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
         Err(refused) => return refused.into_response(),
@@ -109,15 +114,46 @@ pub(super) fn needs_gateway_policy(method: &Method, path: &str, body: &[u8]) -> 
             && doc["egress"].is_null())
 }
 
-/// The host's own word, asked now: a status that says `gateway_policy_v1: true`. Missing,
-/// false, unreadable or unanswered is unsupported, never inferred from a version or a stale
-/// heartbeat, and only the namespace's pinned host is asked.
+/// A quota `PUT` on a version (ADR 0161): a request that restricts what a write may do, so a
+/// host that would ignore the header must never get it (ADR 0027).
+pub(super) fn needs_quota_version(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    let route = path.split('?').next().unwrap_or(path);
+    let namespace = route.starts_with("/v1/namespaces/") || route.starts_with("/v1/tenants/");
+    *method == Method::PUT
+        && namespace
+        && route.ends_with("/quota")
+        && headers.contains_key(header::IF_MATCH)
+}
+
+pub(super) async fn require_quota_version(st: &AppState, host: &HostRec) -> Result<(), Refusal> {
+    require_status_flag(
+        st,
+        host,
+        "quota_version_v1",
+        "conditional quota writes (If-Match)",
+    )
+    .await
+}
+
+/// The host's own word, asked now: a status that says `gateway_policy_v1: true`.
 pub(super) async fn require_gateway_policy(st: &AppState, host: &HostRec) -> Result<(), Refusal> {
+    require_status_flag(st, host, "gateway_policy_v1", "gateway loaded policies").await
+}
+
+/// The host's own word, asked now: a status that says `<flag>: true`. Missing, false,
+/// unreadable or unanswered is unsupported, never inferred from a version or a stale
+/// heartbeat, and only the namespace's pinned host is asked.
+async fn require_status_flag(
+    st: &AppState,
+    host: &HostRec,
+    flag: &str,
+    what: &str,
+) -> Result<(), Refusal> {
     let unsupported = || {
         err(
             StatusCode::CONFLICT,
             "capability_unsupported",
-            format!("host {} does not support gateway loaded policies", host.id),
+            format!("host {} does not support {what}", host.id),
         )
     };
     let asked = to_host(st, host, Method::GET, "/v1/status", &HeaderMap::new())?
@@ -135,7 +171,7 @@ pub(super) async fn require_gateway_policy(st: &AppState, host: &HostRec) -> Res
         .await
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    match status.is_some_and(|doc| doc["gateway_policy_v1"] == true) {
+    match status.is_some_and(|doc| doc[flag] == true) {
         true => Ok(()),
         false => Err(unsupported()),
     }
