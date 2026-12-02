@@ -53,6 +53,8 @@ pub mod reason {
     pub const GATEWAY_STOPPED: &str = "gateway_stopped";
     pub const IMAGE_PULLED: &str = "image_pulled";
     pub const HOST_STARTED: &str = "host_started";
+    /// The daemon stopped with machines it did not suspend or stop: each one's id and reason.
+    pub const HOST_STOPPED: &str = "host_stopped";
     pub const ADOPTED: &str = "adopted";
     /// A host condition changed (ADR 0021).
     pub const HOST_CONDITION: &str = "host_condition";
@@ -98,6 +100,7 @@ pub mod reason {
         GATEWAY_STOPPED,
         IMAGE_PULLED,
         HOST_STARTED,
+        HOST_STOPPED,
         ADOPTED,
         HOST_CONDITION,
         IMAGE_REMOVED,
