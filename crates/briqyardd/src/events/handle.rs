@@ -46,9 +46,10 @@ impl Events {
         let (tx, _) = broadcast::channel(WATCH_BUFFER);
         Ok(Self {
             inner: Arc::new(Shared {
-                log_id: log_id(dir, !files.is_empty())?,
                 log: Mutex::new(Log {
                     dir: dir.to_path_buf(),
+                    id: log_id(dir, !files.is_empty())?,
+                    id_saved: true,
                     seq,
                     files,
                     pruned,
@@ -62,9 +63,11 @@ impl Events {
         })
     }
 
-    /// The identity of this log (ADR 0161), the same for as long as its directory lives.
-    pub fn log_id(&self) -> &str {
-        &self.inner.log_id
+    /// The identity of this log (ADR 0161): random, made with the log, so a reader that sees
+    /// another one knows its seqs mean nothing here. It changes when an event could not be
+    /// written, since its seq was announced and a reopened log would give it out again.
+    pub fn log_id(&self) -> String {
+        self.inner.log.lock().unwrap().id.clone()
     }
 
     /// The seq goes on from at least `seq`: a machine's record carries the seq of its last

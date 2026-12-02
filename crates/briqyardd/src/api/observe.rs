@@ -155,7 +155,7 @@ pub(super) async fn events(State(st): S, Query(q): Query<EventsQuery>) -> Respon
         Ok(resp) => resp,
         Err(refused) => refused.into_response(),
     };
-    if let Ok(v) = HeaderValue::from_str(st.mgr.events().log_id()) {
+    if let Ok(v) = HeaderValue::from_str(&st.mgr.events().log_id()) {
         resp.headers_mut().insert(api::LOG_HEADER, v);
     }
     resp

@@ -2,6 +2,12 @@ use super::*;
 
 pub(super) struct Log {
     pub(super) dir: PathBuf,
+    /// The log's identity (ADR 0161). An event that could not be written takes a new one: its
+    /// seq was announced, and a reopened log would give it out again.
+    pub(super) id: String,
+    /// Whether the identity is the one on disk; a new one that could not be written is tried
+    /// again with the next event.
+    pub(super) id_saved: bool,
     /// The last seq given.
     pub(super) seq: u64,
     /// The files, by hour, with the first and last seqs and the number of lines each holds.
@@ -83,7 +89,17 @@ pub(super) fn log_id(dir: &Path, had_events: bool) -> Result<String> {
             "event log identity missing or unreadable: a new one is made, readers of the old one start again"
         );
     }
-    let id = hex::encode(rand::random::<[u8; 16]>());
+    let id = new_log_id();
+    write_log_id(dir, &id)?;
+    Ok(id)
+}
+
+pub(super) fn new_log_id() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
+}
+
+pub(super) fn write_log_id(dir: &Path, id: &str) -> Result<()> {
+    let p = dir.join("log_id");
     let tmp = dir.join("log_id.tmp");
     let mut f = std::fs::OpenOptions::new()
         .create(true)
@@ -96,7 +112,7 @@ pub(super) fn log_id(dir: &Path, had_events: bool) -> Result<String> {
     f.sync_all()?;
     std::fs::rename(&tmp, &p).with_context(|| format!("write {}", p.display()))?;
     std::fs::File::open(dir)?.sync_all()?;
-    Ok(id)
+    Ok(())
 }
 
 /// A message as kept: at most `MAX_MESSAGE` bytes, cut on a character.
@@ -153,7 +169,8 @@ impl Log {
     }
 
     /// Logs a line with the next seq and sends it to the watchers; its seq. A log that cannot
-    /// be written is warned about and the event still goes out: the seq is not taken back.
+    /// be written is warned about and the event still goes out: the seq is not taken back, and the
+    /// log is another one to a reader that holds a cursor in it.
     pub(super) fn line(
         &mut self,
         tx: &broadcast::Sender<api::Event>,
@@ -176,8 +193,18 @@ impl Log {
             count,
             first_at,
         };
+        if !self.id_saved {
+            self.id_saved = write_log_id(&self.dir, &self.id).is_ok();
+        }
         if let Err(err) = self.append(&e) {
-            tracing::warn!(seq = e.seq, reason = e.reason, err = %err, "event not written");
+            tracing::warn!(
+                seq = e.seq,
+                reason = e.reason,
+                err = %err,
+                "event not written: the log takes a new identity"
+            );
+            self.id = new_log_id();
+            self.id_saved = write_log_id(&self.dir, &self.id).is_ok();
         }
         // Under the lock: watchers get the events in seq order.
         let _ = tx.send(e);
@@ -291,6 +318,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ev.read(0, &f, 100).unwrap().events.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_append_makes_the_log_another_one_so_no_cursor_outlives_a_reused_seq() {
+        let (dir, ev) = open();
+        ev.emit(Ev::normal(reason::CREATED, "a"));
+        ev.emit(Ev::normal(reason::STARTED, "b"));
+        let before = ev.log_id();
+        // The disk refuses the next line: the file handle cannot write.
+        {
+            let mut log = ev.inner.log.lock().unwrap();
+            let key = log.open.as_ref().unwrap().0.clone();
+            let readonly = std::fs::File::open(path(&log.dir, &key)).unwrap();
+            log.open = Some((key, readonly));
+        }
+        let lost = ev.emit(Ev::normal(reason::STOPPED, "c")).unwrap();
+        assert_eq!(lost, 3, "the event went out with its seq");
+        let after = ev.log_id();
+        assert_ne!(after, before, "a log that lost a line is not the one a cursor was in");
+        // A reader that saw seq 3 holds (before, 3). The log reopened has two lines and gives
+        // out 3 again, for another event: the reader sees another log, never a silent gap.
+        drop(ev);
+        let ev = Events::open(dir.path()).unwrap();
+        assert_eq!(ev.log_id(), after, "the new identity is the one on disk");
+        assert_eq!(all(&ev, 0), [1, 2]);
+        assert_eq!(ev.emit(Ev::normal(reason::DESTROYED, "d")), Some(3));
+        assert_ne!(ev.log_id(), before);
     }
 
     #[test]

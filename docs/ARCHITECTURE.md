@@ -326,7 +326,7 @@ seq, its machine's version, with no line. Retention is `events_keep_days` and 10
 read to its host and merges a read of every host, never partial, with a cursor per host. `reason=` (a
 comma list of the closed list's reasons) keeps those events; `host=` on the fleet reads one host's
 events on its own cursor (a daemon refuses `host=`: 400). The log has an identity (ADR 0161): `state/events/log_id`, random, made with the log
-and gone with it. Every events answer carries it in `x-briqyard-log` (a fleet-wide one names each
+and gone with it, and made again when an event could not be written (its seq was announced; a reopened log would give it out again). Every events answer carries it in `x-briqyard-log` (a fleet-wide one names each
 host's, `<host>:<log>,…`): a seq goes up within one identity, and a reader that sees another starts again.
 
 ### Metrics and conditions
