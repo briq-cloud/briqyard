@@ -389,6 +389,7 @@ is read before the write, and a host can change in between (a hand-over rolled b
 no error body) wrote nothing: 409 `capability_unsupported`. Without the header a `PUT` is as before.
 A revision is published in memory before its directory sync: if that sync fails the write is 503 `quota_unsynced`, and a read, a write and the 409 of that namespace
 answer the same (retry) until a later sync succeeds, so a version a reader sees is one a crash cannot take back.
+A start reads the quota under the machines' lock, as it takes its memory, and a quota write is answered only after it has taken that lock: a hold (`memory_mb: 0`) acknowledged is seen by every start that has not yet taken its memory. A warm claim, which turns a paused slot into a running machine, is admitted against the quota as it is then, before its receipt is written: under a hold it is refused (403 `quota`), the slot stays paused, and what runs is left running.
 
 ### Sleep
 

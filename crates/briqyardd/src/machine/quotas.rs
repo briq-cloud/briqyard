@@ -134,11 +134,47 @@ pub(super) fn fresh_quota_version() -> u64 {
 impl Manager {
     // --- quotas (ADR 0025) ---
 
+    /// The first limit of the namespace's quota that a machine of this size would pass, when
+    /// it is counted already for what it owns (a start's own memory, a paused slot's). The
+    /// quota is read here, under the machines' lock the caller holds, and a quota write is
+    /// answered only after it has taken that lock (it reads the use): a hold it acknowledged
+    /// is seen by every start that has not yet taken its memory, and waited for by the ones
+    /// that have.
+    pub(super) fn quota_refusal(
+        &self,
+        machines: &HashMap<String, Arc<Entry>>,
+        namespace: &str,
+        own: &api::Size,
+        size: &api::Size,
+    ) -> Option<Exceeded> {
+        let quota = self
+            .namespace_of(namespace)
+            .map(|t| t.rec.quota)
+            .unwrap_or_default();
+        let need = api::QuotaUse {
+            memory_mb: size.memory_mb,
+            vcpus: size.vcpus,
+            cpu_millis: Some(size.cpu_millis()),
+            ..Default::default()
+        };
+        let mut held = self.namespace_use(machines, namespace);
+        held.memory_mb = held.memory_mb.saturating_sub(own.memory_mb);
+        held.cpu_millis = Some(held.cpu_millis().saturating_sub(own.cpu_millis()));
+        held.vcpus = held.vcpus.saturating_sub(own.vcpus);
+        over_quota(namespace, &quota, &held, &need)
+    }
+
     /// A revision published before its directory sync succeeded is not certified: until a
     /// sync does, every answer about the namespace's quota is a retryable refusal, so a version
     /// a reader sees is one a crash cannot take back.
     fn settle_quota(&self, namespace: &str) -> Result<(), MError> {
-        if !self.inner.quota_unsynced.lock().unwrap().contains(namespace) {
+        if !self
+            .inner
+            .quota_unsynced
+            .lock()
+            .unwrap()
+            .contains(namespace)
+        {
             return Ok(());
         }
         self.inner

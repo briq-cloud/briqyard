@@ -254,6 +254,50 @@ async fn slot_is_identity_configured_paused_and_fully_reserved_before_claim() {
 }
 
 #[tokio::test]
+async fn a_hold_refuses_a_claim_before_anything_is_written_and_a_normal_quota_does_not() {
+    let (h, builder) = pool(1).await;
+    let e = fill(&h).await;
+    let builder_state = h.m.get(&builder.id).unwrap().state;
+    let slot_name = e.snapshot().name;
+    h.host_calls();
+    let hold = api::Quota {
+        memory_mb: Some(0),
+        ..Default::default()
+    };
+    h.m.set_quota("t1", hold, None).await.unwrap();
+    let refused =
+        h.m.claim_warm_pool("t1", "tools", claim("worker", "request1"))
+            .await;
+    assert!(matches!(refused, Err(MError::Quota(_))), "{refused:?}");
+    let slot = e.snapshot();
+    assert!(slot.warm_slot.unwrap().claimed.is_none(), "nothing claimed");
+    assert_eq!(slot.name, slot_name, "nothing renamed");
+    assert_eq!(h.m.warm_pools("t1").unwrap()[0].claimed, 0);
+    assert!(!h
+        .host_calls()
+        .iter()
+        .any(|c| c.starts_with("clone-activate")
+            || c.starts_with("boot ")
+            || c.starts_with("resume")));
+    assert_eq!(
+        h.m.get(&builder.id).unwrap().state,
+        builder_state,
+        "what runs is left"
+    );
+    // Under a quota with room, the same claim is as it ever was.
+    let room = api::Quota {
+        memory_mb: Some(1024),
+        ..Default::default()
+    };
+    h.m.set_quota("t1", room, None).await.unwrap();
+    let made =
+        h.m.claim_warm_pool("t1", "tools", claim("worker", "request1"))
+            .await
+            .unwrap();
+    assert!(made.ready);
+}
+
+#[tokio::test]
 async fn one_slot_concurrent_claims_and_empty_fail_fast_never_start_another_vm() {
     let (h, _) = pool(1).await;
     let e = fill(&h).await;

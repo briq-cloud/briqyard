@@ -198,6 +198,24 @@ impl Manager {
                 "claimed destination is not a completed paused slot".into(),
             ));
         }
+        // The slot becomes a running machine of the namespace: the quota as it is now says
+        // whether it may, as a start's does, before anything is written. A hold refuses it and
+        // the slot stays paused; what already runs is not touched.
+        let own = match commits_memory(&before) {
+            true => before.size,
+            false => api::Size::default(),
+        };
+        let refused = {
+            let machines = self.inner.machines.lock().unwrap();
+            self.quota_refusal(&machines, namespace, &own, &before.size)
+        };
+        if let Some(x) = refused {
+            e.events.emit(
+                x.event(format!("claim refused: {x}"))
+                    .of(&before.id, namespace),
+            );
+            return Err(MError::Quota(x.to_string()));
+        }
         if is_new {
             self.pool_current(&pool)?;
         }

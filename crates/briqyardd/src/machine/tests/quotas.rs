@@ -416,7 +416,10 @@ async fn a_revision_not_yet_durable_is_certified_by_no_answer_until_a_sync_succe
     let v0 = h.m.quota("t1").unwrap().version;
     h.m.inner.store.fail_next_sync.store(true, Relaxed);
     let failed = h.m.set_quota("t1", limits(1), None).await;
-    assert!(matches!(failed, Err(MError::QuotaUnsynced(_))), "{failed:?}");
+    assert!(
+        matches!(failed, Err(MError::QuotaUnsynced(_))),
+        "{failed:?}"
+    );
     // The revision is renamed and held in memory, but nothing says it is v0 + 1 while its
     // directory is not synced: not a read, not the 409 of a stale write, not a write on it.
     h.m.inner.store.fail_next_sync.store(true, Relaxed);
@@ -437,6 +440,43 @@ async fn a_revision_not_yet_durable_is_certified_by_no_answer_until_a_sync_succe
     assert!(h.m.inner.quota_unsynced.lock().unwrap().is_empty());
     let next = h.m.set_quota("t1", limits(2), Some(v0 + 1)).await.unwrap();
     assert_eq!(next.version, v0 + 2);
+}
+
+fn hold() -> api::Quota {
+    api::Quota {
+        memory_mb: Some(0),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_reservation_waiting_for_the_machines_lock_reads_the_quota_after_it_not_before() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let mut req = h.request("b");
+    req.start = Some(false);
+    let b = h.m.create_made(req).await.unwrap();
+    let running = h.m.create_made(h.request("keeps-running")).await.unwrap();
+    let e = h.m.entry(&b.id).unwrap();
+    let held = h.m.inner.machines.lock().unwrap();
+    let (m, entry) = (h.m.clone(), e.clone());
+    let reserving = std::thread::spawn(move || m.reserve(&entry, None));
+    std::thread::sleep(Duration::from_millis(300));
+    // A hold published while the reservation waits for the lock (a write waits for it too, so
+    // this is what its publication does once it has it).
+    h.m.inner
+        .namespaces
+        .lock()
+        .unwrap()
+        .get_mut("t1")
+        .unwrap()
+        .rec
+        .quota = hold();
+    drop(held);
+    let err = reserving.join().unwrap().unwrap_err();
+    assert!(matches!(err, MError::Quota(_)), "{err}");
+    assert_eq!(h.m.get(&b.id).unwrap().state, b.state, "refused, as it was");
+    assert_eq!(h.m.get(&running.id).unwrap().state, state::RUNNING);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
