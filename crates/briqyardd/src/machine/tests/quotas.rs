@@ -479,6 +479,80 @@ async fn a_reservation_waiting_for_the_machines_lock_reads_the_quota_after_it_no
     assert_eq!(h.m.get(&running.id).unwrap().state, state::RUNNING);
 }
 
+#[tokio::test]
+async fn a_create_that_starts_is_held_to_the_quota_as_it_is_when_it_is_recorded() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let running = h.m.create_made(h.request("keeps-running")).await.unwrap();
+    // The namespace as a create read it, before the hold was acknowledged.
+    let read = h.m.namespace_of("t1").unwrap();
+    h.m.set_quota("t1", hold(), None).await.unwrap();
+    let mut rec = h.m.entry(&running.id).unwrap().snapshot();
+    rec.id = "m_newmachine00".into();
+    rec.name = "new".into();
+    let refused = h.m.add_machine(rec, &read).err().expect("refused");
+    assert!(matches!(refused, MError::Quota(_)), "{refused}");
+    assert_eq!(h.m.list(Some("t1"), &[]).len(), 1, "nothing recorded");
+    assert_eq!(h.m.get(&running.id).unwrap().state, state::RUNNING);
+}
+
+#[tokio::test]
+async fn a_start_of_a_creating_machine_reads_the_quota_after_the_machines_lock_not_before() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let mut req = h.request("b");
+    req.start = Some(false);
+    let b = h.m.create_made(req).await.unwrap();
+    let running = h.m.create_made(h.request("keeps-running")).await.unwrap();
+    let e = h.m.entry(&b.id).unwrap();
+    let held = h.m.inner.machines.lock().unwrap();
+    let (m, entry) = (h.m.clone(), e.clone());
+    let accepting = std::thread::spawn(move || m.creating(&entry));
+    std::thread::sleep(Duration::from_millis(300));
+    h.m.inner
+        .namespaces
+        .lock()
+        .unwrap()
+        .get_mut("t1")
+        .unwrap()
+        .rec
+        .quota = hold();
+    drop(held);
+    let err = accepting.join().unwrap().unwrap_err();
+    assert!(matches!(err, MError::Quota(_)), "{err}");
+    assert!(!e.snapshot().start, "not accepted");
+    assert_eq!(h.m.get(&running.id).unwrap().state, state::RUNNING);
+}
+
+#[tokio::test]
+async fn a_running_machine_moved_into_a_namespace_that_takes_a_hold_mid_move_is_not_started_again()
+{
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    h.namespace("t2");
+    let moving = h.m.create_made(h.request("moving")).await.unwrap();
+    let running = h.m.create_made(h.request("keeps-running")).await.unwrap();
+    // The move is held at its destination's network step, after it was admitted.
+    *h.host.pause_network.lock().unwrap() = Some(("clear", "10.64.2.2".into()));
+    let (m, id) = (h.m.clone(), moving.id.clone());
+    let move_ = tokio::spawn(async move { m.move_machine(&id, "t2", None).await });
+    tokio::time::timeout(Duration::from_secs(3), h.host.network_started.notified())
+        .await
+        .unwrap();
+    h.m.set_quota("t2", hold(), None).await.unwrap();
+    *h.host.pause_network.lock().unwrap() = None;
+    h.host.network_release.notify_one();
+    // Its restart is a start like any other: refused by the quota as it is.
+    let err = move_.await.unwrap().unwrap_err();
+    assert!(matches!(err, MError::Quota(_)), "{err}");
+    let after = h.m.get(&moving.id).unwrap();
+    assert_eq!(
+        (after.namespace.as_str(), after.state.as_str()),
+        ("t2", state::STOPPED)
+    );
+    assert_eq!(h.m.get(&running.id).unwrap().state, state::RUNNING);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writers_of_one_version_have_exactly_one_winner() {
     let h = harness("10.64.0.0/22", 4096).await;

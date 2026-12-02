@@ -147,21 +147,31 @@ impl Manager {
         own: &api::Size,
         size: &api::Size,
     ) -> Option<Exceeded> {
-        let quota = self
-            .namespace_of(namespace)
-            .map(|t| t.rec.quota)
-            .unwrap_or_default();
         let need = api::QuotaUse {
             memory_mb: size.memory_mb,
             vcpus: size.vcpus,
             cpu_millis: Some(size.cpu_millis()),
             ..Default::default()
         };
+        self.quota_over(machines, namespace, own, &need, api::Quota::default())
+    }
+
+    /// `quota_refusal` for any need. `unmade` is the quota of a namespace the map does not hold yet (a
+    /// move into one that is being made): the one read when the caller looked it up.
+    pub(super) fn quota_over(
+        &self,
+        machines: &HashMap<String, Arc<Entry>>,
+        namespace: &str,
+        own: &api::Size,
+        need: &api::QuotaUse,
+        unmade: api::Quota,
+    ) -> Option<Exceeded> {
+        let quota = self.namespace_of(namespace).map_or(unmade, |t| t.rec.quota);
         let mut held = self.namespace_use(machines, namespace);
         held.memory_mb = held.memory_mb.saturating_sub(own.memory_mb);
         held.cpu_millis = Some(held.cpu_millis().saturating_sub(own.cpu_millis()));
         held.vcpus = held.vcpus.saturating_sub(own.vcpus);
-        over_quota(namespace, &quota, &held, &need)
+        over_quota(namespace, &quota, &held, need)
     }
 
     /// A revision published before its directory sync succeeded is not certified: until a

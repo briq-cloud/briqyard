@@ -303,8 +303,13 @@ impl Manager {
             }
             used.push(o.host_num as u32);
         }
-        let held = self.namespace_use(machines, &t.rec.id);
-        if let Some(x) = over_quota(&t.rec.id, &t.rec.quota, &held, &quota_need(r, starting)) {
+        if let Some(x) = self.quota_over(
+            machines,
+            &t.rec.id,
+            &api::Size::default(),
+            &quota_need(r, starting),
+            t.rec.quota,
+        ) {
             let ev = x.event(format!("move of {} refused: {x}", r.name));
             self.inner.events.emit(ev.namespace(&t.rec.id));
             return Err(MError::Quota(x.to_string()));
