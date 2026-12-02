@@ -207,7 +207,11 @@ pub(super) fn events_path(
         ("host", host),
     ] {
         if let Some(v) = value {
-            q.push(format!("{key}={v}"));
+            q.push(
+                url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair(key, v)
+                    .finish(),
+            );
         }
     }
     if watch {

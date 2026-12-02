@@ -323,6 +323,9 @@ impl Manager {
         namespace: &str,
         at: Option<u64>,
     ) -> Result<(Record, bool), MError> {
+        // Before the namespace and machine locks, as a quota write takes it: a conditional
+        // write racing the move is judged before it or after it, never in between.
+        let _quota = self.inner.quota_writes.lock().await;
         let _creating = self.inner.namespace_create.lock().await;
         let _turns = e.lock_once_stopped(true).await;
         self.settle_stopped_update(e)?;

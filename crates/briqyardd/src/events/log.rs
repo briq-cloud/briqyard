@@ -66,14 +66,22 @@ pub(super) fn cut_torn_tail(p: &Path) -> Result<()> {
 }
 
 /// The identity of the log in `dir`: read from `log_id`, or made there when the log has none
-/// (a new directory, or a host from before it).
-pub(super) fn log_id(dir: &Path) -> Result<String> {
+/// (a new directory, or a host from before it). `had_events`: the directory holds a log whose
+/// readers hold seqs, which a new identity tells to start again, so it is warned about.
+pub(super) fn log_id(dir: &Path, had_events: bool) -> Result<String> {
     let p = dir.join("log_id");
-    if let Ok(text) = std::fs::read_to_string(&p) {
+    let read = std::fs::read_to_string(&p);
+    if let Ok(text) = &read {
         let id = text.trim();
         if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(id.to_owned());
         }
+    }
+    if read.is_ok() || had_events {
+        tracing::warn!(
+            file = %p.display(),
+            "event log identity missing or unreadable: a new one is made, readers of the old one start again"
+        );
     }
     let id = hex::encode(rand::random::<[u8; 16]>());
     let tmp = dir.join("log_id.tmp");

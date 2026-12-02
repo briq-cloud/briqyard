@@ -124,6 +124,13 @@ pub(super) fn namespace_use(
     u
 }
 
+/// Where a namespace's quota versions start: random and odd (never 0, which a record from
+/// before versions reads as and the wire omits), so a version read before the namespace was
+/// deleted never matches the one made again.
+pub(super) fn fresh_quota_version() -> u64 {
+    (rand::random::<u64>() >> 12) | 1
+}
+
 impl Manager {
     // --- quotas (ADR 0025) ---
 
@@ -165,7 +172,7 @@ impl Manager {
             return Err(MError::QuotaMoved(Box::new(self.quota(namespace)?)));
         }
         t.rec.quota = quota;
-        t.rec.quota_version = t.rec.quota_version.wrapping_add(1);
+        t.rec.quota_version = t.rec.quota_version.checked_add(1).unwrap_or(1);
         self.inner.store.put_durable_published(
             crate::store::NAMESPACES,
             namespace,

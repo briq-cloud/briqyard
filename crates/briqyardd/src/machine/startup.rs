@@ -376,7 +376,13 @@ impl Manager {
 
     pub(super) fn load_records(&self, read_only: bool) -> Result<()> {
         let st = &self.inner.store;
-        for rec in st.list::<NamespaceRec>(crate::store::NAMESPACES)? {
+        for mut rec in st.list::<NamespaceRec>(crate::store::NAMESPACES)? {
+            if rec.quota_version == 0 && !read_only {
+                // A record from before quota versions: a reader can only hold a version
+                // above 0, so it gets one, written as any quota write is.
+                rec.quota_version = quotas::fresh_quota_version();
+                st.put_durable(crate::store::NAMESPACES, &rec.id, &rec)?;
+            }
             let subnet = self.inner.range.subnet(rec.subnet_index).with_context(|| {
                 format!(
                     "namespace {}: widen network.range back, or remove the namespace",

@@ -88,7 +88,12 @@ fn events_and_describe_parse() {
     );
     assert_eq!(
         events_path(None, None, Some("egress_signal,started"), Some("h1"), false),
-        "/v1/events?reason=egress_signal,started&host=h1"
+        "/v1/events?reason=egress_signal%2Cstarted&host=h1"
+    );
+    // A value is a value, whatever it holds.
+    assert_eq!(
+        events_path(None, None, Some("a&host=x#y"), Some("h 1"), false),
+        "/v1/events?reason=a%26host%3Dx%23y&host=h+1"
     );
     assert_eq!(with_since("/v1/events", "4"), "/v1/events?since=4");
     assert_eq!(

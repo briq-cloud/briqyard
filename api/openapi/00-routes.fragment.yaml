@@ -501,7 +501,7 @@ paths:
         - { name: since, in: query, description: "a previous read's `next`; absent or 0, the oldest kept", schema: { type: string } }
         - { name: namespace, in: query, schema: { type: string } }
         - { name: machine, in: query, schema: { type: string } }
-        - { name: host, in: query, schema: { type: string }, description: "fleet: read this host alone; its own cursor, no `host` on each event" }
+        - { name: host, in: query, schema: { type: string }, description: "fleet: read this host alone; its own cursor, no `host` on each event. A daemon is one host and answers 400 `invalid`" }
         - { name: reason, in: query, schema: { type: string }, description: "a comma-separated list of reasons: the events of any of them. A reason this daemon does not have is 400 `invalid`; a daemon that predates the filter ignores it, which its missing `x-briqyard-log` shows" }
         - { name: type, in: query, schema: { type: string, enum: [normal, warning] } }
         - { name: limit, in: query, schema: { type: integer, default: 500, maximum: 5000 } }

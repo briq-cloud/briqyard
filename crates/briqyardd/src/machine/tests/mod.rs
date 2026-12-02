@@ -629,3 +629,10 @@ pub(in crate::machine) async fn after_collected_frame() {
 pub(crate) async fn channel_manager() -> Manager {
     harness("10.64.0.0/22", 4096).await.m
 }
+
+/// A manager and what keeps its directories alive: the harness, dropped at the test's end.
+#[cfg(test)]
+pub(crate) async fn kept_manager() -> (Manager, Box<dyn std::any::Any>) {
+    let h = harness("10.64.0.0/22", 4096).await;
+    (h.m.clone(), Box::new(h))
+}

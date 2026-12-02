@@ -499,3 +499,112 @@ async fn a_write_waits_for_a_namespace_delete_and_is_judged_after_it() {
     assert!(matches!(landed, Err(MError::NotFound)), "{landed:?}");
     assert!(stored_rec(&h, "t1").is_none(), "nothing made");
 }
+
+#[tokio::test]
+async fn a_record_from_before_versions_is_given_one_at_load_and_never_goes_back_to_none() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    // As an older daemon wrote it: no version.
+    h.m.inner
+        .store
+        .put(
+            crate::store::NAMESPACES,
+            "t1",
+            &json!({"id": "t1", "subnet_index": 1, "created_at": Utc::now(), "quota": {"machines": 4}}),
+        )
+        .unwrap();
+    h.m.load().unwrap();
+    let now = h.m.quota("t1").unwrap();
+    assert_ne!(now.version, 0, "a reader can hold it");
+    assert_eq!(now.version % 2, 1);
+    assert_eq!(
+        stored_rec(&h, "t1").unwrap().quota_version,
+        now.version,
+        "durably"
+    );
+    let put =
+        h.m.set_quota("t1", limits(5), Some(now.version))
+            .await
+            .unwrap();
+    assert_eq!(put.version, now.version + 1);
+    // Loaded again, it keeps the one it has.
+    h.m.load().unwrap();
+    assert_eq!(h.m.quota("t1").unwrap().version, put.version);
+    // The last number wraps to 1, not to 0.
+    let mut t = h.m.namespace_of("t1").unwrap();
+    t.rec.quota_version = u64::MAX;
+    h.m.inner.namespaces.lock().unwrap().insert("t1".into(), t);
+    let wrapped =
+        h.m.set_quota("t1", limits(6), Some(u64::MAX))
+            .await
+            .unwrap();
+    assert_eq!(wrapped.version, 1);
+}
+
+fn rename(h: &Harness, id: &str) -> tokio::task::JoinHandle<Result<api::MoveResult, MError>> {
+    let (m, id) = (h.m.clone(), id.to_owned());
+    tokio::spawn(async move { m.move_machine(&id, "t2", None).await })
+}
+
+async fn settle() {
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn a_rename_waits_for_the_quota_turn_and_a_write_after_it_is_judged_after_it() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let first = h.m.set_quota("t1", limits(3), None).await.unwrap();
+    let a = h.m.create_made(h.request("a")).await.unwrap();
+    let turn = h.m.inner.quota_writes.lock().await;
+    let moving = rename(&h, &a.id);
+    settle().await;
+    assert!(
+        !moving.is_finished(),
+        "the rename holds back for a quota write in flight"
+    );
+    assert!(h.m.namespace("t1").is_ok(), "nothing moved yet");
+    let m = h.m.clone();
+    let late = tokio::spawn(async move { m.set_quota("t1", limits(7), Some(first.version)).await });
+    settle().await;
+    drop(turn);
+    moving.await.unwrap().unwrap();
+    let late = late.await.unwrap();
+    assert!(matches!(late, Err(MError::NotFound)), "{late:?}");
+    let t2 = h.m.quota("t2").unwrap();
+    assert_eq!(
+        (t2.quota, t2.version),
+        (limits(3), first.version),
+        "the rename changed nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_write_ahead_of_a_rename_goes_with_the_namespace() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let first = h.m.set_quota("t1", limits(3), None).await.unwrap();
+    let a = h.m.create_made(h.request("a")).await.unwrap();
+    let turn = h.m.inner.quota_writes.lock().await;
+    let m = h.m.clone();
+    let write =
+        tokio::spawn(async move { m.set_quota("t1", limits(7), Some(first.version)).await });
+    settle().await;
+    let moving = rename(&h, &a.id);
+    settle().await;
+    drop(turn);
+    let wrote = write.await.unwrap().unwrap();
+    moving.await.unwrap().unwrap();
+    let t2 = h.m.quota("t2").unwrap();
+    assert_eq!(
+        (t2.quota, t2.version),
+        (limits(7), wrote.version),
+        "carried over whole"
+    );
+    assert_eq!(stored_rec(&h, "t2").unwrap().quota_version, wrote.version);
+    assert!(
+        stored_rec(&h, "t1").is_none(),
+        "no record left under the old name"
+    );
+}

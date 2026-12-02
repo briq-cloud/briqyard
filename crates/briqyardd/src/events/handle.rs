@@ -46,7 +46,7 @@ impl Events {
         let (tx, _) = broadcast::channel(WATCH_BUFFER);
         Ok(Self {
             inner: Arc::new(Shared {
-                log_id: log_id(dir)?,
+                log_id: log_id(dir, !files.is_empty())?,
                 log: Mutex::new(Log {
                     dir: dir.to_path_buf(),
                     seq,
@@ -574,6 +574,28 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("watch again from since="));
+    }
+
+    #[tokio::test]
+    async fn a_watch_keeps_only_the_reasons_asked_in_its_backlog_and_after() {
+        let (_dir, ev) = open();
+        ev.emit(Ev::normal(reason::CREATED, "a"));
+        ev.emit(Ev::normal(reason::STOPPED, "b"));
+        let (tx, mut rx) = mpsc::channel(16);
+        let f = Filter {
+            reasons: vec!["stopped".into(), "destroyed".into()],
+            ..Default::default()
+        };
+        ev.watch(0, f, tx).await.unwrap();
+        ev.emit(Ev::normal(reason::STARTED, "c"));
+        ev.emit(Ev::normal(reason::DESTROYED, "d"));
+        for (seq, reason) in [(2, "stopped"), (4, "destroyed")] {
+            let e = next(&mut rx).await;
+            assert_eq!(
+                (e["seq"].as_u64(), e["reason"].as_str()),
+                (Some(seq), Some(reason))
+            );
+        }
     }
 
     #[tokio::test]
