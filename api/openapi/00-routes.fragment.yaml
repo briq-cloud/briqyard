@@ -652,6 +652,7 @@ paths:
       responses:
         "200": { description: quota, content: { application/json: { schema: { $ref: "#/components/schemas/NamespaceQuota" } } } }
         "404": { description: "`not_found`: the host (through the fleet, any host) has no such namespace" }
+        "503": { description: "`quota_unsynced`: the last revision is not durable yet (its directory sync failed); retry" }
     put:
       summary: "Put the namespace's quota, whole (the namespace too, when it has nothing yet). Checked at create, fork, restore and gateway put (machines, disk) and at each start's reservation (memory, vCPUs); a refusal is 403 `quota` and a `quota_exceeded` event. One under the use stops nothing. Through the fleet, to the namespace's host; a namespace with none is placed, in `region`. With `If-Match: <version>` (the `version` of a read; ADR 0161) the write lands only on that version: the comparison, the write and the version answered are one step, a write that waited its turn is judged when it runs, a version that moved is 409 `conflict` with the quota as it is in `quota`, and a namespace that does not exist is 404 and is not made, nor placed through the fleet. Without the header, a `PUT` behaves as it always did"
       parameters:
@@ -668,7 +669,7 @@ paths:
         "400": { description: "`invalid`: an `If-Match` that is not a version; 0 never is one" }
         "404": { description: "`not_found`: with `If-Match`, a namespace that does not exist; nothing was made" }
         "409": { description: "`conflict`: with `If-Match`, the quota is at another version; `quota` is the quota as it is, nothing was written. Through the fleet, `capability_unsupported`: the namespace's host does not say it takes versions (`quota_version_v1`), and nothing was forwarded", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
-        "503": { description: "`capacity` (fleet): no host (of `region`) takes a new namespace" }
+        "503": { description: "`capacity` (fleet): no host (of `region`) takes a new namespace; `quota_unsynced`: the write, or an earlier one, is not durable yet (its directory sync failed): nothing is certified, read or write again" }
   /v1/namespaces/{id}/unpin:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:

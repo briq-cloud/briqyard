@@ -134,8 +134,24 @@ pub(super) fn fresh_quota_version() -> u64 {
 impl Manager {
     // --- quotas (ADR 0025) ---
 
+    /// A revision published before its directory sync succeeded is not certified: until a
+    /// sync does, every answer about the namespace's quota is a retryable refusal, so a version
+    /// a reader sees is one a crash cannot take back.
+    fn settle_quota(&self, namespace: &str) -> Result<(), MError> {
+        if !self.inner.quota_unsynced.lock().unwrap().contains(namespace) {
+            return Ok(());
+        }
+        self.inner
+            .store
+            .sync_dir(crate::store::NAMESPACES)
+            .map_err(|e| MError::QuotaUnsynced(format!("{e:#}")))?;
+        self.inner.quota_unsynced.lock().unwrap().remove(namespace);
+        Ok(())
+    }
+
     /// The namespace's quota and what it holds.
     pub fn quota(&self, namespace: &str) -> Result<api::NamespaceQuota, MError> {
+        self.settle_quota(namespace)?;
         let rec = self.namespace_of(namespace).ok_or(MError::NotFound)?.rec;
         let used = self.namespace_use(&self.inner.machines.lock().unwrap(), namespace);
         Ok(api::NamespaceQuota {
@@ -169,6 +185,7 @@ impl Manager {
         }
         let _admission = self.inner.namespace_lifecycle.read().await;
         let _write = self.inner.quota_writes.lock().await;
+        self.settle_quota(namespace)?;
         let mut t = match if_match {
             Some(_) => self.namespace_of(namespace).ok_or(MError::NotFound)?,
             None => self.ensure_namespace(namespace).await?,
@@ -178,17 +195,21 @@ impl Manager {
         }
         t.rec.quota = quota;
         t.rec.quota_version = t.rec.quota_version.checked_add(1).unwrap_or(1);
-        self.inner.store.put_durable_published(
-            crate::store::NAMESPACES,
-            namespace,
-            &t.rec,
-            || {
+        self.inner
+            .store
+            .put_durable_published(crate::store::NAMESPACES, namespace, &t.rec, || {
                 if let Some(kept) = self.inner.namespaces.lock().unwrap().get_mut(namespace) {
                     kept.rec.quota = t.rec.quota;
                     kept.rec.quota_version = t.rec.quota_version;
                 }
-            },
-        )?;
+                self.inner
+                    .quota_unsynced
+                    .lock()
+                    .unwrap()
+                    .insert(namespace.to_owned());
+            })
+            .map_err(|e| MError::QuotaUnsynced(format!("{e:#}")))?;
+        self.inner.quota_unsynced.lock().unwrap().remove(namespace);
         self.quota(namespace)
     }
 }

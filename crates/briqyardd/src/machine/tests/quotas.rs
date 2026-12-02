@@ -409,6 +409,36 @@ async fn an_operator_write_between_a_read_and_a_conditional_write_refuses_the_la
     assert_eq!(h.m.quota("t1").unwrap().quota, limits(5));
 }
 
+#[tokio::test]
+async fn a_revision_not_yet_durable_is_certified_by_no_answer_until_a_sync_succeeds() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let v0 = h.m.quota("t1").unwrap().version;
+    h.m.inner.store.fail_next_sync.store(true, Relaxed);
+    let failed = h.m.set_quota("t1", limits(1), None).await;
+    assert!(matches!(failed, Err(MError::QuotaUnsynced(_))), "{failed:?}");
+    // The revision is renamed and held in memory, but nothing says it is v0 + 1 while its
+    // directory is not synced: not a read, not the 409 of a stale write, not a write on it.
+    h.m.inner.store.fail_next_sync.store(true, Relaxed);
+    let read = h.m.quota("t1");
+    assert!(matches!(read, Err(MError::QuotaUnsynced(_))), "{read:?}");
+    h.m.inner.store.fail_next_sync.store(true, Relaxed);
+    let stale = h.m.set_quota("t1", limits(2), Some(v0)).await;
+    assert!(matches!(stale, Err(MError::QuotaUnsynced(_))), "{stale:?}");
+    h.m.inner.store.fail_next_sync.store(true, Relaxed);
+    let on_it = h.m.set_quota("t1", limits(3), Some(v0 + 1)).await;
+    assert!(matches!(on_it, Err(MError::QuotaUnsynced(_))), "{on_it:?}");
+    assert_eq!(h.m.inner.quota_unsynced.lock().unwrap().len(), 1);
+    // The next sync that works certifies it, and it is what a restart reads.
+    let kept = h.m.quota("t1").unwrap();
+    assert_eq!((kept.version, kept.quota), (v0 + 1, limits(1)));
+    let on_disk = stored_rec(&h, "t1").unwrap();
+    assert_eq!((on_disk.quota_version, on_disk.quota), (v0 + 1, limits(1)));
+    assert!(h.m.inner.quota_unsynced.lock().unwrap().is_empty());
+    let next = h.m.set_quota("t1", limits(2), Some(v0 + 1)).await.unwrap();
+    assert_eq!(next.version, v0 + 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writers_of_one_version_have_exactly_one_winner() {
     let h = harness("10.64.0.0/22", 4096).await;

@@ -316,6 +316,7 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             namespace_turns: Default::default(),
             namespace_lifecycle: tokio::sync::RwLock::new(()),
             quota_writes: tokio::sync::Mutex::new(()),
+            quota_unsynced: Default::default(),
             backups,
             boot_gate: tokio::sync::Semaphore::new(2),
             boots_at_once: 2,

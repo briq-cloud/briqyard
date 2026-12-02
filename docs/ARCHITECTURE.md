@@ -384,6 +384,8 @@ its turn, its client gone, is judged when it runs; a namespace rename (a move) t
 is; a namespace that does not exist is 404 and is not made. Version 0 is never one: 400. Through the fleet a conditional `PUT` to a
 namespace with no host is 404 before any placement, and one to a host whose status lacks `quota_version_v1` is 409
 `capability_unsupported`, never forwarded: an older host would ignore the header (ADR 0027's rule for a request that restricts). Without the header a `PUT` is as before.
+A revision is published in memory before its directory sync: if that sync fails the write is 503 `quota_unsynced`, and a read, a write and the 409 of that namespace
+answer the same (retry) until a later sync succeeds, so a version a reader sees is one a crash cannot take back.
 
 ### Sleep
 

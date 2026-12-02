@@ -41,6 +41,7 @@ fn status_of(e: &MError) -> (StatusCode, &'static str) {
         MError::KeyUnavailable(_) => (StatusCode::CONFLICT, "key_unavailable"),
         MError::KeyUnreachable(_) => (StatusCode::SERVICE_UNAVAILABLE, "key_unreachable"),
         MError::Capacity(_) => (StatusCode::SERVICE_UNAVAILABLE, "capacity"),
+        MError::QuotaUnsynced(_) => (StatusCode::SERVICE_UNAVAILABLE, "quota_unsynced"),
         MError::Quota(_) => (StatusCode::FORBIDDEN, "quota"),
         MError::NamespaceInUse => (StatusCode::CONFLICT, "namespace_in_use"),
         MError::NamespaceProtected(_) => (StatusCode::CONFLICT, "namespace_protected"),
