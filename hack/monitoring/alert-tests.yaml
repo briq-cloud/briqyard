@@ -185,3 +185,86 @@ tests:
   - expr: *backup
     eval_time: 1m
     exp_samples: []
+- name: 'briqyard-region-memory: committed memory over capacity, over 60 % of a region'
+  interval: 1m
+  input_series:
+  - series: briqyard_memory_mb{host="h-a",region="test-region",kind="used"}
+    values: 60000 60001
+  - series: briqyard_memory_mb{host="h-a",region="test-region",kind="capacity"}
+    values: 100000+0x1
+  - series: briqyard_memory_mb{host="h-b",region="test-region",kind="used"}
+    values: 60000+0x1
+  - series: briqyard_memory_mb{host="h-b",region="test-region",kind="capacity"}
+    values: 100000+0x1
+  promql_expr_test:
+  - expr: &region >-
+      (sum by (region) (briqyard_memory_mb{kind="used"}) / sum by (region) (briqyard_memory_mb{kind="capacity"})) > bool 0.6
+    eval_time: 0m
+    exp_samples:
+    - labels: '{region="test-region"}'
+      value: 0
+  - expr: *region
+    eval_time: 1m
+    exp_samples:
+    - labels: '{region="test-region"}'
+      value: 1
+- name: 'briqyard-region-memory: the sum of the hosts, not one full host'
+  interval: 1m
+  input_series:
+  - series: briqyard_memory_mb{host="h-a",region="test-region",kind="used"}
+    values: 100000+0x1
+  - series: briqyard_memory_mb{host="h-a",region="test-region",kind="capacity"}
+    values: 100000+0x1
+  - series: briqyard_memory_mb{host="h-b",region="test-region",kind="used"}
+    values: 0+0x1
+  - series: briqyard_memory_mb{host="h-b",region="test-region",kind="capacity"}
+    values: 100000+0x1
+  promql_expr_test:
+  - expr: *region
+    eval_time: 1m
+    exp_samples:
+    - labels: '{region="test-region"}'
+      value: 0
+- name: 'briqyard-region-memory: hosts of unequal size are weighed by their memory'
+  interval: 1m
+  input_series:
+  - series: briqyard_memory_mb{host="h-small",region="test-region",kind="used"}
+    values: 45000+0x1
+  - series: briqyard_memory_mb{host="h-small",region="test-region",kind="capacity"}
+    values: 56000+0x1
+  - series: briqyard_memory_mb{host="h-large",region="test-region",kind="used"}
+    values: 20000+0x1
+  - series: briqyard_memory_mb{host="h-large",region="test-region",kind="capacity"}
+    values: 114000+0x1
+  promql_expr_test:
+  - expr: *region
+    eval_time: 1m
+    exp_samples:
+    - labels: '{region="test-region"}'
+      value: 0
+- name: 'briqyard-region-memory: regions are judged apart'
+  interval: 1m
+  input_series:
+  - series: briqyard_memory_mb{host="h-a",region="full",kind="used"}
+    values: 70000+0x1
+  - series: briqyard_memory_mb{host="h-a",region="full",kind="capacity"}
+    values: 100000+0x1
+  - series: briqyard_memory_mb{host="h-b",region="quiet",kind="used"}
+    values: 20000+0x1
+  - series: briqyard_memory_mb{host="h-b",region="quiet",kind="capacity"}
+    values: 100000+0x1
+  promql_expr_test:
+  - expr: *region
+    eval_time: 1m
+    exp_samples:
+    - labels: '{region="full"}'
+      value: 1
+    - labels: '{region="quiet"}'
+      value: 0
+- name: 'briqyard-region-memory: no host series, no sample'
+  interval: 1m
+  input_series: []
+  promql_expr_test:
+  - expr: *region
+    eval_time: 1m
+    exp_samples: []

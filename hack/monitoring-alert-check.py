@@ -7,7 +7,12 @@ import subprocess
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "hack/monitoring/alert-tests.yaml"
 SOURCE = ROOT / "hack/monitoring/grafana/alerting.yaml"
-UIDS = {"briqyard-out-of-room", "briqyard-backup-failed"}
+# Each rule the fixtures cover, with the `for` and the threshold its Grafana evaluation must keep.
+UIDS = {
+    "briqyard-out-of-room": ("0s", {"type": "gt", "params": [0]}),
+    "briqyard-backup-failed": ("0s", {"type": "gt", "params": [0]}),
+    "briqyard-region-memory": ("10m", {"type": "gt", "params": [0.6]}),
+}
 
 
 def check_binding(source, fixture):
@@ -24,8 +29,8 @@ def check_binding(source, fixture):
         if (rule["condition"] != "C" or data["C"]["type"] != "threshold"
                 or data["C"]["expression"] != "A" or not data["A"]["instant"]
                 or len(data["C"]["conditions"]) != 1
-                or evaluator != {"type": "gt", "params": [0]}
-                or rule["for"] != "0s" or rule["noDataState"] != "OK"
+                or (rule["for"], evaluator) != UIDS[uid]
+                or rule["noDataState"] != "OK"
                 or rule["execErrState"] != "Error"):
             raise ValueError(f"review changed Grafana evaluation policy: {uid}")
         expected = f'({data["A"]["expr"]}) > bool {evaluator["params"][0]}'
@@ -34,8 +39,8 @@ def check_binding(source, fixture):
                 raise ValueError(f"fixture expression/threshold differs from Grafana: {test['name']}")
             count += 1
         covered.add(uid)
-    if covered != UIDS:
-        raise ValueError("fixtures must cover both operational alert rules")
+    if covered != set(UIDS):
+        raise ValueError("fixtures must cover every operational alert rule")
     return count
 
 
