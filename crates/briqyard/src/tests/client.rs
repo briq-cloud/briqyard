@@ -131,6 +131,53 @@ async fn a_write_on_a_version_is_refused_by_a_server_that_would_ignore_it() {
 }
 
 #[tokio::test]
+async fn a_404_that_says_json_and_is_no_api_error_is_not_a_missing_route() {
+    let q = api::Quota {
+        machines: Some(1),
+        ..Default::default()
+    };
+    let (url, seen) = stub(vec![
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"quota_version_v1":true}"#,
+        ),
+        (
+            StatusCode::NOT_FOUND,
+            JSON.to_vec(),
+            r#"{"message":"not here"}"#,
+        ),
+    ])
+    .await;
+    let e = client(&url, None)
+        .put_quota_at("/v1/namespaces/t1/quota/at/41", &q)
+        .await
+        .unwrap_err();
+    assert!(!refused_with(&e, "capability_unsupported"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("not known whether the route is there"),
+        "{e}"
+    );
+    assert_eq!(seen.seen.lock().unwrap().len(), 2);
+    // A page that is no JSON is a route that is not there.
+    let (url, _) = stub(vec![
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"quota_version_v1":true}"#,
+        ),
+        (StatusCode::NOT_FOUND, vec![], "<html>nope</html>"),
+    ])
+    .await;
+    let e = client(&url, None)
+        .put_quota_at("/v1/namespaces/t1/quota/at/41", &q)
+        .await
+        .unwrap_err();
+    assert!(refused_with(&e, "capability_unsupported"), "{e}");
+}
+
+#[tokio::test]
 async fn an_ingress_rolled_back_after_its_status_was_read_writes_nothing() {
     let q = api::Quota {
         machines: Some(1),

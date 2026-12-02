@@ -189,7 +189,7 @@ pub(super) async fn put_on_namespace(
     gateway: Option<&api::GatewaySpec>,
     (need_mb, need_disk_mb, need_cpu_millis): (u32, u64, u32),
     headers: &HeaderMap,
-    body: Bytes,
+    body: Outgoing,
 ) -> Result<Response, Refusal> {
     if !api::valid_id(id) {
         return Err(err(
@@ -281,18 +281,37 @@ pub(super) async fn put_on_namespace(
         Some(version) => format!("/v1/namespaces/{id}/quota/at/{version}"),
         None => format!("/v1/namespaces/{id}/{what}"),
     };
-    let resp = forward(st, &host, Method::PUT, &path, headers, body).await;
+    let resp = match body {
+        Outgoing::Raw(body) => forward(st, &host, Method::PUT, &path, headers, body).await,
+        Outgoing::Quota(quota) => forward_quota_at(st, &host, &path, headers, &quota).await,
+    };
     let (parts, data) = read(resp).await;
-    if at.is_some() && lacks_quota_route(parts.status, &data) {
-        drop(hold);
-        return Err(err(
-            StatusCode::CONFLICT,
-            "capability_unsupported",
-            format!(
-                "host {} does not support conditional quota writes (If-Match)",
-                host.id
-            ),
-        ));
+    if at.is_some() {
+        match quota_route(parts.status, &parts.headers, &data) {
+            QuotaRoute::Known => {}
+            QuotaRoute::Missing => {
+                drop(hold);
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "capability_unsupported",
+                    format!(
+                        "host {} does not support conditional quota writes (If-Match)",
+                        host.id
+                    ),
+                ));
+            }
+            QuotaRoute::Unclear => {
+                drop(hold);
+                return Err(err(
+                    StatusCode::BAD_GATEWAY,
+                    "host_unreachable",
+                    format!(
+                        "host {}: an answer to the quota write that is no answer of the API; nothing is known of the write, read the quota and retry",
+                        host.id
+                    ),
+                ));
+            }
+        }
     }
     if parts.status.is_success() {
         hold.made();
@@ -326,7 +345,17 @@ pub(super) async fn set_gateway(
         disk_need(spec.volume_gb),
         spec.size().cpu_millis(),
     );
-    put_on_namespace(&st, &id, "gateway", &q, Some(&spec), need, &headers, body).await
+    put_on_namespace(
+        &st,
+        &id,
+        "gateway",
+        &q,
+        Some(&spec),
+        need,
+        &headers,
+        Outgoing::Raw(body),
+    )
+    .await
 }
 
 /// The loaded-policy readback of a namespace's gateway, asked of the namespace's pinned host
@@ -353,8 +382,9 @@ pub(super) async fn set_quota(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refusal> {
-    serde_json::from_slice::<api::Quota>(&body)
+    let quota = serde_json::from_slice::<api::Quota>(&body)
         .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", format!("body: {e}")))?;
+    let mut outgoing = Outgoing::Raw(body);
     if let Some(at) = headers.get(header::IF_MATCH) {
         let text = at.to_str().unwrap_or("").trim().trim_matches('"');
         if text.parse::<u64>().ok().is_none_or(|version| version == 0) {
@@ -364,8 +394,9 @@ pub(super) async fn set_quota(
                 format!("If-Match {text:?}: want a quota's version, a number above 0"),
             ));
         }
+        outgoing = Outgoing::Quota(quota);
     }
-    put_on_namespace(&st, &id, "quota", &q, None, (0, 0, 0), &headers, body).await
+    put_on_namespace(&st, &id, "quota", &q, None, (0, 0, 0), &headers, outgoing).await
 }
 
 /// Puts a namespace's quota at a version, the version in the path (ADR 0161): the form a client
@@ -376,10 +407,8 @@ pub(super) async fn set_quota_at(
     Path((id, version)): Path<(String, String)>,
     Query(q): Query<PlaceQuery>,
     mut headers: HeaderMap,
-    body: Bytes,
+    Json(quota): Json<api::Quota>,
 ) -> Result<Response, Refusal> {
-    serde_json::from_slice::<api::Quota>(&body)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", format!("body: {e}")))?;
     let at = version
         .parse::<u64>()
         .ok()
@@ -392,7 +421,17 @@ pub(super) async fn set_quota_at(
             )
         })?;
     headers.insert(header::IF_MATCH, at.into());
-    put_on_namespace(&st, &id, "quota", &q, None, (0, 0, 0), &headers, body).await
+    put_on_namespace(
+        &st,
+        &id,
+        "quota",
+        &q,
+        None,
+        (0, 0, 0),
+        &headers,
+        Outgoing::Quota(quota),
+    )
+    .await
 }
 
 /// A namespace's quota and use, from its host.

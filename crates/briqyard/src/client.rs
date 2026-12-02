@@ -203,10 +203,21 @@ impl Client {
             return Ok(resp);
         }
         let status = resp.status();
+        let json = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("json"));
         let text = resp.text().await?;
         match serde_json::from_str::<api::ApiError>(&text) {
             Ok(e) => Err(Refused(e).into()),
-            Err(_) if matches!(status.as_u16(), 404 | 405) => Err(unsupported_quota_version()),
+            Err(_) if matches!(status.as_u16(), 404 | 405) && (text.trim().is_empty() || !json) => {
+                Err(unsupported_quota_version())
+            }
+            Err(_) if matches!(status.as_u16(), 404 | 405) => Err(anyhow!(
+                "{status}: an answer to the quota write that is no answer of the API, so it is not known whether the route is there; read the quota and retry: {}",
+                text.trim()
+            )),
             Err(_) => Err(anyhow!("{status}: {}", text.trim())),
         }
     }

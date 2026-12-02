@@ -47,6 +47,9 @@ pub(super) struct Daemon {
     /// A host rolled back to before versions after its status was read: its plain quota
     /// `PUT` ignores `If-Match` and writes, and it has no route to write at a version.
     pub(super) quota_rolled_back: std::sync::atomic::AtomicBool,
+    /// What a rolled-back host's unknown route answers when it is not a bare 404: a content
+    /// type and a body.
+    pub(super) quota_route_says: Mutex<Option<(&'static str, &'static str)>>,
     pub(super) sandbox_lookup: Mutex<Option<(StatusCode, serde_json::Value)>>,
     pub(super) sandbox_lookups: Mutex<Vec<api::SandboxRequestLookup>>,
     pub(super) snapshots: Mutex<Vec<api::Snapshot>>,
@@ -191,6 +194,7 @@ pub(super) async fn start_daemon_on(
         gateway_policy: std::sync::atomic::AtomicBool::new(true),
         quota_version: std::sync::atomic::AtomicBool::new(true),
         quota_rolled_back: std::sync::atomic::AtomicBool::new(false),
+        quota_route_says: Mutex::new(None),
         sandbox_lookup: Mutex::new(None),
         sandbox_lookups: Mutex::new(vec![]),
         snapshots: Mutex::new(vec![]),
@@ -380,7 +384,16 @@ pub(super) async fn start_daemon_on(
         Json(q): Json<api::Quota>,
     ) -> Response {
         if d.quota_rolled_back.load(Ordering::SeqCst) {
-            return StatusCode::NOT_FOUND.into_response();
+            let says = *d.quota_route_says.lock().unwrap();
+            return match says {
+                Some((content_type, body)) => (
+                    StatusCode::NOT_FOUND,
+                    [(header::CONTENT_TYPE, content_type)],
+                    body,
+                )
+                    .into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            };
         }
         quota_write(d, id, q, Some(version))
     }

@@ -405,6 +405,37 @@ async fn a_host_that_lost_versions_after_its_status_was_read_writes_nothing() {
 }
 
 #[tokio::test]
+async fn only_an_empty_or_non_json_404_is_a_missing_route_and_any_other_is_not_known() {
+    let (f, ds) = fleet_in_regions(&["gra"]).await;
+    let (_, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", None, 1).await;
+    let at = serde_json::from_str::<api::NamespaceQuota>(&body)
+        .unwrap()
+        .version;
+    ds[0]
+        .stub
+        .quota_rolled_back
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let route = format!("/v1/namespaces/t1/quota/at/{at}");
+    // A router's page that is no JSON is an unknown route, as an empty body is.
+    *ds[0].stub.quota_route_says.lock().unwrap() = Some(("text/html", "<html>no such page</html>"));
+    let (s, _, body) = put_quota(&f, &route, None, 5).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert_eq!(json(&body)["code"], "capability_unsupported");
+    // JSON that is no error of the API is no word on the route: retryable, not "unsupported".
+    *ds[0].stub.quota_route_says.lock().unwrap() =
+        Some(("application/json", r#"{"message":"not here"}"#));
+    let (s, _, body) = put_quota(&f, &route, None, 5).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(json(&body)["code"], "host_unreachable");
+    assert_eq!(
+        ds[0].stub.quotas.lock().unwrap().len(),
+        1,
+        "nothing written"
+    );
+    assert_holds(&f, 1);
+}
+
+#[tokio::test]
 async fn a_namespace_the_host_does_not_have_is_its_own_404_not_a_missing_capability() {
     let (f, ds) = fleet_in_regions(&["gra"]).await;
     let (_, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", None, 1).await;

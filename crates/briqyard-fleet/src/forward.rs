@@ -72,13 +72,41 @@ pub(super) async fn forward(
             return refusal.into_response();
         }
     }
-    if needs_quota_version(&method, path) {
-        if let Err(refusal) = require_quota_version(st, host).await {
-            return refusal.into_response();
-        }
-    }
     let req = match to_host(st, host, method, path, headers) {
         Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
+        Err(refused) => return refused.into_response(),
+    };
+    match req.send().await {
+        Ok(resp) => relay(resp, host).await,
+        Err(e) => unreachable_host(host, e),
+    }
+}
+
+/// What a namespace PUT sends the host: the caller's bytes as they came (a gateway's, read by
+/// `forward` for the fields that need a capability), or a quota already parsed, which goes out
+/// as that value and meets none of the sniffing of a body.
+pub(super) enum Outgoing {
+    Raw(Bytes),
+    Quota(api::Quota),
+}
+
+/// A conditional quota `PUT` to a host (ADR 0161): the quota as a typed value, to the route of its
+/// version, after the host's own word that it takes versions.
+pub(super) async fn forward_quota_at(
+    st: &AppState,
+    host: &HostRec,
+    path: &str,
+    headers: &HeaderMap,
+    quota: &api::Quota,
+) -> Response {
+    if let Some(refused) = down(host) {
+        return refused;
+    }
+    if let Err(refusal) = require_quota_version(st, host).await {
+        return refusal.into_response();
+    }
+    let req = match to_host(st, host, Method::PUT, path, headers) {
+        Ok(r) => r.json(quota).timeout(FORWARD_TIMEOUT),
         Err(refused) => return refused.into_response(),
     };
     match req.send().await {
@@ -114,29 +142,41 @@ pub(super) fn needs_gateway_policy(method: &Method, path: &str, body: &[u8]) -> 
             && doc["egress"].is_null())
 }
 
-/// A quota `PUT` on a version (ADR 0161): a request that restricts what a write may do, so a
-/// host that would ignore the condition must never get it (ADR 0027). It goes to the host as a
-/// route of its own, `/quota/at/<version>`: a host that lacks the route answers an unknown
-/// one and writes nothing, even when it lost the capability after it was read.
-pub(super) fn needs_quota_version(method: &Method, path: &str) -> bool {
-    let route = path.split('?').next().unwrap_or(path);
-    let namespace = route.starts_with("/v1/namespaces/") || route.starts_with("/v1/tenants/");
-    *method == Method::PUT && namespace && route.contains("/quota/at/")
-}
-
 /// The version of a conditional quota `PUT`: its `If-Match`, the quotes of an entity tag allowed.
 pub(super) fn quota_condition(headers: &HeaderMap) -> Option<u64> {
     let at = headers.get(header::IF_MATCH)?;
     at.to_str().ok()?.trim().trim_matches('"').parse().ok()
 }
 
-/// A host's answer to the conditional route that is no answer of an API that has it: an unknown
-/// route (404 or 405 with no error body), never a namespace that was not found.
-pub(super) fn lacks_quota_route(status: StatusCode, body: &[u8]) -> bool {
-    matches!(
+/// What a host's answer to the conditional route says about the route.
+#[derive(Debug, PartialEq)]
+pub(super) enum QuotaRoute {
+    /// An answer of the API: the route is there, whatever it refused.
+    Known,
+    /// An unknown route: a 404 or 405 that is empty or is no JSON (a router's own answer, a
+    /// proxy's page). Nothing was written.
+    Missing,
+    /// A 404 or 405 that says JSON and is not an API error: no telling what answered, so no
+    /// telling whether the route is there.
+    Unclear,
+}
+
+pub(super) fn quota_route(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> QuotaRoute {
+    if !matches!(
         status,
         StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-    ) && serde_json::from_slice::<api::ApiError>(body).is_err()
+    ) || serde_json::from_slice::<api::ApiError>(body).is_ok()
+    {
+        return QuotaRoute::Known;
+    }
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("json"));
+    if body.trim_ascii().is_empty() || !json {
+        return QuotaRoute::Missing;
+    }
+    QuotaRoute::Unclear
 }
 
 pub(super) async fn require_quota_version(st: &AppState, host: &HostRec) -> Result<(), Refusal> {
