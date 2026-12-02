@@ -4,6 +4,7 @@
 VMM containment and physical reservation. Machine sizes, namespace quota memory and usage
 buckets remain guest memory. Host `used.memory_mb` includes 256 MiB per committed VMM.
 The allowance equals the existing hard ceiling; it is not an RSS estimate.
+[ADR 0160](adr/0160-vmm-page-cache-reclaim-before-ceiling.md) sets a reclaim boundary 64 MiB below that ceiling so buffered drive writes are throttled before the VMM's group-kill limit.
 
 ## Read-only checks
 
@@ -37,21 +38,25 @@ For one owned live machine, inspect only its canonical leaf:
 ```sh
 id=m_REPLACE_WITH_OWNED_ID
 leaf=/sys/fs/cgroup/firecracker/$(printf '%s' "$id" | tr _ -)
-cat "$leaf/cgroup.procs" "$leaf/memory.max" "$leaf/memory.oom.group"
+cat "$leaf/cgroup.procs" "$leaf/memory.max" "$leaf/memory.high" "$leaf/memory.oom.group"
 cat "$leaf/memory.swap.max" "$leaf/memory.swap.current" "$leaf/memory.events.local"
 ```
 
-Expected: hard memory is guest MiB plus 256 MiB, group 1, swap max 0. The process score is +500,
-or +250 for the runtime-owned gateway. The canonical leaf must match the process's cgroup
-membership; a persisted PID or path alone is insufficient ownership evidence. Per-machine
-memory-limit metrics describe guest size; the host reservation and VMM cgroup ceiling are
-separate quantities.
+Expected: hard memory is guest MiB plus 256 MiB, high is guest MiB plus 192 MiB, group 1, swap
+max 0. During adoption high is reset to the live hard ceiling minus 64 MiB. A manual hard-ceiling
+change must update high too, or it keeps its previous value until the next adoption. The process
+score is +500, or +250 for the runtime-owned gateway. The canonical leaf
+must match the process's cgroup membership; a persisted PID or path alone is insufficient
+ownership evidence. Per-machine memory-limit metrics describe guest size; the host reservation
+and VMM cgroup ceiling are separate quantities. The `high` count in `memory.events.local` rises
+when usage crosses the soft boundary; write bursts can then slow the VMM instead of killing it.
 
-The daemon never drains swap, unmerges KSM, changes oomd or lowers a live ceiling while
-adopting. A positive adoption survives policy failure and blocks incremental admissions.
-An unreadable/unlimited live ceiling cannot supply free capacity. Resolve the prerequisite
-in drained maintenance or enforce the next incarnation; do not restart a guest solely to
-clear this condition.
+The daemon never drains swap, unmerges KSM, changes oomd or lowers a live hard ceiling while
+adopting. It sets high nonblocking where the kernel supports it; older kernels may synchronously
+reclaim during that write. A positive adoption survives policy failure and blocks incremental
+admissions. An unreadable/unlimited live ceiling cannot supply free capacity or a safe high value.
+Resolve the prerequisite in drained maintenance or enforce the next incarnation; do not restart
+a guest solely to clear this condition.
 
 ## Explicit host maintenance
 

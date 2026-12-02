@@ -600,6 +600,8 @@ fn the_jailer_is_told_the_cgroup_parent_and_the_limits() {
             "--cgroup",
             "memory.max=805306368",
             "--cgroup",
+            "memory.high=738197504",
+            "--cgroup",
             "memory.oom.group=1",
             "--cgroup",
             "memory.swap.max=0",
@@ -613,6 +615,41 @@ fn the_jailer_is_told_the_cgroup_parent_and_the_limits() {
     };
     let args = jailer_args(&free, "m_abc123", Path::new("/fc"));
     assert!(!args.iter().any(|a| a == "--cgroup"), "{args:?}");
+}
+
+#[test]
+fn every_guest_size_reclaims_before_its_hard_ceiling() {
+    for guest_mb in [
+        128, 256, 384, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144,
+    ] {
+        let jail = Jail {
+            jailer: "/jailer".into(),
+            base: "/jail".into(),
+            uid: 100_002,
+            gid: 100_002,
+            cpu_millis: 0,
+            memory_mb: guest_mb + 256,
+        };
+        let args: Vec<String> = jailer_args(&jail, "m_owned", Path::new("/firecracker"))
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let limits: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--cgroup")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            limits,
+            [
+                format!("memory.max={}", (guest_mb as u64 + 256) << 20),
+                format!("memory.high={}", (guest_mb as u64 + 192) << 20),
+                "memory.oom.group=1".into(),
+                "memory.swap.max=0".into(),
+            ],
+            "guest MiB: {guest_mb}"
+        );
+    }
 }
 
 #[test]

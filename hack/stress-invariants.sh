@@ -91,6 +91,14 @@ stray=$(comm -23 <(echo "$leaves") <(echo "$ids"))
 if [ "$pending" = 0 ]; then
   nolive=$(comm -23 <(echo "$fcs") <(echo "$leaves"))
   [ -z "$nolive" ] && ok "every live firecracker has its cgroup leaf" || fail "firecrackers without a cgroup leaf: $(echo "$nolive" | tr '\n' ' ')"
+  for id in $fcs; do
+    leaf="/sys/fs/cgroup/firecracker/${id//_/-}"
+    ceiling=$(sudo cat "$leaf/memory.max" 2>/dev/null)
+    actual=$(sudo cat "$leaf/memory.high" 2>/dev/null)
+    case "$ceiling" in ''|*[!0-9]*) fail "$id has no readable hard ceiling: $ceiling"; continue ;; esac
+    expected=$(( (((ceiling + 1048575) / 1048576 - 64) * 1048576) ))
+    check_eq "$id reclaims 64 MiB below its hard ceiling" "$actual" "$expected"
+  done
   # A known machine that is not running (stopped, suspended, in error) keeps no leaf.
   # KNOWN DEFECT (open, ADR 0095): a machine whose VMM was killed is `stopped` with exit 255 and
   # keeps its empty leaf until it starts or is destroyed. Only that case is allowed, bounded to

@@ -168,3 +168,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0156: A hand-over carries the monotonic end of every retained command to the next daemon](0156-handover-fence-witness.md)
 - [0157: The start does not hash the memory templates; clone reads wait for each template's bytes](0157-verify-templates-after-start.md)
 - [0158: Alert when a region's committed memory passes 35 % and 60 % of its capacity](0158-region-memory-alert.md)
+- [0160: Reclaim VMM page cache before its hard ceiling](0160-vmm-page-cache-reclaim-before-ceiling.md)

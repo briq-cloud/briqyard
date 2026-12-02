@@ -338,7 +338,8 @@ echo "   uid $ua2 listing the jail: $(echo "$out" | head -c 120)"
 check "nor list its jail (Permission denied)" 'grep -qF "Permission denied" <<<"$out"'
 # Limits the cgroup holds.
 mlim=$(( (256 + 256) * 1048576 ))
-check "VMM ceiling is guest MiB + 256 MiB, no swap, a group kill" '[ "$(sudo cat $(leaf "$A")/memory.max)" = "$mlim" ] && [ "$(sudo cat $(leaf "$A")/memory.swap.max)" = 0 ] && [ "$(sudo cat $(leaf "$A")/memory.oom.group)" = 1 ]'
+mhlim=$(( (256 + 192) * 1048576 ))
+check "VMM ceiling is guest MiB + 256 MiB, high 64 MiB lower, no swap, a group kill" '[ "$(sudo cat $(leaf "$A")/memory.max)" = "$mlim" ] && [ "$(sudo cat $(leaf "$A")/memory.high)" = "$mhlim" ] && [ "$(sudo cat $(leaf "$A")/memory.swap.max)" = 0 ] && [ "$(sudo cat $(leaf "$A")/memory.oom.group)" = 1 ]'
 check "500 millis: no CPU ceiling, weight 50 (ADR 0150)" '[ "$cpumax" = "max 100000" ] && [ "$cpuweight" = 50 ]'
 dpid=$(daemon_pid); fpid=$(fleet_pid)
 check "OOM preferences: VMM +500, daemon and fleet -900" '[ "$(sudo cat /proc/$pa/oom_score_adj)" = 500 ] && [ "$(sudo cat /proc/$dpid/oom_score_adj)" = -900 ] && [ "$(sudo cat /proc/$fpid/oom_score_adj)" = -900 ]'
@@ -372,8 +373,8 @@ for i in $(seq 1 90); do [ "$(mstate "$H")" = stopped ] && break; sleep 1; done
 check "guest OOM of the main process: stopped, exit reported oom_killed" '[ "$(mstate "$H")" = stopped ] && [ "$(briqyard machine get "$H" | jq -r .exit.oom_killed)" = true ]'
 check "guest OOM of the main process: the sibling still runs" '[ "$(on "$S" "cat /root/s")" = alive ]'
 rm_all "$H" "$G"
-# A VMM over its containment. A guest cannot push Firecracker past guest + 256 MiB, so the
-# ceiling of one leaf is lowered under what its VMM holds: the kernel's own cgroup OOM kill.
+# A VMM over its containment. Buffered drive writes can also reach the ceiling (ADR 0160);
+# here one leaf's ceiling is lowered under what its VMM holds for a deterministic OOM kill.
 V=$(run --image $PY --name oom-v --namespace "$T-o" --memory 1024 -- sleep 7200)
 on "$V" 'dd if=/dev/urandom of=/dev/shm/fill bs=1M count=300 2>/dev/null; sync'
 vpid=$(fc_pid "$V"); dpid=$(daemon_pid); mark=$(date '+%Y-%m-%d %H:%M:%S')
@@ -386,7 +387,7 @@ check "VMM over its ceiling: the daemon logged the cgroup OOM evidence for it" '
 check "VMM over its ceiling: the exit says so (vmm_oom_killed, ADR 0096), and it is not the guest's word (oom_killed false)" '[ "$(briqyard machine get "$V" | jq -r .exit.vmm_oom_killed)" = true ] && [ "$(briqyard machine get "$V" | jq -r .exit.oom_killed)" = false ]'
 check "VMM over its ceiling: same daemon, sibling alive, daemon answers" '[ "$(daemon_pid)" = "$dpid" ] && [ "$(on "$S" "cat /root/s")" = alive ] && [ "$(fc_pid "$S")" = "$spid" ] && briqyard status >/dev/null'
 briqyard machine start "$V" >/dev/null; briqyard machine wait --for running "$V" >/dev/null
-check "VMM over its ceiling: the next start has the policy ceiling again" '[ "$(sudo cat $(leaf "$V")/memory.max)" = "$(( (1024 + 256) * 1048576 ))" ] && [ "$(on "$V" hostname)" = oom-v ]'
+check "VMM over its ceiling: the next start has both policy ceilings again" '[ "$(sudo cat $(leaf "$V")/memory.max)" = "$(( (1024 + 256) * 1048576 ))" ] && [ "$(sudo cat $(leaf "$V")/memory.high)" = "$(( (1024 + 192) * 1048576 ))" ] && [ "$(on "$V" hostname)" = oom-v ]'
 rm_all "$V" "$S"
 check "OOM: nothing leaked" 'invariants'
 
