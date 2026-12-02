@@ -326,7 +326,7 @@ seq, its machine's version, with no line. Retention is `events_keep_days` and 10
 read to its host and merges a read of every host, never partial, with a cursor per host. `reason=` (a
 comma list of the closed list's reasons) keeps those events; `host=` on the fleet reads one host's
 events on its own cursor (a daemon refuses `host=`: 400). The log has an identity (ADR 0161): `state/events/log_id`, random, made with the log
-and gone with it, and made again when an event could not be written (its seq was announced; a reopened log would give it out again). Every events answer carries it in `x-briqyard-log` (a fleet-wide one names each
+and gone with it, and made again when an event could not be written (its seq was announced; a reopened log would give it out again); when the new one cannot be written either, the event is dropped, announced to no one, and takes no seq. Every events answer carries it in `x-briqyard-log` (a fleet-wide one names each
 host's, `<host>:<log>,…`): a seq goes up within one identity, and a reader that sees another starts again.
 
 ### Metrics and conditions
@@ -389,7 +389,7 @@ is read before the write, and a host can change in between (a hand-over rolled b
 no error body) wrote nothing: 409 `capability_unsupported`. Without the header a `PUT` is as before.
 A revision is published in memory before its directory sync: if that sync fails the write is 503 `quota_unsynced`, and a read, a write and the 409 of that namespace
 answer the same (retry) until a later sync succeeds, so a version a reader sees is one a crash cannot take back.
-A start reads the quota under the machines' lock, as it takes its memory, and a quota write is answered only after it has taken that lock: a hold (`memory_mb: 0`) acknowledged is seen by every start that has not yet taken its memory. A warm claim, which turns a paused slot into a running machine, is admitted against the quota as it is then, before its receipt is written: under a hold it is refused (403 `quota`), the slot stays paused, and what runs is left running.
+A start reads the quota under the machines' lock, as it takes its memory, and a quota write is answered only after it has taken that lock: a hold (`memory_mb: 0`) acknowledged is seen by every start that has not yet taken its memory. A warm claim, which turns a paused slot into a running machine, is admitted against the quota as it is then, in the section that writes its receipt (as a create that starts, a start of a creating machine and a move's admission read it under that lock too): under a hold it is refused (403 `quota`), the slot stays paused, and what runs is left running.
 
 ### Sleep
 

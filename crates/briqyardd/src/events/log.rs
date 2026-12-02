@@ -5,9 +5,6 @@ pub(super) struct Log {
     /// The log's identity (ADR 0161). An event that could not be written takes a new one: its
     /// seq was announced, and a reopened log would give it out again.
     pub(super) id: String,
-    /// Whether the identity is the one on disk; a new one that could not be written is tried
-    /// again with the next event.
-    pub(super) id_saved: bool,
     /// The last seq given.
     pub(super) seq: u64,
     /// The files, by hour, with the first and last seqs and the number of lines each holds.
@@ -170,7 +167,8 @@ impl Log {
 
     /// Logs a line with the next seq and sends it to the watchers; its seq. A log that cannot
     /// be written is warned about and the event still goes out: the seq is not taken back, and the
-    /// log is another one to a reader that holds a cursor in it.
+    /// log is another one to a reader that holds a cursor in it. When no new identity can be
+    /// written either, nothing goes out and no seq is taken: none.
     pub(super) fn line(
         &mut self,
         tx: &broadcast::Sender<api::Event>,
@@ -178,7 +176,7 @@ impl Log {
         at: DateTime<Utc>,
         count: u64,
         first_at: Option<DateTime<Utc>>,
-    ) -> u64 {
+    ) -> Option<u64> {
         self.seq += 1;
         let e = api::Event {
             seq: self.seq,
@@ -193,22 +191,32 @@ impl Log {
             count,
             first_at,
         };
-        if !self.id_saved {
-            self.id_saved = write_log_id(&self.dir, &self.id).is_ok();
-        }
         if let Err(err) = self.append(&e) {
+            let renewed = new_log_id();
+            if let Err(also) = write_log_id(&self.dir, &renewed) {
+                // Its seq is not announced: a log reopened from this disk would give it out
+                // again under the identity a reader holds.
+                tracing::warn!(
+                    seq = e.seq,
+                    reason = e.reason,
+                    err = %err,
+                    also = %also,
+                    "event dropped: neither its line nor a new log identity could be written"
+                );
+                self.seq -= 1;
+                return None;
+            }
             tracing::warn!(
                 seq = e.seq,
                 reason = e.reason,
                 err = %err,
                 "event not written: the log takes a new identity"
             );
-            self.id = new_log_id();
-            self.id_saved = write_log_id(&self.dir, &self.id).is_ok();
+            self.id = renewed;
         }
         // Under the lock: watchers get the events in seq order.
         let _ = tx.send(e);
-        self.seq
+        Some(self.seq)
     }
 
     /// Logs the folded repeats of the series `pick` selects, each series' as one line, the
@@ -227,7 +235,9 @@ impl Log {
         folded.sort_by_key(|f| f.at);
         let mut last = None;
         for f in folded {
-            last = Some(self.line(tx, f.last, f.at, f.count, Some(f.first_at)));
+            last = self
+                .line(tx, f.last, f.at, f.count, Some(f.first_at))
+                .or(last);
         }
         last
     }
@@ -348,6 +358,36 @@ mod tests {
         assert_eq!(all(&ev, 0), [1, 2]);
         assert_eq!(ev.emit(Ev::normal(reason::DESTROYED, "d")), Some(3));
         assert_ne!(ev.log_id(), before);
+    }
+
+    #[test]
+    fn a_line_and_a_new_identity_both_refused_announces_nothing_and_takes_no_seq() {
+        let (dir, ev) = open();
+        ev.emit(Ev::normal(reason::CREATED, "a"));
+        ev.emit(Ev::normal(reason::STARTED, "b"));
+        let before = ev.log_id();
+        let mut watcher = ev.inner.tx.subscribe();
+        {
+            let mut log = ev.inner.log.lock().unwrap();
+            let key = log.open.as_ref().unwrap().0.clone();
+            let readonly = std::fs::File::open(path(&log.dir, &key)).unwrap();
+            log.open = Some((key, readonly));
+        }
+        // The identity cannot be written either: its temporary name is taken by a directory.
+        std::fs::create_dir(dir.path().join("log_id.tmp")).unwrap();
+        assert_eq!(ev.emit(Ev::normal(reason::STOPPED, "c")), None);
+        assert!(watcher.try_recv().is_err(), "nothing went out");
+        assert_eq!(ev.log_id(), before, "the identity on disk is the one kept");
+        assert_eq!(all(&ev, 0), [1, 2]);
+        // The disk is back: the seq is the one the lost event never held, under the identity a
+        // reader holds, and a reopened log agrees.
+        std::fs::remove_dir(dir.path().join("log_id.tmp")).unwrap();
+        ev.inner.log.lock().unwrap().open = None;
+        assert_eq!(ev.emit(Ev::normal(reason::DESTROYED, "d")), Some(3));
+        assert_eq!(watcher.try_recv().unwrap().seq, 3);
+        drop(ev);
+        let ev = Events::open(dir.path()).unwrap();
+        assert_eq!((ev.log_id(), all(&ev, 0)), (before, vec![1, 2, 3]));
     }
 
     #[test]

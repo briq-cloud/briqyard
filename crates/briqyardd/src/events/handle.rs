@@ -49,7 +49,6 @@ impl Events {
                 log: Mutex::new(Log {
                     dir: dir.to_path_buf(),
                     id: log_id(dir, !files.is_empty())?,
-                    id_saved: true,
                     seq,
                     files,
                     pruned,
@@ -110,6 +109,8 @@ impl Events {
         };
         *log.emitted.entry((ev.kind, ev.reason)).or_default() += 1;
         log.line(tx, ev, Utc::now(), 1, None);
+        // The record is committed under this seq whatever became of its line.
+        log.seq = log.seq.max(seq);
         Ok(committed)
     }
 
@@ -140,7 +141,7 @@ impl Events {
             };
             log.series.insert(key, opened);
         }
-        Some(log.line(tx, ev, now, 1, None))
+        log.line(tx, ev, now, 1, None)
     }
 
     /// Ends the series whose window is over, as of `now`, and logs what they folded: a use's
