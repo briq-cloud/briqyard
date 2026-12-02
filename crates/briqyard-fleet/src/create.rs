@@ -669,8 +669,8 @@ pub(super) fn disk_need(volume_gb: Option<u32>) -> u64 {
 /// A host with no room for a namespace's first machine (or gateway): the pin the request made
 /// goes, so a retry is placed afresh. A later one keeps it: the namespace's network is there.
 /// A quota write places a namespace for nothing but itself, and its pin goes with a host's
-/// answer that certifies nothing was written, a validation or policy refusal
-/// (`quota_status`: 400, 403, 415 or 422). Any other answer (a 5xx, a 409, a transport error) may
+/// answer that certifies nothing was written, an authentication, validation or policy refusal
+/// (`quota_status`: 400, 401, 403, 415 or 422). Any other answer (a 5xx, a 409, a transport error) may
 /// follow a write, and a retry placed on another host would split the namespace.
 pub(super) async fn first_refused(
     st: &AppState,
@@ -681,7 +681,8 @@ pub(super) async fn first_refused(
     answer: &[u8],
     quota_status: Option<StatusCode>,
 ) {
-    let nothing_written = quota_status.is_some_and(|s| matches!(s.as_u16(), 400 | 403 | 415 | 422));
+    let nothing_written =
+        quota_status.is_some_and(|s| matches!(s.as_u16(), 400 | 401 | 403 | 415 | 422));
     if first && (nothing_written || error_code(answer) == "capacity") {
         {
             let mut reg = st.reg.lock().unwrap();

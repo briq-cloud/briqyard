@@ -685,7 +685,7 @@ paths:
         "200": { description: quota, content: { application/json: { schema: { $ref: "#/components/schemas/NamespaceQuota" } } } }
         "400": { description: "`invalid`: a version that is not a number above 0" }
         "404": { description: "`not_found`: a namespace that does not exist; nothing was made" }
-        "409": { description: "`conflict`: the quota is at another version; `quota` is the quota as it is, nothing was written. Through the fleet, `capability_unsupported`: the namespace's host answered the route as an unknown one (nothing was written)", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
+        "409": { description: "`conflict`: the quota is at another version; `quota` is the quota as it is, nothing was written. Through the fleet, `capability_unsupported`: the write is not forwarded if the fleet cannot read `quota_version_v1: true` from the host's status. If the host advertised it but then answers the versioned route as unknown, the fleet returns the same code without retrying the plain route", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
         "502": { description: "`host_unreachable` (fleet): the host answered the route 404 or 405 with a body declared as JSON that is no API error, or with a redirect (never followed), so it is not known whether the write happened; read the quota and retry. The fleet does not read the body of this route, it sends it to the host as JSON: a body that is not a quota is the host's to refuse (400, 415 or 422)" }
         "503": { description: "`quota_unsynced`: the last revision is not durable yet; retry" }
   /v1/namespaces/{id}/unpin:

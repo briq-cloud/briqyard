@@ -350,9 +350,8 @@ pub struct Status {
     /// is false, never inferred from a version.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub gateway_policy_v1: bool,
-    /// A quota `PUT` takes `If-Match` and answers a `version` (ADR 0161); absent is false, never
-    /// inferred from a version: a host without it would write a conditional request
-    /// unchecked.
+    /// Serves `PUT /v1/namespaces/{id}/quota/at/{version}` and returns a version with the quota
+    /// (ADR 0161). Absent means unsupported; never infer support from the host version.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub quota_version_v1: bool,
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
@@ -462,7 +461,7 @@ pub struct ApiError {
     /// With `gone`: the oldest event seq the host still keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest: Option<u64>,
-    /// With `conflict` on a stale `If-Match` of a quota `PUT`: the quota as it is.
+    /// With `conflict` when the version in a quota `PUT` path is stale: the quota as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<Box<NamespaceQuota>>,
 }

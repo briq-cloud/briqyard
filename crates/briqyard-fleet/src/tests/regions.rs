@@ -176,6 +176,18 @@ async fn a_quota_write_the_host_refuses_leaves_no_pin_and_the_namespace_goes_whe
 }
 
 #[tokio::test]
+async fn a_first_quota_write_refused_by_host_auth_does_not_pin_the_namespace() {
+    let (f, ds) = fleet_in_regions(&["gra"]).await;
+    f.st.reg.lock().unwrap().hosts.get_mut("d1").unwrap().token = "wrong".into();
+    let (status, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", None, 1).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(json(&body)["code"], "unauthorized");
+    assert!(ds[0].stub.quotas.lock().unwrap().is_empty());
+    assert_eq!(pinned(&f.st, "t1"), None);
+    assert!(!saved(&f.st).namespaces.contains_key("t1"));
+}
+
+#[tokio::test]
 async fn a_first_quota_write_a_host_may_have_applied_keeps_its_pin_and_the_retry_goes_to_the_same_host(
 ) {
     let (f, ds) = fleet_in_regions(&["gra"]).await;

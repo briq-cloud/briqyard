@@ -54,13 +54,10 @@ impl Manager {
     /// only once its durable record is written and it is in `namespaces`.
     /// Callers hold `namespace_lifecycle` shared, so a delete never runs over a namespace being made.
     pub(super) async fn ensure_namespace(&self, id: &str) -> Result<Namespace> {
-        self.refuse_unresolved_rename(id)?;
-        if let Some(t) = self.inner.namespaces.lock().unwrap().get(id) {
-            return Ok(t.clone());
-        }
         let _turn = self.inner.namespace_turns.take(id, "").await;
         let (t, reserved) = {
             let _picking = self.inner.namespace_create.lock().await;
+            self.refuse_unresolved_rename(id)?;
             if let Some(t) = self.inner.namespaces.lock().unwrap().get(id) {
                 return Ok(t.clone());
             }

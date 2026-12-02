@@ -11,7 +11,7 @@ pub struct AppError {
     pub(super) machine: Option<Box<api::Machine>>,
     /// With `gone`: the oldest event seq kept.
     pub(super) oldest: Option<u64>,
-    /// With `conflict` on a quota `PUT` whose `If-Match` moved: the quota as it is.
+    /// With `conflict` when the version in a quota `PUT` path is stale: the quota as it is.
     pub(super) quota: Option<Box<api::NamespaceQuota>>,
     /// With `namespace_protected`: seconds until the protection ends, as `Retry-After`.
     pub(super) retry_after: Option<u64>,

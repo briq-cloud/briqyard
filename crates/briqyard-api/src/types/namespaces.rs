@@ -88,8 +88,8 @@ pub struct NamespaceQuota {
     pub namespace: String,
     pub quota: Quota,
     pub used: QuotaUse,
-    /// What a `PUT`'s `If-Match` compares: moved by every write of the quota, never the same
-    /// for a namespace deleted and made again. 0 from a host that has no versions.
+    /// Compared with the version in `PUT /v1/namespaces/{id}/quota/at/{version}`. Changes on
+    /// every write and when a namespace is deleted and made again. 0 from a host without versions.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub version: u64,
 }
