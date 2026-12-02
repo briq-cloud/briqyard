@@ -915,40 +915,76 @@ async fn a_rename_waits_for_the_quota_turn_and_a_write_after_it_is_judged_after_
 }
 
 #[tokio::test]
-async fn a_rename_whose_record_could_not_be_written_certifies_neither_name_until_a_sync_settles_it()
-{
-    let h = harness("10.64.0.0/22", 4096).await;
-    h.ready().await;
-    let first = h.m.set_quota("t1", limits(3), None).await.unwrap();
-    let a = h.m.create_made(h.request("a")).await.unwrap();
-    h.m.inner.store.fail_sync_after.store(1, Relaxed);
-    h.m.inner.store.fail_next_sync.store(true, Relaxed);
-    let moved = rename(&h, &a.id).await.unwrap();
+async fn a_rename_that_could_not_be_written_is_fenced_until_a_restart_resolves_which_name_holds_the_quota(
+) {
+    let mut failed_at = Vec::new();
+    // The syncs the rename lets pass before one fails: its fence, then the destination's record,
+    // the machine's, its endpoints' and the source's removal.
+    for pass in 1..=5 {
+        let h = harness("10.64.0.0/22", 4096).await;
+        h.ready().await;
+        let first = h.m.set_quota("t1", limits(3), None).await.unwrap();
+        let a = h.m.create_made(h.request("a")).await.unwrap();
+        h.m.inner.store.fail_sync_after.store(pass, Relaxed);
+        h.m.inner.store.fail_next_sync.store(true, Relaxed);
+        let moved = rename(&h, &a.id).await.unwrap();
+        h.m.inner.store.fail_next_sync.store(false, Relaxed);
+        // A failure after the records (the execution fence's) leaves them whole and nothing to resolve.
+        if moved.is_ok() || h.m.inner.rename_unresolved.lock().unwrap().is_empty() {
+            continue;
+        }
+        failed_at.push(pass);
+        // Neither name answers, whatever the syncs after it do: no hold on the destination is
+        // acknowledged, and the source's quota is not certified either.
+        for _ in 0..2 {
+            for name in ["t1", "t2"] {
+                let read = h.m.quota(name).await;
+                assert!(
+                    matches!(read, Err(MError::QuotaUnsynced(_))),
+                    "{pass} {name}: {read:?}"
+                );
+                let held = h.m.set_quota(name, hold(), Some(first.version)).await;
+                assert!(
+                    matches!(held, Err(MError::QuotaUnsynced(_))),
+                    "{pass} {name}: {held:?}"
+                );
+                let plain = h.m.set_quota(name, hold(), None).await;
+                assert!(
+                    matches!(plain, Err(MError::QuotaUnsynced(_))),
+                    "{pass} {name}: {plain:?}"
+                );
+            }
+        }
+        // A new process, over what reached the disk and nothing the old one did afterwards.
+        h.m.inner.machines.lock().unwrap().clear();
+        h.m.inner.namespaces.lock().unwrap().clear();
+        h.m.inner.launch_holds.lock().unwrap().clear();
+        *h.m.inner.assignments.lock().unwrap() = Default::default();
+        h.m.inner.quota_unsynced.lock().unwrap().clear();
+        h.m.inner.rename_unresolved.lock().unwrap().clear();
+        h.m.load().unwrap();
+        let mut kept = Vec::new();
+        for name in ["t1", "t2"] {
+            if let Ok(q) = h.m.quota(name).await {
+                assert_eq!(
+                    (q.version, q.quota),
+                    (first.version, limits(3)),
+                    "{pass} {name}"
+                );
+                kept.push(name);
+            }
+        }
+        assert_eq!(kept.len(), 1, "{pass}: one name holds the quota: {kept:?}");
+        assert_eq!(
+            h.m.get(&a.id).unwrap().namespace,
+            kept[0],
+            "{pass}: the machine's"
+        );
+    }
     assert!(
-        moved.is_err(),
-        "the destination's record was not made durable"
+        failed_at.contains(&1) && failed_at.len() >= 2,
+        "a failure at the destination's record and at a later one: {failed_at:?}"
     );
-    // The destination is in memory and a restart may not keep it: no answer certifies it, and
-    // no hold on it is acknowledged.
-    h.m.inner.store.fail_next_sync.store(true, Relaxed);
-    let read = h.m.quota("t2").await;
-    assert!(matches!(read, Err(MError::QuotaUnsynced(_))), "{read:?}");
-    h.m.inner.store.fail_next_sync.store(true, Relaxed);
-    let held = h.m.set_quota("t2", hold(), Some(first.version)).await;
-    assert!(matches!(held, Err(MError::QuotaUnsynced(_))), "{held:?}");
-    h.m.inner.store.fail_next_sync.store(true, Relaxed);
-    let plain = h.m.set_quota("t2", hold(), None).await;
-    assert!(matches!(plain, Err(MError::QuotaUnsynced(_))), "{plain:?}");
-    // The source's name is as uncertain: a restart may find its record, not the move's.
-    h.m.inner.store.fail_next_sync.store(true, Relaxed);
-    assert!(matches!(
-        h.m.quota("t1").await,
-        Err(MError::QuotaUnsynced(_))
-    ));
-    // A sync that works settles them, the destination as it was before any hold.
-    let now = h.m.quota("t2").await.unwrap();
-    assert_eq!((now.version, now.quota), (first.version, limits(3)));
-    assert!(stored_rec(&h, "t2").is_some(), "its record is on disk");
 }
 
 // Ordered by the turn: it is held while the write and then the rename queue for it, each

@@ -816,9 +816,9 @@ registry backups, operator archives and local backing/reference scopes are exclu
   version (409 with the quota as it is when it moved, 404 and nothing made for a namespace that does not
   exist; ADR 0161). The CLI sends it to `PUT /v1/namespaces/<id>/quota/at/<version>` (the fleet's ingress
   serves it too), and an ingress or host that lacks that route is `capability_unsupported` with nothing
-  written; a bare `If-Match` on `PUT .../quota` stays but is not safe against a server rolled back after its
+  written (a redirect is never followed, and a 404 or 405 whose body says JSON and is no API error is not "unsupported": 502, retry); a bare `If-Match` on `PUT .../quota` stays but is not safe against a server rolled back after its
   status was read. 503 `quota_unsynced`: the revision's directory sync failed (or the startup one did), so no
-  answer about that namespace's quota is certified: retry. A refusal is a `quota_exceeded` warning in `briqyard events --namespace <namespace>`.
+  answer about that namespace's quota is certified: retry. After a namespace move whose records could not be written (a disk fault, logged), both names answer the same until the daemon restarts, which is the only thing that settles which one holds the quota: restart it through runtime-op, not by hand. A refusal is a `quota_exceeded` warning in `briqyard events --namespace <namespace>`.
   `briqyard events --reason a,b` keeps those reasons; `--host <id>` through a fleet reads one host.
 - A shell in a machine (ADR 0029): `briqyard machine exec -it <id> -- sh`; `-i` alone for a pipe.
   Each session is a `session_opened` event (`briqyard events --machine <id>`) and an `exec

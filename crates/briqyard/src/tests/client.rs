@@ -178,6 +178,48 @@ async fn a_404_that_says_json_and_is_no_api_error_is_not_a_missing_route() {
 }
 
 #[tokio::test]
+async fn a_redirected_conditional_write_is_not_followed() {
+    let q = api::Quota {
+        machines: Some(1),
+        ..Default::default()
+    };
+    let (url, seen) = stub(vec![
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"quota_version_v1":true}"#,
+        ),
+        (
+            StatusCode::TEMPORARY_REDIRECT,
+            vec![("location", "/v1/namespaces/t1/quota")],
+            "",
+        ),
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"namespace":"t1","version":43}"#,
+        ),
+    ])
+    .await;
+    let c = Client {
+        base: url.trim_end_matches('/').to_string(),
+        token: None,
+        http: crate::client::http_client(None).unwrap(),
+    };
+    let e = c
+        .put_quota_at("/v1/namespaces/t1/quota/at/41", &q)
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("not known whether it was written"),
+        "{e}"
+    );
+    assert!(!refused_with(&e, "capability_unsupported"), "{e}");
+    let seen = seen.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "the plain route was never asked");
+}
+
+#[tokio::test]
 async fn an_ingress_rolled_back_after_its_status_was_read_writes_nothing() {
     let q = api::Quota {
         machines: Some(1),

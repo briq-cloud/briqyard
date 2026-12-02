@@ -998,6 +998,10 @@ struct Inner {
     /// The namespaces whose last quota revision was published before its directory sync
     /// succeeded: they answer QuotaUnsynced until one does.
     quota_unsynced: Mutex<std::collections::HashSet<String>>,
+    /// The two names of a rename whose records could not all be written: they answer
+    /// QuotaUnsynced until the daemon restarts, which resolves which one holds the quota.
+    /// Never cleared by a sync.
+    rename_unresolved: Mutex<std::collections::HashSet<String>>,
     /// The backup store, the gate of scheduled backups, the holders (ADR 0023).
     backups: Backups,
     /// Boots run at once; see `boots_at_once`.

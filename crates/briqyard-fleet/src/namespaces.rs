@@ -283,10 +283,21 @@ pub(super) async fn put_on_namespace(
     };
     let resp = match body {
         Outgoing::Raw(body) => forward(st, &host, Method::PUT, &path, headers, body).await,
-        Outgoing::Quota(quota) => forward_quota_at(st, &host, &path, headers, &quota).await,
+        Outgoing::Quota(body) => forward_quota_at(st, &host, &path, headers, body).await,
     };
     let (parts, data) = read(resp).await;
     if at.is_some() {
+        if parts.status.is_redirection() {
+            drop(hold);
+            return Err(err(
+                StatusCode::BAD_GATEWAY,
+                "host_unreachable",
+                format!(
+                    "host {} redirected the quota write, which is not followed; nothing is known of the write, read the quota and retry",
+                    host.id
+                ),
+            ));
+        }
         match quota_route(parts.status, &parts.headers, &data) {
             QuotaRoute::Known => {}
             QuotaRoute::Missing => {
@@ -382,20 +393,20 @@ pub(super) async fn set_quota(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refusal> {
-    let quota = serde_json::from_slice::<api::Quota>(&body)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", format!("body: {e}")))?;
-    let mut outgoing = Outgoing::Raw(body);
-    if let Some(at) = headers.get(header::IF_MATCH) {
-        let text = at.to_str().unwrap_or("").trim().trim_matches('"');
-        if text.parse::<u64>().ok().is_none_or(|version| version == 0) {
-            return Err(err(
-                StatusCode::BAD_REQUEST,
-                "invalid",
-                format!("If-Match {text:?}: want a quota's version, a number above 0"),
-            ));
+    let outgoing = match headers.get(header::IF_MATCH) {
+        None => Outgoing::Raw(body),
+        Some(at) => {
+            let text = at.to_str().unwrap_or("").trim().trim_matches('"');
+            if text.parse::<u64>().ok().is_none_or(|version| version == 0) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid",
+                    format!("If-Match {text:?}: want a quota's version, a number above 0"),
+                ));
+            }
+            Outgoing::Quota(body)
         }
-        outgoing = Outgoing::Quota(quota);
-    }
+    };
     put_on_namespace(&st, &id, "quota", &q, None, (0, 0, 0), &headers, outgoing).await
 }
 
@@ -407,7 +418,7 @@ pub(super) async fn set_quota_at(
     Path((id, version)): Path<(String, String)>,
     Query(q): Query<PlaceQuery>,
     mut headers: HeaderMap,
-    Json(quota): Json<api::Quota>,
+    body: Bytes,
 ) -> Result<Response, Refusal> {
     let at = version
         .parse::<u64>()
@@ -429,7 +440,7 @@ pub(super) async fn set_quota_at(
         None,
         (0, 0, 0),
         &headers,
-        Outgoing::Quota(quota),
+        Outgoing::Quota(body),
     )
     .await
 }

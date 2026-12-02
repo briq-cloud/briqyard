@@ -128,8 +128,8 @@ async fn a_quota_goes_to_the_namespaces_host_and_places_a_new_one() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
-    // A body that is not a quota is refused before anything is placed; a namespace with no host
-    // has no quota to read.
+    // A body that is not a quota is the host's to refuse (the fleet does not read it): the
+    // host writes nothing, and the namespace placed for the write stays pinned, with no quota.
     let (s, _, _) = call(
         &f.st,
         "PUT",
@@ -138,8 +138,8 @@ async fn a_quota_goes_to_the_namespaces_host_and_places_a_new_one() {
         Some(serde_json::json!({"machines": -1})),
     )
     .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
-    assert_eq!(pinned(&f.st, "t2"), None);
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(pinned(&f.st, "t2").is_some());
     let (s, _, _) = call(&f.st, "GET", "/v1/namespaces/t2/quota", "api", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(ds[0].stub.quotas.lock().unwrap().is_empty());
@@ -431,6 +431,33 @@ async fn only_an_empty_or_non_json_404_is_a_missing_route_and_any_other_is_not_k
         ds[0].stub.quotas.lock().unwrap().len(),
         1,
         "nothing written"
+    );
+    assert_holds(&f, 1);
+}
+
+#[tokio::test]
+async fn a_redirect_of_a_conditional_quota_write_is_not_followed_and_writes_nothing() {
+    let (f, ds) = fleet_in_regions(&["gra"]).await;
+    let (_, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", None, 1).await;
+    let at = serde_json::from_str::<api::NamespaceQuota>(&body)
+        .unwrap()
+        .version;
+    ds[0]
+        .stub
+        .quota_redirects
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for (path, header) in [
+        (format!("/v1/namespaces/t1/quota/at/{at}"), None),
+        ("/v1/namespaces/t1/quota".to_owned(), Some(at.to_string())),
+    ] {
+        let (s, _, body) = put_quota(&f, &path, header.as_deref(), 5).await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY, "{path}: {body}");
+        assert_eq!(json(&body)["code"], "host_unreachable");
+    }
+    assert_eq!(
+        ds[0].stub.quotas.lock().unwrap().len(),
+        1,
+        "nothing written by a request sent on to the plain route"
     );
     assert_holds(&f, 1);
 }

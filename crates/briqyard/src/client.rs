@@ -203,6 +203,11 @@ impl Client {
             return Ok(resp);
         }
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(anyhow!(
+                "{status}: the server redirected the conditional quota write, which is not followed, so it is not known whether it was written; read the quota and retry"
+            ));
+        }
         let json = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -489,7 +494,11 @@ pub(super) fn fingerprint_arg(s: &str) -> Result<String, String> {
 /// The HTTP client: pinned to a daemon's certificate (https only), or the web PKI's.
 pub(super) fn http_client(tls_fingerprint: Option<&str>) -> Result<reqwest::Client> {
     // Each call has its own deadline (`CALL_TIMEOUT`); a watch has none.
-    let b = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    // A redirect is never followed: a write sent on to another route would not be the one asked
+    // for (a conditional quota write that lands on the plain route is not conditional).
+    let b = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
     let b = match tls_fingerprint {
         Some(fp) => b
             .use_preconfigured_tls(api::tls::pinned_client(fp))

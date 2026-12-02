@@ -26,8 +26,18 @@ pub(super) fn to_host(
     path: &str,
     headers: &HeaderMap,
 ) -> Result<reqwest::RequestBuilder, Refusal> {
+    request_on(st.client(host), host, method, path, headers)
+}
+
+fn request_on(
+    client: reqwest::Result<reqwest::Client>,
+    host: &HostRec,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<reqwest::RequestBuilder, Refusal> {
     let url = format!("{}{}", host.url.trim_end_matches('/'), path);
-    let client = st.client(host).map_err(|e| {
+    let client = client.map_err(|e| {
         err(
             StatusCode::BAD_GATEWAY,
             "host_unreachable",
@@ -83,21 +93,21 @@ pub(super) async fn forward(
 }
 
 /// What a namespace PUT sends the host: the caller's bytes as they came (a gateway's, read by
-/// `forward` for the fields that need a capability), or a quota already parsed, which goes out
-/// as that value and meets none of the sniffing of a body.
+/// `forward` for the fields that need a capability), or the body of a conditional quota write,
+/// which the host validates and which meets none of that sniffing.
 pub(super) enum Outgoing {
     Raw(Bytes),
-    Quota(api::Quota),
+    Quota(Bytes),
 }
 
-/// A conditional quota `PUT` to a host (ADR 0161): the quota as a typed value, to the route of its
-/// version, after the host's own word that it takes versions.
+/// A conditional quota `PUT` to a host (ADR 0161): the caller's body as it came, as JSON, to the
+/// route of its version, after the host's own word that it takes versions.
 pub(super) async fn forward_quota_at(
     st: &AppState,
     host: &HostRec,
     path: &str,
     headers: &HeaderMap,
-    quota: &api::Quota,
+    body: Bytes,
 ) -> Response {
     if let Some(refused) = down(host) {
         return refused;
@@ -105,8 +115,14 @@ pub(super) async fn forward_quota_at(
     if let Err(refusal) = require_quota_version(st, host).await {
         return refusal.into_response();
     }
-    let req = match to_host(st, host, Method::PUT, path, headers) {
-        Ok(r) => r.json(quota).timeout(FORWARD_TIMEOUT),
+    let client = st.client_without_redirects(host);
+    let mut headers = headers.clone();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    let req = match request_on(client, host, Method::PUT, path, &headers) {
+        Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
         Err(refused) => return refused.into_response(),
     };
     match req.send().await {

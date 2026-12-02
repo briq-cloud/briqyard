@@ -50,6 +50,8 @@ pub(super) struct Daemon {
     /// What a rolled-back host's unknown route answers when it is not a bare 404: a content
     /// type and a body.
     pub(super) quota_route_says: Mutex<Option<(&'static str, &'static str)>>,
+    /// Whether its route of a version answers a 307 to the plain route.
+    pub(super) quota_redirects: std::sync::atomic::AtomicBool,
     pub(super) sandbox_lookup: Mutex<Option<(StatusCode, serde_json::Value)>>,
     pub(super) sandbox_lookups: Mutex<Vec<api::SandboxRequestLookup>>,
     pub(super) snapshots: Mutex<Vec<api::Snapshot>>,
@@ -195,6 +197,7 @@ pub(super) async fn start_daemon_on(
         quota_version: std::sync::atomic::AtomicBool::new(true),
         quota_rolled_back: std::sync::atomic::AtomicBool::new(false),
         quota_route_says: Mutex::new(None),
+        quota_redirects: std::sync::atomic::AtomicBool::new(false),
         sandbox_lookup: Mutex::new(None),
         sandbox_lookups: Mutex::new(vec![]),
         snapshots: Mutex::new(vec![]),
@@ -383,6 +386,13 @@ pub(super) async fn start_daemon_on(
         Path((id, version)): Path<(String, String)>,
         Json(q): Json<api::Quota>,
     ) -> Response {
+        if d.quota_redirects.load(Ordering::SeqCst) {
+            return (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(header::LOCATION, format!("/v1/namespaces/{id}/quota"))],
+            )
+                .into_response();
+        }
         if d.quota_rolled_back.load(Ordering::SeqCst) {
             let says = *d.quota_route_says.lock().unwrap();
             return match says {

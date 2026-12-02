@@ -157,6 +157,7 @@ impl Manager {
             namespace_lifecycle: tokio::sync::RwLock::new(()),
             quota_writes: tokio::sync::Mutex::new(()),
             quota_unsynced: Mutex::new(Default::default()),
+            rename_unresolved: Mutex::new(Default::default()),
             backups,
             boot_gate: tokio::sync::Semaphore::new(boots_at_once as usize),
             boots_at_once,

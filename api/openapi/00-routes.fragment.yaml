@@ -669,6 +669,7 @@ paths:
         "400": { description: "`invalid`: an `If-Match` that is not a version; 0 never is one" }
         "404": { description: "`not_found`: with `If-Match`, a namespace that does not exist; nothing was made" }
         "409": { description: "`conflict`: with `If-Match`, the quota is at another version; `quota` is the quota as it is, nothing was written. Through the fleet, `capability_unsupported`: the namespace's host does not say it takes versions (`quota_version_v1`), and nothing was forwarded", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
+        "502": { description: "`host_unreachable` (fleet): with `If-Match`, the host answered the route of the version 404 or 405 with a body declared as JSON that is no API error, or with a redirect (never followed): it is not known whether the write happened; read the quota and retry" }
         "503": { description: "`capacity` (fleet): no host (of `region`) takes a new namespace; `quota_unsynced`: the write, or an earlier one, is not durable yet (its directory sync failed): nothing is certified, read or write again" }
   /v1/namespaces/{id}/quota/at/{version}:
     parameters:
@@ -678,7 +679,7 @@ paths:
       parameters:
         - { name: region, in: query, schema: { type: string }, description: "fleet: the region of the namespace (a namespace with no host is 404, never placed)" }
         - { name: placement_request_id, in: query, schema: { type: string }, description: "fleet: the id of a placement admission (ADR 0128); a quota `PUT` consumes no requirement" }
-      summary: "Put the namespace's quota only if it is at that version, as `PUT /v1/namespaces/{id}/quota` with `If-Match`: the same answers, nothing made for a namespace that does not exist. Served by a host and by the fleet's own ingress alike, and the form a client sends once the capability (`quota_version_v1`) is read: a server that does not have the route (older, or rolled back after its status was read) answers an unknown route (a 404 or 405 whose body is empty or not JSON) and writes nothing, where it would ignore an `If-Match` and write (ADR 0027). The fleet writes a conditional quota to a host by this same route. The version is the path's: an `If-Match` that says another is ignored"
+      summary: "Put the namespace's quota only if it is at that version, as `PUT /v1/namespaces/{id}/quota` with `If-Match`: the same answers, nothing made for a namespace that does not exist. Served by a host and by the fleet's own ingress alike, and the form a client sends once the capability (`quota_version_v1`) is read: a server that does not have the route (older, or rolled back after its status was read) answers an unknown route (a 404 or 405 whose body is empty or not declared as JSON) and writes nothing, where it would ignore an `If-Match` and write (ADR 0027). The fleet writes a conditional quota to a host by this same route. The version is the path's: an `If-Match` that says another is ignored"
       requestBody:
         required: true
         content:
@@ -689,7 +690,7 @@ paths:
         "400": { description: "`invalid`: a version that is not a number above 0" }
         "404": { description: "`not_found`: a namespace that does not exist; nothing was made" }
         "409": { description: "`conflict`: the quota is at another version; `quota` is the quota as it is, nothing was written. Through the fleet, `capability_unsupported`: the namespace's host answered the route as an unknown one (nothing was written)", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
-        "502": { description: "`host_unreachable` (fleet): the host answered the route 404 or 405 with a JSON body that is no API error, so it is not known whether the route is there; read the quota and retry" }
+        "502": { description: "`host_unreachable` (fleet): the host answered the route 404 or 405 with a body declared as JSON that is no API error, or with a redirect (never followed), so it is not known whether the write happened; read the quota and retry. The fleet does not read the body of this route, it sends it to the host as JSON: a body that is not a quota is the host's to refuse (400, 415 or 422)" }
         "503": { description: "`quota_unsynced`: the last revision is not durable yet; retry" }
   /v1/namespaces/{id}/unpin:
     parameters: [{ $ref: "#/components/parameters/id" }]

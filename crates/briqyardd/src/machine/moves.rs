@@ -419,11 +419,12 @@ impl Manager {
                     .delete_durable(crate::store::NAMESPACES, &from)
             });
         if let Err(error) = durable {
-            // Both names resolve to a quota a restart may not keep (the old record wins when the
-            // machine's did not land): neither is certified until a sync settles them.
-            let mut unsynced = self.inner.quota_unsynced.lock().unwrap();
-            unsynced.insert(namespace.to_owned());
-            unsynced.insert(from);
+            // Which of the two names a restart keeps depends on what reached the disk, and no
+            // sync of this process says: neither answers about its quota until a restart
+            // resolves it (`drop_renamed_leftovers`).
+            let mut unresolved = self.inner.rename_unresolved.lock().unwrap();
+            unresolved.insert(namespace.to_owned());
+            unresolved.insert(from);
             return Err(error.into());
         }
         self.after_move(e, &from, &r.ip, false);
