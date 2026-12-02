@@ -196,7 +196,8 @@ impl Connection {
                 Err(error) => return Err(error),
             }
             reads += 1;
-            if reads % 32 == 0 {
+            if reads == 32 {
+                reads = 0;
                 tokio::task::yield_now().await;
             }
         }

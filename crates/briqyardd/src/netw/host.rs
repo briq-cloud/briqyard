@@ -28,6 +28,7 @@ pub trait Net: Send + Sync {
     }
     async fn delete_bridge(&self, index: u32) -> Result<()>;
     /// Pin, policy and namespace membership become visible in one transaction.
+    #[allow(clippy::too_many_arguments)]
     async fn attach(
         &self,
         machine: &str,

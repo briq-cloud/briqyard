@@ -738,7 +738,7 @@ mod tests {
                 packets: 500,
             },
         )]);
-        let first = baseline.close(&[binding.clone()], &tables, now);
+        let first = baseline.close(std::slice::from_ref(&binding), &tables, now);
         assert_eq!(first["m_a"].flows, Reading::None);
         let later = now + Duration::from_secs(20);
         let tables = HashMap::from([(
