@@ -72,3 +72,21 @@ pub(super) async fn set_quota(
         detached(async move { m.set_quota(&id, q, at).await }).await?,
     ))
 }
+
+/// The quota put only at a version, as a route of its own: the fleet writes a conditional
+/// quota through it, so a host that does not have it (an older one, or one rolled back after
+/// the capability was read) refuses with an unknown route and writes nothing, where it would
+/// ignore an `If-Match` and write (ADR 0027).
+pub(super) async fn set_quota_at(
+    State(st): S,
+    Path((id, version)): Path<(String, String)>,
+    Json(q): Json<api::Quota>,
+) -> Result<Json<api::NamespaceQuota>, AppError> {
+    let at: u64 = version.parse().map_err(|_| {
+        MError::Invalid(format!("version {version:?}: want a quota's version, a number"))
+    })?;
+    let m = st.mgr.clone();
+    Ok(Json(
+        detached(async move { m.set_quota(&id, q, Some(at)).await }).await?,
+    ))
+}

@@ -217,4 +217,8 @@ fn namespace_routes(prefix: &str) -> Router<Arc<AppState>> {
             &format!("{prefix}/:id/quota"),
             get(get_quota).put(set_quota),
         )
+        .route(
+            &format!("{prefix}/:id/quota/at/:version"),
+            put(set_quota_at),
+        )
 }

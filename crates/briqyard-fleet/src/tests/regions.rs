@@ -360,6 +360,41 @@ async fn a_conditional_quota_put_is_refused_for_a_host_that_would_ignore_it() {
 }
 
 #[tokio::test]
+async fn a_host_that_lost_versions_after_its_status_was_read_writes_nothing() {
+    let (f, ds) = fleet_in_regions(&["gra"]).await;
+    let (_, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", None, 1).await;
+    let at = serde_json::from_str::<api::NamespaceQuota>(&body)
+        .unwrap()
+        .version
+        .to_string();
+    // Its status still says it takes versions (the probe passes), but the process that
+    // answers the write is an older one: its plain `PUT` would ignore `If-Match` and write.
+    ds[0]
+        .stub
+        .quota_rolled_back
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some(&at), 5).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert_eq!(json(&body)["code"], "capability_unsupported");
+    assert_eq!(
+        ds[0].stub.quotas.lock().unwrap().len(),
+        1,
+        "nothing written by a host that ignores the condition"
+    );
+    for h in f.st.reg.lock().unwrap().hosts.values() {
+        assert_eq!(h.used.memory_mb, 0, "no hold left on {}", h.id);
+    }
+    // A namespace that is not there is still the host's 404, not a missing capability.
+    ds[0]
+        .stub
+        .quota_rolled_back
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some("7"), 5).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert_eq!(json(&body)["code"], "conflict");
+}
+
+#[tokio::test]
 async fn version_zero_and_what_is_not_a_version_are_refused_before_placement() {
     let (f, ds) = fleet_in_regions(&["gra"]).await;
     for at in ["0", "\"0\"", "-1", "abc", ""] {

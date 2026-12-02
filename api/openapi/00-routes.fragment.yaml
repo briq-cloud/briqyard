@@ -670,6 +670,23 @@ paths:
         "404": { description: "`not_found`: with `If-Match`, a namespace that does not exist; nothing was made" }
         "409": { description: "`conflict`: with `If-Match`, the quota is at another version; `quota` is the quota as it is, nothing was written. Through the fleet, `capability_unsupported`: the namespace's host does not say it takes versions (`quota_version_v1`), and nothing was forwarded", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
         "503": { description: "`capacity` (fleet): no host (of `region`) takes a new namespace; `quota_unsynced`: the write, or an earlier one, is not durable yet (its directory sync failed): nothing is certified, read or write again" }
+  /v1/namespaces/{id}/quota/at/{version}:
+    parameters:
+      - { $ref: "#/components/parameters/id" }
+      - { name: version, in: path, required: true, schema: { type: integer, minimum: 1 }, description: "the quota's `version`" }
+    put:
+      summary: "Put the namespace's quota only if it is at that version, as `PUT /v1/namespaces/{id}/quota` with `If-Match`: the same answers, nothing made for a namespace that does not exist. The fleet writes a conditional quota to a host by this route, so a host that does not have it (older, or rolled back after its status was read) answers an unknown route and writes nothing, where it would ignore the header and write (ADR 0027)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Quota" }
+      responses:
+        "200": { description: quota, content: { application/json: { schema: { $ref: "#/components/schemas/NamespaceQuota" } } } }
+        "400": { description: "`invalid`: a version that is not a number above 0" }
+        "404": { description: "`not_found`: a namespace that does not exist; nothing was made" }
+        "409": { description: "`conflict`: the quota is at another version; `quota` is the quota as it is, nothing was written" }
+        "503": { description: "`quota_unsynced`: the last revision is not durable yet; retry" }
   /v1/namespaces/{id}/unpin:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:

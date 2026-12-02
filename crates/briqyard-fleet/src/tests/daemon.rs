@@ -44,6 +44,9 @@ pub(super) struct Daemon {
     pub(super) gateway_policy: std::sync::atomic::AtomicBool,
     /// Whether its status says it takes `If-Match` on a quota `PUT` (ADR 0161).
     pub(super) quota_version: std::sync::atomic::AtomicBool,
+    /// A host rolled back to before versions after its status was read: its plain quota
+    /// `PUT` ignores `If-Match` and writes, and it has no route to write at a version.
+    pub(super) quota_rolled_back: std::sync::atomic::AtomicBool,
     pub(super) sandbox_lookup: Mutex<Option<(StatusCode, serde_json::Value)>>,
     pub(super) sandbox_lookups: Mutex<Vec<api::SandboxRequestLookup>>,
     pub(super) snapshots: Mutex<Vec<api::Snapshot>>,
@@ -187,6 +190,7 @@ pub(super) async fn start_daemon_on(
         egress_siblings: std::sync::atomic::AtomicBool::new(true),
         gateway_policy: std::sync::atomic::AtomicBool::new(true),
         quota_version: std::sync::atomic::AtomicBool::new(true),
+        quota_rolled_back: std::sync::atomic::AtomicBool::new(false),
         sandbox_lookup: Mutex::new(None),
         sandbox_lookups: Mutex::new(vec![]),
         snapshots: Mutex::new(vec![]),
@@ -363,14 +367,32 @@ pub(super) async fn start_daemon_on(
         headers: HeaderMap,
         Json(q): Json<api::Quota>,
     ) -> Response {
+        let at = headers
+            .get(header::IF_MATCH)
+            .filter(|_| !d.quota_rolled_back.load(Ordering::SeqCst))
+            .map(|at| at.to_str().unwrap_or("").to_owned());
+        quota_write(d, id, q, at)
+    }
+    /// The route a conditional write goes by: a rolled-back host has none, an unknown route.
+    async fn put_quota_at(
+        State(d): D,
+        Path((id, version)): Path<(String, String)>,
+        Json(q): Json<api::Quota>,
+    ) -> Response {
+        if d.quota_rolled_back.load(Ordering::SeqCst) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        quota_write(d, id, q, Some(version))
+    }
+    fn quota_write(d: Arc<Daemon>, id: String, q: api::Quota, at: Option<String>) -> Response {
         let mut qs = d.quotas.lock().unwrap();
         let written = qs.iter().filter(|(t, _)| *t == id).count() as u64;
-        if let Some(at) = headers.get(header::IF_MATCH) {
+        if let Some(at) = at {
             if written == 0 {
                 return err(StatusCode::NOT_FOUND, "not_found", "namespace not found")
                     .into_response();
             }
-            if at.to_str().unwrap_or("") != (100 + written).to_string() {
+            if at != (100 + written).to_string() {
                 let now = qs.iter().rev().find(|(t, _)| *t == id).map(|(_, q)| *q);
                 let body = serde_json::to_value(api::ApiError {
                     error: "the quota moved".into(),
@@ -845,6 +867,7 @@ pub(super) async fn start_daemon_on(
         .route("/v1/machines/:id/exec", get(exec_session))
         .route("/v1/machines/:id/exec/stream/v1", get(exec_stream_v1))
         .route("/v1/namespaces/:id/quota", get(get_quota).put(put_quota))
+        .route("/v1/namespaces/:id/quota/at/:version", put(put_quota_at))
         .route("/v1/machines/:id/snapshots", get(snapshots))
         .route("/v1/machines/:id/backups", get(backups).post(make_backup))
         .route(

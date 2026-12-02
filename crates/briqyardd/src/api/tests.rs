@@ -172,6 +172,12 @@ fn error_codes() {
     assert_eq!(e.error, "the quota is at version 41, not the one asked");
     assert_eq!(e.quota.map(|q| q.version), Some(41));
     assert!(e.machine.is_none());
+    // A revision not yet durable: a retryable 503, certified by no answer.
+    let e = AppError::from(MError::QuotaUnsynced("sync failed".into()));
+    assert_eq!(
+        (e.status, e.code),
+        (StatusCode::SERVICE_UNAVAILABLE, "quota_unsynced")
+    );
     let e = AppError::from(MError::Gone {
         oldest: 40,
         message: "since 3: the events after it are gone; the oldest kept is 40".into(),

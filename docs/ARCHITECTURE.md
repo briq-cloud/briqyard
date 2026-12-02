@@ -383,7 +383,10 @@ with `If-Match` compares it, writes the record and answers the new version in on
 its turn, its client gone, is judged when it runs; a namespace rename (a move) takes the same lock, so a write racing it is judged before or after it. The lock is the host's, not a namespace's: a rename holds it across its meter, its records and the wait for the machine to be stopped, so a quota write queues behind any namespace move. A moved version is 409 `conflict` with the quota as it
 is; a namespace that does not exist is 404 and is not made. Version 0 is never one: 400. Through the fleet a conditional `PUT` to a
 namespace with no host is 404 before any placement, and one to a host whose status lacks `quota_version_v1` is 409
-`capability_unsupported`, never forwarded: an older host would ignore the header (ADR 0027's rule for a request that restricts). Without the header a `PUT` is as before.
+`capability_unsupported`, never forwarded: an older host would ignore the header (ADR 0027's rule for a request that restricts). A status
+is read before the write, and a host can change in between (a hand-over rolled back), so the write is not the header's: the fleet sends it to the host as
+`PUT /v1/namespaces/{id}/quota/at/{version}` (the header goes along), a route only a host that takes versions has. A host that answers it an unknown route (404 or 405 with
+no error body) wrote nothing: 409 `capability_unsupported`. Without the header a `PUT` is as before.
 A revision is published in memory before its directory sync: if that sync fails the write is 503 `quota_unsynced`, and a read, a write and the 409 of that namespace
 answer the same (retry) until a later sync succeeds, so a version a reader sees is one a crash cannot take back.
 

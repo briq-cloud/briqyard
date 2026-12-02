@@ -72,7 +72,7 @@ pub(super) async fn forward(
             return refusal.into_response();
         }
     }
-    if needs_quota_version(&method, path, headers) {
+    if needs_quota_version(&method, path) {
         if let Err(refusal) = require_quota_version(st, host).await {
             return refusal.into_response();
         }
@@ -115,14 +115,26 @@ pub(super) fn needs_gateway_policy(method: &Method, path: &str, body: &[u8]) -> 
 }
 
 /// A quota `PUT` on a version (ADR 0161): a request that restricts what a write may do, so a
-/// host that would ignore the header must never get it (ADR 0027).
-pub(super) fn needs_quota_version(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+/// host that would ignore the condition must never get it (ADR 0027). It goes to the host as a
+/// route of its own, `/quota/at/<version>`: a host that lacks the route answers an unknown
+/// one and writes nothing, even when it lost the capability after it was read.
+pub(super) fn needs_quota_version(method: &Method, path: &str) -> bool {
     let route = path.split('?').next().unwrap_or(path);
     let namespace = route.starts_with("/v1/namespaces/") || route.starts_with("/v1/tenants/");
-    *method == Method::PUT
-        && namespace
-        && route.ends_with("/quota")
-        && headers.contains_key(header::IF_MATCH)
+    *method == Method::PUT && namespace && route.contains("/quota/at/")
+}
+
+/// The version of a conditional quota `PUT`: its `If-Match`, the quotes of an entity tag allowed.
+pub(super) fn quota_condition(headers: &HeaderMap) -> Option<u64> {
+    let at = headers.get(header::IF_MATCH)?;
+    at.to_str().ok()?.trim().trim_matches('"').parse().ok()
+}
+
+/// A host's answer to the conditional route that is no answer of an API that has it: an unknown
+/// route (404 or 405 with no error body), never a namespace that was not found.
+pub(super) fn lacks_quota_route(status: StatusCode, body: &[u8]) -> bool {
+    matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
+        && serde_json::from_slice::<api::ApiError>(body).is_err()
 }
 
 pub(super) async fn require_quota_version(st: &AppState, host: &HostRec) -> Result<(), Refusal> {

@@ -276,9 +276,21 @@ pub(super) async fn put_on_namespace(
         id: hold,
     };
     st.save().await.map_err(registry_error)?;
-    let path = format!("/v1/namespaces/{id}/{what}");
+    let at = quota_condition(headers).filter(|_| what == "quota");
+    let path = match at {
+        Some(version) => format!("/v1/namespaces/{id}/quota/at/{version}"),
+        None => format!("/v1/namespaces/{id}/{what}"),
+    };
     let resp = forward(st, &host, Method::PUT, &path, headers, body).await;
     let (parts, data) = read(resp).await;
+    if at.is_some() && lacks_quota_route(parts.status, &data) {
+        drop(hold);
+        return Err(err(
+            StatusCode::CONFLICT,
+            "capability_unsupported",
+            format!("host {} does not support conditional quota writes (If-Match)", host.id),
+        ));
+    }
     if parts.status.is_success() {
         hold.made();
         return Ok(Response::from_parts(
