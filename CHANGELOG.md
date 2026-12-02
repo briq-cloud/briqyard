@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.20 — 2026-12-01
+## 0.2.20 — 2026-12-02
 
 ### Upgrade notes
 
@@ -27,6 +27,13 @@
 ### Fixes
 
 - hold the host kernel in the bootstrap (ADR 0154) (#292) ([5e2a2b73](https://github.com/briq-cloud/briqyard/commit/5e2a2b7395819bc412f89f5e141f757ebf6b7cd8))
+
+- timing scripts no longer use date with a sub-second width (#293) ([d1163b36](https://github.com/briq-cloud/briqyard/commit/d1163b361a5353c0a667b5bb8b1ea78f730dec2d))
+
+
+### Maintenance
+
+- compare the rolled-back configuration with the retained one after the disk defaults (#298) ([d0c1bab9](https://github.com/briq-cloud/briqyard/commit/d0c1bab9cd53bfb10c931162a3da338c827b04c3))
 
 ## 0.2.19 — 2026-11-30
 
