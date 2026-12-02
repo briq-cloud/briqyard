@@ -52,12 +52,13 @@ and VMM cgroup ceiling are separate quantities. The `high` count in `memory.even
 when usage crosses the soft boundary; write bursts can then slow the VMM instead of killing it.
 
 The daemon never drains swap, unmerges KSM, changes oomd or lowers a live hard ceiling while
-adopting. It sets high nonblocking where the kernel supports it; older kernels may synchronously
-reclaim during that write. A positive adoption survives policy failure: `memory_protection` turns degraded, so the fleet
-stops placing on the host, while the daemon's own admission goes on against the live ceiling it
-charges. At launch the same failure refuses the start. An unreadable/unlimited live ceiling cannot supply free capacity or a safe high value.
-Resolve the prerequisite in drained maintenance or enforce the next incarnation; do not restart
-a guest solely to clear this condition.
+adopting. It sets high nonblocking where the kernel supports it; older kernels may
+synchronously reclaim during that write. A positive adoption survives policy failure:
+`memory_protection` turns degraded, so the fleet stops placing on the host, while the daemon's
+own admission goes on against the live ceiling it charges. At launch the same failure refuses
+the start. An unreadable/unlimited live ceiling cannot supply free capacity or a safe high
+value. Resolve the prerequisite in drained maintenance or enforce the next incarnation; do not
+restart a guest solely to clear this condition.
 
 ## Explicit host maintenance
 
