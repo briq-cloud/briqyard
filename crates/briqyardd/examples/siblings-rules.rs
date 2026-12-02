@@ -41,9 +41,11 @@ fn main() {
         ],
         policies: vec![opted.clone(), via("10.64.1.5", false)],
         counted: vec![],
+        egress_tags: vec![],
         gated: vec![],
     };
-    let attachment = |verb, tap, ip, policy| attachment_elements(verb, tap, "by1", ip, policy);
+    let attachment =
+        |verb, tap, ip, policy| attachment_elements(verb, tap, "by1", ip, policy, None);
     println!(
         "{}",
         serde_json::json!({

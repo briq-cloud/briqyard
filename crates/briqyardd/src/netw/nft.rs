@@ -250,7 +250,7 @@ impl Ruleset {
         let tagged: Vec<String> = self
             .egress_tags
             .iter()
-            .map(|(ip, tag)| format!("{ip} : {tag}"))
+            .map(|(ip, tag)| format!("{ip} : {}", tag | EGRESS_MARK))
             .collect();
         s.push_str(&map("egress_tags", "ipv4_addr : mark", &tagged));
         let tagged_addresses: Vec<String> =
@@ -291,7 +291,7 @@ impl Ruleset {
         // the flow unmeasured; the mark's high bit distinguishes a measured flow on every
         // later packet, without charging a retransmission to new flows (ADR 0161).
         s.push_str(&format!(
-            "\t\t{out} ip daddr != {PRIVATE_NETS} ct state new ct mark 0 ct mark set ip saddr map @egress_tags | 0x80000000 ip saddr @egress_new_flows\n"
+            "\t\t{out} ip daddr != {PRIVATE_NETS} ct state new ct mark 0 ct mark set ip saddr map @egress_tags ip saddr @egress_new_flows\n"
         ));
         s.push_str(&format!(
             "\t\t{out} ct direction original ct mark & 0x80000000 != 0 ip saddr @egress_packets\n"

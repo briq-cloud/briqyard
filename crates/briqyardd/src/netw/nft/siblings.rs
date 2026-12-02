@@ -98,8 +98,9 @@ pub fn attachment_elements(
         script += &policy.elements(verb);
     }
     if let Some(tag) = egress_tag {
+        let marked = tag | super::EGRESS_MARK;
         script += &format!(
-            "{verb} element inet briqyard egress_tags {{ {ip} : {tag} }}\n\
+            "{verb} element inet briqyard egress_tags {{ {ip} : {marked} }}\n\
              {verb} element inet briqyard egress_new_flows {{ {ip} }}\n\
              {verb} element inet briqyard egress_packets {{ {ip} }}\n"
         );
