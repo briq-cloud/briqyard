@@ -33,12 +33,17 @@ struct Witness {
 /// no execution clock: the first anchor of ADR 0124's evidence stays where it was.
 struct Env {
     boot_id: String,
-    now: Instant,
+    /// `Instant` readings that bracket the one of CLOCK_MONOTONIC, `now_ns`. A stall between
+    /// them must only move an end later: the writer converts from `before`, the reader
+    /// from `after`.
+    before: Instant,
+    after: Instant,
     now_ns: u64,
 }
 
 impl Env {
     fn read() -> Result<Self> {
+        let before = Instant::now();
         let mut ts = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -48,26 +53,27 @@ impl Env {
             unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0,
             "read CLOCK_MONOTONIC"
         );
-        let now = Instant::now();
+        let after = Instant::now();
         Ok(Self {
             boot_id: fc::host_boot_id().context("host boot id")?,
-            now,
+            before,
+            after,
             now_ns: u64::try_from(ts.tv_sec)? * 1_000_000_000 + u64::try_from(ts.tv_nsec)?,
         })
     }
 
     fn to_ns(&self, end: Instant) -> u64 {
-        match end.checked_duration_since(self.now) {
+        match end.checked_duration_since(self.before) {
             Some(ahead) => self.now_ns.saturating_add(ahead.as_nanos() as u64),
             None => self
                 .now_ns
-                .saturating_sub(self.now.duration_since(end).as_nanos() as u64),
+                .saturating_sub(self.before.duration_since(end).as_nanos() as u64),
         }
     }
 
     /// An end already past is `now`: nothing waits for it.
     fn to_instant(&self, ns: u64) -> Instant {
-        self.now + Duration::from_nanos(ns.saturating_sub(self.now_ns))
+        self.after + Duration::from_nanos(ns.saturating_sub(self.now_ns))
     }
 }
 
@@ -337,7 +343,8 @@ mod tests {
         fn env(&self, after: Duration) -> Env {
             Env {
                 boot_id: "boot-a".into(),
-                now: self.began + after,
+                before: self.began + after,
+                after: self.began + after,
                 now_ns: BEGAN_NS + after.as_nanos() as u64,
             }
         }
@@ -663,6 +670,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stall_between_the_two_clock_readings_only_moves_an_end_later() {
+        let base = Instant::now();
+        let stalled = Env {
+            boot_id: "boot-a".into(),
+            before: base,
+            after: base + secs(10),
+            now_ns: BEGAN_NS,
+        };
+        // The writer: an end 30 s after `before` is at least 30 s after the reading.
+        assert_eq!(stalled.to_ns(base + secs(30)), BEGAN_NS + 30_000_000_000);
+        // The reader: an end 30 s after the reading is not before 30 s after `after`.
+        assert_eq!(
+            stalled.to_instant(BEGAN_NS + 30_000_000_000),
+            base + secs(40)
+        );
+        // An end already past is not moved earlier than the reading either.
+        assert_eq!(stalled.to_ns(base), BEGAN_NS);
+    }
+
+    #[test]
     fn nothing_retained_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("state")).unwrap();
@@ -670,7 +697,8 @@ mod tests {
         let idle = Protection::load(&store).unwrap();
         let env = Env {
             boot_id: "boot-a".into(),
-            now: Instant::now(),
+            before: Instant::now(),
+            after: Instant::now(),
             now_ns: BEGAN_NS,
         };
         assert!(write(&env, true, dir.path(), &store, &fence, &idle).is_err());
