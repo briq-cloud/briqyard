@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.21 — 2026-12-02
+
+### Upgrade notes
+
+- **VMM page cache is throttled before the hard ceiling** (#299, ADR 0160). Every limited VMM leaf now gets `memory.high` 64 MiB below its `memory.max`. A guest writing its disk is then throttled and reclaimed instead of pushing its own VMM past `memory.max` and getting group-killed. Machines adopted at the hand-over get the same value. The bootstrap's cgroup delegation check now also requires `memory.high`.
+- **The daemon suspends every machine when it stops** (#303). A new `host_stopped` event reason names any machine it did not suspend or stop, with that machine's reason. The reason is additive. Roll the fleet before the hosts, as usual.
+- **A hand-over waits only for the deadlines of the commands it carries** (#304, ADR 0156), not for a fixed settle time.
+- **Templates are verified after the listeners open, and each start phase is timed** (#295, ADR 0157).
+- **New region memory alerts** (#300, ADR 0158): a warning above 35 % and a critical above 60 % of a region's committed memory, each held 10 minutes. Reprovision `hack/monitoring/grafana/alerting.yaml` to load them.
+- **Init digest.** `briqyard-init` depends on `briqyard-api`, and that crate changed: a new event reason constant and the clock qualifier refactor. Before publishing, compare both `briqyard-init-linux-<arch>` lines of the candidate's `SHA256SUMS` with 0.2.20's. If they match, sealed seeds stay valid across this upgrade. If they differ, reseal every host's seeds after its upgrade, as for 0.2.20.
+- No change to the root size, the pool guard or the fleet's `placement` defaults. `placement.volume_lineages` still ships off.
+
+### Features
+
+- a hand-over waits only for the carried command deadlines (reland #297, ADR 0156) (#304) ([5536eb10](https://github.com/briq-cloud/briqyard/commit/5536eb10c6301739cc470700f3128046d1446b78))
+
+- warn at 35 % and page at 60 % of a region's committed memory (ADR 0158) (#300) ([39ef9501](https://github.com/briq-cloud/briqyard/commit/39ef9501bafa44bcaad8818fa742251cacf185b1))
+
+
+### Fixes
+
+- suspend every machine on stop and name the ones left running (reland #294) (#303) ([9f134658](https://github.com/briq-cloud/briqyard/commit/9f13465886361a830cef4395ffb7579e846dfca3))
+
+- throttle VMM page cache before the hard ceiling (#299) ([ad73fbc6](https://github.com/briq-cloud/briqyard/commit/ad73fbc65aa2632820fc703cd1d83b3b8ea97180))
+
+
+### Performance
+
+- time each start phase and verify templates after the listeners open (#295) ([2e99e850](https://github.com/briq-cloud/briqyard/commit/2e99e85088506a8ccc5a3e151795858d41fd5e0f))
+
 ## 0.2.20 — 2026-12-02
 
 ### Upgrade notes
