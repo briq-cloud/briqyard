@@ -288,7 +288,10 @@ pub(super) async fn put_on_namespace(
         return Err(err(
             StatusCode::CONFLICT,
             "capability_unsupported",
-            format!("host {} does not support conditional quota writes (If-Match)", host.id),
+            format!(
+                "host {} does not support conditional quota writes (If-Match)",
+                host.id
+            ),
         ));
     }
     if parts.status.is_success() {

@@ -83,7 +83,9 @@ pub(super) async fn set_quota_at(
     Json(q): Json<api::Quota>,
 ) -> Result<Json<api::NamespaceQuota>, AppError> {
     let at: u64 = version.parse().map_err(|_| {
-        MError::Invalid(format!("version {version:?}: want a quota's version, a number"))
+        MError::Invalid(format!(
+            "version {version:?}: want a quota's version, a number"
+        ))
     })?;
     let m = st.mgr.clone();
     Ok(Json(

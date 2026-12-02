@@ -133,8 +133,10 @@ pub(super) fn quota_condition(headers: &HeaderMap) -> Option<u64> {
 /// A host's answer to the conditional route that is no answer of an API that has it: an unknown
 /// route (404 or 405 with no error body), never a namespace that was not found.
 pub(super) fn lacks_quota_route(status: StatusCode, body: &[u8]) -> bool {
-    matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
-        && serde_json::from_slice::<api::ApiError>(body).is_err()
+    matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    ) && serde_json::from_slice::<api::ApiError>(body).is_err()
 }
 
 pub(super) async fn require_quota_version(st: &AppState, host: &HostRec) -> Result<(), Refusal> {
