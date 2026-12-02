@@ -46,10 +46,11 @@ impl Events {
         let (tx, _) = broadcast::channel(WATCH_BUFFER);
         Ok(Self {
             inner: Arc::new(Shared {
+                log_id: log_id(dir, !files.is_empty())?,
                 log: Mutex::new(Log {
                     dir: dir.to_path_buf(),
-                    id: log_id(dir, !files.is_empty())?,
                     seq,
+                    written: seq,
                     files,
                     pruned,
                     open: None,
@@ -62,11 +63,23 @@ impl Events {
         })
     }
 
-    /// The identity of this log (ADR 0161): random, made with the log, so a reader that sees
-    /// another one knows its seqs mean nothing here. It changes when an event could not be
-    /// written, since its seq was announced and a reopened log would give it out again.
-    pub fn log_id(&self) -> String {
-        self.inner.log.lock().unwrap().id.clone()
+    /// The identity of this log (ADR 0161), the same for as long as its directory lives.
+    pub fn log_id(&self) -> &str {
+        &self.inner.log_id
+    }
+
+    /// The disk refuses the lines that follow: the newest file can no longer be written.
+    #[cfg(test)]
+    pub(crate) fn refuse_lines(&self) {
+        let mut log = self.inner.log.lock().unwrap();
+        let key = log
+            .files
+            .keys()
+            .next_back()
+            .cloned()
+            .expect("a line was written");
+        let readonly = std::fs::File::open(path(&log.dir, &key)).unwrap();
+        log.open = Some((key, readonly));
     }
 
     /// The seq goes on from at least `seq`: a machine's record carries the seq of its last
@@ -109,8 +122,6 @@ impl Events {
         };
         *log.emitted.entry((ev.kind, ev.reason)).or_default() += 1;
         log.line(tx, ev, Utc::now(), 1, None);
-        // The record is committed under this seq whatever became of its line.
-        log.seq = log.seq.max(seq);
         Ok(committed)
     }
 
@@ -127,6 +138,8 @@ impl Events {
                 return None;
             }
             log.seq += 1;
+            // No line by design (the machine's record carries this seq): not a line lost.
+            log.written = log.seq;
             return Some(log.seq);
         }
         match folds && !flip {
@@ -141,7 +154,7 @@ impl Events {
             };
             log.series.insert(key, opened);
         }
-        log.line(tx, ev, now, 1, None)
+        Some(log.line(tx, ev, now, 1, None))
     }
 
     /// Ends the series whose window is over, as of `now`, and logs what they folded: a use's
@@ -188,9 +201,15 @@ impl Events {
 
     /// Up to `limit` events after `since` that the filter keeps (blocking: it reads files).
     pub fn read(&self, since: u64, f: &Filter, limit: usize) -> Result<Page> {
-        let (dir, files, last, pruned) = {
+        let (dir, files, last, durable, pruned) = {
             let log = self.inner.log.lock().unwrap();
-            (log.dir.clone(), log.files.clone(), log.seq, log.pruned)
+            (
+                log.dir.clone(),
+                log.files.clone(),
+                log.seq,
+                log.written,
+                log.pruned,
+            )
         };
         let oldest = files.values().next().map_or(last + 1, |f| f.first);
         check_since(since, pruned, oldest, last)?;
@@ -231,7 +250,11 @@ impl Events {
                 }
             }
         }
-        Ok(Page { events, next: last })
+        // Never past the last line on disk: a seq spent without one can be given out again.
+        Ok(Page {
+            events,
+            next: last.min(durable),
+        })
     }
 
     /// Removes whole hours older than `keep_days`, then the oldest hours while more than `max`

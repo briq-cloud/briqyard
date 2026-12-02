@@ -2,9 +2,6 @@ use super::*;
 
 pub(super) struct Log {
     pub(super) dir: PathBuf,
-    /// The log's identity (ADR 0161). An event that could not be written takes a new one: its
-    /// seq was announced, and a reopened log would give it out again.
-    pub(super) id: String,
     /// The last seq given.
     pub(super) seq: u64,
     /// The files, by hour, with the first and last seqs and the number of lines each holds.
@@ -13,6 +10,10 @@ pub(super) struct Log {
     /// file kept): a cursor before it misses lines; one at or past it misses none, even on a
     /// seq no line carries.
     pub(super) pruned: u64,
+    /// The last seq whose line is on disk: a cursor a read hands out never goes past it, so a
+    /// seq that was spent without a line, and given out again after a restart, is above every
+    /// cursor a reader holds.
+    pub(super) written: u64,
     /// The newest file, open for appending.
     pub(super) open: Option<(String, std::fs::File)>,
     /// Events logged since the daemon started, by type and reason, folded ones included:
@@ -86,17 +87,7 @@ pub(super) fn log_id(dir: &Path, had_events: bool) -> Result<String> {
             "event log identity missing or unreadable: a new one is made, readers of the old one start again"
         );
     }
-    let id = new_log_id();
-    write_log_id(dir, &id)?;
-    Ok(id)
-}
-
-pub(super) fn new_log_id() -> String {
-    hex::encode(rand::random::<[u8; 16]>())
-}
-
-pub(super) fn write_log_id(dir: &Path, id: &str) -> Result<()> {
-    let p = dir.join("log_id");
+    let id = hex::encode(rand::random::<[u8; 16]>());
     let tmp = dir.join("log_id.tmp");
     let mut f = std::fs::OpenOptions::new()
         .create(true)
@@ -109,7 +100,7 @@ pub(super) fn write_log_id(dir: &Path, id: &str) -> Result<()> {
     f.sync_all()?;
     std::fs::rename(&tmp, &p).with_context(|| format!("write {}", p.display()))?;
     std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    Ok(id)
 }
 
 /// A message as kept: at most `MAX_MESSAGE` bytes, cut on a character.
@@ -158,6 +149,7 @@ impl Log {
         });
         file.lines += 1;
         file.last = e.seq;
+        self.written = self.written.max(e.seq);
         Ok(())
     }
 
@@ -166,9 +158,8 @@ impl Log {
     }
 
     /// Logs a line with the next seq and sends it to the watchers; its seq. A log that cannot
-    /// be written is warned about and the event still goes out: the seq is not taken back, and the
-    /// log is another one to a reader that holds a cursor in it. When no new identity can be
-    /// written either, nothing goes out and no seq is taken: none.
+    /// be written is warned about and the event does not go out: it is announced to no one, but
+    /// the seq is spent, so the version of what changed still moves with it.
     pub(super) fn line(
         &mut self,
         tx: &broadcast::Sender<api::Event>,
@@ -176,7 +167,7 @@ impl Log {
         at: DateTime<Utc>,
         count: u64,
         first_at: Option<DateTime<Utc>>,
-    ) -> Option<u64> {
+    ) -> u64 {
         self.seq += 1;
         let e = api::Event {
             seq: self.seq,
@@ -192,31 +183,12 @@ impl Log {
             first_at,
         };
         if let Err(err) = self.append(&e) {
-            let renewed = new_log_id();
-            if let Err(also) = write_log_id(&self.dir, &renewed) {
-                // Its seq is not announced: a log reopened from this disk would give it out
-                // again under the identity a reader holds.
-                tracing::warn!(
-                    seq = e.seq,
-                    reason = e.reason,
-                    err = %err,
-                    also = %also,
-                    "event dropped: neither its line nor a new log identity could be written"
-                );
-                self.seq -= 1;
-                return None;
-            }
-            tracing::warn!(
-                seq = e.seq,
-                reason = e.reason,
-                err = %err,
-                "event not written: the log takes a new identity"
-            );
-            self.id = renewed;
+            tracing::warn!(seq = e.seq, reason = e.reason, err = %err, "event not written");
+            return self.seq;
         }
         // Under the lock: watchers get the events in seq order.
         let _ = tx.send(e);
-        Some(self.seq)
+        self.seq
     }
 
     /// Logs the folded repeats of the series `pick` selects, each series' as one line, the
@@ -235,9 +207,7 @@ impl Log {
         folded.sort_by_key(|f| f.at);
         let mut last = None;
         for f in folded {
-            last = self
-                .line(tx, f.last, f.at, f.count, Some(f.first_at))
-                .or(last);
+            last = Some(self.line(tx, f.last, f.at, f.count, Some(f.first_at)));
         }
         last
     }
@@ -331,63 +301,56 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_append_makes_the_log_another_one_so_no_cursor_outlives_a_reused_seq() {
+    fn a_line_not_written_is_announced_to_no_one_and_no_cursor_is_handed_past_it() {
         let (dir, ev) = open();
         ev.emit(Ev::normal(reason::CREATED, "a"));
         ev.emit(Ev::normal(reason::STARTED, "b"));
-        let before = ev.log_id();
-        // The disk refuses the next line: the file handle cannot write.
-        {
-            let mut log = ev.inner.log.lock().unwrap();
-            let key = log.open.as_ref().unwrap().0.clone();
-            let readonly = std::fs::File::open(path(&log.dir, &key)).unwrap();
-            log.open = Some((key, readonly));
-        }
-        let lost = ev.emit(Ev::normal(reason::STOPPED, "c")).unwrap();
-        assert_eq!(lost, 3, "the event went out with its seq");
-        let after = ev.log_id();
-        assert_ne!(
-            after, before,
-            "a log that lost a line is not the one a cursor was in"
-        );
-        // A reader that saw seq 3 holds (before, 3). The log reopened has two lines and gives
-        // out 3 again, for another event: the reader sees another log, never a silent gap.
+        let mut watcher = ev.inner.tx.subscribe();
+        ev.refuse_lines();
+        // The seq is spent, so what changed still moves its version; the line is not on disk
+        // and no one is told of it.
+        assert_eq!(ev.emit(Ev::normal(reason::STOPPED, "c")), Some(3));
+        assert!(watcher.try_recv().is_err(), "nothing went out");
+        let page = ev.read(0, &Filter::default(), 100).unwrap();
+        assert_eq!((all(&ev, 0), page.next), (vec![1, 2], 2));
+        // A reader that holds the cursor it was given, across a restart that gives seq 3 out
+        // again for another event, receives it.
+        let cursor = page.next;
         drop(ev);
         let ev = Events::open(dir.path()).unwrap();
-        assert_eq!(ev.log_id(), after, "the new identity is the one on disk");
-        assert_eq!(all(&ev, 0), [1, 2]);
         assert_eq!(ev.emit(Ev::normal(reason::DESTROYED, "d")), Some(3));
-        assert_ne!(ev.log_id(), before);
+        let after = ev.read(cursor, &Filter::default(), 100).unwrap();
+        assert_eq!(
+            after
+                .events
+                .iter()
+                .map(|e| (e.seq, e.reason.as_str()))
+                .collect::<Vec<_>>(),
+            [(3, "destroyed")]
+        );
     }
 
     #[test]
-    fn a_line_and_a_new_identity_both_refused_announces_nothing_and_takes_no_seq() {
-        let (dir, ev) = open();
+    fn the_cursor_of_an_empty_or_short_filtered_page_stays_at_the_last_line_written() {
+        let (_dir, ev) = open();
         ev.emit(Ev::normal(reason::CREATED, "a"));
         ev.emit(Ev::normal(reason::STARTED, "b"));
-        let before = ev.log_id();
-        let mut watcher = ev.inner.tx.subscribe();
-        {
-            let mut log = ev.inner.log.lock().unwrap();
-            let key = log.open.as_ref().unwrap().0.clone();
-            let readonly = std::fs::File::open(path(&log.dir, &key)).unwrap();
-            log.open = Some((key, readonly));
-        }
-        // The identity cannot be written either: its temporary name is taken by a directory.
-        std::fs::create_dir(dir.path().join("log_id.tmp")).unwrap();
-        assert_eq!(ev.emit(Ev::normal(reason::STOPPED, "c")), None);
-        assert!(watcher.try_recv().is_err(), "nothing went out");
-        assert_eq!(ev.log_id(), before, "the identity on disk is the one kept");
-        assert_eq!(all(&ev, 0), [1, 2]);
-        // The disk is back: the seq is the one the lost event never held, under the identity a
-        // reader holds, and a reopened log agrees.
-        std::fs::remove_dir(dir.path().join("log_id.tmp")).unwrap();
-        ev.inner.log.lock().unwrap().open = None;
-        assert_eq!(ev.emit(Ev::normal(reason::DESTROYED, "d")), Some(3));
-        assert_eq!(watcher.try_recv().unwrap().seq, 3);
-        drop(ev);
-        let ev = Events::open(dir.path()).unwrap();
-        assert_eq!((ev.log_id(), all(&ev, 0)), (before, vec![1, 2, 3]));
+        ev.refuse_lines();
+        ev.emit(Ev::normal(reason::STOPPED, "c"));
+        ev.emit(Ev::normal(reason::STARTED, "d"));
+        let only = |reasons: &[&str], since| {
+            let f = Filter {
+                reasons: reasons.iter().map(|r| r.to_string()).collect(),
+                ..Default::default()
+            };
+            ev.read(since, &f, 100).unwrap()
+        };
+        let short = only(&["started"], 0);
+        assert_eq!((short.events.len(), short.next), (1, 2), "a short page");
+        let empty = only(&["started"], 2);
+        assert_eq!((empty.events.len(), empty.next), (0, 2), "an empty page");
+        let none = only(&["destroyed"], 0);
+        assert_eq!((none.events.len(), none.next), (0, 2), "nothing matched");
     }
 
     #[test]

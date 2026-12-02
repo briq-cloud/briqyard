@@ -125,6 +125,9 @@ pub struct Events {
 }
 
 struct Shared {
+    /// Random, made when the log was: a reader that sees another one knows its seqs mean
+    /// nothing here.
+    log_id: String,
     log: Mutex<Log>,
     tx: broadcast::Sender<api::Event>,
     /// Set when the daemon goes down: every watch ends.
