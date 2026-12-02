@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.2.21 — 2026-12-02
+
+### Upgrade notes
+
+- **VMM page cache is throttled before the hard ceiling** (#299, ADR 0160). Every limited VMM leaf now gets `memory.high` 64 MiB below its `memory.max`, at launch and on adoption. A guest writing its disk is throttled and reclaimed before its VMM reaches `memory.max`. ADR 0160 calls this a mitigation, not a guarantee, for guests above about 4.9 GiB.
+  - The bootstrap's cgroup delegation check now requires `memory.high`.
+  - At launch, a failure to write `memory.high` refuses the start.
+  - At adoption, the same failure turns `memory_protection` degraded, and the fleet then places nothing on the host.
+  - A manual `memory.max` change must update `memory.high` as well (`docs/MEMORY-POLICY.md`). Otherwise the band keeps its old value until the next adoption.
+  - Evidence: ADR 0160 records the band's effect with a hand-written band (three 10-guest buffered-write bursts: 9 of 30 guests killed without it, 0 with it) and lists the daemon's own launch and adoption as pending. The daemon-level check of this build on one staging host (launch and adoption read-back, bursts at three sizes, one filled 8 GiB guest, 0 VMM OOMs) is recorded on PR #299, not in the repository. The rollout qualifies the rest.
+- **The daemon suspends every machine when it stops** (#303). A new `host_stopped` event reason names any machine it did not suspend or stop, with that machine's reason. The reason is an additive string value.
+- **A hand-over can wait only for the deadlines of the commands it carries** (#304, ADR 0156). This applies when the outgoing daemon wrote its fence witness and the new one accepts it, which is the `host upgrade` and operator hand-over path. SIGTERM, a crash, a reboot, a hand-over that takes longer than 60 s, or any digest, boot or age mismatch keeps the existing drain (`docs/OPERATIONS.md`). The native hand-over is qualified by the rollout.
+- **The start no longer waits for template verification, and each start phase is timed** (#295, ADR 0157). The verification pass runs in the background. Right after a start, reading a template the background pass hasn't reached hashes it inline. An interrupted pass answers a retryable 409. The start-time saving is not measured.
+- **New region memory alerts** (#300, ADR 0158): a warning above 35 % and a critical above 60 % of a region's committed memory, each held for 10 minutes. Reprovision `hack/monitoring/grafana/alerting.yaml` to load them.
+- **Init digest.** It is expected to be unchanged (ADR 0101). The init links only `briqyard-api`'s files, guest, session and version modules, and the modules that changed (event types, execution clock) are daemon-only. Before publishing, confirm both `briqyard-init-linux-<arch>` lines of the candidate's `SHA256SUMS` against 0.2.20's. If they match, sealed seeds stay valid across this upgrade. If they differ, reseal every host's seeds after its upgrade.
+- **Unchanged:** the root size, the pool guard and the fleet's `placement` defaults (`placement.volume_lineages` still ships off). There's no change to an existing wire format.
+- **Rollback to 0.2.20 is safe.** It ignores the hand-over fence witness file, `host_stopped` is additive, and a leftover `memory.high` is harmless.
+- Roll the fleet and every host in the usual order.
+
+### Features
+
+- a hand-over waits only for the carried command deadlines (reland #297, ADR 0156) (#304) ([5536eb10](https://github.com/briq-cloud/briqyard/commit/5536eb10c6301739cc470700f3128046d1446b78))
+
+- warn at 35 % and page at 60 % of a region's committed memory (ADR 0158) (#300) ([39ef9501](https://github.com/briq-cloud/briqyard/commit/39ef9501bafa44bcaad8818fa742251cacf185b1))
+
+
+### Fixes
+
+- suspend every machine on stop and name the ones left running (reland #294) (#303) ([9f134658](https://github.com/briq-cloud/briqyard/commit/9f13465886361a830cef4395ffb7579e846dfca3))
+
+- throttle VMM page cache before the hard ceiling (#299) ([ad73fbc6](https://github.com/briq-cloud/briqyard/commit/ad73fbc65aa2632820fc703cd1d83b3b8ea97180))
+
+
+### Performance
+
+- time each start phase and verify templates after the listeners open (#295) ([2e99e850](https://github.com/briq-cloud/briqyard/commit/2e99e85088506a8ccc5a3e151795858d41fd5e0f))
+
 ## 0.2.20 — 2026-12-02
 
 ### Upgrade notes
