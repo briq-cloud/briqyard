@@ -609,7 +609,9 @@ The retained intersection of all accepted intervals may narrow but never widen o
 reset after clock loss. Overlap with the first sample alone is insufficient: two
 later samples could occupy opposite sides and release protection before a retained
 command timer expires. A contradictory sample refuses qualification without changing
-the retained evidence. Restart still requires the full monotonic command drain.
+the retained evidence. Restart still requires the full monotonic command drain
+(amended by [ADR 0156](0156-handover-fence-witness.md): after a hand-over on the same boot
+the drain waits only the carried monotonic remainder).
 
 The standalone mode and clock callbacks remain candidates until independent review
 and native qualification. They do not supply real-guest, closure-race, partition,
