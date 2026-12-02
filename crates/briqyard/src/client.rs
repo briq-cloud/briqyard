@@ -165,6 +165,18 @@ impl Client {
         body: Option<&impl serde::Serialize>,
         timeout: Option<Duration>,
     ) -> Result<reqwest::Response> {
+        self.send_at(method, path, body, timeout, None).await
+    }
+
+    /// `send` with an `If-Match`: the version the write is on.
+    pub(super) async fn send_at(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&impl serde::Serialize>,
+        timeout: Option<Duration>,
+        if_match: Option<u64>,
+    ) -> Result<reqwest::Response> {
         let machine_mutation = (method == reqwest::Method::POST && path == "/v1/machines")
             || (method == reqwest::Method::PATCH && path.starts_with("/v1/machines/"));
         let gateway_update = method == reqwest::Method::PUT
@@ -207,6 +219,9 @@ impl Client {
         let mut req = self.http.request(method, format!("{}{}", self.base, path));
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
+        }
+        if let Some(at) = if_match {
+            req = req.header(reqwest::header::IF_MATCH, at.to_string());
         }
         if let Some(b) = body {
             req = req.json(b);

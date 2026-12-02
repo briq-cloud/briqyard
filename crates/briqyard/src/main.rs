@@ -100,12 +100,18 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// What happened, oldest first: briqyard events [--namespace NAME] [--machine ID] [--since CURSOR] [--watch]
+    /// What happened, oldest first: briqyard events [--namespace NAME] [--machine ID] [--reason A,B] [--host ID] [--since CURSOR] [--watch]
     Events {
         #[arg(long, alias = "tenant")]
         namespace: Option<String>,
         #[arg(long)]
         machine: Option<String>,
+        /// Only these reasons, comma-separated
+        #[arg(long)]
+        reason: Option<String>,
+        /// Through a fleet: that host's events, on its own cursor
+        #[arg(long)]
+        host: Option<String>,
         /// Read on from a previous read's cursor (printed at the end)
         #[arg(long)]
         since: Option<String>,
@@ -696,6 +702,10 @@ enum NamespaceCmd {
         region: Option<String>,
         #[arg(long)]
         cpu_millis: Option<u32>,
+        /// Put only if the quota is still at this version (`version` of a read): a moved one
+        /// is refused with the quota as it is, a namespace that does not exist is not made
+        #[arg(long)]
+        if_match: Option<u64>,
     },
 }
 

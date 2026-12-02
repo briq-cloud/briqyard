@@ -192,13 +192,23 @@ pub(super) fn backups_path(namespace: Option<&str>, machine: Option<&str>) -> St
     }
 }
 
-pub(super) fn events_path(namespace: Option<&str>, machine: Option<&str>, watch: bool) -> String {
+pub(super) fn events_path(
+    namespace: Option<&str>,
+    machine: Option<&str>,
+    reason: Option<&str>,
+    host: Option<&str>,
+    watch: bool,
+) -> String {
     let mut q = Vec::new();
-    if let Some(t) = namespace {
-        q.push(format!("namespace={t}"));
-    }
-    if let Some(m) = machine {
-        q.push(format!("machine={m}"));
+    for (key, value) in [
+        ("namespace", namespace),
+        ("machine", machine),
+        ("reason", reason),
+        ("host", host),
+    ] {
+        if let Some(v) = value {
+            q.push(format!("{key}={v}"));
+        }
     }
     if watch {
         q.push("watch=true".into());

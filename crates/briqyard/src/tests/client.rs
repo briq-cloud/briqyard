@@ -57,6 +57,42 @@ async fn the_client_sends_the_token_and_the_body() {
 }
 
 #[tokio::test]
+async fn a_write_on_a_version_sends_if_match_and_another_does_not() {
+    let (url, stub) = stub(vec![
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"namespace":"t1","version":42}"#,
+        ),
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"namespace":"t1","version":43}"#,
+        ),
+    ])
+    .await;
+    let c = client(&url, None);
+    let q = api::Quota {
+        machines: Some(1),
+        ..Default::default()
+    };
+    for at in [Some(41), None] {
+        c.send_at(
+            reqwest::Method::PUT,
+            "/v1/namespaces/t1/quota",
+            Some(&q),
+            None,
+            at,
+        )
+        .await
+        .unwrap();
+    }
+    let seen = stub.seen.lock().unwrap().clone();
+    assert_eq!(seen[0].if_match.as_deref(), Some("41"));
+    assert_eq!(seen[1].if_match, None);
+}
+
+#[tokio::test]
 async fn a_run_waits_for_its_create_again_and_again_and_keeps_its_host() {
     let m = |state: &str, host: &str| {
         serde_json::to_string(&api::Machine {
