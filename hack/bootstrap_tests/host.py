@@ -17,7 +17,7 @@ ZFS_CACHE = ZVOL_WIRING + 'echo "== zfs cache' + SCRIPT.split('echo "== zfs cach
 
 
 class ZfsCache(unittest.TestCase):
-    """Only a durable blk-mq implementation is enabled, persistently and live (ADR 0154)."""
+    """Only a durable blk-mq implementation is enabled, persistently and live (ADR 0159)."""
 
     def run_step(self, version, blk_mq=None, initial_blk_mq=None, expect_success=True):
         with tempfile.TemporaryDirectory() as temp:

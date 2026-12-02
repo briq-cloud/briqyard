@@ -1,4 +1,4 @@
-# Zvol blk-mq measurements (2026-12-01, ADR 0154)
+# Zvol blk-mq measurements (2026-12-01, ADR 0159)
 
 This note records staging investigations of guest writeback, the zvol blk-mq path and encrypted-pool durability. The raw per-run samples are not in the repository, so the ranges below are not a reproducible benchmark harness.
 
@@ -58,7 +58,7 @@ A lone 1-vCPU 4 KiB queue-depth-32 random-write probe regressed from 1.9 ms to 2
 2. `zvol_request_impl` used that result to choose the read or write path (`module/os/linux/zfs/zvol_os.c:507–513`).
 3. A zero-length request on the read path completed successfully at lines 616–624. It did not reach `zvol_write` and its `zil_commit` at lines 245–247.
 
-OpenZFS 2.4.1 routes `REQ_OP_FLUSH` through `ZVOL_OP_IS_WRITE` (`zvol_os.c:475–482,505–519`), and `zvol_write` commits the ZIL at lines 211–219. ADR 0154 therefore sets a conservative 2.4.1 floor rather than enabling blk-mq on older modules.
+OpenZFS 2.4.1 routes `REQ_OP_FLUSH` through `ZVOL_OP_IS_WRITE` (`zvol_os.c:475–482,505–519`), and `zvol_write` commits the ZIL at lines 211–219. ADR 0159 therefore sets a conservative 2.4.1 floor rather than enabling blk-mq on older modules.
 
 ## Encrypted-pool durability and release gate
 

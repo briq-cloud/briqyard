@@ -28,7 +28,7 @@ The script:
 4. installs the briqyard binaries, each checked against the release's checksums;
 5. writes `/etc/briqyard/config.yaml` and the systemd unit, and starts `briqyardd`.
 
-On an existing host, zvols keep their previous queue mode until a reboot, a pool re-import or volume re-creation. Set `BRIQYARD_ZVOL_BLK_MQ=0` on a direct bootstrap to write an explicit persistent and live `0` instead. A fleet host upgrade applies the default enable but cannot pass the override; use a direct bootstrap to opt out or revert afterward. See [ADR 0156](adr/0156-zvol-blk-mq.md).
+On an existing host, zvols keep their previous queue mode until a reboot, a pool re-import or volume re-creation. Set `BRIQYARD_ZVOL_BLK_MQ=0` on a direct bootstrap to write an explicit persistent and live `0` instead. A fleet host upgrade applies the default enable but cannot pass the override; use a direct bootstrap to opt out or revert afterward. See [ADR 0159](adr/0159-zvol-blk-mq.md).
 
 Run it again with another release to upgrade: the running daemon hands its machines over to the new one, and nothing stops.
 

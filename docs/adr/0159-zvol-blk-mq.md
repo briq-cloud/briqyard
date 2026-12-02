@@ -1,4 +1,4 @@
-# ADR 0154: Guest zvols use blk-mq
+# ADR 0159: Guest zvols use blk-mq
 
 Date: 2026-12-02 · Status: proposed
 
