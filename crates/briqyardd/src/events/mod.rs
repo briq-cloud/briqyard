@@ -153,6 +153,7 @@ pub fn last_line(code: &str, why: &str) -> String {
         request_id: String::new(),
         machine: None,
         oldest: None,
+        quota: None,
     };
     serde_json::to_string(&e).unwrap_or_default() + "\n"
 }

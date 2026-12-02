@@ -1,5 +1,6 @@
 //! Tests of a namespace's quota.
 
+use super::namespace_create::serve_all;
 use super::*;
 
 #[test]
@@ -90,7 +91,7 @@ async fn quotas_hold_a_namespace_at_create_fork_and_start() {
     // Put before any machine (the namespace is made, as `ensure_namespace` makes one; the
     // network needs the host, so known here).
     h.namespace("t2");
-    let q = h.m.set_quota("t2", set(1, 384)).await.unwrap();
+    let q = h.m.set_quota("t2", set(1, 384), None).await.unwrap();
     assert_eq!(
         (q.quota, q.used),
         (
@@ -109,7 +110,7 @@ async fn quotas_hold_a_namespace_at_create_fork_and_start() {
             .unwrap()
             .unwrap();
     assert_eq!(stored.quota, set(1, 384), "kept across a restart");
-    h.m.set_quota("t1", set(2, 384)).await.unwrap();
+    h.m.set_quota("t1", set(2, 384), None).await.unwrap();
     let a = h.m.create_made(h.request("a")).await.unwrap();
     let mut b = h.request("b");
     b.start = Some(false);
@@ -186,7 +187,7 @@ async fn quotas_hold_a_namespace_at_create_fork_and_start() {
     assert!(err.to_string().contains("machines 2 of 2"), "{err}");
     // With room for machines: a create that starts is held to memory before it is made,
     // and one with a volume to disk.
-    h.m.set_quota("t1", set(5, 384)).await.unwrap();
+    h.m.set_quota("t1", set(5, 384), None).await.unwrap();
     let err = h.m.create_made(h.request("c")).await.unwrap_err();
     assert!(err.to_string().contains("memory_mb 256 of 384"), "{err}");
     let mut v = h.request("v");
@@ -208,7 +209,7 @@ async fn quotas_hold_a_namespace_at_create_fork_and_start() {
     assert_eq!(used("t1").memory_mb, 0);
     assert_eq!(h.m.start(&b.id, None).await.unwrap().state, state::RUNNING);
     // A quota lowered under the use stops nothing.
-    h.m.set_quota("t1", set(1, 0)).await.unwrap();
+    h.m.set_quota("t1", set(1, 0), None).await.unwrap();
     assert_eq!(h.m.get(&b.id).unwrap().state, state::RUNNING);
     assert_eq!(used("t1").machines, 2);
 }
@@ -259,6 +260,7 @@ async fn namespace_cpu_quota_counts_millis_instead_of_guest_vcpus() {
             cpu_millis: Some(500),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();
@@ -299,4 +301,201 @@ async fn fractional_cpu_requires_a_host_that_enforces_it() {
     };
     let err = h.m.update(&machine.id, req, None).await.unwrap_err();
     assert!(err.to_string().contains("requires the jailer"));
+}
+
+fn limits(machines: u32) -> api::Quota {
+    api::Quota {
+        machines: Some(machines),
+        ..Default::default()
+    }
+}
+
+fn stored_rec(h: &Harness, namespace: &str) -> Option<NamespaceRec> {
+    h.m.inner
+        .store
+        .get(crate::store::NAMESPACES, namespace)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn every_write_moves_the_version_and_a_stale_conditional_one_is_refused() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let v0 = h.m.quota("t1").unwrap().version;
+    let a = h.m.set_quota("t1", limits(1), None).await.unwrap();
+    assert_eq!(a.version, v0 + 1, "an unconditional write moves it too");
+    let b =
+        h.m.set_quota("t1", limits(2), Some(a.version))
+            .await
+            .unwrap();
+    assert_eq!((b.version, b.quota), (a.version + 1, limits(2)));
+    let stale = h.m.set_quota("t1", limits(3), Some(a.version)).await;
+    let Err(MError::QuotaMoved(now)) = stale else {
+        panic!("a moved version is refused: {stale:?}");
+    };
+    assert_eq!(*now, h.m.quota("t1").unwrap(), "the quota as it is");
+    assert_eq!((now.version, now.quota), (b.version, limits(2)));
+    let kept = stored_rec(&h, "t1").unwrap();
+    assert_eq!((kept.quota, kept.quota_version), (limits(2), b.version));
+    let c =
+        h.m.set_quota("t1", limits(3), Some(b.version))
+            .await
+            .unwrap();
+    assert_eq!(c.version, b.version + 1);
+}
+
+#[tokio::test]
+async fn a_conditional_write_to_a_missing_namespace_is_not_found_and_makes_nothing() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    serve_all(&h);
+    let err = h.m.set_quota("ghost", limits(1), Some(7)).await;
+    assert!(matches!(err, Err(MError::NotFound)), "{err:?}");
+    assert!(h.m.inner.namespaces.lock().unwrap().is_empty());
+    assert!(h.m.inner.namespace_reserved.lock().unwrap().is_empty());
+    assert!(stored_rec(&h, "ghost").is_none());
+    assert!(!h
+        .host_calls()
+        .iter()
+        .any(|c| c.starts_with("ensure_bridge")));
+    // Without the header the same write makes it, as before.
+    let made = h.m.set_quota("ghost", limits(1), None).await.unwrap();
+    assert_eq!(made.quota, limits(1));
+    assert_eq!(stored_rec(&h, "ghost").unwrap().quota_version, made.version);
+}
+
+#[tokio::test]
+async fn a_namespace_deleted_and_made_again_never_matches_an_old_version() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    serve_all(&h);
+    let old = h.m.set_quota("a", limits(1), None).await.unwrap();
+    h.m.delete_namespace("a").await.unwrap();
+    serve_all(&h);
+    let gone = h.m.set_quota("a", limits(9), Some(old.version)).await;
+    assert!(matches!(gone, Err(MError::NotFound)), "{gone:?}");
+    assert!(h.m.quota("a").is_err(), "not made by the conditional write");
+    let again = h.m.set_quota("a", limits(2), None).await.unwrap();
+    assert_ne!(again.version, old.version);
+    assert_ne!(again.version, old.version + 1);
+    let stale = h.m.set_quota("a", limits(9), Some(old.version)).await;
+    let Err(MError::QuotaMoved(now)) = stale else {
+        panic!("{stale:?}");
+    };
+    assert_eq!((now.version, now.quota), (again.version, limits(2)));
+    assert_eq!(h.m.quota("a").unwrap().quota, limits(2), "no stale restore");
+}
+
+#[tokio::test]
+async fn an_operator_write_between_a_read_and_a_conditional_write_refuses_the_late_one() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let read = h.m.set_quota("t1", limits(1), None).await.unwrap();
+    h.m.set_quota("t1", limits(5), None).await.unwrap();
+    let late = h.m.set_quota("t1", limits(2), Some(read.version)).await;
+    assert!(matches!(late, Err(MError::QuotaMoved(_))), "{late:?}");
+    assert_eq!(h.m.quota("t1").unwrap().quota, limits(5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writers_of_one_version_have_exactly_one_winner() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let at = h.m.quota("t1").unwrap().version;
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 1..=8 {
+        let m = h.m.clone();
+        tasks.spawn(async move { (n, m.set_quota("t1", limits(n), Some(at)).await) });
+    }
+    let mut won = Vec::new();
+    while let Some(done) = tasks.join_next().await {
+        match done.unwrap() {
+            (n, Ok(q)) => won.push((n, q)),
+            (_, Err(e)) => assert!(matches!(e, MError::QuotaMoved(_)), "{e:?}"),
+        }
+    }
+    assert_eq!(won.len(), 1, "{won:?}");
+    let (n, q) = &won[0];
+    assert_eq!(q.version, at + 1);
+    let now = h.m.quota("t1").unwrap();
+    assert_eq!((now.version, now.quota), (at + 1, limits(*n)));
+    assert_eq!(stored_rec(&h, "t1").unwrap().quota, limits(*n));
+}
+
+#[tokio::test]
+async fn a_write_that_lost_its_client_is_judged_when_it_runs() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let read = h.m.set_quota("t1", limits(1), None).await.unwrap();
+    // The turn is held: the reader's write waits for it, and its client gives up.
+    let turn = h.m.inner.quota_writes.lock().await;
+    let m = h.m.clone();
+    let lost = tokio::spawn(async move { m.set_quota("t1", limits(2), Some(read.version)).await });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!lost.is_finished());
+    // A later write, the operator's, queues behind it.
+    let m = h.m.clone();
+    let later = tokio::spawn(async move { m.set_quota("t1", limits(5), None).await });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    drop(turn);
+    let first = lost.await.unwrap().unwrap();
+    let second = later.await.unwrap().unwrap();
+    assert_eq!((first.quota, second.quota), (limits(2), limits(5)));
+    assert_eq!(second.version, first.version + 1);
+    // The reader that lost its answer asks again with the version it had: the write it
+    // made is the quota as it is now, not applied twice and never over the later one.
+    let retry = h.m.set_quota("t1", limits(2), Some(read.version)).await;
+    let Err(MError::QuotaMoved(now)) = retry else {
+        panic!("{retry:?}");
+    };
+    assert_eq!((now.version, now.quota), (second.version, limits(5)));
+}
+
+#[tokio::test]
+async fn a_late_conditional_write_does_not_land_over_a_later_one() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let read = h.m.set_quota("t1", limits(1), None).await.unwrap();
+    let turn = h.m.inner.quota_writes.lock().await;
+    let m = h.m.clone();
+    let later = tokio::spawn(async move { m.set_quota("t1", limits(5), None).await });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let m = h.m.clone();
+    let late = tokio::spawn(async move { m.set_quota("t1", limits(2), Some(read.version)).await });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    drop(turn);
+    later.await.unwrap().unwrap();
+    let late = late.await.unwrap();
+    assert!(matches!(late, Err(MError::QuotaMoved(_))), "{late:?}");
+    assert_eq!(h.m.quota("t1").unwrap().quota, limits(5));
+}
+
+#[tokio::test]
+async fn a_write_waits_for_a_namespace_delete_and_is_judged_after_it() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let read = h.m.set_quota("t1", limits(1), None).await.unwrap();
+    let deleting = h.m.inner.namespace_lifecycle.write().await;
+    let m = h.m.clone();
+    let pending =
+        tokio::spawn(async move { m.set_quota("t1", limits(2), Some(read.version)).await });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!pending.is_finished(), "held by the delete's guard");
+    h.m.inner.namespaces.lock().unwrap().remove("t1");
+    h.m.inner
+        .store
+        .delete_durable(crate::store::NAMESPACES, "t1")
+        .unwrap();
+    drop(deleting);
+    let landed = pending.await.unwrap();
+    assert!(matches!(landed, Err(MError::NotFound)), "{landed:?}");
+    assert!(stored_rec(&h, "t1").is_none(), "nothing made");
 }

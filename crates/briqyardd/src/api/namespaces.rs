@@ -63,10 +63,12 @@ pub(super) async fn get_quota(
 pub(super) async fn set_quota(
     State(st): S,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(q): Json<api::Quota>,
 ) -> Result<Json<api::NamespaceQuota>, AppError> {
+    let at = if_match(&headers)?;
     let m = st.mgr.clone();
     Ok(Json(
-        detached(async move { m.set_quota(&id, q).await }).await?,
+        detached(async move { m.set_quota(&id, q, at).await }).await?,
     ))
 }

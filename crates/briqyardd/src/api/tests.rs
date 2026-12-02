@@ -161,6 +161,17 @@ fn error_codes() {
     assert_eq!((e.status, e.code), (StatusCode::CONFLICT, "conflict"));
     assert_eq!(e.error, "machine m_1 is at version 12: read it again");
     assert_eq!(e.machine.map(|m| m.version), Some(12));
+    // A stale If-Match of a quota PUT: 409 `conflict`, with the quota as it is now.
+    let now = api::NamespaceQuota {
+        namespace: "t1".into(),
+        version: 41,
+        ..Default::default()
+    };
+    let e = AppError::from(MError::QuotaMoved(Box::new(now)));
+    assert_eq!((e.status, e.code), (StatusCode::CONFLICT, "conflict"));
+    assert_eq!(e.error, "the quota is at version 41, not the one asked");
+    assert_eq!(e.quota.map(|q| q.version), Some(41));
+    assert!(e.machine.is_none());
     let e = AppError::from(MError::Gone {
         oldest: 40,
         message: "since 3: the events after it are gone; the oldest kept is 40".into(),

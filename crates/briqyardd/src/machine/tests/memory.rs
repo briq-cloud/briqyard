@@ -11,6 +11,7 @@ async fn host_and_namespace_memory_are_different_domains() {
             memory_mb: Some(256),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();

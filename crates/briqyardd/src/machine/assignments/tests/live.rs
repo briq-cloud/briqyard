@@ -67,7 +67,7 @@ async fn pending_assignment_blocks_every_quota_dimension_for_ordinary_admission(
     for dimension in 0..4 {
         let (h, entry, request) = fixture().await;
         let charge = quota_need(&entry.snapshot(), true);
-        h.m.set_quota("destination", quota_for(&charge, dimension))
+        h.m.set_quota("destination", quota_for(&charge, dimension), None)
             .await
             .unwrap();
         h.m.stage_destination_assignment(request, &entry, 2)
@@ -158,6 +158,7 @@ async fn concurrent_pending_assignments_cannot_share_quota_name_or_address() {
                     machines: Some(1),
                     ..Default::default()
                 },
+                None,
             )
             .await
             .unwrap();
@@ -509,7 +510,7 @@ async fn pending_liability_blocks_start_growth_and_move_admission() {
                 ..Default::default()
             },
         };
-        h.m.set_quota("destination", quota).await.unwrap();
+        h.m.set_quota("destination", quota, None).await.unwrap();
         match operation {
             0 => assert!(matches!(h.m.creating(&ordinary), Err(MError::Quota(_)))),
             1 => assert!(matches!(

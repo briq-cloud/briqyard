@@ -494,6 +494,7 @@ pub(super) async fn start_daemon_on(
                     request_id: "d-req-1".into(),
                     machine: None,
                     oldest: None,
+                    quota: None,
                 }),
             )
                 .into_response(),

@@ -359,6 +359,7 @@ async fn quota_refusal_and_drain_keep_full_reservations_without_cold_fallback() 
             machines: Some(2),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();
@@ -494,6 +495,7 @@ async fn warm_root_disk_charge_is_admitted_before_record_and_survives_claim_and_
             disk_gb: Some(root),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();

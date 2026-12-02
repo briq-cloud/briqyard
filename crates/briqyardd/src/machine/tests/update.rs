@@ -467,7 +467,7 @@ async fn a_volume_never_shrinks_and_grows_within_the_quota_and_the_pool() {
         disk_gb: Some(4),
         ..Default::default()
     };
-    h.m.set_quota("t1", quota).await.unwrap();
+    h.m.set_quota("t1", quota, None).await.unwrap();
     h.pool.calls();
     assert_eq!(
         refused(h.m.update("m_v", grow_to(5), None).await),
@@ -475,7 +475,9 @@ async fn a_volume_never_shrinks_and_grows_within_the_quota_and_the_pool() {
     );
     let last = h.events_of("m_v").pop().unwrap();
     assert_eq!(last.reason, "quota_exceeded");
-    h.m.set_quota("t1", api::Quota::default()).await.unwrap();
+    h.m.set_quota("t1", api::Quota::default(), None)
+        .await
+        .unwrap();
     // The pool's room, as at a create.
     h.pool
         .answer("used,available", &format!("0\n{}\n", 1u64 << 30));

@@ -11,6 +11,8 @@ pub struct AppError {
     pub(super) machine: Option<Box<api::Machine>>,
     /// With `gone`: the oldest event seq kept.
     pub(super) oldest: Option<u64>,
+    /// With `conflict` on a quota `PUT` whose `If-Match` moved: the quota as it is.
+    pub(super) quota: Option<Box<api::NamespaceQuota>>,
     /// With `namespace_protected`: seconds until the protection ends, as `Retry-After`.
     pub(super) retry_after: Option<u64>,
 }
@@ -33,7 +35,7 @@ fn status_of(e: &MError) -> (StatusCode, &'static str) {
         MError::BootFailed(_) => (StatusCode::CONFLICT, "boot_failed"),
         MError::PullFailed(_) => (StatusCode::CONFLICT, "pull_failed"),
         MError::CreateFailed(_) => (StatusCode::CONFLICT, "create_failed"),
-        MError::Moved(_) => (StatusCode::CONFLICT, "conflict"),
+        MError::Moved(_) | MError::QuotaMoved(_) => (StatusCode::CONFLICT, "conflict"),
         MError::NotReady(_) => (StatusCode::CONFLICT, "not_ready"),
         MError::Gone { .. } => (StatusCode::GONE, "gone"),
         MError::KeyUnavailable(_) => (StatusCode::CONFLICT, "key_unavailable"),
@@ -64,6 +66,10 @@ impl From<MError> for AppError {
             MError::NamespaceProtected(p) => Some(p.retry_after_ms.div_ceil(1000)),
             _ => None,
         };
+        let quota = match &e {
+            MError::QuotaMoved(q) => Some(q.clone()),
+            _ => None,
+        };
         let machine = match e {
             MError::BootFailed(m) => {
                 // The image's fault, not an operator's: a warning.
@@ -88,6 +94,7 @@ impl From<MError> for AppError {
             error,
             machine,
             oldest,
+            quota,
             retry_after,
         }
     }
@@ -103,6 +110,7 @@ impl IntoResponse for AppError {
                 request_id: String::new(),
                 machine: self.machine,
                 oldest: self.oldest,
+                quota: self.quota,
             }),
         )
             .into_response();

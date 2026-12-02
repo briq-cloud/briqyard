@@ -313,6 +313,7 @@ async fn assigned_stopped_volume_growth_is_refused_by_namespace_disk_quota() {
             disk_gb: Some(held),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();
@@ -356,6 +357,7 @@ async fn assigned_running_volume_growth_is_refused_by_namespace_disk_quota() {
             disk_gb: Some(held),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();
@@ -413,6 +415,7 @@ async fn concurrent_assigned_volume_growths_reserve_namespace_quota_atomically()
             disk_gb: Some(3),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();

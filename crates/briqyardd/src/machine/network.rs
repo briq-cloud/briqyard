@@ -69,6 +69,7 @@ impl Manager {
                     subnet_index: idx,
                     created_at: Utc::now(),
                     quota: api::Quota::default(),
+                    quota_version: (rand::random::<u64>() >> 12) | 1,
                 },
                 self.inner.range.subnet(idx)?,
             );

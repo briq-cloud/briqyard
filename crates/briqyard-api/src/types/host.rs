@@ -457,6 +457,9 @@ pub struct ApiError {
     /// With `gone`: the oldest event seq the host still keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest: Option<u64>,
+    /// With `conflict` on a stale `If-Match` of a quota `PUT`: the quota as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<Box<NamespaceQuota>>,
 }
 
 /// Durable upgrade observations. A phase without a terminal observation is ambiguous.

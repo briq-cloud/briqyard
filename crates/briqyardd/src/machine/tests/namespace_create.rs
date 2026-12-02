@@ -4,7 +4,7 @@
 use super::*;
 
 /// The bridge step of a create is held; the DNS socket is not needed.
-fn serve_all(h: &Harness) {
+pub(super) fn serve_all(h: &Harness) {
     let range = &h.m.inner.range;
     for i in 0..range.count() {
         h.m.inner

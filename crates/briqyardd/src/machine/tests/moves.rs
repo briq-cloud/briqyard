@@ -55,7 +55,7 @@ async fn alone_into_a_new_namespace_is_a_rename() {
         machines: Some(3),
         ..Default::default()
     };
-    h.m.set_quota("t1", q).await.unwrap();
+    h.m.set_quota("t1", q, None).await.unwrap();
     let a = h.m.create_made(h.request("a")).await.unwrap();
     assert_eq!(a.state, state::RUNNING);
     let ep = h.m.create_endpoint(&a.id, tcp(8080)).unwrap();
@@ -229,6 +229,7 @@ async fn a_move_the_target_refuses_changes_nothing() {
             machines: Some(2),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();

@@ -801,6 +801,7 @@ impl IntoResponse for Refusal {
             request_id: String::new(),
             machine: None,
             oldest: None,
+            quota: None,
         })
         .expect("ApiError serializes");
         if let (Some(fields), Some(map)) = (self.extra, body.as_object_mut()) {

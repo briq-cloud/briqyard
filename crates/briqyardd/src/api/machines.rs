@@ -59,10 +59,9 @@ pub(super) fn if_match(headers: &HeaderMap) -> Result<Option<u64>, AppError> {
     let text = v.to_str().unwrap_or("").trim().trim_matches('"');
     match text.parse() {
         Ok(n) => Ok(Some(n)),
-        Err(_) => Err(MError::Invalid(format!(
-            "If-Match {text:?}: want a machine's version, a number"
-        ))
-        .into()),
+        Err(_) => {
+            Err(MError::Invalid(format!("If-Match {text:?}: want a version, a number")).into())
+        }
     }
 }
 
@@ -190,6 +189,7 @@ pub(super) async fn sandbox_request_lookup(
                 request_id: String::new(),
                 machine: None,
                 oldest: None,
+                quota: None,
             }),
         )
             .into_response()),

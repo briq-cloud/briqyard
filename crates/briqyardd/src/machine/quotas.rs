@@ -129,37 +129,54 @@ impl Manager {
 
     /// The namespace's quota and what it holds.
     pub fn quota(&self, namespace: &str) -> Result<api::NamespaceQuota, MError> {
-        let quota = self
-            .namespace_of(namespace)
-            .ok_or(MError::NotFound)?
-            .rec
-            .quota;
+        let rec = self.namespace_of(namespace).ok_or(MError::NotFound)?.rec;
         let used = self.namespace_use(&self.inner.machines.lock().unwrap(), namespace);
         Ok(api::NamespaceQuota {
             namespace: namespace.into(),
-            quota,
+            quota: rec.quota,
             used,
+            version: rec.quota_version,
         })
     }
 
     /// Puts the namespace's quota, the namespace made when it has nothing yet (as a gateway is), so
     /// its first create is held to it. A quota under the use stops nothing: what comes next
     /// is refused.
+    ///
+    /// With `if_match`, the write lands only on that version of the quota: a namespace that
+    /// does not exist is `NotFound` and is not made, a version that moved is `QuotaMoved` with the
+    /// quota as it is. The comparison, the record's write and the version returned are one step
+    /// under `quota_writes`, taken inside the admission guard a delete holds for writing, so a
+    /// write that waited for its turn (a client that gave up included) is judged when it runs.
     pub async fn set_quota(
         &self,
         namespace: &str,
         quota: api::Quota,
+        if_match: Option<u64>,
     ) -> Result<api::NamespaceQuota, MError> {
         check_namespace_id(namespace)?;
         let _admission = self.inner.namespace_lifecycle.read().await;
-        let mut t = self.ensure_namespace(namespace).await?;
-        t.rec.quota = quota;
-        self.inner
-            .store
-            .put(crate::store::NAMESPACES, namespace, &t.rec)?;
-        if let Some(kept) = self.inner.namespaces.lock().unwrap().get_mut(namespace) {
-            kept.rec.quota = quota;
+        let _write = self.inner.quota_writes.lock().await;
+        let mut t = match if_match {
+            Some(_) => self.namespace_of(namespace).ok_or(MError::NotFound)?,
+            None => self.ensure_namespace(namespace).await?,
+        };
+        if if_match.is_some_and(|at| at != t.rec.quota_version) {
+            return Err(MError::QuotaMoved(Box::new(self.quota(namespace)?)));
         }
+        t.rec.quota = quota;
+        t.rec.quota_version = t.rec.quota_version.wrapping_add(1);
+        self.inner.store.put_durable_published(
+            crate::store::NAMESPACES,
+            namespace,
+            &t.rec,
+            || {
+                if let Some(kept) = self.inner.namespaces.lock().unwrap().get_mut(namespace) {
+                    kept.rec.quota = t.rec.quota;
+                    kept.rec.quota_version = t.rec.quota_version;
+                }
+            },
+        )?;
         self.quota(namespace)
     }
 }

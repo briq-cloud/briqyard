@@ -88,6 +88,10 @@ pub struct NamespaceQuota {
     pub namespace: String,
     pub quota: Quota,
     pub used: QuotaUse,
+    /// What a `PUT`'s `If-Match` compares: moved by every write of the quota, never the same
+    /// for a namespace deleted and made again. 0 from a host that has no versions.
+    #[serde(default)]
+    pub version: u64,
 }
 
 /// `PUT /v1/namespaces/{id}/gateway`: the namespace's gateway, a machine the daemon runs while a
