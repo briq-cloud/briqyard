@@ -153,6 +153,7 @@ impl Manager {
             endpoint_events,
             policies: Mutex::new(HashMap::new()),
             egress_tags: Mutex::new(egress_tags),
+            egress_observation: Mutex::new(egress::Observation::default()),
             namespace_create: tokio::sync::Mutex::new(()),
             namespace_reserved: Mutex::new(HashMap::new()),
             namespace_turns: Default::default(),

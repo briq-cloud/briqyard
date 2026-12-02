@@ -173,6 +173,7 @@ impl Manager {
             warm_operations: self.inner.stats.warm.lock().unwrap().clone(),
             ..Default::default()
         };
+        let (egress_health, mut egress_machines) = self.egress_metrics();
         let machines: Vec<metrics::Machine> = entries
             .iter()
             .map(|e| {
@@ -204,6 +205,7 @@ impl Manager {
                     disk_read_bytes: e.disk_io.read_bytes.load(Relaxed),
                     disk_write_bytes: e.disk_io.write_bytes.load(Relaxed),
                     disk_throttled: e.disk_io.throttled.load(Relaxed),
+                    egress: egress_machines.remove(&r.id).unwrap_or_default(),
                 }
             })
             .collect();
@@ -217,6 +219,7 @@ impl Manager {
         host.pool = *self.inner.pool.lock().unwrap();
         host.conditions = self.conditions();
         host.events = self.inner.events.emitted();
+        host.egress = egress_health;
         host.resident_bytes = metrics::resident_bytes();
         host.backup_census = self.backup_census_observation();
         host.counters = vec![

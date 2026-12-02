@@ -252,6 +252,10 @@ async fn run(args: Args) -> Result<()> {
     let mgr =
         machine::Manager::new_with_startup(cfg.clone(), store, zfs, images, dns, startup).await?;
     let adopted_ms = began.elapsed().as_millis() as u64;
+    if !unresolved {
+        let detector = mgr.clone();
+        tokio::spawn(async move { detector.run_egress_detector().await });
+    }
     // The listeners the previous daemon left in systemd's store (ADR 0051).
     let listeners = Arc::new(briqyard_api::listeners::Listeners::from_env());
     let ing = ingress::Ingress::new(

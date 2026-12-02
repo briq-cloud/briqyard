@@ -59,6 +59,7 @@ impl Events {
                     emitted: BTreeMap::new(),
                     series: BTreeMap::new(),
                     egress_raised: BTreeMap::new(),
+                    egress_retired: BTreeMap::new(),
                 }),
                 tx,
                 closing: watch::channel(false).0,
@@ -219,12 +220,18 @@ impl Events {
         &self,
         machine: &str,
         namespace: &str,
+        tag: u32,
         signal: &str,
         data: serde_json::Value,
     ) -> Option<u64> {
         let mut log = self.inner.log.lock().unwrap();
         let key = (machine.to_string(), signal.to_string());
-        if log.egress_raised.contains_key(&key) {
+        if log.egress_raised.contains_key(&key)
+            || log
+                .egress_retired
+                .get(machine)
+                .is_some_and(|old| *old >= tag)
+        {
             return None;
         }
         log.flush(&self.inner.tx, |key, _| key.1 == machine);
@@ -280,7 +287,12 @@ impl Events {
     }
 
     /// A stop clears every measure of the machine, each naming the raise it ends.
-    pub fn clear_egress_machine(&self, machine: &str) {
+    pub fn clear_egress_machine(&self, machine: &str, retired_tag: Option<u32>) {
+        if let Some(tag) = retired_tag {
+            let mut log = self.inner.log.lock().unwrap();
+            let retired = log.egress_retired.entry(machine.into()).or_default();
+            *retired = (*retired).max(tag);
+        }
         let raised: Vec<api::RaisedEgressSignal> = {
             let log = self.inner.log.lock().unwrap();
             log.egress_raised
@@ -701,6 +713,47 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("watch again from since="));
+    }
+
+    #[test]
+    fn egress_snapshots_and_retirement_share_the_log_sequence() {
+        let (_dir, events) = open();
+        let data = serde_json::json!({"value": 12, "threshold": 10, "sample": []});
+        let raised = events.raise_egress("m_a", "t1", 7, "new_flows", data.clone());
+        assert_eq!(raised, Some(1));
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "new_flows", data.clone()),
+            None
+        );
+        let cut = events.egress_signals();
+        assert_eq!(cut.seq, 1);
+        assert_eq!(cut.raised.len(), 1);
+        assert_eq!(cut.raised[0].raised_seq, 1);
+        assert_eq!(cut.raised[0].data, data);
+        assert!(events.clear_egress("m_a", "new_flows", 1));
+        assert!(events.egress_signals().raised.is_empty());
+        assert_eq!(events.egress_signals().seq, 2);
+
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "new_flows", data.clone()),
+            Some(3)
+        );
+        events.clear_egress_machine("m_a", Some(7));
+        let stopped = events.egress_signals();
+        assert_eq!(stopped.seq, 4);
+        assert!(stopped.raised.is_empty());
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "new_flows", data.clone()),
+            None
+        );
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 8, "new_flows", data),
+            Some(5)
+        );
+        let page = events.read(0, &Filter::default(), 20).unwrap();
+        assert_eq!(page.events[1].reason, reason::EGRESS_SIGNAL_CLEARED);
+        assert_eq!(page.events[1].data.as_ref().unwrap()["raised_seq"], 1);
+        assert_eq!(page.events[3].data.as_ref().unwrap()["raised_seq"], 3);
     }
 
     #[tokio::test]

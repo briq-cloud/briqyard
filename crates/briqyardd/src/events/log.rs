@@ -25,6 +25,8 @@ pub(super) struct Log {
     pub(super) series: BTreeMap<Key, Series>,
     /// Raised egress signals, in memory for this daemon only (ADR 0161).
     pub(super) egress_raised: BTreeMap<(String, String), api::RaisedEgressSignal>,
+    /// The last retired tag of each machine: a late window of it cannot raise again.
+    pub(super) egress_retired: BTreeMap<String, u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

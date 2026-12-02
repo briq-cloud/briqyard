@@ -497,6 +497,44 @@ pub async fn counters() -> Result<HashMap<String, Counters>> {
     Ok(by_address(&sets))
 }
 
+/// The two exact flow counters of each measured address (ADR 0161).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowCounters {
+    pub new_flows: u64,
+    pub packets: u64,
+}
+
+pub async fn flow_counters() -> Result<HashMap<String, FlowCounters>> {
+    let mut sets: [HashMap<String, (u64, u64)>; 2] = Default::default();
+    for (name, into) in EGRESS_COUNTERS.iter().zip(sets.iter_mut()) {
+        let out = crate::host_process::command("nft")
+            .args(["-j", "list", "set", "inet", "briqyard", name])
+            .output()
+            .await
+            .context("run nft")?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "nft list set {name}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        *into = set_counts(&out.stdout).with_context(|| format!("nft list set {name}"))?;
+    }
+    let [flows, packets] = &sets;
+    Ok(flows
+        .iter()
+        .map(|(ip, (new_flows, _))| {
+            (
+                ip.clone(),
+                FlowCounters {
+                    new_flows: *new_flows,
+                    packets: packets.get(ip).map(|(packets, _)| *packets).unwrap_or(0),
+                },
+            )
+        })
+        .collect())
+}
+
 /// Each address's counters, from the sets' `(packets, bytes)` in the order of `COUNTERS`: bytes
 /// for the internet, packets for the drops. An address missing from a set has zero there.
 fn by_address(sets: &[HashMap<String, (u64, u64)>; 5]) -> HashMap<String, Counters> {

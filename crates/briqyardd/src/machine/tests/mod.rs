@@ -314,6 +314,7 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             endpoint_events,
             policies: Mutex::new(HashMap::new()),
             egress_tags: Mutex::new(crate::machine::egress::Tags::default()),
+            egress_observation: Mutex::new(crate::machine::egress::Observation::default()),
             namespace_create: tokio::sync::Mutex::new(()),
             namespace_reserved: Mutex::new(HashMap::new()),
             namespace_turns: Default::default(),

@@ -2,6 +2,10 @@
 
 use super::*;
 
+mod detector;
+mod drain;
+pub(super) use detector::{metrics, run, Observation};
+
 pub(super) const MAX_TAG: u32 = 0x7fff_ffff;
 const HIGH_WATER: &str = "egress_tag_high_water";
 
@@ -96,6 +100,21 @@ impl Manager {
 
 pub(super) fn valid_tag(tag: u32) -> bool {
     (1..=MAX_TAG).contains(&tag)
+}
+
+impl Manager {
+    pub async fn run_egress_detector(self) {
+        run(self).await;
+    }
+
+    pub(super) fn egress_metrics(
+        &self,
+    ) -> (
+        metrics::EgressHealth,
+        BTreeMap<String, metrics::EgressMachine>,
+    ) {
+        metrics(self)
+    }
 }
 
 #[cfg(test)]
