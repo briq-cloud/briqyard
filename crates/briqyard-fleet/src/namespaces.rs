@@ -207,6 +207,10 @@ pub(super) async fn put_on_namespace(
         disk_mb: need_disk_mb,
         what,
     };
+    let at = match &body {
+        Outgoing::QuotaAt(version, _) => Some(*version),
+        Outgoing::Raw(_) => None,
+    };
     let (host, first, hold, version) = {
         let mut reg = st.reg.lock().unwrap();
         if crate::create_replay::relocation_unresolved(
@@ -234,7 +238,7 @@ pub(super) async fn put_on_namespace(
         };
         let first = !reg.namespaces.contains_key(id);
         // A write on a version is to a namespace that has one: never placed, so never made.
-        if first && what == "quota" && headers.contains_key(header::IF_MATCH) {
+        if first && at.is_some() {
             return Err(err(
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -276,14 +280,13 @@ pub(super) async fn put_on_namespace(
         id: hold,
     };
     st.save().await.map_err(registry_error)?;
-    let at = quota_condition(headers).filter(|_| what == "quota");
     let path = match at {
         Some(version) => format!("/v1/namespaces/{id}/quota/at/{version}"),
         None => format!("/v1/namespaces/{id}/{what}"),
     };
     let resp = match body {
         Outgoing::Raw(body) => forward(st, &host, Method::PUT, &path, headers, body).await,
-        Outgoing::Quota(body) => forward_quota_at(st, &host, &path, headers, body).await,
+        Outgoing::QuotaAt(_, body) => forward_quota_at(st, &host, &path, body).await,
     };
     let (parts, data) = read(resp).await;
     if at.is_some() {
@@ -394,21 +397,26 @@ pub(super) async fn set_quota(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refusal> {
-    let outgoing = match headers.get(header::IF_MATCH) {
-        None => Outgoing::Raw(body),
-        Some(at) => {
-            let text = at.to_str().unwrap_or("").trim().trim_matches('"');
-            if text.parse::<u64>().ok().is_none_or(|version| version == 0) {
-                return Err(err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid",
-                    format!("If-Match {text:?}: want a quota's version, a number above 0"),
-                ));
-            }
-            Outgoing::Quota(body)
-        }
-    };
-    put_on_namespace(&st, &id, "quota", &q, None, (0, 0, 0), &headers, outgoing).await
+    if headers.contains_key(header::IF_MATCH) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            format!(
+                "If-Match is not read on this route: use PUT /v1/namespaces/{id}/quota/at/{{version}}"
+            ),
+        ));
+    }
+    put_on_namespace(
+        &st,
+        &id,
+        "quota",
+        &q,
+        None,
+        (0, 0, 0),
+        &headers,
+        Outgoing::Raw(body),
+    )
+    .await
 }
 
 /// Puts a namespace's quota at a version, the version in the path (ADR 0161): the form a client
@@ -418,7 +426,7 @@ pub(super) async fn set_quota_at(
     State(st): S,
     Path((id, version)): Path<(String, String)>,
     Query(q): Query<PlaceQuery>,
-    mut headers: HeaderMap,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refusal> {
     let at = version
@@ -432,7 +440,6 @@ pub(super) async fn set_quota_at(
                 format!("version {version:?}: want a quota's version, a number above 0"),
             )
         })?;
-    headers.insert(header::IF_MATCH, at.into());
     put_on_namespace(
         &st,
         &id,
@@ -441,7 +448,7 @@ pub(super) async fn set_quota_at(
         None,
         (0, 0, 0),
         &headers,
-        Outgoing::Quota(body),
+        Outgoing::QuotaAt(at, body),
     )
     .await
 }

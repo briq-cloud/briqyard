@@ -66,10 +66,15 @@ pub(super) async fn set_quota(
     headers: HeaderMap,
     Json(q): Json<api::Quota>,
 ) -> Result<Json<api::NamespaceQuota>, AppError> {
-    let at = if_match(&headers)?;
+    if headers.contains_key(axum::http::header::IF_MATCH) {
+        return Err(MError::Invalid(format!(
+            "If-Match is not read on this route: use PUT /v1/namespaces/{id}/quota/at/{{version}}"
+        ))
+        .into());
+    }
     let m = st.mgr.clone();
     Ok(Json(
-        detached(async move { m.set_quota(&id, q, at).await }).await?,
+        detached(async move { m.set_quota(&id, q, None).await }).await?,
     ))
 }
 

@@ -97,7 +97,7 @@ pub(super) async fn forward(
 /// which the host validates and which meets none of that sniffing.
 pub(super) enum Outgoing {
     Raw(Bytes),
-    Quota(Bytes),
+    QuotaAt(u64, Bytes),
 }
 
 /// A conditional quota `PUT` to a host (ADR 0161): the caller's body as it came, as JSON, to the
@@ -106,7 +106,6 @@ pub(super) async fn forward_quota_at(
     st: &AppState,
     host: &HostRec,
     path: &str,
-    headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
     if let Some(refused) = down(host) {
@@ -116,7 +115,7 @@ pub(super) async fn forward_quota_at(
         return refusal.into_response();
     }
     let client = st.client_without_redirects(host);
-    let mut headers = headers.clone();
+    let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
@@ -156,12 +155,6 @@ pub(super) fn needs_gateway_policy(method: &Method, path: &str, body: &[u8]) -> 
             && route == "/v1/machines"
             && !doc["restore"].is_null()
             && doc["egress"].is_null())
-}
-
-/// The version of a conditional quota `PUT`: its `If-Match`, the quotes of an entity tag allowed.
-pub(super) fn quota_condition(headers: &HeaderMap) -> Option<u64> {
-    let at = headers.get(header::IF_MATCH)?;
-    at.to_str().ok()?.trim().trim_matches('"').parse().ok()
 }
 
 /// What a host's answer to the conditional route says about the route.

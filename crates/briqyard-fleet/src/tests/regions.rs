@@ -179,20 +179,25 @@ async fn a_quota_write_the_host_refuses_leaves_no_pin_and_the_namespace_goes_whe
 async fn a_first_quota_write_a_host_may_have_applied_keeps_its_pin_and_the_retry_goes_to_the_same_host(
 ) {
     let (f, ds) = fleet_in_regions(&["gra"]).await;
-    for (status, code) in [
-        (StatusCode::SERVICE_UNAVAILABLE, "quota_unsynced"),
-        (StatusCode::CONFLICT, "conflict"),
-        (StatusCode::BAD_GATEWAY, "host_unreachable"),
-    ] {
+    let refused = [
+        ("t5", StatusCode::SERVICE_UNAVAILABLE, "quota_unsynced"),
+        ("t6", StatusCode::CONFLICT, "conflict"),
+        ("t7", StatusCode::BAD_GATEWAY, "host_unreachable"),
+    ];
+    for (namespace, status, code) in refused {
         *ds[0].stub.quota_refusal.lock().unwrap() = Some((status, code));
-        let (s, _, body) = put_quota(&f, "/v1/namespaces/t5/quota?region=gra", None, 1).await;
+        let path = format!("/v1/namespaces/{namespace}/quota?region=gra");
+        let (s, _, body) = put_quota(&f, &path, None, 1).await;
         assert_eq!(s, status, "{body}");
-        assert_eq!(pinned(&f.st, "t5").as_deref(), Some("d1"), "{code}");
+        assert_eq!(pinned(&f.st, namespace).as_deref(), Some("d1"), "{code}");
     }
     *ds[0].stub.quota_refusal.lock().unwrap() = None;
-    let (s, headers, body) = put_quota(&f, "/v1/namespaces/t5/quota", None, 1).await;
-    assert_eq!(s, StatusCode::OK, "{body}");
-    assert_eq!(headers["x-briqyard-host"], "d1");
+    for (namespace, _, _) in refused {
+        let path = format!("/v1/namespaces/{namespace}/quota");
+        let (s, headers, body) = put_quota(&f, &path, None, 1).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(headers["x-briqyard-host"], "d1");
+    }
 }
 
 #[tokio::test]
@@ -312,11 +317,11 @@ fn assert_holds(f: &Fleet, landed: usize) {
 async fn a_conditional_quota_put_to_a_namespace_with_no_host_is_404_and_places_nothing() {
     let (f, ds) = fleet_in_regions(&["gra", "vin"]).await;
     for q in [
-        "/v1/namespaces/t1/quota",
-        "/v1/namespaces/t1/quota?region=vin",
-        "/v1/tenants/t1/quota?region=gra",
+        "/v1/namespaces/t1/quota/at/100",
+        "/v1/namespaces/t1/quota/at/100?region=vin",
+        "/v1/tenants/t1/quota/at/100?region=gra",
     ] {
-        let (s, _, body) = put_quota(&f, q, Some("100"), 3).await;
+        let (s, _, body) = put_quota(&f, q, None, 3).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{q}: {body}");
         assert_eq!(json(&body)["code"], "not_found");
     }
@@ -345,7 +350,8 @@ async fn a_conditional_quota_put_goes_to_the_namespaces_host_on_its_version() {
     assert_eq!(read.version, first.version);
     // On the version it read: the host's answer, the header passed on to it.
     let at = read.version.to_string();
-    let (s, headers, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some(&at), 2).await;
+    let (s, headers, body) =
+        put_quota(&f, &format!("/v1/namespaces/t1/quota/at/{at}"), None, 2).await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(headers["x-briqyard-host"], "d2");
     let moved: api::NamespaceQuota = serde_json::from_str(&body).unwrap();
@@ -353,9 +359,8 @@ async fn a_conditional_quota_put_goes_to_the_namespaces_host_on_its_version() {
         (moved.version, moved.quota.machines),
         (read.version + 1, Some(2))
     );
-    assert_eq!(ds[1].stub.if_match.lock().unwrap().last(), Some(&at));
     // On the one it moved from: 409 with the quota as it is, which the fleet does not touch.
-    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some(&at), 9).await;
+    let (s, _, body) = put_quota(&f, &format!("/v1/namespaces/t1/quota/at/{at}"), None, 9).await;
     assert_eq!(s, StatusCode::CONFLICT, "{body}");
     let e: api::ApiError = serde_json::from_str(&body).unwrap();
     assert_eq!(e.code, "conflict");
@@ -382,7 +387,7 @@ async fn a_conditional_quota_put_is_refused_for_a_host_that_would_ignore_it() {
         .quota_version
         .store(false, std::sync::atomic::Ordering::SeqCst);
     let calls = ds[0].stub.calls().len();
-    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some(&at), 5).await;
+    let (s, _, body) = put_quota(&f, &format!("/v1/namespaces/t1/quota/at/{at}"), None, 5).await;
     assert_eq!(s, StatusCode::CONFLICT, "{body}");
     assert_eq!(json(&body)["code"], "capability_unsupported");
     assert!(
@@ -412,7 +417,7 @@ async fn a_conditional_quota_put_is_refused_for_a_host_that_would_ignore_it() {
         .unwrap()
         .version
         .to_string();
-    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some(&now), 6).await;
+    let (s, _, body) = put_quota(&f, &format!("/v1/namespaces/t1/quota/at/{now}"), None, 6).await;
     assert_eq!(s, StatusCode::OK, "{body}");
 }
 
@@ -430,7 +435,7 @@ async fn a_host_that_lost_versions_after_its_status_was_read_writes_nothing() {
         .stub
         .quota_rolled_back
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some(&at), 5).await;
+    let (s, _, body) = put_quota(&f, &format!("/v1/namespaces/t1/quota/at/{at}"), None, 5).await;
     assert_eq!(s, StatusCode::CONFLICT, "{body}");
     assert_eq!(json(&body)["code"], "capability_unsupported");
     assert_eq!(
@@ -449,7 +454,7 @@ async fn a_host_that_lost_versions_after_its_status_was_read_writes_nothing() {
         .stub
         .quota_rolled_back
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some("7"), 5).await;
+    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota/at/7", None, 5).await;
     assert_eq!(s, StatusCode::CONFLICT, "{body}");
     assert_eq!(json(&body)["code"], "conflict");
 }
@@ -496,14 +501,10 @@ async fn a_redirect_of_a_conditional_quota_write_is_not_followed_and_writes_noth
         .stub
         .quota_redirects
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    for (path, header) in [
-        (format!("/v1/namespaces/t1/quota/at/{at}"), None),
-        ("/v1/namespaces/t1/quota".to_owned(), Some(at.to_string())),
-    ] {
-        let (s, _, body) = put_quota(&f, &path, header.as_deref(), 5).await;
-        assert_eq!(s, StatusCode::BAD_GATEWAY, "{path}: {body}");
-        assert_eq!(json(&body)["code"], "host_unreachable");
-    }
+    let path = format!("/v1/namespaces/t1/quota/at/{at}");
+    let (s, _, body) = put_quota(&f, &path, None, 5).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{path}: {body}");
+    assert_eq!(json(&body)["code"], "host_unreachable");
     assert_eq!(
         ds[0].stub.quotas.lock().unwrap().len(),
         1,
@@ -521,15 +522,10 @@ async fn a_namespace_the_host_does_not_have_is_its_own_404_not_a_missing_capabil
         .version;
     // The fleet still has it on d1, which does not: the host's own structured 404.
     ds[0].stub.quotas.lock().unwrap().clear();
-    for path in [
-        format!("/v1/namespaces/t1/quota/at/{at}"),
-        "/v1/namespaces/t1/quota".to_owned(),
-    ] {
-        let at = at.to_string();
-        let (s, _, body) = put_quota(&f, &path, path.ends_with("quota").then_some(&at), 5).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "{path}: {body}");
-        assert_eq!(json(&body)["code"], "not_found", "{path}: {body}");
-    }
+    let path = format!("/v1/namespaces/t1/quota/at/{at}");
+    let (s, _, body) = put_quota(&f, &path, None, 5).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{path}: {body}");
+    assert_eq!(json(&body)["code"], "not_found", "{path}: {body}");
     assert!(ds[0].stub.quotas.lock().unwrap().is_empty());
     assert_holds(&f, 1);
 }
@@ -580,10 +576,24 @@ async fn a_quota_put_at_a_version_goes_by_the_route_of_that_version_at_the_ingre
 #[tokio::test]
 async fn version_zero_and_what_is_not_a_version_are_refused_before_placement() {
     let (f, ds) = fleet_in_regions(&["gra"]).await;
-    for at in ["0", "\"0\"", "-1", "abc", ""] {
+    for at in ["0", "-1", "abc"] {
+        let (s, _, body) =
+            put_quota(&f, &format!("/v1/namespaces/t1/quota/at/{at}"), None, 3).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{at:?}: {body}");
+        assert_eq!(json(&body)["code"], "invalid");
+    }
+    // The header form is gone: a plain write that carries one is refused, whatever it holds.
+    for at in ["1", "100", "abc"] {
         let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some(at), 3).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{at:?}: {body}");
         assert_eq!(json(&body)["code"], "invalid");
+        assert!(
+            json(&body)["error"]
+                .as_str()
+                .unwrap()
+                .contains("quota/at/{version}"),
+            "{body}"
+        );
     }
     assert_eq!(pinned(&f.st, "t1"), None);
     assert!(!ds[0].stub.calls().iter().any(|c| c.starts_with("PUT ")));
@@ -598,7 +608,7 @@ async fn competing_conditional_quota_puts_through_the_fleet_have_one_winner() {
         .version
         .to_string();
     let answers = futures::future::join_all(
-        (2..10).map(|n| put_quota(&f, "/v1/namespaces/t1/quota", Some(&at), n)),
+        (2..10).map(|n| put_quota(&f, &format!("/v1/namespaces/t1/quota/at/{at}"), None, n)),
     )
     .await;
     let won: Vec<&str> = answers
@@ -624,7 +634,7 @@ async fn a_conditional_quota_put_the_host_has_no_namespace_for_makes_nothing_the
     ds[0].stub.add("t1", "web", 256);
     poll_static_hosts_once(&f.st).await;
     assert_eq!(pinned(&f.st, "t1").as_deref(), Some("d1"));
-    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some("100"), 3).await;
+    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota/at/100", None, 3).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
     assert!(ds[0].stub.quotas.lock().unwrap().is_empty());
 }

@@ -188,10 +188,21 @@ pub enum MError {
     Other(anyhow::Error),
 }
 
+/// A name a failed rename left unresolved, refused until a restart: 503 `quota_unsynced`.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct UnresolvedRename(String);
+
+impl From<UnresolvedRename> for MError {
+    fn from(fenced: UnresolvedRename) -> Self {
+        MError::QuotaUnsynced(fenced.0)
+    }
+}
+
 impl From<anyhow::Error> for MError {
     fn from(e: anyhow::Error) -> Self {
-        let e = match e.downcast::<MError>() {
-            Ok(refusal) => return refusal,
+        let e = match e.downcast::<UnresolvedRename>() {
+            Ok(fenced) => return fenced.into(),
             Err(e) => e,
         };
         match e.downcast::<NamespaceProtected>() {

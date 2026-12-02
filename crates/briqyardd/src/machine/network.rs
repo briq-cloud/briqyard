@@ -36,10 +36,10 @@ impl Manager {
 
     /// A name whose rename could not be written is not made again: a fresh record would
     /// replace the on-disk one that may hold a quota already acknowledged.
-    pub(super) fn refuse_unresolved_rename(&self, id: &str) -> Result<(), MError> {
+    pub(super) fn refuse_unresolved_rename(&self, id: &str) -> Result<(), UnresolvedRename> {
         if self.inner.rename_unresolved.lock().unwrap().contains(id) {
-            return Err(MError::QuotaUnsynced(format!(
-                "namespace {id}: a rename could not be written; restart the daemon before this name is made or removed"
+            return Err(UnresolvedRename(format!(
+                "namespace {id}: a rename could not be written; restart the daemon before this name is used again"
             )));
         }
         Ok(())
@@ -54,10 +54,10 @@ impl Manager {
     /// only once its durable record is written and it is in `namespaces`.
     /// Callers hold `namespace_lifecycle` shared, so a delete never runs over a namespace being made.
     pub(super) async fn ensure_namespace(&self, id: &str) -> Result<Namespace> {
+        self.refuse_unresolved_rename(id)?;
         if let Some(t) = self.inner.namespaces.lock().unwrap().get(id) {
             return Ok(t.clone());
         }
-        self.refuse_unresolved_rename(id)?;
         let _turn = self.inner.namespace_turns.take(id, "").await;
         let (t, reserved) = {
             let _picking = self.inner.namespace_create.lock().await;

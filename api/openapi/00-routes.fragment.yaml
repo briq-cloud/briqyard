@@ -654,9 +654,8 @@ paths:
         "404": { description: "`not_found`: the host (through the fleet, any host) has no such namespace" }
         "503": { description: "`quota_unsynced`: the last revision is not durable yet (its directory sync failed); retry" }
     put:
-      summary: "Put the namespace's quota, whole (the namespace too, when it has nothing yet). Checked at create, fork, restore and gateway put (machines, disk) and at each start's reservation (memory, vCPUs); a refusal is 403 `quota` and a `quota_exceeded` event. One under the use stops nothing. Through the fleet, to the namespace's host; a namespace with none is placed, in `region`. With `If-Match: <version>` (the `version` of a read; ADR 0161) the write lands only on that version: the comparison, the write and the version answered are one step, a write that waited its turn is judged when it runs, a version that moved is 409 `conflict` with the quota as it is in `quota`, and a namespace that does not exist is 404 and is not made, nor placed through the fleet. Without the header, a `PUT` behaves as it always did. The header is not safe where the server may be rolled back between reading its capabilities and the write: an older server ignores it and writes. `PUT /v1/namespaces/{id}/quota/at/{version}` is the form that is safe across a rollback; this route with `If-Match` is not"
+      summary: "Put the namespace's quota, whole (the namespace too, when it has nothing yet). Checked at create, fork, restore and gateway put (machines, disk) and at each start's reservation (memory, vCPUs); a refusal is 403 `quota` and a `quota_exceeded` event. One under the use stops nothing. Through the fleet, to the namespace's host; a namespace with none is placed, in `region`. It reads no condition: an `If-Match` on it is 400 `invalid`, and the conditional write is `PUT /v1/namespaces/{id}/quota/at/{version}` (ADR 0161). It is the only way to hold a namespace that does not exist yet"
       parameters:
-        - { name: If-Match, in: header, schema: { type: integer, minimum: 1 }, description: "the quota's `version`; the quotes of an entity tag are allowed" }
         - { name: region, in: query, schema: { type: string }, description: "fleet: where to place a namespace that has no host yet" }
         - { name: placement_request_id, in: query, schema: { type: string }, description: "fleet: the id of a placement admission (ADR 0128); the request is checked against it, and ends its cancellation. A gateway `PUT` is the admission's `gateway`; a quota `PUT` consumes no requirement" }
       requestBody:
@@ -666,10 +665,7 @@ paths:
             schema: { $ref: "#/components/schemas/Quota" }
       responses:
         "200": { description: quota, content: { application/json: { schema: { $ref: "#/components/schemas/NamespaceQuota" } } } }
-        "400": { description: "`invalid`: an `If-Match` that is not a version; 0 never is one" }
-        "404": { description: "`not_found`: with `If-Match`, a namespace that does not exist; nothing was made" }
-        "409": { description: "`conflict`: with `If-Match`, the quota is at another version; `quota` is the quota as it is, nothing was written. Through the fleet, `capability_unsupported`: the namespace's host does not say it takes versions (`quota_version_v1`), and nothing was forwarded", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
-        "502": { description: "`host_unreachable` (fleet): with `If-Match`, the host answered the route of the version 404 or 405 with a body declared as JSON that is no API error, or with a redirect (never followed): it is not known whether the write happened; read the quota and retry" }
+        "400": { description: "`invalid`: an `If-Match` (the version is in the path of the conditional route); through the fleet, a body that is not a quota is the host's to refuse" }
         "503": { description: "`capacity` (fleet): no host (of `region`) takes a new namespace; `quota_unsynced`: the write, or an earlier one, is not durable yet (its directory sync failed): nothing is certified, read or write again" }
   /v1/namespaces/{id}/quota/at/{version}:
     parameters:
@@ -679,7 +675,7 @@ paths:
       parameters:
         - { name: region, in: query, schema: { type: string }, description: "fleet: the region of the namespace (a namespace with no host is 404, never placed)" }
         - { name: placement_request_id, in: query, schema: { type: string }, description: "fleet: the id of a placement admission (ADR 0128); a quota `PUT` consumes no requirement" }
-      summary: "Put the namespace's quota only if it is at that version, as `PUT /v1/namespaces/{id}/quota` with `If-Match`: the same answers, nothing made for a namespace that does not exist. Served by a host and by the fleet's own ingress alike, and the form a client sends once the capability (`quota_version_v1`) is read: a server that does not have the route (older, or rolled back after its status was read) answers an unknown route (a 404 or 405 whose body is empty or not declared as JSON) and writes nothing, where it would ignore an `If-Match` and write (ADR 0027). The fleet writes a conditional quota to a host by this same route. The version is the path's: an `If-Match` that says another is ignored"
+      summary: "Put the namespace's quota only if it is at that version, the conditional write (ADR 0161): the comparison, the write and the version answered are one step, a write that waited its turn is judged when it runs, a version that moved is 409 `conflict` with the quota as it is in `quota`, and a namespace that does not exist is 404 and is not made, nor placed through the fleet. Served by a host and by the fleet's own ingress alike, and the form a client sends once the capability (`quota_version_v1`) is read: a server that does not have the route (older, or rolled back after its status was read) answers an unknown route (a 404 or 405 whose body is empty or not declared as JSON) and writes nothing, where a header form would be ignored and write (ADR 0027). The fleet writes a conditional quota to a host by this same route. An `If-Match` on it is not read"
       requestBody:
         required: true
         content:

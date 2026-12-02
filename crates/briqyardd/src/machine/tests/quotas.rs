@@ -588,6 +588,34 @@ async fn the_route_of_a_version_takes_the_version_in_its_path_and_nothing_else()
     assert_eq!(body["code"], "conflict");
     assert_eq!(body["quota"]["version"], v0 + 1);
     assert_eq!(h.m.quota("t1").await.unwrap().quota.machines, Some(2));
+    // The plain route reads no condition: a header on it is refused, nothing written.
+    let router = crate::api::router(Arc::new(crate::api::AppState {
+        mgr: h.m.clone(),
+        token: String::new(),
+        metrics_token: "metrics-only".into(),
+        loopback: true,
+        openapi: "",
+        tls_fingerprint: String::new(),
+    }));
+    let request = axum::http::Request::builder()
+        .method("PUT")
+        .uri("/v1/namespaces/t1/quota")
+        .header("content-type", "application/json")
+        .header("if-match", (v0 + 1).to_string())
+        .body(axum::body::Body::from(r#"{"machines":9}"#))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["code"], "invalid");
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("quota/at/{version}"));
+    assert_eq!(h.m.quota("t1").await.unwrap().quota.machines, Some(2));
 }
 
 fn hold() -> api::Quota {
@@ -963,6 +991,26 @@ async fn a_rename_that_could_not_be_written_is_fenced_until_a_restart_resolves_w
             "{pass}: {:?}",
             remade.map(|m| m.id)
         );
+        let mut into = h.request("d");
+        into.namespace = "t2".into();
+        let created = h.m.create_made(into).await;
+        assert!(
+            matches!(created, Err(MError::QuotaUnsynced(_))),
+            "{pass}: {:?}",
+            created.map(|m| m.id)
+        );
+        serve_all(&h);
+        let mut other = h.request("c");
+        other.namespace = "t9".into();
+        let c = h.m.create_made(other).await.unwrap();
+        for name in ["t1", "t2"] {
+            let moved_in = h.m.move_machine(&c.id, name, None).await;
+            assert!(
+                matches!(moved_in, Err(MError::QuotaUnsynced(_))),
+                "{pass} {name}: {:?}",
+                moved_in.map(|m| m.machine.id)
+            );
+        }
         for name in ["t1", "t2"] {
             let removed = h.m.delete_namespace(name).await;
             assert!(

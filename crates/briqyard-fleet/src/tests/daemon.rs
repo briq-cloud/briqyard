@@ -371,21 +371,12 @@ pub(super) async fn start_daemon_on(
     /// The daemon's rule, whole under one lock: a namespace's quota is at version 100 plus its
     /// writes; with `If-Match` the write lands on that version of a namespace that has one,
     /// else 404 (nothing made) or 409 with the quota as it is.
-    async fn put_quota(
-        State(d): D,
-        Path(id): Path<String>,
-        headers: HeaderMap,
-        Json(q): Json<api::Quota>,
-    ) -> Response {
+    async fn put_quota(State(d): D, Path(id): Path<String>, Json(q): Json<api::Quota>) -> Response {
         let refusal = *d.quota_refusal.lock().unwrap();
         if let Some((status, code)) = refusal {
             return err(status, code, "refused").into_response();
         }
-        let at = headers
-            .get(header::IF_MATCH)
-            .filter(|_| !d.quota_rolled_back.load(Ordering::SeqCst))
-            .map(|at| at.to_str().unwrap_or("").to_owned());
-        quota_write(d, id, q, at)
+        quota_write(d, id, q, None)
     }
     /// The route a conditional write goes by: a rolled-back host has none, an unknown route.
     async fn put_quota_at(
