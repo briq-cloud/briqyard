@@ -655,7 +655,7 @@ paths:
     put:
       summary: "Put the namespace's quota, whole (the namespace too, when it has nothing yet). Checked at create, fork, restore and gateway put (machines, disk) and at each start's reservation (memory, vCPUs); a refusal is 403 `quota` and a `quota_exceeded` event. One under the use stops nothing. Through the fleet, to the namespace's host; a namespace with none is placed, in `region`. With `If-Match: <version>` (the `version` of a read; ADR 0161) the write lands only on that version: the comparison, the write and the version answered are one step, a write that waited its turn is judged when it runs, a version that moved is 409 `conflict` with the quota as it is in `quota`, and a namespace that does not exist is 404 and is not made, nor placed through the fleet. Without the header, a `PUT` behaves as it always did"
       parameters:
-        - { name: If-Match, in: header, schema: { type: integer, minimum: 0 }, description: "the quota's `version`; the quotes of an entity tag are allowed" }
+        - { name: If-Match, in: header, schema: { type: integer, minimum: 1 }, description: "the quota's `version`; the quotes of an entity tag are allowed" }
         - { name: region, in: query, schema: { type: string }, description: "fleet: where to place a namespace that has no host yet" }
         - { name: placement_request_id, in: query, schema: { type: string }, description: "fleet: the id of a placement admission (ADR 0128); the request is checked against it, and ends its cancellation. A gateway `PUT` is the admission's `gateway`; a quota `PUT` consumes no requirement" }
       requestBody:
