@@ -512,9 +512,6 @@ async fn run(args: Args) -> Result<()> {
             // What was not done by then: the next daemon finds those machines as a crash
             // leaves them.
             tracing::warn!(hand_over, "the shutdown ran past 60 s: ending without it");
-            if !hand_over {
-                mgr.report_left_running();
-            }
             None
         }
     };
@@ -522,8 +519,6 @@ async fn run(args: Args) -> Result<()> {
         // A hand-over ends the process here, every machine's lock held when it got them: no
         // transition begins in what is left of it (ADR 0027). Its status has the unit start
         // the next daemon at once, which keeps the listeners in systemd's store (ADR 0051).
-        // Every machine's lock is held, so the fence can be vouched for until the exit.
-        let _fence = held.as_ref().map(|_| mgr.write_handover_witness());
         if held.is_some() {
             tracing::info!("handed over");
         }
