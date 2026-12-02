@@ -298,6 +298,43 @@ async fn a_hold_refuses_a_claim_before_anything_is_written_and_a_normal_quota_do
 }
 
 #[tokio::test]
+async fn a_hold_acknowledged_before_the_receipt_is_written_refuses_the_claim() {
+    let (h, builder) = pool(1).await;
+    let e = fill(&h).await;
+    let builder_state = h.m.get(&builder.id).unwrap().state;
+    let slot_name = e.snapshot().name;
+    h.host_calls();
+    h.pause_warm_barrier("warm_claim_receipt");
+    let manager = h.m.clone();
+    let claiming = tokio::spawn(async move {
+        manager
+            .claim_warm_pool("t1", "tools", claim("worker", "request1"))
+            .await
+    });
+    h.wait_warm_barrier().await;
+    // The claim is past everything but its receipt: a hold acknowledged now is seen by it.
+    let hold = api::Quota {
+        memory_mb: Some(0),
+        ..Default::default()
+    };
+    h.m.set_quota("t1", hold, None).await.unwrap();
+    h.end_warm_barrier();
+    let refused = claiming.await.unwrap();
+    assert!(matches!(refused, Err(MError::Quota(_))), "{refused:?}");
+    let slot = e.snapshot();
+    assert!(slot.warm_slot.unwrap().claimed.is_none(), "nothing claimed");
+    assert_eq!(slot.name, slot_name, "nothing renamed");
+    assert_eq!(h.m.warm_pools("t1").unwrap()[0].claimed, 0, "no receipt");
+    assert!(!h
+        .host_calls()
+        .iter()
+        .any(|c| c.starts_with("clone-activate")
+            || c.starts_with("boot ")
+            || c.starts_with("resume")));
+    assert_eq!(h.m.get(&builder.id).unwrap().state, builder_state);
+}
+
+#[tokio::test]
 async fn one_slot_concurrent_claims_and_empty_fail_fast_never_start_another_vm() {
     let (h, _) = pool(1).await;
     let e = fill(&h).await;
