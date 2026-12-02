@@ -511,9 +511,6 @@ async fn run(args: Args) -> Result<()> {
             // What was not done by then: the next daemon finds those machines as a crash
             // leaves them.
             tracing::warn!(hand_over, "the shutdown ran past 60 s: ending without it");
-            if !hand_over {
-                mgr.report_left_running();
-            }
             None
         }
     };

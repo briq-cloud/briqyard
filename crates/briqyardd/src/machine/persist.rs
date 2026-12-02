@@ -152,9 +152,8 @@ impl Manager {
 
     /// Suspends every ordinary running machine (a stop when Firecracker refuses): the daemon is going
     /// down, the host perhaps with it (a reboot). Stopped by the host, not idle: the next
-    /// daemon starts each one again (ADR 0027), resumed when nothing under it changed. Each
-    /// machine takes its own turn, so one held by a long operation delays only itself. Then
-    /// what the next daemon goes on from is written, and the machines left running are said.
+    /// daemon starts each one again (ADR 0027), resumed when nothing under it changed. Then
+    /// what the next daemon goes on from is written.
     pub async fn close(&self) {
         self.close_backup_admission();
         self.drain_backups().await;
@@ -166,123 +165,52 @@ impl Manager {
             .values()
             .cloned()
             .collect();
-        let tasks: Vec<_> = entries
-            .into_iter()
-            .map(|e| {
-                let m = self.clone();
-                tokio::spawn(async move { m.close_machine(e).await })
-            })
-            .collect();
+        let mut tasks = Vec::new();
         let mut preserved = Vec::new();
+        for e in entries {
+            let turn = e.settled_lock().await;
+            let record = e.snapshot();
+            let verified_assigned = self.assigned_lifecycle(&record)
+                && self.assignment_publication_allowed(&record, e.identity_trusted.load(Relaxed));
+            if self.preserve_assignment_on_close(&record) && !verified_assigned {
+                // No stop, suspend, reconciliation or readiness interpretation. Keep
+                // transitions fenced until the last usage write has finished.
+                if e.unsaved_use.load(Relaxed) {
+                    if let Err(err) = self.write_use(&e) {
+                        tracing::warn!(machine = record.id, err = %err, "last use not written");
+                    }
+                }
+                preserved.push(turn);
+                continue;
+            }
+            // Already paused, durably owned slots survive a same-version restart. New
+            // claims/refills are closed and drained by the existing owned scope gate.
+            if warm::ready_slot(&record)
+                && record
+                    .warm_slot
+                    .as_ref()
+                    .is_some_and(|s| s.claimed.is_none())
+            {
+                continue;
+            }
+            let st = record.state;
+            drop(turn);
+            if st == state::RUNNING || st == state::STARTING {
+                let m = self.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Err(err) = m
+                        .stop_entry(&e, stop::HOST, Duration::from_secs(10), true, None)
+                        .await
+                    {
+                        tracing::warn!(machine = e.snapshot().id, err = %err, "stop on shutdown");
+                    }
+                }));
+            }
+        }
         for t in tasks {
-            preserved.extend(t.await.ok().flatten());
+            let _ = t.await;
         }
         self.write_down().await;
-        self.report_left_running();
-    }
-
-    /// One machine's part of [`Self::close`]: the turn it keeps when its process is
-    /// preserved, none otherwise.
-    async fn close_machine(&self, e: Arc<Entry>) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let turn = e.settled_lock().await;
-        let record = e.snapshot();
-        let verified_assigned = self.assigned_lifecycle(&record)
-            && self.assignment_publication_allowed(&record, e.identity_trusted.load(Relaxed));
-        if self.preserve_assignment_on_close(&record) && !verified_assigned {
-            // No stop, suspend, reconciliation or readiness interpretation. Keep
-            // transitions fenced until the last usage write has finished.
-            if e.unsaved_use.load(Relaxed) {
-                if let Err(err) = self.write_use(&e) {
-                    tracing::warn!(machine = record.id, err = %err, "last use not written");
-                }
-            }
-            self.left_at_close(&record.id, "assignment or launch identity preserved");
-            return Some(turn);
-        }
-        // Already paused, durably owned slots survive a same-version restart. New
-        // claims/refills are closed and drained by the existing owned scope gate.
-        if warm::ready_slot(&record)
-            && record
-                .warm_slot
-                .as_ref()
-                .is_some_and(|s| s.claimed.is_none())
-        {
-            return None;
-        }
-        drop(turn);
-        if record.state == state::RUNNING || record.state == state::STARTING {
-            if let Err(err) = self
-                .stop_entry(&e, stop::HOST, Duration::from_secs(10), true, None)
-                .await
-            {
-                tracing::warn!(machine = record.id, err = %err, "stop on shutdown");
-                self.left_at_close(&record.id, &format!("stop refused: {err}"));
-            }
-        }
-        None
-    }
-
-    fn left_at_close(&self, id: &str, why: &str) {
-        self.inner
-            .left_at_close
-            .lock()
-            .unwrap()
-            .insert(id.into(), why.into());
-    }
-
-    /// Says, in one log line and one `host_stopped` event, which machines are still running
-    /// (or stopping) and why: what the daemon's stop could not or would not end. Called when
-    /// [`Self::close`] is done and when the shutdown's cap cut it short, and nothing when no
-    /// machine is left.
-    pub fn report_left_running(&self) {
-        let reasons = self.inner.left_at_close.lock().unwrap().clone();
-        let mut left: Vec<(String, String)> = self
-            .inner
-            .machines
-            .lock()
-            .unwrap()
-            .values()
-            .map(|e| e.snapshot())
-            .filter(|r| {
-                matches!(
-                    r.state.as_str(),
-                    state::RUNNING | state::STARTING | state::STOPPING
-                ) && !warm::ready_slot(r)
-            })
-            .map(|r| {
-                let why = reasons
-                    .get(&r.id)
-                    .cloned()
-                    .unwrap_or_else(|| match r.state.as_str() {
-                        state::STOPPING => "its stop had not settled".into(),
-                        _ => "not reached before the shutdown ended".into(),
-                    });
-                (r.id, why)
-            })
-            .collect();
-        if left.is_empty() {
-            return;
-        }
-        left.sort();
-        let machines: Vec<serde_json::Value> = left
-            .iter()
-            .map(|(id, why)| json!({ "id": id, "reason": why }))
-            .collect();
-        tracing::warn!(
-            count = machines.len(),
-            machines = %serde_json::Value::from(machines.clone()),
-            "machines left running at shutdown"
-        );
-        self.inner.events.emit(
-            Ev::warning(
-                reason::HOST_STOPPED,
-                format!(
-                    "daemon stopped with {} machines left running",
-                    machines.len()
-                ),
-            )
-            .data(json!({ "machines": machines })),
-        );
     }
 
     /// Leaves every machine as it is for the next daemon to adopt (ADR 0027: an upgrade).
