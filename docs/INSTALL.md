@@ -22,11 +22,13 @@ bash bootstrap-host.sh
 
 The script:
 
-1. installs ZFS and nftables, caps the ZFS cache and turns swap off;
+1. installs ZFS and nftables, caps the ZFS cache, enables blk-mq for newly instantiated zvols on OpenZFS 2.4.1 or newer and turns swap off;
 2. makes the encrypted pool on the device (on a file when `BRIQYARD_POOL_DEVICE` is not set, for a trial);
 3. downloads Firecracker, the jailer and a guest kernel, and checks each against its pinned digest;
 4. installs the briqyard binaries, each checked against the release's checksums;
 5. writes `/etc/briqyard/config.yaml` and the systemd unit, and starts `briqyardd`.
+
+On an existing host, zvols keep their previous queue mode until a reboot, a pool re-import or volume re-creation. Set `BRIQYARD_ZVOL_BLK_MQ=0` on a direct bootstrap to write an explicit persistent and live `0` instead. A fleet host upgrade applies the default enable but cannot pass the override; use a direct bootstrap to opt out or revert afterward. See [ADR 0159](adr/0159-zvol-blk-mq.md).
 
 Run it again with another release to upgrade: the running daemon hands its machines over to the new one, and nothing stops.
 
@@ -34,6 +36,7 @@ Run it again with another release to upgrade: the running daemon hands its machi
 |---|---|
 | `BRIQYARD_RELEASE` | Where the binaries come from. Unset, they are read from `./bin` (built with `make`) |
 | `BRIQYARD_POOL_DEVICE` | One device, or two comma-separated for a mirror. A device already in use is refused: nothing is overwritten |
+| `BRIQYARD_ZVOL_BLK_MQ` | `0` opts out of blk-mq and writes `zvol_use_blk_mq=0` persistently and live. Default: `1`, enabled only on OpenZFS 2.4.1 or newer. Supply `0` on each bootstrap that must preserve the opt-out |
 | `BRIQYARD_TOKEN` | The API's token: what the CLI and a control plane present |
 | `ALLOWED_CLIENTS` | Comma-separated networks that may reach the API and the endpoints. Without it (or `PRIVATE_ADDRESS`, or `ALLOW_PUBLIC=1`), both listen on loopback only, in plain HTTP |
 | `PRIVATE_ADDRESS`, `PRIVATE_INTERFACE` | Put the API and the endpoints on a private network, and close the public interface to all but SSH (and `PUBLIC_TCP_PORTS`) |

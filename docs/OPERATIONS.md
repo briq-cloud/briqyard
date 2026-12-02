@@ -81,7 +81,7 @@ PRIVATE_ADDRESS=10.42.0.11/16 ALLOWED_CLIENTS=10.42.0.0/16 \
 bash bootstrap-host.sh
 ```
 
-It installs the packages (ZFS, nftables, conntrack-tools, e2fsprogs, gdisk) and checks for `choom` (util-linux, ADR 0111), caps the ZFS cache, loads KVM with `nested` off from the next boot (ADR 0087, on for a host that serves the `nested` class, ADR 0088; `briqyard doctor` warns while it is on, the daemon logs `kvm_nested`), turns swap off
+It installs the packages (ZFS, nftables, conntrack-tools, e2fsprogs, gdisk) and checks for `choom` (util-linux, ADR 0111), caps the ZFS cache and, on OpenZFS 2.4.1 or newer, enables blk-mq for newly instantiated zvols (ADR 0159), loads KVM with `nested` off from the next boot (ADR 0087, on for a host that serves the `nested` class, ADR 0088; `briqyard doctor` warns while it is on, the daemon logs `kvm_nested`), turns swap off
 for good, puts the API on the private network and closes the public interface when
 `PRIVATE_ADDRESS` is set, makes the pool encrypted (on the devices given, or on a file for a
 trial; ADR 0026), downloads Firecracker, its jailer and a guest kernel, installs the binaries
@@ -102,6 +102,7 @@ address (the host's `hosts:` entry, below).
 | `BRIQYARD_POOL_DEVICE` | none (a file, `BRIQYARD_POOL_FILE_GB`, 50) | One device, or two comma-separated for a mirror (ADR 0028): a partition, an empty disk, or a disk with the OS on part of it, whose largest free space (10 GB or more) becomes a `briqyard-pool` partition. Mounted, swap, RAID or LVM members, any filesystem and a pool not imported (a re-run with the pool exported: `zpool import byard`) are refused; nothing is overwritten |
 | `BRIQYARD_RELEASE`, `BRIQYARD_RELEASE_TOKEN` | `./bin` | Where the binaries are; each checked against the release's `SHA256SUMS-<arch>`. The token (contents read) fetches a private GitHub repository's release through its API |
 | `BRIQYARD_ARC_GB` | 10 % of memory, 1 to 16 | The ZFS cache's ceiling (`/etc/modprobe.d/briqyard-zfs.conf`); the daemon's default capacity leaves it out |
+| `BRIQYARD_ZVOL_BLK_MQ` | `1` | `0` writes `zvol_use_blk_mq=0` persistently and live, opting the host out of merged zvol requests. Only zvols instantiated afterward use the old path. Supply the override on every bootstrap that must preserve it. Values other than `0` and `1` are refused before host changes |
 | `PRIVATE_ADDRESS` | none | The host's address on a private network, with its prefix (`10.42.0.11/16`): `LISTEN`, the endpoints and `ADVERTISE` default to it, and the public interface takes SSH and `PUBLIC_TCP_PORTS` only (`nft list table inet briqyard_host`, loaded by `briqyard-firewall.service` at boot) |
 | `PRIVATE_INTERFACE` | none | Where `PRIVATE_ADDRESS` is put (netplan, `/etc/netplan/60-briqyard-private.yaml`) when no interface has it yet |
 | `WIREGUARD_PEERS` | none | With `PRIVATE_ADDRESS` and no `PRIVATE_INTERFACE`: the host has no private network and joins the host plane over WireGuard (`briqyard0`, ADR 0113). Comma-separated `PUBLIC_KEY\|TUNNEL_ADDRESS\|ENDPOINT[:PORT]`; the host makes its own key and prints the public one |
@@ -399,6 +400,8 @@ stopped and masked, `zfs_arc_max` set. A binary replaced without it (by hand) le
 `memory_protection` true (`supervisor_oom_preference_unset`, `host_swap_enabled`,
 `arc_ceiling_unverified`, …): the host serves its machines, takes nothing new, and the fleet
 places nothing there. Run the bootstrap, or the missing step, and the condition clears on the next tick.
+
+On OpenZFS 2.4.1 or newer, `== zfs cache` also writes `zvol_use_blk_mq=1` to `/etc/modprobe.d/briqyard-zfs.conf` and to the live module parameter. Older versions warn and do not enable blk-mq because early blk-mq flush handling is unsafe; unrecognized versions are not enabled either ([ADR 0159](adr/0159-zvol-blk-mq.md)). A fleet host upgrade applies the default enable during its activate phase, but cannot pass the override. Run `bootstrap-host.sh` directly with `BRIQYARD_ZVOL_BLK_MQ=0` to opt out or revert afterward. Supply it on every direct bootstrap that must preserve the opt-out: the step writes an explicit `0` persistently and live, including over an earlier `1`. OpenZFS reads the parameter when it allocates a zvol's block-device minor, not when the drive opens. Existing zvols keep their old mode until a reboot, a pool re-import or volume re-creation, so a host can run both modes temporarily.
 
 A preparation failure leaves admission unchanged and returns its reason. After admission withdrawal, a failure leaves the host `draining` with the reason in its note: fix it, then
 `briqyard host undrain <id>`. `--all` stops at the first failure and names the hosts left. One
