@@ -229,11 +229,11 @@ tests:
   interval: 1m
   input_series:
   - series: briqyard_memory_mb{host="h-small",region="test-region",kind="used"}
-    values: 45000+0x1
+    values: 50400+0x1
   - series: briqyard_memory_mb{host="h-small",region="test-region",kind="capacity"}
     values: 56000+0x1
   - series: briqyard_memory_mb{host="h-large",region="test-region",kind="used"}
-    values: 20000+0x1
+    values: 51300+0x1
   - series: briqyard_memory_mb{host="h-large",region="test-region",kind="capacity"}
     values: 114000+0x1
   promql_expr_test:
