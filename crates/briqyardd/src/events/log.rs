@@ -336,7 +336,10 @@ mod tests {
         let lost = ev.emit(Ev::normal(reason::STOPPED, "c")).unwrap();
         assert_eq!(lost, 3, "the event went out with its seq");
         let after = ev.log_id();
-        assert_ne!(after, before, "a log that lost a line is not the one a cursor was in");
+        assert_ne!(
+            after, before,
+            "a log that lost a line is not the one a cursor was in"
+        );
         // A reader that saw seq 3 holds (before, 3). The log reopened has two lines and gives
         // out 3 again, for another event: the reader sees another log, never a silent gap.
         drop(ev);
