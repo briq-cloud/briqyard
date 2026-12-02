@@ -31,7 +31,7 @@ With the unchanged hard allowance of guest + 256 MiB, high is guest + 192 MiB. `
 | 4096 | 4288 | 1.5% | 14 ms |
 | 8192 and above | ≥ 8384 | ≤ 0.8% | 0 ms: below the floor, so skipped |
 
-These are kernel-formula calculations, not measured disk throughput. Reclaim and writeback normally reduce usage before the worst case. Once high exceeds about 5120 MiB (guest memory around 4.9 GiB), the computed penalty for a nominal 64-page batch at the hard ceiling is at most 10 ms and the throttle sleeps zero time; the kernel multiplies the penalty by the pages a task accumulated over high, so a larger batch can still sleep. The band is material on small guests and only earlier reclaim plus a lower dirty threshold on large ones.
+These are kernel-formula calculations, not measured disk throughput. Reclaim and writeback normally reduce usage before the worst case. Once high exceeds about 5120 MiB (guest memory around 4.9 GiB), the computed penalty for a nominal 64-page batch at the hard ceiling is at most 10 ms and the throttle sleeps zero time; the kernel multiplies the penalty by the pages a task accumulated over high, so a larger batch can still sleep. The band is material on small guests; on large ones it is mostly earlier reclaim and a lower dirty threshold.
 
 The Sync drive engine charges buffered writes on Firecracker's device-model event-loop thread. That same thread serves virtio-net, vsock and the Firecracker API, so high delays can stall guest network, exec, probes and daemon calls. Stalled writeback can already delay this thread through dirty throttling; qualification must compare the new worst-case latency and restart behavior rather than treating throughput alone as success.
 
