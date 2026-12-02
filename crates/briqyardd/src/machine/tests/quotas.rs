@@ -580,7 +580,10 @@ async fn a_rename_waits_for_the_quota_turn_and_a_write_after_it_is_judged_after_
     );
 }
 
-#[tokio::test]
+// Ordered by the turn: it is held while the write and then the rename queue for it, each
+// settled before the next is spawned, and a tokio mutex hands it on in that order. The test
+// needs the current-thread runtime for the settling to be deterministic.
+#[tokio::test(flavor = "current_thread")]
 async fn a_write_ahead_of_a_rename_goes_with_the_namespace() {
     let h = harness("10.64.0.0/22", 4096).await;
     h.ready().await;

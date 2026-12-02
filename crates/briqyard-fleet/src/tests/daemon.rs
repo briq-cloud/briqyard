@@ -725,7 +725,7 @@ pub(super) async fn start_daemon_on(
         let evs = d.events.lock().unwrap().clone();
         let last = evs.last().map_or(0, |e| e.seq);
         if since > last {
-            return err(StatusCode::GONE, "gone", "past the last event").into_response();
+            return (log, err(StatusCode::GONE, "gone", "past the last event")).into_response();
         }
         let mut page: Vec<api::Event> = evs
             .into_iter()

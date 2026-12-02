@@ -147,16 +147,24 @@ fn events_query(q: EventsQuery) -> Result<(u64, Filter), MError> {
 
 /// Events after a cursor (ADR 0019); with `watch=true`, those and each new one, kept open as
 /// NDJSON.
-pub(super) async fn events(
-    State(st): S,
-    Query(q): Query<EventsQuery>,
-) -> Result<Response, AppError> {
+/// Every answer, an error's too, names the log: a 410 `gone` is where a reader that holds a
+/// cursor needs to see whether it is another log's.
+pub(super) async fn events(State(st): S, Query(q): Query<EventsQuery>) -> Response {
+    let mut resp = match events_answer(&st, q).await {
+        Ok(resp) => resp,
+        Err(refused) => refused.into_response(),
+    };
+    if let Ok(v) = HeaderValue::from_str(st.mgr.events().log_id()) {
+        resp.headers_mut().insert(api::LOG_HEADER, v);
+    }
+    resp
+}
+
+async fn events_answer(st: &AppState, q: EventsQuery) -> Result<Response, AppError> {
     let (watch, limit) = (q.watch, api::events_limit(q.limit));
     let (since, f) = events_query(q)?;
-    let log = st.mgr.events().log_id().to_owned();
     if !watch {
-        let page = st.mgr.events_page(since, f, limit).await?;
-        return Ok(([(api::LOG_HEADER, log)], Json(page)).into_response());
+        return Ok(Json(st.mgr.events_page(since, f, limit).await?).into_response());
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(16);
     st.mgr
@@ -164,11 +172,7 @@ pub(super) async fn events(
         .watch(since, f, tx)
         .await
         .map_err(crate::machine::gone)?;
-    let mut resp = ndjson(rx);
-    if let Ok(v) = HeaderValue::from_str(&log) {
-        resp.headers_mut().insert(api::LOG_HEADER, v);
-    }
-    Ok(resp)
+    Ok(ndjson(rx))
 }
 
 #[cfg(test)]
@@ -208,7 +212,7 @@ mod tests {
         assert!(query("host=").is_err());
     }
 
-    async fn read(state: &Arc<AppState>, q: &str) -> Result<Response, AppError> {
+    async fn read(state: &Arc<AppState>, q: &str) -> Response {
         let uri: axum::http::Uri = format!("/v1/events?{q}").parse().unwrap();
         events(
             State(state.clone()),
@@ -245,7 +249,7 @@ mod tests {
             "watch=true",
             "watch=true&reason=created",
         ] {
-            let resp = read(&st, q).await.ok().expect("answered");
+            let resp = read(&st, q).await;
             assert_eq!(resp.status(), StatusCode::OK, "{q}");
             assert_eq!(
                 resp.headers()
@@ -255,7 +259,24 @@ mod tests {
                 "{q}"
             );
         }
-        assert!(read(&st, "host=h1").await.is_err());
+        // An error names it too: a 410 is where a reader holding a cursor must see whether the
+        // log is another one.
+        for (q, status) in [
+            ("since=999", StatusCode::GONE),
+            ("watch=true&since=999", StatusCode::GONE),
+            ("host=h1", StatusCode::BAD_REQUEST),
+            ("reason=nonsense", StatusCode::BAD_REQUEST),
+        ] {
+            let resp = read(&st, q).await;
+            assert_eq!(resp.status(), status, "{q}");
+            assert_eq!(
+                resp.headers()
+                    .get(api::LOG_HEADER)
+                    .and_then(|v| v.to_str().ok()),
+                Some(log.as_str()),
+                "{q}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -266,10 +287,7 @@ mod tests {
         let ev = st.mgr.events().clone();
         ev.emit(Ev::normal(api::reason::CREATED, "before"));
         ev.emit(Ev::normal(api::reason::STOPPED, "backlog"));
-        let resp = read(&st, "watch=true&reason=stopped,destroyed")
-            .await
-            .ok()
-            .expect("answered");
+        let resp = read(&st, "watch=true&reason=stopped,destroyed").await;
         ev.emit(Ev::normal(api::reason::STARTED, "skipped"));
         ev.emit(Ev::normal(api::reason::STOPPED, "live"));
         let mut lines = resp.into_body().into_data_stream();

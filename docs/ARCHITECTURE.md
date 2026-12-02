@@ -380,7 +380,7 @@ A quota has a `version` (`NamespaceRec.quota_version`, ADR 0161): every write mo
 again starts at a random odd one, as a record from before versions is given at load, so a version read before a delete never matches the new namespace. A `PUT`
 with `If-Match` compares it, writes the record and answers the new version in one step under
 `quota_writes`, inside the admission guard a namespace delete takes for writing; a write that waited
-its turn, its client gone, is judged when it runs; a namespace rename (a move) takes the same lock, so a write racing it is judged before or after it. A moved version is 409 `conflict` with the quota as it
+its turn, its client gone, is judged when it runs; a namespace rename (a move) takes the same lock, so a write racing it is judged before or after it. The lock is the host's, not a namespace's: a rename holds it across its meter, its records and the wait for the machine to be stopped, so a quota write queues behind any namespace move. A moved version is 409 `conflict` with the quota as it
 is; a namespace that does not exist is 404 and is not made. Through the fleet a conditional `PUT` to a
 namespace with no host is 404 before any placement. Without the header a `PUT` is as before.
 

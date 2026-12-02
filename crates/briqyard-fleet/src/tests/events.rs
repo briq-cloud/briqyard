@@ -50,10 +50,16 @@ async fn a_scoped_read_goes_to_one_host_with_its_own_cursor() {
         "{body}"
     );
     // The host's refusal passes through: a cursor past its log.
-    let (s, _, body) = call(&f.st, "GET", "/v1/events?namespace=t1&since=9", "api", None).await;
+    let (s, headers, body) =
+        call(&f.st, "GET", "/v1/events?namespace=t1&since=9", "api", None).await;
     assert_eq!(
         (s, json(&body)["code"].as_str()),
         (StatusCode::GONE, Some("gone"))
+    );
+    assert_eq!(
+        headers[api::LOG_HEADER],
+        "log-d1",
+        "a refusal names the log too"
     );
 }
 
