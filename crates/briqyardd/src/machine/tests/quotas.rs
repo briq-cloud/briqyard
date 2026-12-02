@@ -955,6 +955,21 @@ async fn a_rename_that_could_not_be_written_is_fenced_until_a_restart_resolves_w
                 );
             }
         }
+        // The name the machine left is not made again over the record that may hold a quota,
+        // and neither name is removed, until a restart.
+        let remade = h.m.create_made(h.request("b")).await;
+        assert!(
+            matches!(remade, Err(MError::QuotaUnsynced(_))),
+            "{pass}: {:?}",
+            remade.map(|m| m.id)
+        );
+        for name in ["t1", "t2"] {
+            let removed = h.m.delete_namespace(name).await;
+            assert!(
+                matches!(removed, Err(MError::QuotaUnsynced(_))),
+                "{pass} {name}: {removed:?}"
+            );
+        }
         // A new process, over what reached the disk and nothing the old one did afterwards.
         h.m.inner.machines.lock().unwrap().clear();
         h.m.inner.namespaces.lock().unwrap().clear();

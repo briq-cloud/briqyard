@@ -176,6 +176,26 @@ async fn a_quota_write_the_host_refuses_leaves_no_pin_and_the_namespace_goes_whe
 }
 
 #[tokio::test]
+async fn a_first_quota_write_a_host_may_have_applied_keeps_its_pin_and_the_retry_goes_to_the_same_host(
+) {
+    let (f, ds) = fleet_in_regions(&["gra"]).await;
+    for (status, code) in [
+        (StatusCode::SERVICE_UNAVAILABLE, "quota_unsynced"),
+        (StatusCode::CONFLICT, "conflict"),
+        (StatusCode::BAD_GATEWAY, "host_unreachable"),
+    ] {
+        *ds[0].stub.quota_refusal.lock().unwrap() = Some((status, code));
+        let (s, _, body) = put_quota(&f, "/v1/namespaces/t5/quota?region=gra", None, 1).await;
+        assert_eq!(s, status, "{body}");
+        assert_eq!(pinned(&f.st, "t5").as_deref(), Some("d1"), "{code}");
+    }
+    *ds[0].stub.quota_refusal.lock().unwrap() = None;
+    let (s, headers, body) = put_quota(&f, "/v1/namespaces/t5/quota", None, 1).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(headers["x-briqyard-host"], "d1");
+}
+
+#[tokio::test]
 async fn labels_are_passed_to_the_hosts_and_a_listing_stays_whole() {
     let (f, ds) = fleet_with_daemons(2).await;
     let label = |d: &Running, namespace: &str, name: &str, app: &str| {

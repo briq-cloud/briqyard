@@ -34,6 +34,17 @@ impl Manager {
             .ok_or_else(|| anyhow!("no namespace subnet left"))
     }
 
+    /// A name whose rename could not be written is not made again: a fresh record would
+    /// replace the on-disk one that may hold a quota already acknowledged.
+    pub(super) fn refuse_unresolved_rename(&self, id: &str) -> Result<(), MError> {
+        if self.inner.rename_unresolved.lock().unwrap().contains(id) {
+            return Err(MError::QuotaUnsynced(format!(
+                "namespace {id}: a rename could not be written; restart the daemon before this name is made or removed"
+            )));
+        }
+        Ok(())
+    }
+
     /// The namespace `id`, made if it does not exist. Namespaces are made in parallel, one
     /// namespace once: `namespace_create` is held only to choose and reserve the subnet index,
     /// so two namespaces made together never read the same free index; the bridge and the
@@ -46,6 +57,7 @@ impl Manager {
         if let Some(t) = self.inner.namespaces.lock().unwrap().get(id) {
             return Ok(t.clone());
         }
+        self.refuse_unresolved_rename(id)?;
         let _turn = self.inner.namespace_turns.take(id, "").await;
         let (t, reserved) = {
             let _picking = self.inner.namespace_create.lock().await;

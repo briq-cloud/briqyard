@@ -190,6 +190,10 @@ pub enum MError {
 
 impl From<anyhow::Error> for MError {
     fn from(e: anyhow::Error) -> Self {
+        let e = match e.downcast::<MError>() {
+            Ok(refusal) => return refusal,
+            Err(e) => e,
+        };
         match e.downcast::<NamespaceProtected>() {
             Ok(p) => MError::NamespaceProtected(p),
             Err(e) => MError::Other(e),

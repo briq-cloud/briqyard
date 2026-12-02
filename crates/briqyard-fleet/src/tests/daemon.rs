@@ -52,6 +52,8 @@ pub(super) struct Daemon {
     pub(super) quota_route_says: Mutex<Option<(&'static str, &'static str)>>,
     /// Whether its route of a version answers a 307 to the plain route.
     pub(super) quota_redirects: std::sync::atomic::AtomicBool,
+    /// An answer its quota PUT gives before it looks at the request: a status and an error code.
+    pub(super) quota_refusal: Mutex<Option<(StatusCode, &'static str)>>,
     pub(super) sandbox_lookup: Mutex<Option<(StatusCode, serde_json::Value)>>,
     pub(super) sandbox_lookups: Mutex<Vec<api::SandboxRequestLookup>>,
     pub(super) snapshots: Mutex<Vec<api::Snapshot>>,
@@ -198,6 +200,7 @@ pub(super) async fn start_daemon_on(
         quota_rolled_back: std::sync::atomic::AtomicBool::new(false),
         quota_route_says: Mutex::new(None),
         quota_redirects: std::sync::atomic::AtomicBool::new(false),
+        quota_refusal: Mutex::new(None),
         sandbox_lookup: Mutex::new(None),
         sandbox_lookups: Mutex::new(vec![]),
         snapshots: Mutex::new(vec![]),
@@ -374,6 +377,10 @@ pub(super) async fn start_daemon_on(
         headers: HeaderMap,
         Json(q): Json<api::Quota>,
     ) -> Response {
+        let refusal = *d.quota_refusal.lock().unwrap();
+        if let Some((status, code)) = refusal {
+            return err(status, code, "refused").into_response();
+        }
         let at = headers
             .get(header::IF_MATCH)
             .filter(|_| !d.quota_rolled_back.load(Ordering::SeqCst))
