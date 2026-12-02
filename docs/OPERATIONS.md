@@ -814,7 +814,11 @@ registry backups, operator archives and local backing/reference scopes are exclu
   `--machines N --memory-mb N --vcpus N --disk-gb N` puts exactly those (the control plane sets
   them). `version` in the answer is what `--if-match <version>` compares: the write lands only on that
   version (409 with the quota as it is when it moved, 404 and nothing made for a namespace that does not
-  exist; ADR 0161). A refusal is a `quota_exceeded` warning in `briqyard events --namespace <namespace>`.
+  exist; ADR 0161). The CLI sends it to `PUT /v1/namespaces/<id>/quota/at/<version>` (the fleet's ingress
+  serves it too), and an ingress or host that lacks that route is `capability_unsupported` with nothing
+  written; a bare `If-Match` on `PUT .../quota` stays but is not safe against a server rolled back after its
+  status was read. 503 `quota_unsynced`: the revision's directory sync failed (or the startup one did), so no
+  answer about that namespace's quota is certified: retry. A refusal is a `quota_exceeded` warning in `briqyard events --namespace <namespace>`.
   `briqyard events --reason a,b` keeps those reasons; `--host <id>` through a fleet reads one host.
 - A shell in a machine (ADR 0029): `briqyard machine exec -it <id> -- sh`; `-i` alone for a pipe.
   Each session is a `session_opened` event (`briqyard events --machine <id>`) and an `exec
