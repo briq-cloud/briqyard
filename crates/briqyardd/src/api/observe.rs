@@ -89,6 +89,8 @@ pub(super) struct EventsQuery {
     machine: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
+    /// A comma-separated list of reasons: any of them.
+    reason: Option<String>,
     limit: Option<usize>,
     #[serde(default)]
     watch: bool,
@@ -114,12 +116,56 @@ fn events_query(q: EventsQuery) -> Result<(u64, Filter), MError> {
             )));
         }
     }
+    let mut reasons = Vec::new();
+    for r in q.reason.iter().flat_map(|l| l.split(',')) {
+        let r = r.trim();
+        if r.is_empty() {
+            continue;
+        }
+        if !api::reason::ALL.contains(&r) {
+            return Err(MError::Invalid(format!(
+                "reason {r:?}: want a comma-separated list of the reasons of ADR 0019"
+            )));
+        }
+        reasons.push(r.to_owned());
+    }
     let f = Filter {
         namespace: q.namespace,
         machine: q.machine,
         kind: q.kind,
+        reasons,
     };
     Ok((since, f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query(q: &str) -> Result<(u64, Filter), MError> {
+        let uri: axum::http::Uri = format!("/v1/events?{q}").parse().unwrap();
+        events_query(Query::<EventsQuery>::try_from_uri(&uri).unwrap().0)
+    }
+
+    #[test]
+    fn reason_is_a_comma_list_of_the_reasons_there_are() {
+        assert!(query("").unwrap().1.reasons.is_empty());
+        assert!(query("reason=").unwrap().1.reasons.is_empty());
+        assert_eq!(
+            query("reason=quota_exceeded").unwrap().1.reasons,
+            ["quota_exceeded"]
+        );
+        let (since, f) = query("since=5&reason=started,%20stopped,&type=normal").unwrap();
+        assert_eq!(
+            (since, f.reasons, f.kind.as_deref()),
+            (5, vec!["started".into(), "stopped".into()], Some("normal"))
+        );
+        // A reason this daemon does not have is refused, so a reader asking an older host for a
+        // newer reason learns it instead of getting every event.
+        let e = query("reason=started,nonsense").unwrap_err();
+        assert!(matches!(e, MError::Invalid(_)), "{e:?}");
+        assert!(e.to_string().contains(r#""nonsense""#), "{e}");
+    }
 }
 
 /// Events after a cursor (ADR 0019); with `watch=true`, those and each new one, kept open as
@@ -130,8 +176,10 @@ pub(super) async fn events(
 ) -> Result<Response, AppError> {
     let (watch, limit) = (q.watch, api::events_limit(q.limit));
     let (since, f) = events_query(q)?;
+    let log = st.mgr.events().log_id().to_owned();
     if !watch {
-        return Ok(Json(st.mgr.events_page(since, f, limit).await?).into_response());
+        let page = st.mgr.events_page(since, f, limit).await?;
+        return Ok(([(api::LOG_HEADER, log)], Json(page)).into_response());
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(16);
     st.mgr
@@ -139,5 +187,9 @@ pub(super) async fn events(
         .watch(since, f, tx)
         .await
         .map_err(crate::machine::gone)?;
-    Ok(ndjson(rx))
+    let mut resp = ndjson(rx);
+    if let Ok(v) = HeaderValue::from_str(&log) {
+        resp.headers_mut().insert(api::LOG_HEADER, v);
+    }
+    Ok(resp)
 }

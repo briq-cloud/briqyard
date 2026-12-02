@@ -46,6 +46,7 @@ impl Events {
         let (tx, _) = broadcast::channel(WATCH_BUFFER);
         Ok(Self {
             inner: Arc::new(Shared {
+                log_id: log_id(dir)?,
                 log: Mutex::new(Log {
                     dir: dir.to_path_buf(),
                     seq,
@@ -59,6 +60,11 @@ impl Events {
                 closing: watch::channel(false).0,
             }),
         })
+    }
+
+    /// The identity of this log (ADR 0161), the same for as long as its directory lives.
+    pub fn log_id(&self) -> &str {
+        &self.inner.log_id
     }
 
     /// The seq goes on from at least `seq`: a machine's record carries the seq of its last
@@ -427,12 +433,12 @@ mod tests {
         assert_eq!(ev.emit(Ev::normal(reason::CREATED, "")), Some(41));
         // The files are the daemon's alone.
         use std::os::unix::fs::PermissionsExt;
-        let f = std::fs::read_dir(dir.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        for f in ndjson_files(dir.path())
+            .into_iter()
+            .chain([dir.path().join("log_id")])
+        {
+            assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]
@@ -500,8 +506,7 @@ mod tests {
         assert_eq!(all(&ev, 0), [7, 8, 9]);
         // The newest file stays, however old and however many: the last seq is in it.
         assert_eq!(ev.prune(t("2027-01-01T00:00:00Z"), 7, 1).unwrap(), 0);
-        let files = std::fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(files, 1);
+        assert_eq!(ndjson_files(dir.path()).len(), 1);
         drop(ev);
         let ev = Events::open(dir.path()).unwrap();
         assert_eq!(ev.emit(Ev::normal(reason::CREATED, "")), Some(10));

@@ -65,6 +65,32 @@ pub(super) fn cut_torn_tail(p: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The identity of the log in `dir`: read from `log_id`, or made there when the log has none
+/// (a new directory, or a host from before it).
+pub(super) fn log_id(dir: &Path) -> Result<String> {
+    let p = dir.join("log_id");
+    if let Ok(text) = std::fs::read_to_string(&p) {
+        let id = text.trim();
+        if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(id.to_owned());
+        }
+    }
+    let id = hex::encode(rand::random::<[u8; 16]>());
+    let tmp = dir.join("log_id.tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("write {}", tmp.display()))?;
+    f.write_all(id.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, &p).with_context(|| format!("write {}", p.display()))?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(id)
+}
+
 /// A message as kept: at most `MAX_MESSAGE` bytes, cut on a character.
 pub(super) fn bounded(mut s: String) -> String {
     if s.len() > MAX_MESSAGE {
@@ -206,12 +232,7 @@ mod tests {
         ev.emit(Ev::normal(reason::CREATED, "a"));
         ev.emit(Ev::normal(reason::STARTED, "b"));
         drop(ev);
-        let file = std::fs::read_dir(dir.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+        let file = ndjson_files(dir.path()).remove(0);
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(&file)
@@ -230,13 +251,82 @@ mod tests {
     }
 
     #[test]
+    fn a_reason_filter_keeps_the_reasons_listed_and_none_keeps_every_one() {
+        let (_dir, ev) = open();
+        ev.emit(Ev::normal(reason::CREATED, "a"));
+        ev.emit(Ev::normal(reason::STARTED, "b"));
+        ev.emit(Ev::warning(reason::BOOT_FAILED, "c"));
+        ev.emit(Ev::normal(reason::STOPPED, "d"));
+        let by = |reasons: &[&str], since, limit| {
+            let f = Filter {
+                reasons: reasons.iter().map(|r| r.to_string()).collect(),
+                ..Default::default()
+            };
+            ev.read(since, &f, limit).unwrap()
+        };
+        let seqs = |p: &Page| p.events.iter().map(|e| e.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(&by(&[], 0, 100)), [1, 2, 3, 4]);
+        assert_eq!(seqs(&by(&["started", "stopped"], 0, 100)), [2, 4]);
+        assert_eq!(seqs(&by(&["boot_failed"], 0, 100)), [3]);
+        assert_eq!(seqs(&by(&["boot_failed"], 3, 100)), Vec::<u64>::new());
+        // A full page's cursor is its last event, a short one's the log's last seq.
+        let page = by(&["started", "stopped"], 0, 1);
+        assert_eq!((seqs(&page), page.next), (vec![2], 2));
+        let rest = by(&["started", "stopped"], page.next, 1);
+        assert_eq!((seqs(&rest), rest.next), (vec![4], 4));
+        let none = by(&["destroyed"], 0, 100);
+        assert_eq!((seqs(&none), none.next), (vec![], 4));
+        // With the type, both must hold.
+        let f = Filter {
+            kind: Some("warning".into()),
+            reasons: vec!["started".into(), "boot_failed".into()],
+            ..Default::default()
+        };
+        assert_eq!(ev.read(0, &f, 100).unwrap().events.len(), 1);
+    }
+
+    #[test]
+    fn the_log_has_an_identity_that_lives_as_long_as_its_directory() {
+        let (dir, ev) = open();
+        let id = ev.log_id().to_owned();
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+        ev.emit(Ev::normal(reason::CREATED, "a"));
+        drop(ev);
+        // The same log read back is the same log.
+        let ev = Events::open(dir.path()).unwrap();
+        assert_eq!(ev.log_id(), id);
+        assert_eq!(all(&ev, 0), [1]);
+        // Another directory is another log, whatever its seq has reached.
+        let (_other, fresh) = open();
+        assert_ne!(fresh.log_id(), id);
+        // A directory with events and no identity (a host from before it) gets one and keeps it.
+        drop(ev);
+        std::fs::remove_file(dir.path().join("log_id")).unwrap();
+        let ev = Events::open(dir.path()).unwrap();
+        let made = ev.log_id().to_owned();
+        assert_ne!(made, id);
+        drop(ev);
+        assert_eq!(Events::open(dir.path()).unwrap().log_id(), made);
+        // A file that is not an identity is made again, never trusted.
+        std::fs::write(dir.path().join("log_id"), "not an id").unwrap();
+        let ev = Events::open(dir.path()).unwrap();
+        assert_eq!(ev.log_id().len(), 32);
+        assert_eq!(
+            all(&ev, 0),
+            [1],
+            "its events are not read as the identity's"
+        );
+    }
+
+    #[test]
     fn a_clock_that_steps_back_stays_in_the_newest_file() {
         let (dir, ev) = open();
         logged_at(&ev, "2026-10-20T15:00:00Z", 1);
         logged_at(&ev, "2026-10-20T14:00:00Z", 1);
-        let names: Vec<String> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        let names: Vec<String> = ndjson_files(dir.path())
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["2026-10-20T15.ndjson"]);
         assert_eq!(all(&ev, 0), [1, 2]);

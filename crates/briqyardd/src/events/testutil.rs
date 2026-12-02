@@ -7,6 +7,17 @@ pub(super) fn open() -> (tempfile::TempDir, Events) {
     (dir, ev)
 }
 
+/// The event files of a log directory, by name (its identity file is not one).
+pub(super) fn ndjson_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "ndjson"))
+        .collect();
+    files.sort();
+    files
+}
+
 pub(super) fn t(s: &str) -> DateTime<Utc> {
     s.parse().unwrap()
 }
