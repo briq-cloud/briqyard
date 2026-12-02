@@ -4,9 +4,20 @@ use briqyard_api::host_process::OomClass;
 
 const RECLAIM_BAND_MB: u32 = 64;
 
-/// Keep the throttling boundary 64 MiB below the hard ceiling (ADR 0160).
+/// Keep the throttling boundary 64 MiB below the hard ceiling (ADR 0160); none without room for it.
 pub(super) fn high_mb(ceiling_mb: u32) -> Option<u32> {
-    ceiling_mb.checked_sub(RECLAIM_BAND_MB)
+    ceiling_mb.checked_sub(RECLAIM_BAND_MB).filter(|mb| *mb > 0)
+}
+
+/// The same band below a live ceiling's exact bytes.
+#[cfg(any(target_os = "linux", test))]
+fn high_bytes(ceiling: &str) -> Option<u64> {
+    ceiling
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_sub(u64::from(RECLAIM_BAND_MB) << 20)
+        .filter(|bytes| *bytes > 0)
 }
 
 #[derive(Clone, Debug)]
@@ -100,10 +111,8 @@ fn enforce_at(
     if !process.in_group(&leaf) {
         return report;
     }
-    let charge = group
-        .read(c"memory.max")
-        .ok()
-        .and_then(|value| ceiling_mb(&value));
+    let live_max = group.read(c"memory.max").ok();
+    let charge = live_max.as_deref().and_then(ceiling_mb);
     report.charge_mb = charge.map_or(u32::MAX, |live| expected_mb.max(live));
     if process.score(class).is_err()
         || group.write(c"memory.oom.group", b"1").is_err()
@@ -111,9 +120,10 @@ fn enforce_at(
     {
         return report;
     }
-    let high = charge
-        .and_then(high_mb)
-        .map(|mb| ((mb as u64) << 20).to_string());
+    let high = live_max
+        .as_deref()
+        .and_then(high_bytes)
+        .map(|bytes| bytes.to_string());
     let high_ok = high.as_ref().is_none_or(|value| {
         group
             .write_nonblocking(c"memory.high", value.as_bytes())
@@ -445,6 +455,27 @@ mod tests {
         assert_eq!(
             fs::read_to_string(group.join("memory.high")).unwrap(),
             "436207616"
+        );
+    }
+
+    #[test]
+    fn the_band_is_measured_from_the_exact_live_ceiling() {
+        let temp = tempfile::tempdir().unwrap();
+        let proc = temp.path().join("proc");
+        process(&proc, 7);
+        let group = cgroup(temp.path());
+        let apply = || enforce_at("m_owned", &proc, temp.path(), true, 512, OomClass::Machine);
+        fs::write(group.join("memory.max"), "502792192").unwrap();
+        assert_eq!(apply().charge_mb, 512);
+        assert_eq!(
+            fs::read_to_string(group.join("memory.high")).unwrap(),
+            "435683328"
+        );
+        fs::write(group.join("memory.max"), "67108864").unwrap();
+        apply();
+        assert_eq!(
+            fs::read_to_string(group.join("memory.high")).unwrap(),
+            "435683328"
         );
     }
 

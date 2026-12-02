@@ -653,6 +653,15 @@ fn every_guest_size_reclaims_before_its_hard_ceiling() {
 }
 
 #[test]
+fn a_ceiling_without_room_for_the_band_gets_no_high() {
+    assert_eq!(memory::high_mb(0), None);
+    assert_eq!(memory::high_mb(63), None);
+    assert_eq!(memory::high_mb(64), None);
+    assert_eq!(memory::high_mb(65), Some(1));
+    assert_eq!(memory::high_mb(384), Some(320));
+}
+
+#[test]
 fn the_pid_file_is_read_once_and_must_be_there() {
     let root = tempfile::tempdir().unwrap();
     let err = jailed_pid(root.path()).unwrap_err();

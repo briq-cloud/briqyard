@@ -96,7 +96,7 @@ if [ "$pending" = 0 ]; then
     ceiling=$(sudo cat "$leaf/memory.max" 2>/dev/null)
     actual=$(sudo cat "$leaf/memory.high" 2>/dev/null)
     case "$ceiling" in ''|*[!0-9]*) fail "$id has no readable hard ceiling: $ceiling"; continue ;; esac
-    expected=$(( (((ceiling + 1048575) / 1048576 - 64) * 1048576) ))
+    expected=$(( ceiling - 67108864 ))
     check_eq "$id reclaims 64 MiB below its hard ceiling" "$actual" "$expected"
   done
   # A known machine that is not running (stopped, suspended, in error) keeps no leaf.
