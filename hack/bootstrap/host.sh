@@ -591,7 +591,7 @@ done
   probe=/sys/fs/cgroup/briqyard-memory-check-$$
   mkdir "$probe" || fail "cannot verify memory cgroup controls"
   trap 'rmdir "$probe" 2>/dev/null || true' EXIT
-  for control in memory.max memory.oom.group memory.swap.max memory.events.local; do
+  for control in memory.max memory.high memory.oom.group memory.swap.max memory.events.local; do
     [ -e "$probe/$control" ] || fail "missing memory cgroup control: $control"
   done
 )

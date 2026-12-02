@@ -279,6 +279,10 @@ pub(super) fn jailer_args(j: &Jail, id: &str, binary: &Path) -> Vec<std::ffi::Os
     if j.memory_mb > 0 {
         args.push("--cgroup".into());
         args.push(format!("memory.max={}", (j.memory_mb as u64) << 20).into());
+        if let Some(high_mb) = super::memory::high_mb(j.memory_mb) {
+            args.push("--cgroup".into());
+            args.push(format!("memory.high={}", (high_mb as u64) << 20).into());
+        }
         for value in ["memory.oom.group=1", "memory.swap.max=0"] {
             args.push("--cgroup".into());
             args.push(value.into());
