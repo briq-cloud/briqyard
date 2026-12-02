@@ -7,11 +7,12 @@ import subprocess
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "hack/monitoring/alert-tests.yaml"
 SOURCE = ROOT / "hack/monitoring/grafana/alerting.yaml"
-# Each rule the fixtures cover, with the `for` and the threshold its Grafana evaluation must keep.
+# Each rule the fixtures cover, with the `for`, the threshold and the severity its Grafana evaluation must keep.
 UIDS = {
-    "briqyard-out-of-room": ("0s", {"type": "gt", "params": [0]}),
-    "briqyard-backup-failed": ("0s", {"type": "gt", "params": [0]}),
-    "briqyard-region-memory": ("10m", {"type": "gt", "params": [0.6]}),
+    "briqyard-out-of-room": ("0s", {"type": "gt", "params": [0]}, "warning"),
+    "briqyard-backup-failed": ("0s", {"type": "gt", "params": [0]}, "warning"),
+    "briqyard-region-memory-warning": ("10m", {"type": "gt", "params": [0.35]}, "warning"),
+    "briqyard-region-memory-critical": ("10m", {"type": "gt", "params": [0.6]}, "critical"),
 }
 
 
@@ -29,7 +30,7 @@ def check_binding(source, fixture):
         if (rule["condition"] != "C" or data["C"]["type"] != "threshold"
                 or data["C"]["expression"] != "A" or not data["A"]["instant"]
                 or len(data["C"]["conditions"]) != 1
-                or (rule["for"], evaluator) != UIDS[uid]
+                or (rule["for"], evaluator, rule["labels"]["severity"]) != UIDS[uid]
                 or rule["noDataState"] != "OK"
                 or rule["execErrState"] != "Error"):
             raise ValueError(f"review changed Grafana evaluation policy: {uid}")

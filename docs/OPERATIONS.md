@@ -1076,7 +1076,8 @@ To verify delivery without an alert, `python3 hack/monitoring-webhook-check.py` 
 | Creates refused: no room | `briqyard_fleet_unschedulable_total{resource=~"memory\|cpu\|disk"}` grew (the fleet's refusal, or a pinned namespace's full host): check regional capacity and host compatibility |
 | Creates refused: host under pressure | `{resource="pressure"}` grew: free the namespace's host |
 | Largest slot too small | a region's largest memory slot under `LARGEST_SLOT_MB` for 10 minutes |
-| Region memory over 60 % | a region's `briqyard_memory_mb{kind="used"}` over its `kind="capacity"`, summed over its hosts, above 0.6 for 10 minutes: rolling a host out leaves the rest to carry all of it (ADR 0158) |
+| Region memory over 35 % | warning: a region's `briqyard_memory_mb{kind="used"}` over its `kind="capacity"`, summed over its hosts, above 0.35 for 10 minutes: about where a two-host region's runtime roll starts being refused (ADR 0158) |
+| Region memory over 60 % | critical: the same ratio above 0.6 for 10 minutes: more than the other host of a two-host region holds at the fill ceiling |
 
 **Creates refused: no room** covers memory, CPU time and disk placement refusals.
 CPU refusals also include hosts that do not report CPU-time capacity. Upgrade such a
