@@ -433,6 +433,9 @@ done
 PRIOR_KERNEL=$(sudo python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["kernel"])' "$RETAINED/config.yaml")
 PRIOR_KERNEL_SHA=$(sudo sha256sum "$PRIOR_KERNEL" | awk '{print $1}')
 sudo cp /etc/briqyard/config.yaml "$WORK/head-config.yaml" || die "head configuration capture"
+# Every bootstrap run applies the disk defaults (ADR 0155), so the retained configuration is compared as that run leaves it.
+sudo cp "$RETAINED/config.yaml" "$WORK/retained-config.yaml" || die "retained configuration copy"
+sudo bash -c 'source <(sed -n "/^runtime_disk_defaults() {/,/^}\$/p" "$1") && runtime_disk_defaults "$2"' bash "$HARNESS/bootstrap-host.sh" "$WORK/retained-config.yaml" || die "retained configuration with the disk defaults"
 # The destination is runner-owned; only the executable reads require root.
 # shellcheck disable=SC2024
 sudo sha256sum /usr/local/bin/briqyard{,d,-fleet} > "$WORK/head-binaries.sums" || die "head binary capture"
@@ -449,8 +452,8 @@ if [ "$rrc" = 0 ]; then
   for _ in $(seq 1 90); do briqyard status >/dev/null 2>&1 && break; sleep 1; done
   check "rollback installs the retained daemon" '[ "$(daemon_version)" = "$PREV_VER" ]'
   check "rollback hands over to a new daemon" '[ "$(systemctl show -p MainPID --value briqyardd)" != "$HEAD_PID" ]'
-  # Paths may be canonicalized to immutable files; all other settings and input bytes must match.
-  check "rollback restores retained configuration and runtime identity" 'sudo python3 - "$RETAINED/config.yaml" /etc/briqyard/config.yaml <<'\''PY'\''
+  # Paths may be canonicalized to immutable files; all other settings and input bytes must match, and the rollback adds nothing beyond the installer's disk defaults.
+  check "rollback restores the retained configuration, with the installer's disk defaults applied, and runtime identity" 'sudo python3 - "$WORK/retained-config.yaml" /etc/briqyard/config.yaml <<'\''PY'\''
 import hashlib, sys
 from pathlib import Path
 import yaml
@@ -476,7 +479,8 @@ if [ "$rrc" = 0 ]; then
   timeout 900 sudo env BRIQYARD_RELEASE="file://$HEAD_DIR" BRIQYARD_RUNTIME_CLASSES="$CLASSES" BRIQYARD_POOL_FILE_GB=40 BRIQYARD_ARC_GB=1 LISTEN=127.0.0.1:7420 \
     bash "$HARNESS/bootstrap-host.sh" > "$WORK/return-to-head.log" 2>&1 || die "return to head after supported rollback"
   for _ in $(seq 1 90); do briqyard status >/dev/null 2>&1 && break; sleep 1; done
-  check "the candidate serves again after rollback" '[ "$(daemon_version)" = "$HEAD_VER" ] && briqyard status >/dev/null && sudo cmp -s "$WORK/head-config.yaml" /etc/briqyard/config.yaml && sudo sha256sum -c --quiet "$WORK/head-binaries.sums"'
+  check "the candidate serves again after rollback" '[ "$(daemon_version)" = "$HEAD_VER" ] && briqyard status >/dev/null && sudo sha256sum -c --quiet "$WORK/head-binaries.sums"'
+  check "rolling forward again leaves the configuration byte-identical" 'sudo cmp -s "$WORK/head-config.yaml" /etc/briqyard/config.yaml'
   for id in $RUNNING; do
     was=$(awk -v i="$id" '$1 == i {print $2}' "$WORK/before")
     check "return to candidate preserves VMM process for $id" '[ "$(vmm "$id")" = "$was" ] && [ "$(briqyard machine get "$id" | jq -r .state)" = running ]'
