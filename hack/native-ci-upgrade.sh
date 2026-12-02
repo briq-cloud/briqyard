@@ -267,6 +267,8 @@ sudo rm -rf $R && sudo mkdir -p $R && sudo cp "$HEAD_DIR"/* $R/
 HEAD_VER=$(briqyard --version | awk '{print $2}')
 # The host bootstrap retains the previous daemon/configuration after the fleet-first step.
 sudo find /etc/briqyard -maxdepth 1 -type d -name 'rollback.*' | sort > "$WORK/rollback-before"
+root_disk() { sudo python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1])).get("root_disk_gb", 8))' /etc/briqyard/config.yaml; }
+OLD_ROOT=$(root_disk) || die "root size before the upgrade"
 t0=$SECONDS
 out=$(fleet host upgrade local --release "file://$R" 2>&1); urc=$?
 UPGRADE_SECONDS=$((SECONDS - t0))
@@ -317,15 +319,17 @@ check "the suspended machine stays suspended" '[ "$(briqyard machine get "$SUS" 
 briqyard machine start "$SUS" >/dev/null 2>&1
 check "the suspended machine resumes with its memory" 'wait_running "$SUS" && [ "$(briqyard machine exec "$SUS" -- cat /dev/shm/mark)" = memory-mark ] && [ "$(briqyard events --machine "$SUS" | awk "\$4 == \"resumed\"" | wc -l)" = 1 ]'
 
-# ADR 0101: a seed is bound to the init's digest. Same digest: the clone is accepted. Another: the
-# templates are off and the clone is refused, with a client error that says so, never a 5xx.
-echo "   init digest previous ${OLD_INIT:0:12}, head ${NEW_INIT:0:12}"
+# ADR 0101: a seed is bound to the init's digest and to the host's root size (ADR 0155: the
+# upgrade lifts an 8 GB root to 20). Both unchanged: the clone is accepted. Either changed: the
+# clone is refused, with a client error that says so, never a 5xx.
+NEW_ROOT=$(root_disk) || die "root size after the upgrade"
+echo "   init digest previous ${OLD_INIT:0:12}, head ${NEW_INIT:0:12}; root ${OLD_ROOT} GB, head ${NEW_ROOT} GB"
 code=$(seal_machine post-clone | curl -sS -o "$WORK/clone.out" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d @- http://127.0.0.1:7420/v1/machines)
-if [ "$OLD_INIT" = "$NEW_INIT" ]; then
-  check "seed: the init is unchanged, so the clone is accepted" '[ "$code" = 200 ] || [ "$code" = 201 ]'
+if [ "$OLD_INIT" = "$NEW_INIT" ] && [ "$OLD_ROOT" = "$NEW_ROOT" ]; then
+  check "seed: the init and the root size are unchanged, so the clone is accepted" '[ "$code" = 200 ] || [ "$code" = 201 ]'
   [ -z "$(jq -r '.id // empty' "$WORK/clone.out" 2>/dev/null)" ] || briqyard machine rm "$(jq -r .id "$WORK/clone.out")" >/dev/null 2>&1
 else
-  check "seed: the init changed, so the clone is refused (HTTP $code) by a client error" '[ "$code" -ge 400 ] && [ "$code" -lt 500 ]'
+  check "seed: the init or the root size changed, so the clone is refused (HTTP $code) by a client error" '[ "$code" -ge 400 ] && [ "$code" -lt 500 ]'
   echo "       refusal: $(head -c 300 "$WORK/clone.out")"
 fi
 
