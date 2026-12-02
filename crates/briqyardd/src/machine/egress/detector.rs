@@ -26,29 +26,7 @@ struct MachineObservation {
     measures: [Measure; 4],
 }
 
-#[derive(Clone, Debug)]
-struct Binding {
-    id: String,
-    namespace: String,
-    ip: String,
-    tag: u32,
-}
-
-impl Binding {
-    fn of(record: &Record) -> Option<Self> {
-        if !matches!(record.state.as_str(), state::STARTING | state::RUNNING) {
-            return None;
-        }
-        let tag = record.egress_tag.filter(|tag| super::valid_tag(*tag))?;
-        record.ip.parse::<Ipv4Addr>().ok()?;
-        Some(Self {
-            id: record.id.clone(),
-            namespace: record.namespace.clone(),
-            ip: record.ip.clone(),
-            tag,
-        })
-    }
-}
+use super::Binding;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -348,7 +326,10 @@ pub(in crate::machine) async fn run(manager: Manager) {
             .values()
             .map(|entry| entry.snapshot())
             .collect();
-        let bindings: Vec<Binding> = records.iter().filter_map(Binding::of).collect();
+        let bindings =
+            super::unique_bindings(records.iter().filter(|record| {
+                matches!(record.state.as_str(), state::STARTING | state::RUNNING)
+            }));
         let by_tag: HashMap<u32, Binding> = bindings
             .iter()
             .map(|binding| (binding.tag, binding.clone()))
@@ -561,12 +542,7 @@ pub(in crate::machine) fn metrics(
     manager: &Manager,
 ) -> (EgressHealth, BTreeMap<String, EgressMachine>) {
     let mut observation = manager.inner.egress_observation.lock().unwrap();
-    let cut = manager.inner.events.egress_signals();
-    for raised in cut.raised {
-        if let Some(machine) = observation.machines.get_mut(&raised.machine_id) {
-            machine.telemetry.signals.insert(raised.signal);
-        }
-    }
+    refresh_signal_metrics(&mut observation, &manager.inner.events.egress_signals());
     (
         observation.health.clone(),
         observation
@@ -577,9 +553,48 @@ pub(in crate::machine) fn metrics(
     )
 }
 
+fn refresh_signal_metrics(observation: &mut Observation, cut: &briqyard_api::EgressSignals) {
+    for machine in observation.machines.values_mut() {
+        machine.telemetry.signals.clear();
+    }
+    for raised in &cut.raised {
+        if let Some(machine) = observation.machines.get_mut(&raised.machine_id) {
+            machine.telemetry.signals.insert(raised.signal.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_metrics_are_rebuilt_from_the_current_event_cut() {
+        let mut observation = Observation::default();
+        let machine = observation.machines.entry("m_a".into()).or_default();
+        machine.telemetry.signals = ["new_flows".into(), "packets".into()].into_iter().collect();
+        observation.machines.entry("m_b".into()).or_default();
+        refresh_signal_metrics(
+            &mut observation,
+            &briqyard_api::EgressSignals {
+                raised: vec![briqyard_api::RaisedEgressSignal {
+                    machine_id: "m_b".into(),
+                    namespace: "t1".into(),
+                    signal: "port".into(),
+                    raised_seq: 9,
+                    data: json!({}),
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(observation.machines["m_a"].telemetry.signals.is_empty());
+        assert_eq!(
+            observation.machines["m_b"].telemetry.signals,
+            ["port".to_string()].into_iter().collect()
+        );
+        refresh_signal_metrics(&mut observation, &Default::default());
+        assert!(observation.machines["m_b"].telemetry.signals.is_empty());
+    }
 
     #[test]
     fn sustain_exact_lower_bound_and_none_have_the_contract_states() {

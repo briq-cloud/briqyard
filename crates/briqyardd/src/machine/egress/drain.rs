@@ -105,13 +105,15 @@ impl Connection {
                         self.discarding = true;
                         overruns
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        tracing::warn!(err = %error, "egress conntrack drain failed after reconnect");
                         self.failed(Instant::now());
                         0
                     }
                 }
             }
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(err = %error, "egress conntrack subscription failed");
                 self.failed(now);
                 0
             }
@@ -155,7 +157,8 @@ impl Connection {
                 }
                 (reading, overruns)
             }
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(err = %error, "egress conntrack window drain failed");
                 self.failed(Instant::now());
                 (SocketReading::None, 0)
             }

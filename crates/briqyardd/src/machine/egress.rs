@@ -29,9 +29,44 @@ impl Tags {
             return Ok(None);
         };
         store.put_meta(HIGH_WATER, &next.to_string())?;
+        store.sync_dir("meta")?;
         self.high_water = next;
         Ok(Some(next))
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Binding {
+    pub(super) id: String,
+    pub(super) namespace: String,
+    pub(super) ip: String,
+    pub(super) tag: u32,
+}
+
+/// A tag is attributable only while exactly one candidate owns it and its address.
+pub(super) fn unique_bindings<'a>(records: impl Iterator<Item = &'a Record>) -> Vec<Binding> {
+    let mut addresses = HashMap::new();
+    let mut tags = HashMap::new();
+    let valid: Vec<Binding> = records
+        .filter_map(|record| {
+            let tag = record.egress_tag.filter(|tag| valid_tag(*tag))?;
+            record.ip.parse::<Ipv4Addr>().ok()?;
+            *addresses.entry(record.ip.clone()).or_insert(0usize) += 1;
+            *tags.entry(tag).or_insert(0usize) += 1;
+            Some(Binding {
+                id: record.id.clone(),
+                namespace: record.namespace.clone(),
+                ip: record.ip.clone(),
+                tag,
+            })
+        })
+        .collect();
+    let mut valid: Vec<Binding> = valid
+        .into_iter()
+        .filter(|binding| addresses[&binding.ip] == 1 && tags[&binding.tag] == 1)
+        .collect();
+    valid.sort_by(|a, b| (&a.ip, a.tag).cmp(&(&b.ip, b.tag)));
+    valid
 }
 
 impl Manager {
@@ -58,6 +93,7 @@ impl Manager {
                 self.inner
                     .store
                     .put_meta(HIGH_WATER, &highest.to_string())?;
+                self.inner.store.sync_dir("meta")?;
                 tags.high_water = highest;
             }
         }

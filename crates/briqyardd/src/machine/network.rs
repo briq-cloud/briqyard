@@ -614,25 +614,14 @@ impl Manager {
 }
 
 pub(super) fn startup_egress_tags(records: &[Record]) -> Vec<(String, u32)> {
-    let mut addresses = HashMap::new();
-    let mut tags = HashMap::new();
-    let valid: Vec<(String, u32)> = records
-        .iter()
-        .filter(|record| record.state == state::RUNNING)
-        .filter_map(|record| {
-            let tag = record.egress_tag.filter(|tag| egress::valid_tag(*tag))?;
-            record.ip.parse::<Ipv4Addr>().ok()?;
-            *addresses.entry(record.ip.clone()).or_insert(0usize) += 1;
-            *tags.entry(tag).or_insert(0usize) += 1;
-            Some((record.ip.clone(), tag))
-        })
-        .collect();
-    let mut valid: Vec<(String, u32)> = valid
-        .into_iter()
-        .filter(|(ip, tag)| addresses[ip] == 1 && tags[tag] == 1)
-        .collect();
-    valid.sort();
-    valid
+    egress::unique_bindings(
+        records
+            .iter()
+            .filter(|record| record.state == state::RUNNING),
+    )
+    .into_iter()
+    .map(|binding| (binding.ip, binding.tag))
+    .collect()
 }
 
 fn checked_via_target(
