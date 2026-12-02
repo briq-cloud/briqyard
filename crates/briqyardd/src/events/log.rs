@@ -14,6 +14,8 @@ pub(super) struct Log {
     /// seq that was spent without a line, and given out again after a restart, is above every
     /// cursor a reader holds.
     pub(super) written: u64,
+    #[cfg(test)]
+    pub(super) dir_sync_fails: bool,
     /// The newest file, open for appending.
     pub(super) open: Option<(String, std::fs::File)>,
     /// Events logged since the daemon started, by type and reason, folded ones included:
@@ -132,6 +134,10 @@ impl Log {
                 .mode(0o600)
                 .open(&p)
                 .with_context(|| format!("open {}", p.display()))?;
+            // The new file's name is in the directory's record before a line is, or a crash
+            // takes the file and the lines acknowledged in it.
+            self.sync_dir()
+                .with_context(|| format!("sync {}", self.dir.display()))?;
             self.open = Some((key.clone(), f));
         }
         let (_, f) = self.open.as_mut().expect("opened above");
@@ -151,6 +157,14 @@ impl Log {
         file.last = e.seq;
         self.written = self.written.max(e.seq);
         Ok(())
+    }
+
+    fn sync_dir(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.dir_sync_fails {
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
+        std::fs::File::open(&self.dir).and_then(|d| d.sync_all())
     }
 
     pub(super) fn oldest(&self) -> u64 {
@@ -328,6 +342,23 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(3, "destroyed")]
         );
+    }
+
+    #[test]
+    fn a_new_hours_file_is_not_written_to_before_its_directory_is_synced() {
+        let (dir, ev) = open();
+        ev.emit_at(Ev::normal(reason::CREATED, "a"), t("2026-10-28T10:05:00Z"));
+        ev.inner.log.lock().unwrap().dir_sync_fails = true;
+        // The next hour's file: its creation is not certain, so no line goes into it.
+        ev.emit_at(Ev::normal(reason::STARTED, "b"), t("2026-10-28T11:05:00Z"));
+        assert_eq!(all(&ev, 0), [1]);
+        assert_eq!(ev.read(0, &Filter::default(), 10).unwrap().next, 1);
+        // Once the directory can be synced the file is the one lines go to.
+        ev.inner.log.lock().unwrap().dir_sync_fails = false;
+        ev.emit_at(Ev::normal(reason::STOPPED, "c"), t("2026-10-28T11:06:00Z"));
+        assert_eq!(all(&ev, 0), [1, 3]);
+        drop(ev);
+        assert_eq!(all(&Events::open(dir.path()).unwrap(), 0), [1, 3]);
     }
 
     #[test]

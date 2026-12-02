@@ -103,7 +103,8 @@ impl Filter {
 }
 
 /// Events after a cursor, oldest first, and the cursor to read on from: the last one returned
-/// when the page is full, else the log's last seq.
+/// when the page is full, else the log's last seq or the last line written, whichever is lower:
+/// a cursor is never past a line on disk.
 #[derive(Debug, Default, PartialEq)]
 pub struct Page {
     pub events: Vec<api::Event>,

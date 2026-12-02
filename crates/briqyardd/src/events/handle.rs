@@ -51,6 +51,8 @@ impl Events {
                     dir: dir.to_path_buf(),
                     seq,
                     written: seq,
+                    #[cfg(test)]
+                    dir_sync_fails: false,
                     files,
                     pruned,
                     open: None,
@@ -137,9 +139,9 @@ impl Events {
             if !flip {
                 return None;
             }
+            // No line by design: the machine's record carries this seq, and a cursor never
+            // goes past a line, so a seq with none leaves `written` where it is.
             log.seq += 1;
-            // No line by design (the machine's record carries this seq): not a line lost.
-            log.written = log.seq;
             return Some(log.seq);
         }
         match folds && !flip {
