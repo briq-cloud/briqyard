@@ -331,3 +331,55 @@ groups:
           severity: warning
         annotations:
           summary: "The largest machine region {{ .Labels.region }} still takes is under @LARGEST_SLOT_MB@ MB of memory."
+      - uid: briqyard-region-memory-warning
+        title: "Region memory over 35 %"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'sum by (region) (briqyard_memory_mb{kind="used"}) / sum by (region) (briqyard_memory_mb{kind="capacity"})'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0.35] }
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Region {{ .Labels.region }} has over 35 % of its hosts' memory committed to machines. A runtime roll of its hosts may be refused: free memory or add a host before the next roll."
+      - uid: briqyard-region-memory-critical
+        title: "Region memory over 60 %"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'sum by (region) (briqyard_memory_mb{kind="used"}) / sum by (region) (briqyard_memory_mb{kind="capacity"})'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0.6] }
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Region {{ .Labels.region }} has over 60 % of its hosts' memory committed to machines: more than the others hold at the fill ceiling when one host is out. Free memory or add a host now."

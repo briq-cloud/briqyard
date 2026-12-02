@@ -706,9 +706,11 @@ Requires Python 3 and PyYAML (`python3-yaml` on the native host). This runs
 `promtool test rules hack/monitoring/alert-tests.yaml` after binding every fixture
 expression and threshold to the Grafana source. The tool has a 30-second execution
 timeout; a timeout is a failed check. No download or running service is needed.
-The 12 synthetic scenarios have 26 expectations: CPU, memory and disk refusals,
+The 22 synthetic scenarios have 38 expectations: CPU, memory and disk refusals,
 pressure excluded, zero/first-sample baselines, window expiration, the first backup
-failure and second unchanged sample, reset, stale/absent series and other event reasons.
+failure and second unchanged sample, reset, stale/absent series and other event reasons,
+and a region's memory over 35 % and over 60 % (each boundary, the sum of hosts and not
+one loaded host, hosts of unequal size, regions apart, no series).
 Only fixed synthetic labels are used. The CPU case must fail with the old
 `memory|disk` selector; the second backup observation must fail if `increase()` takes
 precedence over the no-baseline branch. `--check-source` checks binding alone (also in
