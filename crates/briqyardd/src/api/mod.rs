@@ -190,6 +190,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/usage", get(usage))
         .route("/v1/top", get(top))
         .route("/v1/events", get(events))
+        .route("/v1/egress-signals", get(egress_signals))
         .merge(namespace_routes("/v1/namespaces"))
         // The former name (ADR 0055), answered until the control plane has moved.
         .merge(namespace_routes("/v1/tenants"))

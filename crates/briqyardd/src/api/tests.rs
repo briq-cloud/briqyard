@@ -60,6 +60,11 @@ fn the_description_lists_the_reasons_the_daemon_has() {
         .map(|v| v.as_str().unwrap())
         .collect();
     assert_eq!(listed, api::reason::ALL);
+    assert_eq!(
+        doc["components"]["schemas"]["EgressSignals"]["properties"]["raised"]["items"]["$ref"]
+            .as_str(),
+        Some("#/components/schemas/RaisedEgressSignal")
+    );
     // A probe reports under its own name (ADR 0133): the type is open, its description names
     // every built-in condition.
     let condition = &doc["components"]["schemas"]["Condition"]["properties"]["type"];

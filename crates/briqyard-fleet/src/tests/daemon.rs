@@ -814,6 +814,13 @@ pub(super) async fn start_daemon_on(
         )
             .into_response()
     }
+    async fn egress_signals(State(d): D) -> Json<api::EgressSignals> {
+        Json(api::EgressSignals {
+            log_id: format!("log-{}", d.id),
+            seq: 9,
+            raised: Vec::new(),
+        })
+    }
     // Every request is recorded, with its query, and checked for the daemon's token.
     async fn record(State(d): D, req: Request, next: axum::middleware::Next) -> Response {
         let line = format!(
@@ -901,6 +908,7 @@ pub(super) async fn start_daemon_on(
         .route("/v1/usage", get(usage))
         .route("/v1/top", get(top))
         .route("/v1/events", get(events))
+        .route("/v1/egress-signals", get(egress_signals))
         .route(
             "/v1/endpoints/:id",
             get(get_endpoint).delete(delete_endpoint),

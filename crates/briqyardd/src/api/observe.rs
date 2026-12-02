@@ -64,6 +64,11 @@ pub(super) async fn top(State(st): S, Query(q): Query<ListQuery>) -> Json<Vec<ap
     Json(st.mgr.top(q.namespace.as_deref()))
 }
 
+/// All egress signals still raised at one atomic event-log cut (ADR 0161).
+pub(super) async fn egress_signals(State(st): S) -> Json<api::EgressSignals> {
+    Json(st.mgr.events().egress_signals())
+}
+
 #[derive(Deserialize)]
 pub(super) struct UsageQuery {
     pub(super) from: Option<String>,

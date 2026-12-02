@@ -243,6 +243,49 @@ pub(super) async fn top(State(st): S, headers: HeaderMap, uri: Uri) -> Response 
     Json(all).into_response()
 }
 
+/// One host's atomic egress-signal snapshot (ADR 0161). A host is required: different
+/// hosts have different log identities and cannot share one `seq` cursor.
+pub(super) async fn egress_signals(
+    State(st): S,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(id) = query.get("host") else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "host is required: egress-signal snapshots use one host's log identity",
+        )
+        .into_response();
+    };
+    let host = st
+        .reg
+        .lock()
+        .unwrap()
+        .listed()
+        .into_iter()
+        .find(|host| &host.id == id);
+    match host {
+        Some(host) => {
+            forward(
+                &st,
+                &host,
+                Method::GET,
+                "/v1/egress-signals",
+                &headers,
+                Bytes::new(),
+            )
+            .await
+        }
+        None => err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("host {id} not found"),
+        )
+        .into_response(),
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub(super) struct EventsQuery {
     pub(super) since: Option<String>,
