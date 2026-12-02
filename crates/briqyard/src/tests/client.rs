@@ -93,10 +93,17 @@ async fn a_write_on_a_version_goes_to_the_route_of_that_version_and_another_to_t
     .await
     .unwrap();
     let seen = stub.seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 3, "a status read before the conditional write only");
+    assert_eq!(
+        seen.len(),
+        3,
+        "a status read before the conditional write only"
+    );
     assert_eq!(seen[0].path, "/v1/status");
     assert_eq!(seen[1].path, "/v1/namespaces/t1/quota/at/41?region=gra");
-    assert_eq!(seen[1].if_match, None, "the version is in the path, not a header");
+    assert_eq!(
+        seen[1].if_match, None,
+        "the version is in the path, not a header"
+    );
     assert_eq!(seen[2].path, "/v1/namespaces/t1/quota");
 }
 
@@ -131,7 +138,11 @@ async fn an_ingress_rolled_back_after_its_status_was_read_writes_nothing() {
     };
     for bare in [StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED] {
         let (url, stub) = stub(vec![
-            (StatusCode::OK, JSON.to_vec(), r#"{"quota_version_v1":true}"#),
+            (
+                StatusCode::OK,
+                JSON.to_vec(),
+                r#"{"quota_version_v1":true}"#,
+            ),
             (bare, vec![], ""),
         ])
         .await;
@@ -144,7 +155,11 @@ async fn an_ingress_rolled_back_after_its_status_was_read_writes_nothing() {
     }
     // A 404 the API explained is its own: the namespace is not there.
     let (url, _) = stub(vec![
-        (StatusCode::OK, JSON.to_vec(), r#"{"quota_version_v1":true}"#),
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"quota_version_v1":true}"#,
+        ),
         (
             StatusCode::NOT_FOUND,
             JSON.to_vec(),

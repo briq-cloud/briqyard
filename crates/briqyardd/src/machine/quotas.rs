@@ -195,8 +195,16 @@ impl Manager {
         Ok(())
     }
 
-    /// The namespace's quota and what it holds.
-    pub fn quota(&self, namespace: &str) -> Result<api::NamespaceQuota, MError> {
+    /// The namespace's quota and what it holds, read between two writes: a writer holds
+    /// `quota_writes` from its record's rename to the answer of its directory sync, so a
+    /// reader never sees a revision the writer then answers `QuotaUnsynced` for.
+    pub async fn quota(&self, namespace: &str) -> Result<api::NamespaceQuota, MError> {
+        let _write = self.inner.quota_writes.lock().await;
+        self.quota_held(namespace)
+    }
+
+    /// `quota` for a caller that holds `quota_writes`.
+    fn quota_held(&self, namespace: &str) -> Result<api::NamespaceQuota, MError> {
         self.settle_quota(namespace)?;
         let rec = self.namespace_of(namespace).ok_or(MError::NotFound)?.rec;
         let used = self.namespace_use(&self.inner.machines.lock().unwrap(), namespace);
@@ -237,7 +245,7 @@ impl Manager {
             None => self.ensure_namespace(namespace).await?,
         };
         if if_match.is_some_and(|at| at != t.rec.quota_version) {
-            return Err(MError::QuotaMoved(Box::new(self.quota(namespace)?)));
+            return Err(MError::QuotaMoved(Box::new(self.quota_held(namespace)?)));
         }
         t.rec.quota = quota;
         t.rec.quota_version = t.rec.quota_version.checked_add(1).unwrap_or(1);
@@ -256,7 +264,7 @@ impl Manager {
             })
             .map_err(|e| MError::QuotaUnsynced(format!("{e:#}")))?;
         self.inner.quota_unsynced.lock().unwrap().remove(namespace);
-        self.quota(namespace)
+        self.quota_held(namespace)
     }
 }
 

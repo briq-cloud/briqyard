@@ -15,7 +15,15 @@ pub struct Store {
     root: PathBuf,
     #[cfg(test)]
     pub(crate) fail_next_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The next directory sync tells the test it was reached, then waits to be told whether to fail.
+    #[cfg(test)]
+    pub(crate) park_next_sync: ParkedSync,
 }
+
+#[cfg(test)]
+pub(crate) type ParkedSync = std::sync::Arc<
+    std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<bool>)>>,
+>;
 
 /// A shared limit for a read-only inspection, not an I/O cancellation guarantee.
 pub(crate) struct InspectionBudget {
@@ -110,6 +118,8 @@ impl Store {
             root: root.to_path_buf(),
             #[cfg(test)]
             fail_next_sync: Default::default(),
+            #[cfg(test)]
+            park_next_sync: Default::default(),
         })
     }
 
@@ -163,6 +173,15 @@ impl Store {
     }
 
     pub(crate) fn sync_dir(&self, kind: &str) -> Result<()> {
+        #[cfg(test)]
+        let parked = self.park_next_sync.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some((entered, release)) = parked {
+            let _ = entered.send(());
+            if release.recv().unwrap_or(false) {
+                anyhow::bail!("injected directory sync failure");
+            }
+        }
         #[cfg(test)]
         if self
             .fail_next_sync

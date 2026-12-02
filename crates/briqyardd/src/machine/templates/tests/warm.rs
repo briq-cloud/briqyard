@@ -241,7 +241,7 @@ async fn slot_is_identity_configured_paused_and_fully_reserved_before_claim() {
         1024,
         "claim transfers ownership without releasing physical memory"
     );
-    assert_eq!(h.m.quota("t1").unwrap().used.memory_mb, 512);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.memory_mb, 512);
     h.host_calls();
     let retry =
         h.m.claim_warm_pool("t1", "tools", claim("worker", "request1"))
@@ -495,7 +495,7 @@ async fn unconfirmed_paused_ownership_retains_quota_and_blocks_refill() {
     assert!(commits_memory(&e.snapshot()));
     h.m.warm_step().await;
     assert_eq!(h.m.inner.machines.lock().unwrap().len(), 2);
-    assert_eq!(h.m.quota("t1").unwrap().used.memory_mb, 512);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.memory_mb, 512);
     assert!(matches!(
         h.m.claim_warm_pool("t1", "tools", claim("worker", "key"))
             .await,
@@ -512,7 +512,7 @@ async fn draining_unused_slots_releases_capacity_and_readers() {
     h.m.warm_step().await;
     assert!(h.m.entry(&id).is_err());
     assert!(h.m.clone_readers().unwrap().is_empty());
-    assert_eq!(h.m.quota("t1").unwrap().used.memory_mb, 256);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.memory_mb, 256);
 }
 
 #[tokio::test]
@@ -601,7 +601,7 @@ async fn warm_root_disk_charge_is_admitted_before_record_and_survives_claim_and_
     assert_eq!(quota_need(&e.snapshot(), false), before);
     h.refuse_clone_exit(false);
     h.m.destroy(&made.id, None).await.unwrap();
-    assert_eq!(h.m.quota("t1").unwrap().used.disk_gb, 0);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.disk_gb, 0);
 }
 
 #[tokio::test]
@@ -728,7 +728,7 @@ async fn paused_resident_stats_report_physical_use_and_warm_state_without_resumi
     let e = fill(&h).await;
     let r = e.snapshot();
     let reserved = h.m.usage().0.memory_mb;
-    let quota = h.m.quota("t1").unwrap().used.memory_mb;
+    let quota = h.m.quota("t1").await.unwrap().used.memory_mb;
     h.set_cgroup(
         &r.id,
         Some(fc::CgroupUse {
@@ -768,7 +768,7 @@ async fn paused_resident_stats_report_physical_use_and_warm_state_without_resumi
         && line.ends_with("state=\"warm\"} 1")));
     assert!(metrics.contains("briqyard_machines{state=\"warm\"} 1"));
     assert_eq!(h.m.usage().0.memory_mb, reserved);
-    assert_eq!(h.m.quota("t1").unwrap().used.memory_mb, quota);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.memory_mb, quota);
     assert_eq!(e.snapshot().pid, r.pid);
     assert_eq!(e.snapshot().clone_origin.unwrap().stage, CloneStage::Paused);
     assert!(!h

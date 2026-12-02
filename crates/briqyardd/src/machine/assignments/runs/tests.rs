@@ -151,7 +151,7 @@ async fn run_reservation_freezes_exact_current_bundle_and_reserves_once_without_
     assert!(entry.live.lock().unwrap().is_none());
     assert!(!entry.identity_trusted.load(Relaxed));
     assert_eq!(
-        h.m.quota("destination").unwrap().used.memory_mb,
+        h.m.quota("destination").await.unwrap().used.memory_mb,
         before.size.memory_mb
     );
     let current: Current = h.m.inner.store.get(RUNS, &before.id).unwrap().unwrap();
@@ -198,7 +198,7 @@ async fn run_reservation_freezes_exact_current_bundle_and_reserves_once_without_
     h.m.verify_assigned_run_backing().await.unwrap();
     restart(&h).unwrap();
     assert_eq!(
-        h.m.quota("destination").unwrap().used.memory_mb,
+        h.m.quota("destination").await.unwrap().used.memory_mb,
         before.size.memory_mb
     );
 }
@@ -301,7 +301,10 @@ async fn uncertain_first_run_write_keeps_reservation_and_forbids_replanning() {
     std::fs::remove_dir(&directory).unwrap();
     assert!(h.m.reserve_assigned_run(&entry, false).await.is_err());
     assert!(entry.snapshot().assigned_run.is_some());
-    assert_eq!(h.m.quota("destination").unwrap().used.memory_mb, memory);
+    assert_eq!(
+        h.m.quota("destination").await.unwrap().used.memory_mb,
+        memory
+    );
     std::fs::create_dir(directory).unwrap();
     assert!(h.m.reserve_assigned_run(&entry, false).await.is_err());
     assert!(entry.live.lock().unwrap().is_none());
@@ -447,7 +450,7 @@ async fn run_wrong_digest_marker_init_process_lost_response_and_launch_retain_wi
         );
         assert!(h.pool.zfs.exists(&before.root_dataset()).await.unwrap());
         assert_eq!(
-            h.m.quota("destination").unwrap().used.memory_mb,
+            h.m.quota("destination").await.unwrap().used.memory_mb,
             before.size.memory_mb
         );
     }
@@ -565,5 +568,8 @@ async fn physical_overhead_admission(volume: Option<u32>) {
     h.m.inner.machines.lock().unwrap().remove("capacity-filler");
     h.m.reserve_assigned_run(&entry, false).await.unwrap();
     assert_eq!(h.m.usage().0.memory_mb, used + guest + 256);
-    assert_eq!(h.m.quota("destination").unwrap().used.memory_mb, guest);
+    assert_eq!(
+        h.m.quota("destination").await.unwrap().used.memory_mb,
+        guest
+    );
 }

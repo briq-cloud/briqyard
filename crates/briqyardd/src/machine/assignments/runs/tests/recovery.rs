@@ -63,7 +63,7 @@ async fn observed_fresh_and_consumed_checkpoint_adopt_exact_running_process_stil
             launch_identity::record_fingerprint(&current.target).unwrap()
         );
         assert_eq!(
-            h.m.quota("destination").unwrap().used.memory_mb,
+            h.m.quota("destination").await.unwrap().used.memory_mb,
             current.target.size.memory_mb
         );
         assert!(h
@@ -132,7 +132,7 @@ async fn attempted_checkpoint_with_remaining_or_consumed_inputs_never_implies_a_
         assert!(!recovered.identity_trusted.load(Relaxed));
         assert!(recovered.live.lock().unwrap().is_none());
         assert_eq!(
-            h.m.quota("destination").unwrap().used.memory_mb,
+            h.m.quota("destination").await.unwrap().used.memory_mb,
             current.target.size.memory_mb
         );
         assert!(h
@@ -209,7 +209,7 @@ async fn observed_adoption_refuses_changed_current_backing_process_api_and_guest
         assert!(!recovered.identity_trusted.load(Relaxed));
         assert!(recovered.live.lock().unwrap().is_none());
         assert_eq!(
-            h.m.quota("destination").unwrap().used.memory_mb,
+            h.m.quota("destination").await.unwrap().used.memory_mb,
             current.target.size.memory_mb
         );
         assert!(h

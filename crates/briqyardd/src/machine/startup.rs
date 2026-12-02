@@ -397,6 +397,20 @@ impl Manager {
                 .insert(rec.id.clone(), Namespace::new(rec, subnet));
         }
         if !read_only {
+            // A record read here may be one a crash left renamed and not synced: every
+            // namespace answers about its quota only once a sync of the directory has worked.
+            if let Err(e) = st.sync_dir(crate::store::NAMESPACES) {
+                tracing::warn!(error = %format!("{e:#}"), "namespaces directory sync failed at startup");
+                let ids: Vec<_> = self
+                    .inner
+                    .namespaces
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect();
+                self.inner.quota_unsynced.lock().unwrap().extend(ids);
+            }
             self.recover_assigned_runs()?;
             self.recover_destination_assignments()?;
             self.recover_launch_transitions()?;

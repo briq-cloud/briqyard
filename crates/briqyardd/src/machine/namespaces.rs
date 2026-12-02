@@ -109,6 +109,7 @@ impl Manager {
             .store
             .delete_durable(crate::store::NAMESPACES, id)?;
         self.inner.namespaces.lock().unwrap().remove(id);
+        self.inner.quota_unsynced.lock().unwrap().remove(id);
         self.finish_execution_mutation(&ticket)?;
         Ok(())
     }

@@ -57,7 +57,7 @@ pub(super) async fn get_quota(
     State(st): S,
     Path(id): Path<String>,
 ) -> Result<Json<api::NamespaceQuota>, AppError> {
-    Ok(Json(st.mgr.quota(&id)?))
+    Ok(Json(st.mgr.quota(&id).await?))
 }
 
 pub(super) async fn set_quota(

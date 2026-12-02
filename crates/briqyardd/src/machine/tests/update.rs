@@ -391,7 +391,7 @@ async fn a_volume_grows_at_the_patch_and_its_filesystem_at_the_next_start_cold()
     assert_eq!(h.pool.zfs.volsize("m/m_v/data").await.unwrap(), 5 << 30);
     assert_eq!(m.volume.map(|v| v.size_gb), Some(5));
     assert_eq!(h.stored("m_v").unwrap().volume.unwrap().size_gb, 5);
-    assert_eq!(h.m.quota("t1").unwrap().used.disk_gb, 5);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.disk_gb, 5);
     let p = m.pending.unwrap();
     assert_eq!(
         (p.fields, p.volume),

@@ -134,7 +134,7 @@ async fn assignment_intent_is_not_a_miss_and_transfers_full_quota_once_on_recove
     assert_eq!(assigned.boot_incarnation, before.boot_incarnation);
     assert_eq!(assigned.launch_identity, before.launch_identity);
     assert_eq!(assigned.root_dataset(), before.root_dataset());
-    let used = h.m.quota("destination").unwrap().used;
+    let used = h.m.quota("destination").await.unwrap().used;
     assert_eq!(used.machines, 1);
     assert_eq!(used.memory_mb, before.size.memory_mb);
     assert_eq!(used.cpu_millis(), before.size.cpu_millis());
@@ -145,7 +145,7 @@ async fn assignment_intent_is_not_a_miss_and_transfers_full_quota_once_on_recove
     let after_host = committed(&h.m.inner.machines.lock().unwrap()).0;
     assert_eq!(after_host.memory_mb, before_host.memory_mb);
     assert_eq!(after_host.cpu_millis(), before_host.cpu_millis());
-    assert_eq!(h.m.quota("t1").unwrap().used.disk_gb, 0);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.disk_gb, 0);
     assert!(h
         .m
         .resolve_destination_assignment(&request.namespace, "assignment-one", &digest)
@@ -209,7 +209,7 @@ async fn volume_free_slot_recovers_with_root_only_charge_and_exact_request_shape
     let sandbox = assigned.clone_origin.as_ref().unwrap().sandbox.as_ref();
     assert!(sandbox.unwrap().device.is_none());
     assert_eq!(
-        h.m.quota("destination").unwrap().used.disk_gb,
+        h.m.quota("destination").await.unwrap().used.disk_gb,
         before.clone_origin.unwrap().artifact.recipe.root_disk_gb
     );
 }

@@ -78,7 +78,11 @@ async fn alone_into_a_new_namespace_is_a_rename() {
         h.m.inner.range.subnet(1).unwrap().cidr(),
         "the same network"
     );
-    assert_eq!(h.m.quota("t2").unwrap().quota, q, "the quota went with it");
+    assert_eq!(
+        h.m.quota("t2").await.unwrap().quota,
+        q,
+        "the quota went with it"
+    );
     // On disk: one namespace record, the machine and its endpoint under the new name.
     let stored: Vec<NamespaceRec> = h.m.inner.store.list(crate::store::NAMESPACES).unwrap();
     assert_eq!(
