@@ -914,6 +914,43 @@ async fn a_rename_waits_for_the_quota_turn_and_a_write_after_it_is_judged_after_
     );
 }
 
+#[tokio::test]
+async fn a_rename_whose_record_could_not_be_written_certifies_neither_name_until_a_sync_settles_it()
+{
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let first = h.m.set_quota("t1", limits(3), None).await.unwrap();
+    let a = h.m.create_made(h.request("a")).await.unwrap();
+    h.m.inner.store.fail_sync_after.store(1, Relaxed);
+    h.m.inner.store.fail_next_sync.store(true, Relaxed);
+    let moved = rename(&h, &a.id).await.unwrap();
+    assert!(
+        moved.is_err(),
+        "the destination's record was not made durable"
+    );
+    // The destination is in memory and a restart may not keep it: no answer certifies it, and
+    // no hold on it is acknowledged.
+    h.m.inner.store.fail_next_sync.store(true, Relaxed);
+    let read = h.m.quota("t2").await;
+    assert!(matches!(read, Err(MError::QuotaUnsynced(_))), "{read:?}");
+    h.m.inner.store.fail_next_sync.store(true, Relaxed);
+    let held = h.m.set_quota("t2", hold(), Some(first.version)).await;
+    assert!(matches!(held, Err(MError::QuotaUnsynced(_))), "{held:?}");
+    h.m.inner.store.fail_next_sync.store(true, Relaxed);
+    let plain = h.m.set_quota("t2", hold(), None).await;
+    assert!(matches!(plain, Err(MError::QuotaUnsynced(_))), "{plain:?}");
+    // The source's name is as uncertain: a restart may find its record, not the move's.
+    h.m.inner.store.fail_next_sync.store(true, Relaxed);
+    assert!(matches!(
+        h.m.quota("t1").await,
+        Err(MError::QuotaUnsynced(_))
+    ));
+    // A sync that works settles them, the destination as it was before any hold.
+    let now = h.m.quota("t2").await.unwrap();
+    assert_eq!((now.version, now.quota), (first.version, limits(3)));
+    assert!(stored_rec(&h, "t2").is_some(), "its record is on disk");
+}
+
 // Ordered by the turn: it is held while the write and then the rename queue for it, each
 // settled before the next is spawned, and a tokio mutex hands it on in that order. The test
 // needs the current-thread runtime for the settling to be deterministic.

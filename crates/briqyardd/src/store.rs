@@ -15,6 +15,9 @@ pub struct Store {
     root: PathBuf,
     #[cfg(test)]
     pub(crate) fail_next_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// How many directory syncs the armed failure lets pass first.
+    #[cfg(test)]
+    pub(crate) fail_sync_after: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// The next directory sync tells the test it was reached, then waits to be told whether to fail.
     #[cfg(test)]
     pub(crate) park_next_sync: ParkedSync,
@@ -119,6 +122,8 @@ impl Store {
             #[cfg(test)]
             fail_next_sync: Default::default(),
             #[cfg(test)]
+            fail_sync_after: Default::default(),
+            #[cfg(test)]
             park_next_sync: Default::default(),
         })
     }
@@ -185,7 +190,18 @@ impl Store {
         #[cfg(test)]
         if self
             .fail_next_sync
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && self
+                .fail_sync_after
+                .try_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |n| n.checked_sub(1),
+                )
+                .is_err()
+            && self
+                .fail_next_sync
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             anyhow::bail!("injected directory sync failure");
         }

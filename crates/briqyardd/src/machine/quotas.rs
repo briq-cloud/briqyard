@@ -187,10 +187,16 @@ impl Manager {
         {
             return Ok(());
         }
-        self.inner
-            .store
-            .sync_dir(crate::store::NAMESPACES)
-            .map_err(|e| MError::QuotaUnsynced(format!("{e:#}")))?;
+        // The record is written again from memory when there is one: a write that failed before
+        // its rename is made whole by the same step that certifies it.
+        let settled = match self.namespace_of(namespace) {
+            Some(t) => self
+                .inner
+                .store
+                .put_durable(crate::store::NAMESPACES, namespace, &t.rec),
+            None => self.inner.store.sync_dir(crate::store::NAMESPACES),
+        };
+        settled.map_err(|e| MError::QuotaUnsynced(format!("{e:#}")))?;
         self.inner.quota_unsynced.lock().unwrap().remove(namespace);
         Ok(())
     }

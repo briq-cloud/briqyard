@@ -408,13 +408,24 @@ impl Manager {
         };
         // The new record first, the old one last: a crash between leaves both, and the next
         // start keeps the one a machine names (`drop_renamed_leftovers`).
-        self.inner
+        let durable = self
+            .inner
             .store
-            .put_durable(crate::store::NAMESPACES, namespace, &t.rec)?;
-        self.rehome_records(e)?;
-        self.inner
-            .store
-            .delete_durable(crate::store::NAMESPACES, &from)?;
+            .put_durable(crate::store::NAMESPACES, namespace, &t.rec)
+            .and_then(|()| self.rehome_records(e))
+            .and_then(|()| {
+                self.inner
+                    .store
+                    .delete_durable(crate::store::NAMESPACES, &from)
+            });
+        if let Err(error) = durable {
+            // Both names resolve to a quota a restart may not keep (the old record wins when the
+            // machine's did not land): neither is certified until a sync settles them.
+            let mut unsynced = self.inner.quota_unsynced.lock().unwrap();
+            unsynced.insert(namespace.to_owned());
+            unsynced.insert(from);
+            return Err(error.into());
+        }
         self.after_move(e, &from, &r.ip, false);
         self.refresh_dns(&t);
         self.save_execution_publication(e)?;
