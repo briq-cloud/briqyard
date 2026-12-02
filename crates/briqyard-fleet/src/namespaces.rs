@@ -368,6 +368,33 @@ pub(super) async fn set_quota(
     put_on_namespace(&st, &id, "quota", &q, None, (0, 0, 0), &headers, body).await
 }
 
+/// Puts a namespace's quota at a version, the version in the path (ADR 0161): the form a client
+/// is safe to send to an ingress that may be rolled back, which answers an unknown route and
+/// writes nothing where it would ignore an `If-Match`. The path's version wins over a header.
+pub(super) async fn set_quota_at(
+    State(st): S,
+    Path((id, version)): Path<(String, String)>,
+    Query(q): Query<PlaceQuery>,
+    mut headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Refusal> {
+    serde_json::from_slice::<api::Quota>(&body)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", format!("body: {e}")))?;
+    let at = version
+        .parse::<u64>()
+        .ok()
+        .filter(|version| *version > 0)
+        .ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                format!("version {version:?}: want a quota's version, a number above 0"),
+            )
+        })?;
+    headers.insert(header::IF_MATCH, at.into());
+    put_on_namespace(&st, &id, "quota", &q, None, (0, 0, 0), &headers, body).await
+}
+
 /// A namespace's quota and use, from its host.
 pub(super) async fn get_quota(
     State(st): S,

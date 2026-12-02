@@ -673,10 +673,17 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                     c.call(GET, &format!("/v1/namespaces/{id}/quota"), NONE)
                         .await?
                 } else {
-                    let path = namespace_put_path(&id, "quota", region.as_deref());
-                    let sent = c
-                        .send_at(PUT, &path, Some(&q), Some(CALL_TIMEOUT), if_match)
-                        .await?;
+                    let sent = match if_match {
+                        Some(at) => {
+                            let what = format!("quota/at/{at}");
+                            let path = namespace_put_path(&id, &what, region.as_deref());
+                            c.put_quota_at(&path, &q).await?
+                        }
+                        None => {
+                            let path = namespace_put_path(&id, "quota", region.as_deref());
+                            c.send(PUT, &path, Some(&q), Some(CALL_TIMEOUT)).await?
+                        }
+                    };
                     serde_json::from_str(&sent.text().await?)?
                 };
                 print_json(&shown)

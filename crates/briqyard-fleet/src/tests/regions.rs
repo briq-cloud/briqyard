@@ -249,6 +249,15 @@ fn put_quota(
     }
 }
 
+/// A write that was refused gave its placement hold back: the holds that remain are the
+/// `made` ones of the writes that landed, none still waiting for an answer.
+fn assert_holds(f: &Fleet, landed: usize) {
+    let reg = f.st.reg.lock().unwrap();
+    let holds: Vec<_> = reg.hosts.values().flat_map(|h| &h.holds).collect();
+    assert_eq!(holds.len(), landed, "{holds:?}");
+    assert!(!reg.namespace_inflight("t1"), "{holds:?}");
+}
+
 #[tokio::test]
 async fn a_conditional_quota_put_to_a_namespace_with_no_host_is_404_and_places_nothing() {
     let (f, ds) = fleet_in_regions(&["gra", "vin"]).await;
@@ -267,9 +276,7 @@ async fn a_conditional_quota_put_to_a_namespace_with_no_host_is_404_and_places_n
         assert!(d.stub.quotas.lock().unwrap().is_empty());
         assert!(!d.stub.calls().iter().any(|c| c.starts_with("PUT ")));
     }
-    for h in f.st.reg.lock().unwrap().hosts.values() {
-        assert_eq!(h.used.memory_mb, 0, "no hold left on {}", h.id);
-    }
+    assert_holds(&f, 0);
     // Without the header, the same write places it, as before.
     let (s, headers, body) = put_quota(&f, "/v1/namespaces/t1/quota?region=vin", None, 3).await;
     assert_eq!(s, StatusCode::OK, "{body}");
@@ -381,10 +388,13 @@ async fn a_host_that_lost_versions_after_its_status_was_read_writes_nothing() {
         1,
         "nothing written by a host that ignores the condition"
     );
-    for h in f.st.reg.lock().unwrap().hosts.values() {
-        assert_eq!(h.used.memory_mb, 0, "no hold left on {}", h.id);
-    }
-    // A namespace that is not there is still the host's 404, not a missing capability.
+    assert_holds(&f, 1);
+    // A bare 404 on the route is the one of a missing capability, whichever way it is reached.
+    let (s, _, body) = put_quota(&f, &format!("/v1/namespaces/t1/quota/at/{at}"), None, 5).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert_eq!(json(&body)["code"], "capability_unsupported");
+    assert_eq!(ds[0].stub.quotas.lock().unwrap().len(), 1);
+    assert_holds(&f, 1);
     ds[0]
         .stub
         .quota_rolled_back
@@ -392,6 +402,71 @@ async fn a_host_that_lost_versions_after_its_status_was_read_writes_nothing() {
     let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some("7"), 5).await;
     assert_eq!(s, StatusCode::CONFLICT, "{body}");
     assert_eq!(json(&body)["code"], "conflict");
+}
+
+#[tokio::test]
+async fn a_namespace_the_host_does_not_have_is_its_own_404_not_a_missing_capability() {
+    let (f, ds) = fleet_in_regions(&["gra"]).await;
+    let (_, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", None, 1).await;
+    let at = serde_json::from_str::<api::NamespaceQuota>(&body)
+        .unwrap()
+        .version;
+    // The fleet still has it on d1, which does not: the host's own structured 404.
+    ds[0].stub.quotas.lock().unwrap().clear();
+    for path in [
+        format!("/v1/namespaces/t1/quota/at/{at}"),
+        "/v1/namespaces/t1/quota".to_owned(),
+    ] {
+        let at = at.to_string();
+        let (s, _, body) = put_quota(&f, &path, path.ends_with("quota").then_some(&at), 5).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert_eq!(json(&body)["code"], "not_found", "{path}: {body}");
+    }
+    assert!(ds[0].stub.quotas.lock().unwrap().is_empty());
+    assert_holds(&f, 1);
+}
+
+#[tokio::test]
+async fn a_quota_put_at_a_version_goes_by_the_route_of_that_version_at_the_ingress() {
+    let (f, ds) = fleet_in_regions(&["gra", "vin"]).await;
+    let (_, _, body) = put_quota(&f, "/v1/namespaces/t1/quota?region=vin", None, 1).await;
+    let at = serde_json::from_str::<api::NamespaceQuota>(&body)
+        .unwrap()
+        .version;
+    let route = |v: &str| format!("/v1/namespaces/t1/quota/at/{v}");
+    // The path's version is the one written on, the host's answer and its name coming back.
+    let (s, headers, body) = put_quota(&f, &route(&at.to_string()), None, 2).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(headers["x-briqyard-host"], "d2");
+    let moved: api::NamespaceQuota = serde_json::from_str(&body).unwrap();
+    assert_eq!((moved.version, moved.quota.machines), (at + 1, Some(2)));
+    // A stale one: 409 with the quota as it is, nothing written.
+    let (s, _, body) = put_quota(&f, &route(&at.to_string()), None, 9).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    let e: api::ApiError = serde_json::from_str(&body).unwrap();
+    assert_eq!(e.quota.expect("the quota as it is").version, moved.version);
+    assert_eq!(ds[1].stub.quotas.lock().unwrap().len(), 2);
+    // The path's version wins over an If-Match that says another.
+    let stale = at.to_string();
+    let (s, _, body) = put_quota(&f, &route(&moved.version.to_string()), Some(&stale), 3).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (s, _, body) = put_quota(&f, &route(&stale), Some(&(at + 2).to_string()), 4).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert_eq!(ds[1].stub.quotas.lock().unwrap().len(), 3);
+    // Not a version: refused before placement or any host.
+    let calls = ds[1].stub.calls().len();
+    for bad in ["0", "abc", "-1"] {
+        let (s, _, body) = put_quota(&f, &route(bad), None, 3).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert_eq!(json(&body)["code"], "invalid");
+    }
+    assert_eq!(ds[1].stub.calls().len(), calls);
+    // A namespace with no host is a 404 that places nothing, as on the plain route.
+    let (s, _, body) = put_quota(&f, "/v1/namespaces/t9/quota/at/100?region=gra", None, 3).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(json(&body)["code"], "not_found");
+    assert_eq!(pinned(&f.st, "t9"), None);
+    assert_holds(&f, 3);
 }
 
 #[tokio::test]
