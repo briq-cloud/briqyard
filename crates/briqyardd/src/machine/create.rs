@@ -99,9 +99,13 @@ impl Manager {
         role: Option<Role>,
     ) -> Result<(Arc<Entry>, Make), MError> {
         self.check_cold_born_request(&req, false)?;
-        if let Some(seed) = &req.sandbox_seed {
-            self.verify_template_now(&seed.machine_id, &seed.snapshot)
-                .await?;
+        let template = match (&req.sandbox_seed, &req.fork) {
+            (Some(seed), _) => Some((&seed.machine_id, &seed.snapshot)),
+            (None, Some(fork)) => fork.snapshot.as_ref().map(|s| (&fork.machine_id, s)),
+            (None, None) => None,
+        };
+        if let Some((source, snapshot)) = template {
+            self.verify_template_now(source, snapshot).await?;
         }
         let (exclusive, _warm) = match &req.sandbox_seed {
             Some(seed) => {

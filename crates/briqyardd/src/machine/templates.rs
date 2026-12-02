@@ -432,6 +432,9 @@ impl Manager {
         if let Some(result) = shared.clone() {
             return result;
         }
+        if self.inner.verified_templates.lock().unwrap().contains(&key) {
+            return Ok(());
+        }
         #[cfg(test)]
         self.inner.template_hashes.fetch_add(1, Relaxed);
         let stop = &self.inner.template_verification_stop;
@@ -497,6 +500,9 @@ impl Manager {
             .await
             .map_err(|error| MError::Other(anyhow!("template verification task: {error}")))?;
         verified.map_err(|error| {
+            if self.inner.template_verification_stop.load(Relaxed) {
+                return MError::Conflict("the daemon is stopping; retry on the next one".into());
+            }
             tracing::error!(machine = source, snapshot, err = %error, "memory template unavailable; backing retained");
             invalid("memory template has not passed artifact recovery verification")
         })
