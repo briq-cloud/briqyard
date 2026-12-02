@@ -147,6 +147,7 @@ pub(super) async fn relay(resp: reqwest::Response, host: &HostRec) -> Response {
     let status = resp.status();
     let ct = resp.headers().get(header::CONTENT_TYPE).cloned();
     let rid = resp.headers().get("x-request-id").cloned();
+    let log = resp.headers().get(api::LOG_HEADER).cloned();
     // A body cut short is a host that did not answer, never its status with half a body.
     let data = match resp.bytes().await {
         Ok(data) => data,
@@ -159,6 +160,9 @@ pub(super) async fn relay(resp: reqwest::Response, host: &HostRec) -> Response {
     }
     if let Some(rid) = rid {
         out.headers_mut().insert("x-request-id", rid);
+    }
+    if let Some(log) = log {
+        out.headers_mut().insert(api::LOG_HEADER, log);
     }
     out.headers_mut()
         .insert("x-briqyard-host", host_header(host));
@@ -280,10 +284,14 @@ pub(super) async fn forward_watch(
         Ok(resp) => {
             let status = resp.status();
             let ct = resp.headers().get(header::CONTENT_TYPE).cloned();
+            let log = resp.headers().get(api::LOG_HEADER).cloned();
             let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
             *out.status_mut() = status;
             if let Some(ct) = ct {
                 out.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            if let Some(log) = log {
+                out.headers_mut().insert(api::LOG_HEADER, log);
             }
             out.headers_mut()
                 .insert("x-briqyard-host", host_header(host));

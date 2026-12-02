@@ -249,42 +249,56 @@ pub(super) struct EventsQuery {
     #[serde(alias = "tenant")]
     pub(super) namespace: Option<String>,
     pub(super) machine: Option<String>,
+    /// That host's events, on its own cursor.
+    pub(super) host: Option<String>,
     pub(super) limit: Option<usize>,
     #[serde(default)]
     pub(super) watch: bool,
 }
 
-/// Events (ADR 0019), which are per host. With a namespace, from the namespace's host; else with a
-/// machine, from the machine's host: the host's own cursor, a watch streamed through. With
-/// neither, every host, never partial, merged by time with each event's host and a cursor of
-/// every host's: `<host>:<seq>,…`. A watch of every host is refused.
+/// Events (ADR 0019), which are per host. With a `host`, from that host; else with a namespace,
+/// from the namespace's host; else with a machine, from the machine's host: the host's own
+/// cursor, a watch streamed through, its `x-briqyard-log` as it gave it. With none of them,
+/// every host, never partial, merged by time with each event's host, a cursor of every host's,
+/// `<host>:<seq>,…`, and each host's log identity, `<host>:<log>,…`. A watch of every host
+/// is refused. `reason` and the other filters go to the hosts as they came.
 pub(super) async fn events(
     State(st): S,
     headers: HeaderMap,
     uri: Uri,
     Query(q): Query<EventsQuery>,
 ) -> Response {
+    // The host is the fleet's to read: it does not go on to the daemon.
     let path = match uri.query() {
-        Some(query) => format!("/v1/events?{query}"),
+        Some(query) => {
+            let rest: Vec<&str> = query
+                .split('&')
+                .filter(|kv| !kv.starts_with("host="))
+                .collect();
+            format!("/v1/events?{}", rest.join("&"))
+        }
         None => "/v1/events".into(),
     };
-    let host = match (&q.namespace, &q.machine) {
-        (Some(t), _) => st.reg.lock().unwrap().host_of_namespace(t).cloned().ok_or_else(|| {
+    let host = match (&q.host, &q.namespace, &q.machine) {
+        (Some(h), _, _) => st.reg.lock().unwrap().hosts.get(h).cloned().ok_or_else(|| {
+            err(StatusCode::NOT_FOUND, "not_found", format!("host {h} not found"))
+        }),
+        (None, Some(t), _) => st.reg.lock().unwrap().host_of_namespace(t).cloned().ok_or_else(|| {
             err(StatusCode::NOT_FOUND, "not_found", format!("namespace {t} not found"))
         }),
-        (None, Some(m)) => locate(&st, Indexed::Machine, m).await.ok_or_else(|| {
+        (None, None, Some(m)) => locate(&st, Indexed::Machine, m).await.ok_or_else(|| {
             err(
                 StatusCode::NOT_FOUND,
                 "not_found",
                 format!("machine {m} not found: a destroyed machine's events are read with its namespace, ?namespace=…&machine={m}"),
             )
         }),
-        (None, None) if q.watch => Err(err(
+        (None, None, None) if q.watch => Err(err(
             StatusCode::BAD_REQUEST,
             "invalid",
             "a watch through the fleet names a namespace or a machine: events are per host, and a stream of every host would go on without one that drops",
         )),
-        (None, None) => return events_of_every_host(&st, &headers, &uri, q).await,
+        (None, None, None) => return events_of_every_host(&st, &headers, &uri, q).await,
     };
     match host {
         Ok(h) if q.watch => forward_watch(&st, &h, &path, &headers).await,
@@ -340,6 +354,7 @@ pub(super) async fn events_of_every_host(
     let hosts = st.reg.lock().unwrap().listed();
     let mut all: Vec<api::Event> = Vec::new();
     let mut next = std::collections::BTreeMap::new();
+    let mut logs = std::collections::BTreeMap::new();
     for h in hosts {
         let path = format!(
             "/v1/events?since={}{rest}",
@@ -349,10 +364,14 @@ pub(super) async fn events_of_every_host(
         if !resp.status().is_success() {
             return resp;
         }
+        let log = resp.headers().get(api::LOG_HEADER).cloned();
         let (_, data) = read(resp).await;
         match serde_json::from_slice::<api::EventsPage>(&data) {
             Ok(page) => {
                 next.insert(h.id.clone(), page.next.parse().unwrap_or(0));
+                if let Some(log) = log.as_ref().and_then(|l| l.to_str().ok()) {
+                    logs.insert(h.id.clone(), log.to_owned());
+                }
                 all.extend(page.events.into_iter().map(|e| api::Event {
                     host: h.id.clone(),
                     ..e
@@ -369,11 +388,19 @@ pub(super) async fn events_of_every_host(
             *cut = (*cut).min(e.seq - 1);
         }
     }
-    Json(api::EventsPage {
+    let mut resp = Json(api::EventsPage {
         events: all,
         next: cursor(&next),
     })
-    .into_response()
+    .into_response();
+    let named: Vec<String> = logs.iter().map(|(h, l)| format!("{h}:{l}")).collect();
+    if let Some(v) = (!named.is_empty())
+        .then(|| HeaderValue::from_str(&named.join(",")).ok())
+        .flatten()
+    {
+        resp.headers_mut().insert(api::LOG_HEADER, v);
+    }
+    resp
 }
 
 /// Every host's lineages. Missing a host fails the listing rather than silently losing a cache.

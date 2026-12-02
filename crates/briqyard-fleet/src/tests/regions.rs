@@ -224,3 +224,129 @@ async fn a_logs_follow_is_streamed_through_as_it_comes() {
         assert_eq!(chunk(&mut w).await["line"], line);
     }
 }
+
+fn put_quota(
+    f: &Fleet,
+    path: &str,
+    at: Option<&str>,
+    machines: u32,
+) -> impl std::future::Future<Output = (StatusCode, HeaderMap, String)> {
+    let st = f.st.clone();
+    let path = path.to_owned();
+    let at = at.map(str::to_owned);
+    async move {
+        let extra: Vec<(&str, &str)> = at.as_deref().map(|v| ("if-match", v)).into_iter().collect();
+        call_with(
+            &st,
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            &extra,
+            "PUT",
+            &path,
+            "api",
+            Some(serde_json::json!({ "machines": machines })),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn a_conditional_quota_put_to_a_namespace_with_no_host_is_404_and_places_nothing() {
+    let (f, ds) = fleet_in_regions(&["gra", "vin"]).await;
+    for q in [
+        "/v1/namespaces/t1/quota",
+        "/v1/namespaces/t1/quota?region=vin",
+        "/v1/tenants/t1/quota?region=gra",
+    ] {
+        let (s, _, body) = put_quota(&f, q, Some("100"), 3).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{q}: {body}");
+        assert_eq!(json(&body)["code"], "not_found");
+    }
+    assert_eq!(pinned(&f.st, "t1"), None);
+    assert_eq!(saved(&f.st).namespaces.get("t1"), None);
+    for d in &ds {
+        assert!(d.stub.quotas.lock().unwrap().is_empty());
+        assert!(!d.stub.calls().iter().any(|c| c.starts_with("PUT ")));
+    }
+    for h in f.st.reg.lock().unwrap().hosts.values() {
+        assert_eq!(h.used.memory_mb, 0, "no hold left on {}", h.id);
+    }
+    // Without the header, the same write places it, as before.
+    let (s, headers, body) = put_quota(&f, "/v1/namespaces/t1/quota?region=vin", None, 3).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(headers["x-briqyard-host"], "d2");
+    assert_eq!(pinned(&f.st, "t1").as_deref(), Some("d2"));
+}
+
+#[tokio::test]
+async fn a_conditional_quota_put_goes_to_the_namespaces_host_on_its_version() {
+    let (f, ds) = fleet_in_regions(&["gra", "vin"]).await;
+    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota?region=vin", None, 1).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let first: api::NamespaceQuota = serde_json::from_str(&body).unwrap();
+    let (_, _, body) = call(&f.st, "GET", "/v1/namespaces/t1/quota", "api", None).await;
+    let read: api::NamespaceQuota = serde_json::from_str(&body).unwrap();
+    assert_eq!(read.version, first.version);
+    // On the version it read: the host's answer, the header passed on to it.
+    let at = read.version.to_string();
+    let (s, headers, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some(&at), 2).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(headers["x-briqyard-host"], "d2");
+    let moved: api::NamespaceQuota = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (moved.version, moved.quota.machines),
+        (read.version + 1, Some(2))
+    );
+    assert_eq!(ds[1].stub.if_match.lock().unwrap().last(), Some(&at));
+    // On the one it moved from: 409 with the quota as it is, which the fleet does not touch.
+    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some(&at), 9).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    let e: api::ApiError = serde_json::from_str(&body).unwrap();
+    assert_eq!(e.code, "conflict");
+    let now = e.quota.expect("the quota as it is");
+    assert_eq!((now.version, now.quota.machines), (moved.version, Some(2)));
+    assert_eq!(
+        ds[1].stub.quotas.lock().unwrap().len(),
+        2,
+        "nothing written"
+    );
+}
+
+#[tokio::test]
+async fn competing_conditional_quota_puts_through_the_fleet_have_one_winner() {
+    let (f, ds) = fleet_in_regions(&["gra"]).await;
+    let (_, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", None, 1).await;
+    let at = serde_json::from_str::<api::NamespaceQuota>(&body)
+        .unwrap()
+        .version
+        .to_string();
+    let answers = futures::future::join_all(
+        (2..10).map(|n| put_quota(&f, "/v1/namespaces/t1/quota", Some(&at), n)),
+    )
+    .await;
+    let won: Vec<&str> = answers
+        .iter()
+        .filter(|(s, _, _)| *s == StatusCode::OK)
+        .map(|(_, _, b)| b.as_str())
+        .collect();
+    assert_eq!(won.len(), 1, "{answers:?}");
+    assert!(answers
+        .iter()
+        .all(|(s, _, _)| *s == StatusCode::OK || *s == StatusCode::CONFLICT));
+    assert_eq!(ds[0].stub.quotas.lock().unwrap().len(), 2);
+    let won: api::NamespaceQuota = serde_json::from_str(won[0]).unwrap();
+    let (_, _, body) = call(&f.st, "GET", "/v1/namespaces/t1/quota", "api", None).await;
+    let now: api::NamespaceQuota = serde_json::from_str(&body).unwrap();
+    assert_eq!((now.version, now.quota), (won.version, won.quota));
+}
+
+#[tokio::test]
+async fn a_conditional_quota_put_the_host_has_no_namespace_for_makes_nothing_there() {
+    let (f, ds) = fleet_in_regions(&["gra"]).await;
+    // Pinned by a machine; the host has no quota record of it.
+    ds[0].stub.add("t1", "web", 256);
+    poll_static_hosts_once(&f.st).await;
+    assert_eq!(pinned(&f.st, "t1").as_deref(), Some("d1"));
+    let (s, _, body) = put_quota(&f, "/v1/namespaces/t1/quota", Some("100"), 3).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    assert!(ds[0].stub.quotas.lock().unwrap().is_empty());
+}

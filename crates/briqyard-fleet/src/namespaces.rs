@@ -233,6 +233,14 @@ pub(super) async fn put_on_namespace(
             None => None,
         };
         let first = !reg.namespaces.contains_key(id);
+        // A write on a version is to a namespace that has one: never placed, so never made.
+        if first && what == "quota" && headers.contains_key(header::IF_MATCH) {
+            return Err(err(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("namespace {id} not found"),
+            ));
+        }
         let bound = reg.namespaces.get(id).cloned();
         refuse_outside(&reg, bound.as_deref(), id, region)?;
         refuse_under_pressure(st, &reg, bound.as_deref(), &ask)?;
