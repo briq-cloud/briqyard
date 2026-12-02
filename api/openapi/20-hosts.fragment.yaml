@@ -185,12 +185,13 @@
         next: { type: string, description: "the `since` to read on from: the last event returned when the page is full, else the host's last seq; through the fleet without a namespace or machine, `<host>:<seq>,…`" }
     RaisedEgressSignal:
       type: object
-      required: [machine_id, namespace, signal, raised_seq, data]
+      required: [machine_id, namespace, signal, raised_seq, raised_at, data]
       properties:
         machine_id: { type: string }
         namespace: { type: string }
         signal: { type: string, enum: [new_flows, packets, distinct_addresses, distinct_ports] }
         raised_seq: { type: integer, description: the egress_signal event's seq in this log }
+        raised_at: { type: string, format: date-time, description: the original egress_signal event's timestamp }
         data: { type: object, description: "signal, value, threshold, window_sec, reading (exact or lower_bound), and the first-seen destination sample (empty by default)" }
     EgressSignals:
       type: object

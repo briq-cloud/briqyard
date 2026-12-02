@@ -243,7 +243,8 @@ impl Events {
         )
         .of(machine, namespace)
         .data(data.clone());
-        let seq = log.line(&self.inner.tx, ev, Utc::now(), 1, None);
+        let at = Utc::now();
+        let seq = log.line(&self.inner.tx, ev, at, 1, None);
         *log.emitted
             .entry((event::WARNING, reason::EGRESS_SIGNAL))
             .or_default() += 1;
@@ -254,6 +255,7 @@ impl Events {
                 namespace: namespace.into(),
                 signal: signal.into(),
                 raised_seq: seq,
+                raised_at: at,
                 data,
             },
         );
@@ -718,7 +720,14 @@ mod tests {
     #[test]
     fn egress_snapshots_and_retirement_share_the_log_sequence() {
         let (_dir, events) = open();
-        let data = serde_json::json!({"value": 12, "threshold": 10, "sample": []});
+        let data = serde_json::json!({
+            "signal": "new_flows",
+            "value": 12,
+            "threshold": 10,
+            "window_sec": 10,
+            "reading": "exact",
+            "sample": ["192.0.2.10:443/tcp"],
+        });
         let raised = events.raise_egress("m_a", "t1", 7, "new_flows", data.clone());
         assert_eq!(raised, Some(1));
         assert_eq!(
@@ -730,6 +739,20 @@ mod tests {
         assert_eq!(cut.raised.len(), 1);
         assert_eq!(cut.raised[0].raised_seq, 1);
         assert_eq!(cut.raised[0].data, data);
+        let page = events.read(0, &Filter::default(), 20).unwrap();
+        let logged_raise = &page.events[0];
+        assert_eq!(logged_raise.reason, reason::EGRESS_SIGNAL);
+        assert_eq!(
+            serde_json::to_value(&cut.raised[0]).unwrap(),
+            serde_json::json!({
+                "machine_id": "m_a",
+                "namespace": "t1",
+                "signal": "new_flows",
+                "raised_seq": logged_raise.seq,
+                "raised_at": logged_raise.at,
+                "data": data,
+            }),
+        );
         assert!(events.clear_egress("m_a", "new_flows", 1));
         assert!(events.egress_signals().raised.is_empty());
         assert_eq!(events.egress_signals().seq, 2);

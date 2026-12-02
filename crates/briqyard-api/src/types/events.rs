@@ -175,6 +175,8 @@ pub struct RaisedEgressSignal {
     pub signal: String,
     /// The `egress_signal` event's seq in this response's `log_id`.
     pub raised_seq: u64,
+    /// The original `egress_signal` event's timestamp.
+    pub raised_at: DateTime<Utc>,
     pub data: serde_json::Value,
 }
 

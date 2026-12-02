@@ -582,6 +582,7 @@ mod tests {
                     namespace: "t1".into(),
                     signal: "port".into(),
                     raised_seq: 9,
+                    raised_at: "2026-10-20T14:00:00Z".parse().unwrap(),
                     data: json!({}),
                 }],
                 ..Default::default()
