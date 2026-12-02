@@ -197,6 +197,23 @@ async fn ordinary_record_binds_complete_create_and_replays_exactly_across_failur
     ));
 }
 #[tokio::test]
+async fn an_accepted_seed_create_replays_during_the_pass_without_verifying_a_damaged_template() {
+    let (h, _, seed) = source().await;
+    let req = destination(seed.clone());
+    let (e, _) = h.m.record(req.clone(), None).await.unwrap();
+    let files =
+        h.m.artifact_files(&seed.machine_id, &seed.snapshot, &seed.generation)
+            .unwrap();
+    std::fs::set_permissions(&files[1], std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&files[1], b"damaged").unwrap();
+    h.m.inner.verified_templates.lock().unwrap().clear();
+    h.m.inner.template_verification.store(true, Relaxed);
+    let (same, how) = h.m.record(req, None).await.unwrap();
+    assert_eq!(same.snapshot().id, e.snapshot().id);
+    assert!(matches!(how, Make::Existing));
+    assert_eq!(h.m.inner.template_hashes.load(Relaxed), 0);
+}
+#[tokio::test]
 async fn destination_keeps_defaults_files_volume_metadata_and_exact_ack_before_activation() {
     let (h, _, seed) = source().await;
     let req = destination(seed);

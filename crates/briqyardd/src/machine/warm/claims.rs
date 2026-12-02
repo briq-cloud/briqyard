@@ -42,6 +42,21 @@ impl Manager {
                 "warm claim requires a DNS name and stable request_id",
             ));
         }
+        let pool = self.pool(namespace, name)?;
+        if self
+            .existing_warm_claim(&pool, &request.request_id)?
+            .is_none()
+        {
+            if request.fail_fast
+                && self
+                    .unverified_template(&pool.source_machine, &pool.snapshot)
+                    .is_some()
+            {
+                return Err(MError::PoolEmpty);
+            }
+            self.verify_template_now(&pool.source_machine, &pool.snapshot)
+                .await?;
+        }
         #[cfg(test)]
         self.inner
             .vmm

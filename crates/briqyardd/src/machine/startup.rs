@@ -96,6 +96,13 @@ impl Manager {
             #[cfg(test)]
             warm_probe_override: Mutex::new(None),
             verified_templates: Mutex::new(std::collections::HashSet::new()),
+            template_verification: Default::default(),
+            template_flights: Default::default(),
+            #[cfg(test)]
+            template_hashes: Default::default(),
+            template_verification_stop: Default::default(),
+            #[cfg(test)]
+            template_verification_hold: Default::default(),
             vmm: Arc::new({
                 cfg.check_runtime_classes(&crate::config::ClassHost::read())?;
                 let cpu_template = fc::host_template();
@@ -167,9 +174,11 @@ impl Manager {
         let m = Self { inner };
         if unresolved {
             m.load_records(true)?;
+            let phase = std::time::Instant::now();
             if let Err(err) = m.inner.vmm.initialize_recovery(&[]).await {
                 m.recovery_failed("native recovery barrier", err);
             }
+            startup_phase("initialize_recovery", phase);
             return Ok(m);
         }
         if m.inner.cfg.templates.warm_pools {
@@ -211,11 +220,7 @@ impl Manager {
         for publication in publications {
             m.finish_execution_mutation(&publication)?;
         }
-        tracing::info!(
-            phase = "network recovery",
-            elapsed_ms = phase.elapsed().as_millis() as u64,
-            "startup phase"
-        );
+        startup_phase("network recovery", phase);
         let (adopted, stopped, gone, swept) = m.recover_and_sweep_at_start().await?;
         let machines = m.inner.machines.lock().unwrap().len();
         *m.inner.started.lock().unwrap() = api::DaemonStart {
@@ -224,6 +229,9 @@ impl Manager {
             stopped,
             gone,
         };
+        // After adoption, so the hashing does not compete with it for the disks; before the
+        // sleeper, so the first tick already sees it running.
+        drop(m.verify_clone_artifacts_in_background());
         m.inner.events.emit(
             Ev::normal(
                 reason::HOST_STARTED,
@@ -263,11 +271,7 @@ impl Manager {
     pub(super) async fn load_backing_at_start(&self) -> Result<()> {
         let phase = std::time::Instant::now();
         self.load()?;
-        tracing::info!(
-            phase = "load",
-            elapsed_ms = phase.elapsed().as_millis() as u64,
-            "startup phase"
-        );
+        startup_phase("load", phase);
         let recovered: Vec<_> = self
             .inner
             .machines
@@ -282,9 +286,11 @@ impl Manager {
                 }
             })
             .collect();
+        let phase = std::time::Instant::now();
         if let Err(err) = self.inner.vmm.initialize_recovery(&recovered).await {
             self.recovery_failed("native recovery barrier", err);
         }
+        startup_phase("initialize_recovery", phase);
         let unsupported = self.unsupported_policy_records();
         if !unsupported.is_empty() {
             self.recovery_failed(
@@ -299,16 +305,19 @@ impl Manager {
             return Ok(());
         }
         let phase = std::time::Instant::now();
+        let step = std::time::Instant::now();
         self.refresh_memory_host().await;
+        startup_phase("refresh_memory_host", step);
+        let step = std::time::Instant::now();
         self.recover_assigned_update_backing().await?;
+        startup_phase("recover_assigned_update_backing", step);
+        let step = std::time::Instant::now();
         self.prepare_assigned_reboot_exits().await?;
+        startup_phase("prepare_assigned_reboot_exits", step);
+        let step = std::time::Instant::now();
         self.verify_assigned_run_backing().await?;
-        self.verify_clone_artifacts();
-        tracing::info!(
-            phase = "backing recovery",
-            elapsed_ms = phase.elapsed().as_millis() as u64,
-            "startup phase"
-        );
+        startup_phase("verify_assigned_run_backing", step);
+        startup_phase("backing recovery", phase);
         Ok(())
     }
 
@@ -914,6 +923,14 @@ impl Manager {
             });
         }
     }
+}
+
+fn startup_phase(phase: &str, since: std::time::Instant) {
+    tracing::info!(
+        phase,
+        elapsed_ms = since.elapsed().as_millis() as u64,
+        "startup phase"
+    );
 }
 
 /// The address TCP endpoints are reported at: `ingress.advertise`, else a bind address that

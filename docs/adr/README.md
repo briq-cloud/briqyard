@@ -166,3 +166,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0154: The kernel and microcode packages are held; changing them is an operator step](0154-hold-the-host-kernel.md)
 - [0155: A host gets a 20 GB root and a pool guard at 80 %](0155-bootstrap-root-20-and-pool-guard-20.md)
 - [0156: A hand-over carries the monotonic end of every retained command to the next daemon](0156-handover-fence-witness.md)
+- [0157: The start does not hash the memory templates; clone reads wait for each template's bytes](0157-verify-templates-after-start.md)

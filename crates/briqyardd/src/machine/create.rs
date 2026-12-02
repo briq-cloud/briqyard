@@ -99,6 +99,20 @@ impl Manager {
         role: Option<Role>,
     ) -> Result<(Arc<Entry>, Make), MError> {
         self.check_cold_born_request(&req, false)?;
+        let template = match (&req.sandbox_seed, &req.fork) {
+            (Some(seed), _) => Some((&seed.machine_id, &seed.snapshot)),
+            (None, Some(fork)) => fork.snapshot.as_ref().map(|s| (&fork.machine_id, s)),
+            (None, None) => None,
+        };
+        // An accepted seed create replays without reading the source, so only a request with no
+        // receipt needs its template verified (ADR 0117), and only while the pass runs.
+        if let Some((source, snapshot)) = template {
+            if self.unverified_template(source, snapshot).is_some()
+                && matches!(templates::sandbox::replay(self, &req), Ok(None))
+            {
+                self.verify_template_now(source, snapshot).await?;
+            }
+        }
         let (exclusive, _warm) = match &req.sandbox_seed {
             Some(seed) => {
                 let (exclusive, held) = self.seed_warm_admission(seed).await;
