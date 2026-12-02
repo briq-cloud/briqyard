@@ -366,7 +366,7 @@ pub(super) async fn create_machine(
     }
     drop(hold);
     host_refused(&st, &host.id, &ask, &data);
-    first_refused(&st, &req.namespace, first, &host.id, version, &data).await;
+    first_refused(&st, &req.namespace, first, &host.id, version, &data, false).await;
     Ok(Response::from_parts(parts, Body::from(data)))
 }
 
@@ -668,6 +668,8 @@ pub(super) fn disk_need(volume_gb: Option<u32>) -> u64 {
 
 /// A host with no room for a namespace's first machine (or gateway): the pin the request made
 /// goes, so a retry is placed afresh. A later one keeps it: the namespace's network is there.
+/// A quota write places a namespace for nothing but itself, so any answer that is not a
+/// success undoes its pin (`any_refusal`).
 pub(super) async fn first_refused(
     st: &AppState,
     namespace: &str,
@@ -675,8 +677,9 @@ pub(super) async fn first_refused(
     host: &str,
     version: u64,
     answer: &[u8],
+    any_refusal: bool,
 ) {
-    if first && error_code(answer) == "capacity" {
+    if first && (any_refusal || error_code(answer) == "capacity") {
         {
             let mut reg = st.reg.lock().unwrap();
             if reg.namespaces.get(namespace).is_some_and(|id| id == host)

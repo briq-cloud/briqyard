@@ -129,7 +129,7 @@ async fn a_quota_goes_to_the_namespaces_host_and_places_a_new_one() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
     // A body that is not a quota is the host's to refuse (the fleet does not read it): the
-    // host writes nothing, and the namespace placed for the write stays pinned, with no quota.
+    // host writes nothing, and the namespace placed for the write is not kept.
     let (s, _, _) = call(
         &f.st,
         "PUT",
@@ -139,10 +139,40 @@ async fn a_quota_goes_to_the_namespaces_host_and_places_a_new_one() {
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(pinned(&f.st, "t2").is_some());
+    assert_eq!(pinned(&f.st, "t2"), None);
     let (s, _, _) = call(&f.st, "GET", "/v1/namespaces/t2/quota", "api", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(ds[0].stub.quotas.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_quota_write_the_host_refuses_leaves_no_pin_and_the_namespace_goes_where_it_is_created() {
+    let (f, _ds) = fleet_in_regions(&["gra", "vin"]).await;
+    let (s, _, body) = put_quota(&f, "/v1/namespaces/t2/quota?region=gra", None, 0).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (s, _, body) = call(
+        &f.st,
+        "PUT",
+        "/v1/namespaces/t4/quota?region=gra",
+        "api",
+        Some(serde_json::json!({ "machines": -1 })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(pinned(&f.st, "t4"), None);
+    assert_eq!(saved(&f.st).namespaces.get("t4"), None, "undone on disk");
+    assert_holds(&f, 1);
+    // Placed in gra by the refused write, it would be refused a machine in vin.
+    let (s, headers, body) = call(
+        &f.st,
+        "POST",
+        "/v1/machines",
+        "api",
+        Some(in_region("t4", "a", "vin")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_eq!(headers["x-briqyard-host"], "d2");
 }
 
 #[tokio::test]
