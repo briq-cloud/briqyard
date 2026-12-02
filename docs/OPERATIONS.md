@@ -314,6 +314,7 @@ A connection to a sleeping machine wakes it, and waits for its boot.
 | `<data_dir>/api-cert.pem`, `api-key.pem` | The API's certificate and key (`0600`). Both removed, a new pair is made at the next start: a new fingerprint to pin. The certificate without its key: the daemon refuses to start |
 | `<data_dir>/state/usage/<hour>.json` | Each machine's usage in that UTC hour (ADR 0017); the open hour is rewritten once a minute |
 | `<data_dir>/state/events/<hour>.ndjson` | The host's events of that hour, one JSON line each, appended and synced (ADR 0019) |
+| `<data_dir>/state/events/log_id` | The event log's identity (ADR 0161), 32 hex digits, made with the log and answered in `x-briqyard-log`. Removing the events directory is a new log: readers that see the new identity read from the start |
 | `<data_dir>/run/<machine>/` | On `byard/run`: `console.log` (the guest's serial console and Firecracker's log, timestamped; a runtime line has `!` after the timestamp, ADR 0115), `firecracker.fifo` (Firecracker's log, read into the console; in the jail's root when jailed), `console.<offset>.log` (the previous file, rotated at `console_max_mb`, named after where it starts in the console), `config.tar` (the config drive, `0600`), sockets when not jailed |
 | `<jail_dir>/firecracker/<machine>/root/` | The chroot, on `byard/jail`: kernel, config drive (`0400`, the jail's user), device nodes, sockets, `snap.state` and `snap.mem` while suspended |
 | `<jail_dir>/firecracker/<machine>/snapshots/` | `<snap>.state` and `<snap>.mem` of each snapshot taken with memory (ADR 0031); `<data_dir>/run/<machine>/snapshots/` without the jailer |
@@ -811,7 +812,10 @@ registry backups, operator archives and local backing/reference scopes are exclu
   `briqyard machine ls -l app=web -l tier` selects by labels (its `metadata`; `run -l K=V` sets them).
 - Quotas (ADR 0025): `briqyard namespace quota <namespace>` shows a namespace's limits and use;
   `--machines N --memory-mb N --vcpus N --disk-gb N` puts exactly those (the control plane sets
-  them). A refusal is a `quota_exceeded` warning in `briqyard events --namespace <namespace>`.
+  them). `version` in the answer is what `--if-match <version>` compares: the write lands only on that
+  version (409 with the quota as it is when it moved, 404 and nothing made for a namespace that does not
+  exist; ADR 0161). A refusal is a `quota_exceeded` warning in `briqyard events --namespace <namespace>`.
+  `briqyard events --reason a,b` keeps those reasons; `--host <id>` through a fleet reads one host.
 - A shell in a machine (ADR 0029): `briqyard machine exec -it <id> -- sh`; `-i` alone for a pipe.
   Each session is a `session_opened` event (`briqyard events --machine <id>`) and an `exec
   session ended` log line with its code and length. A machine with a session open does not go

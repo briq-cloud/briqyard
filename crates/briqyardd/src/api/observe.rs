@@ -138,6 +138,32 @@ fn events_query(q: EventsQuery) -> Result<(u64, Filter), MError> {
     Ok((since, f))
 }
 
+/// Events after a cursor (ADR 0019); with `watch=true`, those and each new one, kept open as
+/// NDJSON.
+pub(super) async fn events(
+    State(st): S,
+    Query(q): Query<EventsQuery>,
+) -> Result<Response, AppError> {
+    let (watch, limit) = (q.watch, api::events_limit(q.limit));
+    let (since, f) = events_query(q)?;
+    let log = st.mgr.events().log_id().to_owned();
+    if !watch {
+        let page = st.mgr.events_page(since, f, limit).await?;
+        return Ok(([(api::LOG_HEADER, log)], Json(page)).into_response());
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(16);
+    st.mgr
+        .events()
+        .watch(since, f, tx)
+        .await
+        .map_err(crate::machine::gone)?;
+    let mut resp = ndjson(rx);
+    if let Ok(v) = HeaderValue::from_str(&log) {
+        resp.headers_mut().insert(api::LOG_HEADER, v);
+    }
+    Ok(resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,30 +192,4 @@ mod tests {
         assert!(matches!(e, MError::Invalid(_)), "{e:?}");
         assert!(e.to_string().contains(r#""nonsense""#), "{e}");
     }
-}
-
-/// Events after a cursor (ADR 0019); with `watch=true`, those and each new one, kept open as
-/// NDJSON.
-pub(super) async fn events(
-    State(st): S,
-    Query(q): Query<EventsQuery>,
-) -> Result<Response, AppError> {
-    let (watch, limit) = (q.watch, api::events_limit(q.limit));
-    let (since, f) = events_query(q)?;
-    let log = st.mgr.events().log_id().to_owned();
-    if !watch {
-        let page = st.mgr.events_page(since, f, limit).await?;
-        return Ok(([(api::LOG_HEADER, log)], Json(page)).into_response());
-    }
-    let (tx, rx) = tokio::sync::mpsc::channel::<String>(16);
-    st.mgr
-        .events()
-        .watch(since, f, tx)
-        .await
-        .map_err(crate::machine::gone)?;
-    let mut resp = ndjson(rx);
-    if let Ok(v) = HeaderValue::from_str(&log) {
-        resp.headers_mut().insert(api::LOG_HEADER, v);
-    }
-    Ok(resp)
 }

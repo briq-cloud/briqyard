@@ -46,6 +46,7 @@
       properties:
         namespace: { type: string }
         quota: { $ref: "#/components/schemas/Quota" }
+        version: { type: integer, minimum: 0, description: "what a `PUT`'s `If-Match` compares (ADR 0161): moved by every write of the quota, and never the same for a namespace deleted and made again; 0 from a host that predates it" }
         used:
           type: object
           required: [machines, memory_mb, vcpus, disk_gb]
@@ -493,6 +494,9 @@
           allOf: [{ $ref: "#/components/schemas/Machine" }]
           description: "with `boot_failed`, the machine left in state `error`; with `conflict` on a stale `If-Match`, the machine as it is"
         oldest: { type: integer, description: "with `gone`: the oldest event seq kept" }
+        quota:
+          allOf: [{ $ref: "#/components/schemas/NamespaceQuota" }]
+          description: "with `conflict` on a stale `If-Match` of a quota `PUT`: the quota as it is"
     LoadedConfigIdentity:
       oneOf:
         - type: object

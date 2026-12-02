@@ -90,8 +90,12 @@ pub struct NamespaceQuota {
     pub used: QuotaUse,
     /// What a `PUT`'s `If-Match` compares: moved by every write of the quota, never the same
     /// for a namespace deleted and made again. 0 from a host that has no versions.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub version: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// `PUT /v1/namespaces/{id}/gateway`: the namespace's gateway, a machine the daemon runs while a
