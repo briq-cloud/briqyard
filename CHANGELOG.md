@@ -4,13 +4,20 @@
 
 ### Upgrade notes
 
-- **VMM page cache is throttled before the hard ceiling** (#299, ADR 0160). Every limited VMM leaf now gets `memory.high` 64 MiB below its `memory.max`. A guest writing its disk is then throttled and reclaimed instead of pushing its own VMM past `memory.max` and getting group-killed. Machines adopted at the hand-over get the same value. The bootstrap's cgroup delegation check now also requires `memory.high`.
-- **The daemon suspends every machine when it stops** (#303). A new `host_stopped` event reason names any machine it did not suspend or stop, with that machine's reason. The reason is additive. Roll the fleet before the hosts, as usual.
-- **A hand-over waits only for the deadlines of the commands it carries** (#304, ADR 0156), not for a fixed settle time.
-- **Templates are verified after the listeners open, and each start phase is timed** (#295, ADR 0157).
-- **New region memory alerts** (#300, ADR 0158): a warning above 35 % and a critical above 60 % of a region's committed memory, each held 10 minutes. Reprovision `hack/monitoring/grafana/alerting.yaml` to load them.
-- **Init digest.** `briqyard-init` depends on `briqyard-api`, and that crate changed: a new event reason constant and the clock qualifier refactor. Before publishing, compare both `briqyard-init-linux-<arch>` lines of the candidate's `SHA256SUMS` with 0.2.20's. If they match, sealed seeds stay valid across this upgrade. If they differ, reseal every host's seeds after its upgrade, as for 0.2.20.
-- No change to the root size, the pool guard or the fleet's `placement` defaults. `placement.volume_lineages` still ships off.
+- **VMM page cache is throttled before the hard ceiling** (#299, ADR 0160). Every limited VMM leaf now gets `memory.high` 64 MiB below its `memory.max`, at launch and when the hand-over adopts a machine. A guest writing its disk is throttled and reclaimed before its VMM reaches `memory.max`. ADR 0160 calls this a mitigation, not a guarantee, for guests above about 4.9 GiB.
+  - The bootstrap's cgroup delegation check now requires `memory.high`.
+  - At launch, a failure to write `memory.high` refuses the start.
+  - At adoption, the same failure marks `memory_protection` not ready, and the fleet then places nothing on the host.
+  - A manual `memory.max` change must update `memory.high` as well (`docs/MEMORY-POLICY.md`). Otherwise the band keeps its old value until the next adoption.
+  - Native check: on a staging host, launch and adoption read back the band for pico through small, and bursts of 10 pico, micro and nano guests plus one filled 8 GiB guest gave 0 VMM OOMs. Every other host is qualified by the rollout.
+- **The daemon suspends every machine when it stops** (#303). A new `host_stopped` event reason names any machine it did not suspend or stop, with that machine's reason. The reason is an additive string value.
+- **A hand-over can wait only for the deadlines of the commands it carries** (#304, ADR 0156). This applies when the outgoing daemon wrote its fence witness and the new one accepts it, which is the `host upgrade` and operator hand-over path. SIGTERM, a crash, a reboot, a hand-over that takes longer than 60 s, or any digest, boot or age mismatch keeps the existing drain (`docs/OPERATIONS.md`). The native hand-over is qualified by the rollout.
+- **Templates are verified after the listeners open, and each start phase is timed** (#295, ADR 0157). Right after a start, reading a template the background pass hasn't reached hashes it inline. An interrupted pass answers a retryable 409. The start-time saving is not measured.
+- **New region memory alerts** (#300, ADR 0158): a warning above 35 % and a critical above 60 % of a region's committed memory, each held for 10 minutes. Reprovision `hack/monitoring/grafana/alerting.yaml` to load them.
+- **Init digest.** It is expected to be unchanged (ADR 0101). The init links only `briqyard-api`'s files, guest, session and version modules, and the modules that changed (event types, execution clock) are daemon-only. Before publishing, confirm both `briqyard-init-linux-<arch>` lines of the candidate's `SHA256SUMS` against 0.2.20's. If they match, sealed seeds stay valid across this upgrade. If they differ, reseal every host's seeds after its upgrade.
+- **Unchanged:** the root size, the pool guard and the fleet's `placement` defaults (`placement.volume_lineages` still ships off). There's no change to an existing wire format.
+- **Rollback to 0.2.20 is safe.** It ignores the hand-over fence witness file, `host_stopped` is additive, and a leftover `memory.high` is harmless.
+- Roll the fleet and every host in the usual order.
 
 ### Features
 
