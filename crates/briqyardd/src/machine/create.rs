@@ -105,11 +105,13 @@ impl Manager {
             (None, None) => None,
         };
         // An accepted seed create replays without reading the source, so only a request with no
-        // receipt needs its template verified (ADR 0117).
-        if let (Some((source, snapshot)), Ok(None)) =
-            (template, templates::sandbox::replay(self, &req))
-        {
-            self.verify_template_now(source, snapshot).await?;
+        // receipt needs its template verified (ADR 0117), and only while the pass runs.
+        if let Some((source, snapshot)) = template {
+            if self.unverified_template(source, snapshot).is_some()
+                && matches!(templates::sandbox::replay(self, &req), Ok(None))
+            {
+                self.verify_template_now(source, snapshot).await?;
+            }
         }
         let (exclusive, _warm) = match &req.sandbox_seed {
             Some(seed) => {
