@@ -1015,6 +1015,7 @@ impl host::Net for Mock {
         bridge: &str,
         ip: &str,
         _policy: Option<&nft::Policy>,
+        _egress_tag: Option<u32>,
     ) -> Result<()> {
         self.record(format!("activate_quarantined {machine} {bridge} {ip}"));
         Ok(())
@@ -1049,6 +1050,7 @@ impl host::Net for Mock {
         old: Option<&nft::Policy>,
         new: Option<&nft::Policy>,
         new_owner: bool,
+        _egress_tag: Option<u32>,
     ) -> Result<String> {
         let tap = self.ensure_tap(machine, bridge, ip).await?;
         self.attachments.lock().unwrap().remove(machine);
@@ -1073,6 +1075,7 @@ impl host::Net for Mock {
         _bridge: &str,
         ip: &str,
         policy: Option<&nft::Policy>,
+        _egress_tag: Option<u32>,
     ) -> Result<()> {
         self.delete_tap(machine, ip).await?;
         if let Some(policy) = policy {

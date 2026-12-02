@@ -33,6 +33,7 @@ mod boot_queue;
 mod classes;
 mod consistency;
 mod create;
+mod egress;
 mod endpoints;
 mod exec;
 mod execution_fence;
@@ -303,6 +304,9 @@ pub struct Record {
     /// Its own limits on its internet traffic, over the host's (ADR 0018).
     #[serde(default)]
     pub limits: api::EgressLimits,
+    /// The conntrack tag of this start (ADR 0161); retired when the machine stops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_tag: Option<u32>,
     /// Its own limits on each of its disks, over the host's for its size (ADR 0030).
     #[serde(default)]
     pub disk_limits: api::DiskLimits,
@@ -856,7 +860,7 @@ impl Entry {
         admit: impl FnOnce(&Record) -> bool,
         f: impl FnOnce(&mut Record) -> Option<Ev>,
     ) -> bool {
-        {
+        let (id, terminal) = {
             let mut r = self.rec.lock().unwrap();
             if !admit(&r) {
                 return false;
@@ -876,8 +880,15 @@ impl Entry {
             if let Some(ev) = f(&mut r) {
                 self.note_locked(&mut r, ev);
             }
-        }
+            if matches!(state, state::STOPPED | state::ERROR) {
+                r.egress_tag = None;
+            }
+            (r.id.clone(), matches!(state, state::STOPPED | state::ERROR))
+        };
         self.changed.notify_waiters();
+        if terminal {
+            self.events.clear_egress_machine(&id);
+        }
         true
     }
 
@@ -997,6 +1008,8 @@ struct Inner {
     /// The egress policy the tables hold for each machine, with its namespace's gateway: what a
     /// stop takes out, even once the gateway machine it names is gone.
     policies: Mutex<HashMap<String, (Ipv4Addr, nft::Policy)>>,
+    /// The never-recycled conntrack tags handed to starts (ADR 0161).
+    egress_tags: Mutex<egress::Tags>,
     /// Held while a namespace is looked up, given its subnet index and reserved, or renamed, see
     /// `ensure_namespace`. Never held over the bridge or the durable record.
     namespace_create: tokio::sync::Mutex<()>,

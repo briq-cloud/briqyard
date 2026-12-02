@@ -149,6 +149,7 @@ impl Manager {
             .collect();
         gated.sort();
         let running = all.iter().filter(|r| r.state == state::RUNNING);
+        let egress_tags = startup_egress_tags(&all);
         let unsupported = self.unsupported_policy_records();
         let mut pins = Vec::new();
         let mut members = Vec::new();
@@ -200,6 +201,7 @@ impl Manager {
             members,
             policies,
             counted,
+            egress_tags,
             gated,
         })
     }
@@ -405,10 +407,12 @@ impl Manager {
     }
 
     pub(super) async fn activate_clone_network(&self, r: &Record) -> Result<()> {
+        let entry = self.entry(&r.id).map_err(anyhow::Error::from)?;
+        let tag = self.ensure_egress_tag(&entry)?;
         self.execution_mutation(
             &r.namespace,
             execution_fence::MutationMode::Broaden,
-            self.activate_clone_network_unfenced(r),
+            self.activate_clone_network_unfenced(r, tag),
         )
         .await
     }
@@ -419,10 +423,12 @@ impl Manager {
         namespace: &Namespace,
         new: Option<(Ipv4Addr, nft::Policy)>,
     ) -> Result<String> {
+        let entry = self.entry(&r.id).map_err(anyhow::Error::from)?;
+        let tag = self.ensure_egress_tag(&entry)?;
         self.execution_mutation(
             &r.namespace,
             execution_fence::MutationMode::Broaden,
-            self.attach_network_unfenced(r, namespace, new),
+            self.attach_network_unfenced(r, namespace, new, tag),
         )
         .await
     }
@@ -475,7 +481,7 @@ impl Manager {
     }
 
     /// Atomic network admission. DNS is restricted before the bridge policy becomes visible.
-    async fn activate_clone_network_unfenced(&self, r: &Record) -> Result<()> {
+    async fn activate_clone_network_unfenced(&self, r: &Record, tag: Option<u32>) -> Result<()> {
         let policy = self.policy_for(r)?;
         self.inner
             .net
@@ -484,6 +490,7 @@ impl Manager {
                 &netw::bridge_name(r.subnet_index),
                 &r.ip,
                 policy.as_ref().map(|(_, p)| p),
+                tag,
             )
             .await?;
         if let Some((gateway, policy)) = policy {
@@ -498,6 +505,7 @@ impl Manager {
         r: &Record,
         namespace: &Namespace,
         new: Option<(Ipv4Addr, nft::Policy)>,
+        tag: Option<u32>,
     ) -> Result<String> {
         let held = self.inner.policies.lock().unwrap().get(&r.id).cloned();
         if let Some((gateway, policy)) = &new {
@@ -513,6 +521,7 @@ impl Manager {
                 held.as_ref().map(|(_, p)| p),
                 new.as_ref().map(|(_, p)| p),
                 r.boots == 0,
+                tag,
             )
             .await;
         if result.is_ok() {
@@ -551,6 +560,7 @@ impl Manager {
                 &netw::bridge_name(rec.subnet_index),
                 ip,
                 held.as_ref().map(|(_, p)| p),
+                rec.egress_tag,
             )
             .await
         {
@@ -601,6 +611,28 @@ impl Manager {
         }
         names
     }
+}
+
+pub(super) fn startup_egress_tags(records: &[Record]) -> Vec<(String, u32)> {
+    let mut addresses = HashMap::new();
+    let mut tags = HashMap::new();
+    let valid: Vec<(String, u32)> = records
+        .iter()
+        .filter(|record| record.state == state::RUNNING)
+        .filter_map(|record| {
+            let tag = record.egress_tag.filter(|tag| egress::valid_tag(*tag))?;
+            record.ip.parse::<Ipv4Addr>().ok()?;
+            *addresses.entry(record.ip.clone()).or_insert(0usize) += 1;
+            *tags.entry(tag).or_insert(0usize) += 1;
+            Some((record.ip.clone(), tag))
+        })
+        .collect();
+    let mut valid: Vec<(String, u32)> = valid
+        .into_iter()
+        .filter(|(ip, tag)| addresses[ip] == 1 && tags[tag] == 1)
+        .collect();
+    valid.sort();
+    valid
 }
 
 fn checked_via_target(

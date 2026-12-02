@@ -58,6 +58,7 @@ impl Events {
                     open: None,
                     emitted: BTreeMap::new(),
                     series: BTreeMap::new(),
+                    egress_raised: BTreeMap::new(),
                 }),
                 tx,
                 closing: watch::channel(false).0,
@@ -194,6 +195,103 @@ impl Events {
         let last = log.flush(&self.inner.tx, pick);
         log.series.retain(|k, s| k.1 != machine || !s.due(now));
         last
+    }
+
+    /// The event log's identity. The durable identity arrives with the event-filter change;
+    /// this accessor keeps the signal response on one contract until then.
+    pub fn log_id(&self) -> String {
+        String::new()
+    }
+
+    /// One cut of the log and every egress signal still raised at it (ADR 0161).
+    pub fn egress_signals(&self) -> api::EgressSignals {
+        let log = self.inner.log.lock().unwrap();
+        api::EgressSignals {
+            log_id: self.log_id(),
+            seq: log.seq,
+            raised: log.egress_raised.values().cloned().collect(),
+        }
+    }
+
+    /// Raises once, returning the raise event's seq. Neither this nor a clear moves the
+    /// machine's version: these are observations like `session_opened`, not machine changes.
+    pub fn raise_egress(
+        &self,
+        machine: &str,
+        namespace: &str,
+        signal: &str,
+        data: serde_json::Value,
+    ) -> Option<u64> {
+        let mut log = self.inner.log.lock().unwrap();
+        let key = (machine.to_string(), signal.to_string());
+        if log.egress_raised.contains_key(&key) {
+            return None;
+        }
+        log.flush(&self.inner.tx, |key, _| key.1 == machine);
+        let value = data["value"].clone();
+        let threshold = data["threshold"].clone();
+        let ev = Ev::warning(
+            reason::EGRESS_SIGNAL,
+            format!("egress {signal} {value} over threshold {threshold}"),
+        )
+        .of(machine, namespace)
+        .data(data.clone());
+        let seq = log.line(&self.inner.tx, ev, Utc::now(), 1, None);
+        *log.emitted
+            .entry((event::WARNING, reason::EGRESS_SIGNAL))
+            .or_default() += 1;
+        log.egress_raised.insert(
+            key,
+            api::RaisedEgressSignal {
+                machine_id: machine.into(),
+                namespace: namespace.into(),
+                signal: signal.into(),
+                raised_seq: seq,
+                data,
+            },
+        );
+        Some(seq)
+    }
+
+    /// Clears the exact raise the detector saw; a different raise of the same measure stays.
+    pub fn clear_egress(&self, machine: &str, signal: &str, raised_seq: u64) -> bool {
+        let mut log = self.inner.log.lock().unwrap();
+        let key = (machine.to_string(), signal.to_string());
+        let Some(raised) = log.egress_raised.get(&key) else {
+            return false;
+        };
+        if raised.raised_seq != raised_seq {
+            return false;
+        }
+        let raised = raised.clone();
+        log.flush(&self.inner.tx, |key, _| key.1 == machine);
+        let ev = Ev::normal(
+            reason::EGRESS_SIGNAL_CLEARED,
+            format!("egress {signal} signal cleared"),
+        )
+        .of(machine, &raised.namespace)
+        .data(serde_json::json!({"signal": signal, "raised_seq": raised_seq}));
+        log.line(&self.inner.tx, ev, Utc::now(), 1, None);
+        *log.emitted
+            .entry((event::NORMAL, reason::EGRESS_SIGNAL_CLEARED))
+            .or_default() += 1;
+        log.egress_raised.remove(&key);
+        true
+    }
+
+    /// A stop clears every measure of the machine, each naming the raise it ends.
+    pub fn clear_egress_machine(&self, machine: &str) {
+        let raised: Vec<api::RaisedEgressSignal> = {
+            let log = self.inner.log.lock().unwrap();
+            log.egress_raised
+                .values()
+                .filter(|raised| raised.machine_id == machine)
+                .cloned()
+                .collect()
+        };
+        for raised in raised {
+            self.clear_egress(machine, &raised.signal, raised.raised_seq);
+        }
     }
 
     /// How many events were logged since the daemon started, by type and reason.

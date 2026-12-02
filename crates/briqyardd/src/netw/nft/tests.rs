@@ -25,6 +25,7 @@ fn ruleset() -> Ruleset {
             },
         ],
         counted: vec!["10.64.0.2".into(), "10.64.0.3".into()],
+        egress_tags: vec![("10.64.0.2".into(), 42)],
         gated: vec![],
     }
 }
@@ -109,6 +110,20 @@ table inet briqyard {
 		counter
 		elements = { 10.64.0.2, 10.64.0.3 }
 	}
+	map egress_tags {
+		type ipv4_addr : mark
+		elements = { 10.64.0.2 : 42 }
+	}
+	set egress_new_flows {
+		type ipv4_addr
+		counter
+		elements = { 10.64.0.2 }
+	}
+	set egress_packets {
+		type ipv4_addr
+		counter
+		elements = { 10.64.0.2 }
+	}
 	chain forward {
 		type filter hook forward priority 0; policy drop;
 		meta nfproto ipv6 iifname "by*" drop
@@ -118,6 +133,8 @@ table inet briqyard {
 		iifname "by*" oifname "eth0" ct state new limit name ip saddr map @conn_limits ip saddr @dropped_rate drop
 		iifname "by*" oifname "eth0" limit name ip saddr map @bandwidth_limits ip saddr @dropped_bandwidth drop
 		iifname "eth0" oifname "by*" limit name ip daddr map @bandwidth_limits ip daddr @dropped_bandwidth drop
+		iifname "by*" oifname "eth0" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } ct state new ct mark 0 ct mark set ip saddr map @egress_tags | 0x80000000 ip saddr @egress_new_flows
+		iifname "by*" oifname "eth0" ct direction original ct mark & 0x80000000 != 0 ip saddr @egress_packets
 		iifname "by*" oifname "eth0" ip saddr @internet_out
 		iifname "eth0" oifname "by*" ip daddr @internet_in
 		ct state established,related accept
@@ -158,6 +175,7 @@ fn no_clients_means_no_port_rules_and_empty_sets_have_no_elements() {
         members: vec![],
         policies: vec![],
         counted: vec![],
+        egress_tags: vec![],
         gated: vec![],
         ..ruleset()
     };
@@ -180,6 +198,14 @@ fn no_clients_means_no_port_rules_and_empty_sets_have_no_elements() {
 #[test]
 fn the_forward_chain_drops_by_default() {
     let s = ruleset().render();
+    let mark = s.find("ct state new ct mark 0").unwrap();
+    let packets = s.find("ct direction original").unwrap();
+    let established = s.find("ct state established,related accept").unwrap();
+    let private_drop = s.find("ip daddr { 10.0.0.0/8").unwrap();
+    assert!(mark < packets && packets < established && established < private_drop);
+    assert!(s[..mark].contains("limit name ip saddr map @bandwidth_limits"));
+    assert!(s[..packets].contains("@egress_new_flows"));
+    assert!(s[packets..established].contains("@egress_packets"));
     assert!(s.contains("hook forward priority 0; policy drop;"));
     // The only accepts: replies, and a namespace's way out through the egress interface.
     let accepts: Vec<&str> = s
@@ -454,7 +480,7 @@ fn every_peer_allowance_follows_source_pins_and_both_forward_checks_return() {
 
 #[test]
 fn an_attachment_has_one_batch_for_membership_pins_and_policy() {
-    let script = attachment_elements("add", "btclient", "by1", "10.64.1.3", Some(&via()));
+    let script = attachment_elements("add", "btclient", "by1", "10.64.1.3", Some(&via()), None);
     for object in [
         " pins ",
         " mac_pins ",
@@ -467,6 +493,23 @@ fn an_attachment_has_one_batch_for_membership_pins_and_policy() {
     }
     assert!(script.contains("members { \"by1\" . 10.64.1.3 }"));
     assert!(script.contains("mac_pins { \"btclient\" . 06:b1:0a:40:01:03 }"));
+    assert!(!script.contains("egress_tags"));
+    let tagged = attachment_elements(
+        "delete",
+        "btclient",
+        "by1",
+        "10.64.1.3",
+        Some(&via()),
+        Some(42),
+    );
+    for element in [
+        "egress_tags { 10.64.1.3 : 42 }",
+        "egress_new_flows { 10.64.1.3 }",
+        "egress_packets { 10.64.1.3 }",
+    ] {
+        assert!(tagged.contains(&format!("add element inet briqyard {element}")));
+        assert!(tagged.contains(&format!("delete element inet briqyard {element}")));
+    }
 }
 
 #[test]
@@ -478,6 +521,7 @@ fn revocation_is_idempotent_without_swallowing_a_partial_batch_error() {
         "by0",
         policy.ip(),
         Some(&policy),
+        None,
     );
     let first_delete = batch.find("delete ").unwrap();
     assert!(batch[..first_delete].contains("add element bridge briqyard pins"));

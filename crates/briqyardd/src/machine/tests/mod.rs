@@ -9,6 +9,7 @@ mod balloon;
 mod boot_queue;
 mod classes;
 mod close;
+mod egress;
 mod event_log;
 mod gateway;
 mod gateway_policy;
@@ -92,6 +93,7 @@ pub(in crate::machine) fn record() -> Record {
         probes: api::Probes::default(),
         egress: api::Egress::default(),
         limits: api::EgressLimits::default(),
+        egress_tag: None,
         disk_limits: api::DiskLimits::default(),
         metadata: BTreeMap::new(),
         state: state::CREATED.into(),
@@ -311,6 +313,7 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             endpoints: Mutex::new(HashMap::new()),
             endpoint_events,
             policies: Mutex::new(HashMap::new()),
+            egress_tags: Mutex::new(crate::machine::egress::Tags::default()),
             namespace_create: tokio::sync::Mutex::new(()),
             namespace_reserved: Mutex::new(HashMap::new()),
             namespace_turns: Default::default(),

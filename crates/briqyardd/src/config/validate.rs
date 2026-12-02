@@ -133,6 +133,24 @@ impl Config {
         if let Err(e) = self.egress_limits.view().check() {
             bail!("egress_limits.{e}");
         }
+        let signals = &self.egress_signals;
+        if !(5..=60).contains(&signals.window_sec) {
+            bail!("egress_signals.window_sec: 5 to 60");
+        }
+        if signals.sustain == 0 {
+            bail!("egress_signals.sustain: at least 1");
+        }
+        if signals.distinct_addresses > signals.max_tracked
+            || signals.distinct_ports > signals.max_tracked
+        {
+            bail!("egress_signals: distinct thresholds must not exceed max_tracked");
+        }
+        if signals.sample > 32 {
+            bail!("egress_signals.sample: 0 to 32");
+        }
+        if signals.max_tracked == 0 || signals.max_tracked_host == 0 {
+            bail!("egress_signals: tracking caps must be positive");
+        }
         // The largest size's limits must be ones a machine could ask for.
         let largest = self.disk_limits.with(32, &api::DiskLimits::default());
         if let Err(e) = largest.view().check() {

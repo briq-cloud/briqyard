@@ -22,6 +22,7 @@ pub trait Net: Send + Sync {
         _bridge: &str,
         _ip: &str,
         _policy: Option<&nft::Policy>,
+        _egress_tag: Option<u32>,
     ) -> Result<()> {
         Err(anyhow!("quarantined TAP activation unavailable"))
     }
@@ -35,6 +36,7 @@ pub trait Net: Send + Sync {
         old: Option<&nft::Policy>,
         new: Option<&nft::Policy>,
         new_owner: bool,
+        egress_tag: Option<u32>,
     ) -> Result<String>;
     /// Revoke the attachment before its address can change owners.
     async fn detach(
@@ -43,6 +45,7 @@ pub trait Net: Send + Sync {
         bridge: &str,
         ip: &str,
         policy: Option<&nft::Policy>,
+        egress_tag: Option<u32>,
     ) -> Result<()>;
     async fn clear_connections(&self, ip: &str) -> Result<()>;
     /// Closes the bridge gate on a gateway's address: no ARP or IP passes between it and the
@@ -84,6 +87,7 @@ struct PendingAttachment {
     bridge: String,
     ip: String,
     policy: Option<nft::Policy>,
+    egress_tag: Option<u32>,
 }
 
 #[derive(Default)]
@@ -116,20 +120,21 @@ impl Net for HostNet {
         bridge: &str,
         address: &str,
         policy: Option<&nft::Policy>,
+        egress_tag: Option<u32>,
     ) -> Result<()> {
         let _turn = self.update.lock().await;
         let name = tap_name(machine);
         ip(&["link", "set", &name, "down"]).await?;
-        nft::attachment("delete", &name, bridge, address, policy).await?;
+        nft::attachment("delete", &name, bridge, address, policy, egress_tag).await?;
         let result = async {
             ip(&["link", "set", &name, "master", bridge]).await?;
-            nft::attachment("add", &name, bridge, address, policy).await?;
+            nft::attachment("add", &name, bridge, address, policy, egress_tag).await?;
             ip_link_up(&name).await
         }
         .await;
         if result.is_err() {
             let _ = ip(&["link", "set", &name, "down"]).await;
-            let _ = nft::attachment("delete", &name, bridge, address, policy).await;
+            let _ = nft::attachment("delete", &name, bridge, address, policy, egress_tag).await;
             let _ = ip(&["link", "set", &name, "nomaster"]).await;
         }
         result
@@ -148,6 +153,7 @@ impl Net for HostNet {
         old: Option<&nft::Policy>,
         new: Option<&nft::Policy>,
         new_owner: bool,
+        egress_tag: Option<u32>,
     ) -> Result<String> {
         let mut pending = self.update.lock().await;
         if let Some(prior) = pending.get(machine) {
@@ -157,12 +163,13 @@ impl Net for HostNet {
                 &prior.bridge,
                 &prior.ip,
                 prior.policy.as_ref(),
+                prior.egress_tag,
             )
             .await?;
             pending.remove(machine);
         }
         let tap = tap_name(machine);
-        nft::attachment("delete", &tap, bridge, ip, old).await?;
+        nft::attachment("delete", &tap, bridge, ip, old, egress_tag).await?;
         let created = ensure_tap(machine, bridge).await?;
         if new_owner {
             super::conntrack::clear(ip).await?;
@@ -176,12 +183,13 @@ impl Net for HostNet {
                 bridge: bridge.into(),
                 ip: ip.into(),
                 policy: new.cloned(),
+                egress_tag,
             },
         );
         // The TAP has no source pin until this atomic admission succeeds.
-        nft::attachment("add", &tap, bridge, ip, new).await?;
+        nft::attachment("add", &tap, bridge, ip, new, egress_tag).await?;
         if let Err(error) = ip_link_up(&tap).await {
-            if nft::attachment("delete", &tap, bridge, ip, new)
+            if nft::attachment("delete", &tap, bridge, ip, new, egress_tag)
                 .await
                 .is_ok()
             {
@@ -199,6 +207,7 @@ impl Net for HostNet {
         bridge: &str,
         ip: &str,
         policy: Option<&nft::Policy>,
+        egress_tag: Option<u32>,
     ) -> Result<()> {
         let mut pending = self.update.lock().await;
         let revoked = async {
@@ -209,10 +218,11 @@ impl Net for HostNet {
                     &prior.bridge,
                     &prior.ip,
                     prior.policy.as_ref(),
+                    prior.egress_tag,
                 )
                 .await?;
             }
-            nft::attachment("delete", &tap_name(machine), bridge, ip, policy).await
+            nft::attachment("delete", &tap_name(machine), bridge, ip, policy, egress_tag).await
         }
         .await;
         if revoked.is_ok() {

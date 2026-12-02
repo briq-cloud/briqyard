@@ -166,6 +166,8 @@ pub struct Ruleset {
     /// The address of every machine on the host: its internet traffic and its drops are
     /// counted.
     pub counted: Vec<String>,
+    /// The conntrack tag of every machine whose start is measured (ADR 0161).
+    pub egress_tags: Vec<(String, u32)>,
     /// The addresses of the gateways whose loaded policy is not proven for their current
     /// process (ADR 0143): the namespace's machines and they exchange no ARP or IP.
     pub gated: Vec<String>,
@@ -180,6 +182,8 @@ const COUNTERS: [&str; 5] = [
     "dropped_rate",
     "dropped_bandwidth",
 ];
+const EGRESS_COUNTERS: [&str; 2] = ["egress_new_flows", "egress_packets"];
+pub const EGRESS_MARK: u32 = 0x8000_0000;
 
 impl Ruleset {
     pub fn render(&self) -> String {
@@ -243,6 +247,17 @@ impl Ruleset {
         for name in COUNTERS {
             s.push_str(&counter_set(name, &self.counted));
         }
+        let tagged: Vec<String> = self
+            .egress_tags
+            .iter()
+            .map(|(ip, tag)| format!("{ip} : {tag}"))
+            .collect();
+        s.push_str(&map("egress_tags", "ipv4_addr : mark", &tagged));
+        let tagged_addresses: Vec<String> =
+            self.egress_tags.iter().map(|(ip, _)| ip.clone()).collect();
+        for name in EGRESS_COUNTERS {
+            s.push_str(&counter_set(name, &tagged_addresses));
+        }
         let (out, back) = (
             format!("iifname \"by*\" oifname \"{}\"", self.egress),
             format!("iifname \"{}\" oifname \"by*\"", self.egress),
@@ -271,6 +286,15 @@ impl Ruleset {
         ));
         s.push_str(&format!(
             "\t\t{back} limit name ip daddr map @bandwidth_limits ip daddr @dropped_bandwidth drop\n"
+        ));
+        // Mark and measure only an internet-bound flow's first packet. A map miss leaves
+        // the flow unmeasured; the mark's high bit distinguishes a measured flow on every
+        // later packet, without charging a retransmission to new flows (ADR 0161).
+        s.push_str(&format!(
+            "\t\t{out} ip daddr != {PRIVATE_NETS} ct state new ct mark 0 ct mark set ip saddr map @egress_tags | 0x80000000 ip saddr @egress_new_flows\n"
+        ));
+        s.push_str(&format!(
+            "\t\t{out} ct direction original ct mark & 0x80000000 != 0 ip saddr @egress_packets\n"
         ));
         // Counted after the limits, so what they drop is not traffic, and before the
         // accepts, so replies count too: a lookup in a set with `counter` adds the packet to
@@ -532,8 +556,12 @@ pub async fn attachment(
     bridge: &str,
     ip: &str,
     policy: Option<&Policy>,
+    egress_tag: Option<u32>,
 ) -> Result<()> {
-    nft(&attachment_elements(verb, tap, bridge, ip, policy)).await
+    nft(&attachment_elements(
+        verb, tap, bridge, ip, policy, egress_tag,
+    ))
+    .await
 }
 
 /// What `gateway_gate` sends: the gateway's address in the gate set; with `delete`, out of it.

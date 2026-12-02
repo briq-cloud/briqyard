@@ -72,6 +72,8 @@ pub struct Config {
     /// The limits on every machine's internet traffic, unless the machine sets its own
     /// (ADR 0018).
     pub egress_limits: EgressLimits,
+    /// Windows and thresholds for egress flow signals (ADR 0161).
+    pub egress_signals: EgressSignals,
     /// The limits on each disk of every machine, by its size, unless the machine sets its own
     /// (ADR 0030).
     pub disk_limits: DiskLimits,
@@ -140,6 +142,7 @@ impl Default for Config {
             registry_mirrors: BTreeMap::new(),
             network: Network::default(),
             egress_limits: EgressLimits::default(),
+            egress_signals: EgressSignals::default(),
             disk_limits: DiskLimits::default(),
             ingress: Ingress::default(),
             root_disk_gb: 8,
@@ -530,6 +533,34 @@ mod tests {
         let c = Config::load(Some(&path)).unwrap();
         assert_eq!(c.listen, "0.0.0.0:7420");
         assert!(!c.serves_tls(), "the suites curl http://127.0.0.1:7420");
+    }
+
+    #[test]
+    fn egress_signal_bounds_are_checked() {
+        let mut cfg = Config::default();
+        cfg.egress_signals.window_sec = 5;
+        cfg.egress_signals.distinct_addresses = cfg.egress_signals.max_tracked;
+        cfg.egress_signals.distinct_ports = cfg.egress_signals.max_tracked;
+        cfg.validate().unwrap();
+        for (field, value) in [("window_sec", 4), ("window_sec", 61)] {
+            let mut bad = cfg.clone();
+            bad.egress_signals.window_sec = value;
+            let error = bad.validate().unwrap_err().to_string();
+            assert!(error.contains(field), "{error}");
+        }
+        let mut bad = cfg.clone();
+        bad.egress_signals.sustain = 0;
+        assert!(bad.validate().unwrap_err().to_string().contains("sustain"));
+        let mut bad = cfg.clone();
+        bad.egress_signals.sample = 33;
+        assert!(bad.validate().unwrap_err().to_string().contains("sample"));
+        let mut bad = cfg.clone();
+        bad.egress_signals.distinct_ports = bad.egress_signals.max_tracked + 1;
+        assert!(bad
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("max_tracked"));
     }
 
     #[test]

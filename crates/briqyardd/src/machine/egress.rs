@@ -1,0 +1,127 @@
+//! Per-start conntrack tags (ADR 0161): monotonic, durable and never recycled.
+
+use super::*;
+
+pub(super) const MAX_TAG: u32 = 0x7fff_ffff;
+const HIGH_WATER: &str = "egress_tag_high_water";
+
+#[derive(Default)]
+pub(super) struct Tags {
+    pub(super) high_water: u32,
+}
+
+impl Tags {
+    pub(super) fn load(store: &Store) -> Result<Self> {
+        let high_water = store
+            .get_meta(HIGH_WATER)?
+            .map(|value| value.parse().context("egress tag high-water mark"))
+            .transpose()?
+            .unwrap_or(0);
+        Ok(Self { high_water })
+    }
+
+    fn draw(&mut self, store: &Store) -> Result<Option<u32>> {
+        let Some(next) = self.high_water.checked_add(1).filter(|tag| valid_tag(*tag)) else {
+            return Ok(None);
+        };
+        store.put_meta(HIGH_WATER, &next.to_string())?;
+        self.high_water = next;
+        Ok(Some(next))
+    }
+}
+
+impl Manager {
+    /// Raises the floor from every surviving record, then gives adopted running machines
+    /// started by an older daemon a tag before the initial ruleset is rendered.
+    pub(super) fn restore_egress_tags(&self) -> Result<()> {
+        let entries: Vec<Arc<Entry>> = self
+            .inner
+            .machines
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        let highest = entries
+            .iter()
+            .filter_map(|entry| entry.snapshot().egress_tag)
+            .filter(|tag| valid_tag(*tag))
+            .max()
+            .unwrap_or(0);
+        {
+            let mut tags = self.inner.egress_tags.lock().unwrap();
+            if highest > tags.high_water {
+                self.inner
+                    .store
+                    .put_meta(HIGH_WATER, &highest.to_string())?;
+                tags.high_water = highest;
+            }
+        }
+        for entry in entries {
+            if entry.snapshot().state == state::RUNNING {
+                self.ensure_egress_tag(&entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Persist the floor first: a crash may burn a tag, never issue it twice. Exhaustion is
+    /// deliberately not a start failure; this run simply has no flow measurements.
+    pub(super) fn ensure_egress_tag(&self, entry: &Arc<Entry>) -> Result<Option<u32>> {
+        if entry
+            .snapshot()
+            .egress_tag
+            .is_some_and(|tag| valid_tag(tag) && !entry.snapshot().ip.is_empty())
+        {
+            return Ok(entry.snapshot().egress_tag);
+        }
+        let mut tags = self.inner.egress_tags.lock().unwrap();
+        let record = entry.snapshot();
+        if record.egress_tag.is_some_and(valid_tag) {
+            return Ok(record.egress_tag);
+        }
+        if record.ip.parse::<Ipv4Addr>().is_err() {
+            return Ok(None);
+        }
+        let Some(next) = tags.draw(&self.inner.store)? else {
+            return Ok(None);
+        };
+        self.save_edit(entry, |record| {
+            record.egress_tag = Some(next);
+            true
+        })?;
+        Ok(Some(next))
+    }
+}
+
+pub(super) fn valid_tag(tag: u32) -> bool {
+    (1..=MAX_TAG).contains(&tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_are_nonzero_31_bit_values() {
+        assert!(!valid_tag(0));
+        assert!(valid_tag(1));
+        assert!(valid_tag(MAX_TAG));
+        assert!(!valid_tag(MAX_TAG + 1));
+        assert_eq!(MAX_TAG.checked_add(1).filter(|tag| valid_tag(*tag)), None);
+    }
+
+    #[test]
+    fn the_floor_survives_a_reload_and_exhaustion_does_not_wrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state")).unwrap();
+        let mut tags = Tags::load(&store).unwrap();
+        assert_eq!(tags.draw(&store).unwrap(), Some(1));
+        assert_eq!(tags.draw(&store).unwrap(), Some(2));
+        let mut restored = Tags::load(&store).unwrap();
+        assert_eq!(restored.draw(&store).unwrap(), Some(3));
+        restored.high_water = MAX_TAG;
+        assert_eq!(restored.draw(&store).unwrap(), None);
+        assert_eq!(Tags::load(&store).unwrap().high_water, 3);
+    }
+}

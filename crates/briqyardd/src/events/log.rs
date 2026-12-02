@@ -23,6 +23,8 @@ pub(super) struct Log {
     pub(super) emitted: BTreeMap<(&'static str, &'static str), u64>,
     /// The repeats folded since an event's line, by namespace, machine and reason.
     pub(super) series: BTreeMap<Key, Series>,
+    /// Raised egress signals, in memory for this daemon only (ADR 0161).
+    pub(super) egress_raised: BTreeMap<(String, String), api::RaisedEgressSignal>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

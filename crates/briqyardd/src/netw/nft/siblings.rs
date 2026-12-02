@@ -76,12 +76,13 @@ pub fn attachment_elements(
     bridge: &str,
     ip: &str,
     policy: Option<&Policy>,
+    egress_tag: Option<u32>,
 ) -> String {
     // `add` keeps an existing element/object. Ensure every item exists, then remove all
     // of them in the same transaction: idempotent even after partial external damage.
     // No temporary permission is visible between operations in one nft batch.
     let mut script = if verb == "delete" {
-        attachment_elements("add", tap, bridge, ip, policy)
+        attachment_elements("add", tap, bridge, ip, policy, egress_tag)
     } else {
         String::new()
     };
@@ -95,6 +96,13 @@ pub fn attachment_elements(
     );
     if let Some(policy) = policy {
         script += &policy.elements(verb);
+    }
+    if let Some(tag) = egress_tag {
+        script += &format!(
+            "{verb} element inet briqyard egress_tags {{ {ip} : {tag} }}\n\
+             {verb} element inet briqyard egress_new_flows {{ {ip} }}\n\
+             {verb} element inet briqyard egress_packets {{ {ip} }}\n"
+        );
     }
     script
 }
