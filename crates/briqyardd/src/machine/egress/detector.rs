@@ -318,7 +318,7 @@ pub(in crate::machine) async fn run(manager: Manager) {
     let mut counters = CounterBaseline::default();
     loop {
         tokio::time::sleep_until(next).await;
-        manager.inner.events.retry_egress_retirements();
+        manager.inner.events.retry_egress_events();
         let records: Vec<Record> = manager
             .inner
             .machines
@@ -543,7 +543,10 @@ pub(in crate::machine) fn metrics(
     manager: &Manager,
 ) -> (EgressHealth, BTreeMap<String, EgressMachine>) {
     let mut observation = manager.inner.egress_observation.lock().unwrap();
-    refresh_signal_metrics(&mut observation, &manager.inner.events.egress_signals());
+    refresh_signal_metrics(
+        &mut observation,
+        &manager.inner.events.egress_signals().unwrap_or_default(),
+    );
     (
         observation.health.clone(),
         observation

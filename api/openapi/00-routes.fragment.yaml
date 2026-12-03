@@ -526,6 +526,7 @@ paths:
         "200": { description: the snapshot, content: { application/json: { schema: { $ref: "#/components/schemas/EgressSignals" } } } }
         "400": { description: "`invalid` (fleet): `host` is missing" }
         "404": { description: "`not_found` (fleet): no such host" }
+        "503": { description: "`egress_snapshot_unavailable`: the daemon's start marker has not committed; retry the snapshot without advancing the cursor" }
   /v1/namespaces:
     get:
       summary: Namespaces on the host (daemon), or namespace to host (fleet)

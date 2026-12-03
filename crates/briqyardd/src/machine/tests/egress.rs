@@ -46,7 +46,7 @@ async fn tags_follow_start_restore_and_retirement() {
     h.m.stop(&third.id, Duration::from_secs(3), false, None)
         .await
         .unwrap();
-    assert!(h.m.events().egress_signals().raised.is_empty());
+    assert!(h.m.events().egress_signals().unwrap().raised.is_empty());
     assert!(h
         .m
         .events()
@@ -110,4 +110,98 @@ fn only_unambiguous_running_bindings_are_restored() {
     );
     records[6].state = state::STOPPED.into();
     assert!(crate::machine::network::startup_egress_tags(&records).is_empty());
+}
+
+#[tokio::test]
+async fn an_uncommitted_start_only_withholds_the_egress_snapshot() {
+    use axum::{body, http::Request, http::StatusCode};
+    use tower::ServiceExt;
+
+    let h = harness("10.64.0.0/22", 4096).await;
+    let events = h.m.events();
+    events.emit(Ev::normal(reason::CREATED, "test event"));
+    events.refuse_lines();
+    assert!(events
+        .emit(Ev::normal(reason::HOST_STARTED, "restarted"))
+        .is_none());
+    let router = crate::api::router(Arc::new(crate::api::AppState {
+        mgr: h.m.clone(),
+        token: String::new(),
+        metrics_token: "metrics-only".into(),
+        loopback: true,
+        openapi: "",
+        tls_fingerprint: String::new(),
+    }));
+    let get = |path| {
+        router.clone().oneshot(
+            Request::builder()
+                .uri(path)
+                .body(body::Body::empty())
+                .unwrap(),
+        )
+    };
+    let response = get("/v1/egress-signals").await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body::to_bytes(response.into_body(), 8192).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<api::ApiError>(&body).unwrap().code,
+        "egress_snapshot_unavailable"
+    );
+    let response = get("/v1/events").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[api::LOG_HEADER], events.log_id());
+    events.allow_lines();
+    events.retry_egress_events();
+    let response = get("/v1/egress-signals").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body::to_bytes(response.into_body(), 8192).await.unwrap();
+    let snapshot: api::EgressSignals = serde_json::from_slice(&body).unwrap();
+    assert_eq!(snapshot.log_id, events.log_id());
+    assert_eq!(
+        snapshot.seq,
+        events.read(0, &Default::default(), 10).unwrap().next
+    );
+}
+
+#[tokio::test]
+async fn direct_destroy_retires_an_inflight_observation_and_retries_a_failed_clear() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let machine = h.m.create_made(h.request("test")).await.unwrap();
+    let tag = h.stored(&machine.id).unwrap().egress_tag.unwrap();
+    let events = h.m.events();
+    let data = serde_json::json!({"signal": "packets", "value": 20, "threshold": 10});
+    let raise = events
+        .raise_egress(
+            &machine.id,
+            &machine.namespace,
+            tag,
+            "packets",
+            data.clone(),
+        )
+        .unwrap();
+    events.refuse_lines();
+    h.m.destroy(&machine.id, None).await.unwrap();
+    assert!(h.stored(&machine.id).is_none());
+    assert_eq!(events.egress_signals().unwrap().raised[0].raised_seq, raise);
+    events.allow_lines();
+    assert!(events
+        .raise_egress(
+            &machine.id,
+            &machine.namespace,
+            tag,
+            "new_flows",
+            data.clone()
+        )
+        .is_none());
+    events.retry_egress_events();
+    assert!(events.egress_signals().unwrap().raised.is_empty());
+    let page = events.read(raise, &Default::default(), 100).unwrap();
+    let clears: Vec<_> = page
+        .events
+        .iter()
+        .filter(|ev| ev.reason == reason::EGRESS_SIGNAL_CLEARED)
+        .collect();
+    assert_eq!(clears.len(), 1);
+    assert_eq!(clears[0].data.as_ref().unwrap()["raised_seq"], raise);
 }

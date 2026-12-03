@@ -886,7 +886,7 @@ impl Entry {
             }
             (
                 r.id.clone(),
-                matches!(state, state::STOPPED | state::ERROR),
+                matches!(state, state::STOPPED | state::ERROR | state::DESTROYING),
                 retired_tag,
             )
         };

@@ -270,6 +270,8 @@ A window is `exact`, `lower_bound`, or `none`. Kernel overruns, a drain that tak
 
 `egress_signal` is a warning with the measure, value, threshold, window and reading in `data`. `egress_signal_cleared` names its raise. Neither event moves the machine version. `GET /v1/egress-signals` gives `log_id`, the last committed `seq`, and each raised signal's original event sequence and timestamp. Read it, then events after `seq`. Through the fleet use `GET /v1/egress-signals?host=<host-id>` and follow each host separately.
 
+If a restarted daemon has not committed its `host_started` event, the snapshot returns 503 `egress_snapshot_unavailable`. Keep the cursor and retry. The daemon retries the marker without blocking other event reads.
+
 Watch `briqyard_egress_detector_up`, `briqyard_egress_detector_overruns_total`, `briqyard_egress_detector_windows_total{reading}` and `briqyard_egress_detector_tracked`. Per machine are `briqyard_machine_internet_new_flows_total`, `briqyard_machine_internet_out_packets_total`, `briqyard_machine_internet_destinations{kind}` (the last exact window), and `briqyard_machine_egress_signal{signal}`. Destinations never become metric labels; the optional sample lives only on the event and its raised state.
 
 Thresholds are an observation profile, not an abuse verdict. Calibrate them against normal workloads before a control plane acts. The daemon itself takes no action on a signal.

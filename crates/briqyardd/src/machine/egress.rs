@@ -108,29 +108,28 @@ impl Manager {
     /// Persist the floor first: a crash may burn a tag, never issue it twice. Exhaustion is
     /// deliberately not a start failure; this run simply has no flow measurements.
     pub(super) fn ensure_egress_tag(&self, entry: &Arc<Entry>) -> Result<Option<u32>> {
-        if entry
-            .snapshot()
-            .egress_tag
-            .is_some_and(|tag| valid_tag(tag) && !entry.snapshot().ip.is_empty())
-        {
-            return Ok(entry.snapshot().egress_tag);
-        }
         let mut tags = self.inner.egress_tags.lock().unwrap();
         let record = entry.snapshot();
-        if record.egress_tag.is_some_and(valid_tag) {
-            return Ok(record.egress_tag);
-        }
         if record.ip.parse::<Ipv4Addr>().is_err() {
             return Ok(None);
         }
-        let Some(next) = tags.draw(&self.inner.store)? else {
-            return Ok(None);
-        };
-        self.save_edit(entry, |record| {
-            record.egress_tag = Some(next);
-            true
-        })?;
-        Ok(Some(next))
+        if !record.egress_tag.is_some_and(valid_tag) {
+            let Some(next) = tags.draw(&self.inner.store)? else {
+                return Ok(None);
+            };
+            self.save_edit(entry, |record| {
+                record.egress_tag = Some(next);
+                true
+            })?;
+        }
+        let record = entry.rec.lock().unwrap();
+        if record.state != state::DESTROYING {
+            if let Some(tag) = record.egress_tag {
+                self.inner.events.activate_egress(&record.id, tag);
+                return Ok(Some(tag));
+            }
+        }
+        Ok(None)
     }
 }
 

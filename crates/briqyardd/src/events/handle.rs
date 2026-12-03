@@ -59,7 +59,12 @@ impl Events {
                     emitted: BTreeMap::new(),
                     series: BTreeMap::new(),
                     egress_raised: BTreeMap::new(),
-                    egress_retired: BTreeMap::new(),
+                    egress_active: BTreeMap::new(),
+                    egress_reset: if seq == 0 {
+                        EgressReset::Ready
+                    } else {
+                        EgressReset::AwaitingStart
+                    },
                 }),
                 tx,
                 closing: watch::channel(false).0,
@@ -84,6 +89,11 @@ impl Events {
             .expect("a line was written");
         let readonly = std::fs::File::open(path(&log.dir, &key)).unwrap();
         log.open = Some((key, readonly));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_lines(&self) {
+        self.inner.log.lock().unwrap().open = None;
     }
 
     /// The seq goes on from at least `seq`: a machine's record carries the seq of its last
@@ -132,6 +142,10 @@ impl Events {
     pub(super) fn emit_at(&self, ev: Ev, now: DateTime<Utc>) -> Option<u64> {
         let tx = &self.inner.tx;
         let mut log = self.inner.log.lock().unwrap();
+        if ev.reason == reason::HOST_STARTED {
+            log.egress_reset = EgressReset::Pending(ev, now);
+            return log.commit_egress_reset(&self.inner.tx);
+        }
         *log.emitted.entry((ev.kind, ev.reason)).or_default() += 1;
         let key: Key = (ev.namespace.clone(), ev.machine_id.clone(), ev.reason);
         let folds = !(key.0.is_empty() && key.1.is_empty()) && FOLDED.contains(&key.2);
@@ -199,9 +213,9 @@ impl Events {
     }
 
     /// One cut of the log and every egress signal still raised at it (ADR 0161).
-    pub fn egress_signals(&self) -> api::EgressSignals {
+    pub fn egress_signals(&self) -> Option<api::EgressSignals> {
         let log = self.inner.log.lock().unwrap();
-        api::EgressSignals {
+        matches!(log.egress_reset, EgressReset::Ready).then(|| api::EgressSignals {
             log_id: self.log_id().to_owned(),
             seq: log.written,
             raised: log
@@ -209,7 +223,16 @@ impl Events {
                 .values()
                 .map(|raised| raised.snapshot.clone())
                 .collect(),
-        }
+        })
+    }
+
+    pub(crate) fn activate_egress(&self, machine: &str, tag: u32) {
+        self.inner
+            .log
+            .lock()
+            .unwrap()
+            .egress_active
+            .insert(machine.into(), tag);
     }
 
     /// Raises once, returning the raise event's seq. Neither this nor a clear moves the
@@ -224,11 +247,9 @@ impl Events {
     ) -> Option<u64> {
         let mut log = self.inner.log.lock().unwrap();
         let key = (machine.to_string(), signal.to_string());
-        if log.egress_raised.contains_key(&key)
-            || log
-                .egress_retired
-                .get(machine)
-                .is_some_and(|old| *old >= tag)
+        if !matches!(log.egress_reset, EgressReset::Ready)
+            || log.egress_raised.contains_key(&key)
+            || log.egress_active.get(machine) != Some(&tag)
         {
             return None;
         }
@@ -304,13 +325,16 @@ impl Events {
             return;
         };
         let mut log = self.inner.log.lock().unwrap();
-        let retired = log.egress_retired.entry(machine.into()).or_default();
-        *retired = (*retired).max(tag);
+        if log.egress_active.get(machine) == Some(&tag) {
+            log.egress_active.remove(machine);
+        }
         self.clear_retired_egress(&mut log, Some(machine));
     }
 
-    pub(crate) fn retry_egress_retirements(&self) {
-        self.clear_retired_egress(&mut self.inner.log.lock().unwrap(), None);
+    pub(crate) fn retry_egress_events(&self) {
+        let mut log = self.inner.log.lock().unwrap();
+        log.commit_egress_reset(&self.inner.tx);
+        self.clear_retired_egress(&mut log, None);
     }
 
     fn clear_retired_egress(&self, log: &mut Log, machine: Option<&str>) {
@@ -319,10 +343,7 @@ impl Events {
             .iter()
             .filter(|((id, _), raised)| {
                 machine.is_none_or(|machine| id == machine)
-                    && log
-                        .egress_retired
-                        .get(id)
-                        .is_some_and(|tag| *tag >= raised.tag)
+                    && log.egress_active.get(id) != Some(&raised.tag)
             })
             .map(|(key, raised)| (key.clone(), raised.snapshot.raised_seq))
             .collect();
@@ -743,6 +764,7 @@ mod tests {
     #[test]
     fn egress_snapshots_and_retirement_share_the_log_sequence() {
         let (_dir, events) = open();
+        events.activate_egress("m_a", 7);
         let data = serde_json::json!({
             "signal": "new_flows",
             "value": 12,
@@ -757,7 +779,7 @@ mod tests {
             events.raise_egress("m_a", "t1", 7, "new_flows", data.clone()),
             None
         );
-        let cut = events.egress_signals();
+        let cut = events.egress_signals().unwrap();
         assert_eq!(cut.seq, 1);
         assert_eq!(cut.raised.len(), 1);
         assert_eq!(cut.raised[0].raised_seq, 1);
@@ -777,21 +799,22 @@ mod tests {
             }),
         );
         assert!(events.clear_egress("m_a", "new_flows", 1));
-        assert!(events.egress_signals().raised.is_empty());
-        assert_eq!(events.egress_signals().seq, 2);
+        assert!(events.egress_signals().unwrap().raised.is_empty());
+        assert_eq!(events.egress_signals().unwrap().seq, 2);
 
         assert_eq!(
             events.raise_egress("m_a", "t1", 7, "new_flows", data.clone()),
             Some(3)
         );
         events.clear_egress_machine("m_a", Some(7));
-        let stopped = events.egress_signals();
+        let stopped = events.egress_signals().unwrap();
         assert_eq!(stopped.seq, 4);
         assert!(stopped.raised.is_empty());
         assert_eq!(
             events.raise_egress("m_a", "t1", 7, "new_flows", data.clone()),
             None
         );
+        events.activate_egress("m_a", 8);
         assert_eq!(
             events.raise_egress("m_a", "t1", 8, "new_flows", data),
             Some(5)
@@ -827,6 +850,7 @@ mod tests {
     #[test]
     fn egress_snapshot_cursor_skips_unwritten_sequences_across_restart_and_reset() {
         let (dir, events) = open();
+        events.activate_egress("m_a", 7);
         let data = serde_json::json!({"signal": "packets", "value": 12, "threshold": 10});
         events.emit_at(
             Ev::normal(reason::HOST_STARTED, "up"),
@@ -838,42 +862,69 @@ mod tests {
             events.raise_egress("m_a", "t1", 7, "packets", data.clone()),
             None
         );
-        let cut = events.egress_signals();
+        let cut = events.egress_signals().unwrap();
         assert_eq!(cut.seq, 1);
         assert!(cut.raised.is_empty());
         assert!(watcher.try_recv().is_err());
 
         drop(events);
         let events = Events::open(dir.path()).unwrap();
-        assert_eq!(events.egress_signals(), cut);
+        assert!(events.egress_signals().is_none());
         assert_eq!(
-            events.raise_egress("m_a", "t1", 7, "packets", data.clone()),
+            events.emit(Ev::normal(reason::HOST_STARTED, "restart")),
             Some(2)
         );
+        events.activate_egress("m_a", 7);
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "packets", data.clone()),
+            Some(3)
+        );
         let after = events.read(cut.seq, &Filter::default(), 20).unwrap();
-        let raised = events.egress_signals();
-        assert_eq!((after.events.len(), after.next), (1, 2));
+        let raised = events.egress_signals().unwrap();
+        assert_eq!((after.events.len(), after.next), (2, 3));
+        assert_eq!(after.events[0].reason, reason::HOST_STARTED);
         assert_eq!(raised.seq, after.next);
-        assert_eq!(raised.raised[0].raised_seq, after.events[0].seq);
-        assert_eq!(raised.raised[0].raised_at, after.events[0].at);
+        assert_eq!(raised.raised[0].raised_seq, after.events[1].seq);
+        assert_eq!(raised.raised[0].raised_at, after.events[1].at);
         assert_eq!(raised.log_id, cut.log_id);
 
         drop(events);
         let events = Events::open(dir.path()).unwrap();
-        let restarted = events.egress_signals();
+        events.activate_egress("m_a", 7);
+        let mut watcher = events.inner.tx.subscribe();
+        events.refuse_lines();
         assert_eq!(
-            (restarted.log_id, restarted.seq),
-            (raised.log_id, raised.seq)
+            events.emit(Ev::normal(reason::HOST_STARTED, "up again")),
+            None
         );
+        assert!(events.egress_signals().is_none());
+        assert_eq!(events.log_id(), raised.log_id);
+        assert!(events
+            .raise_egress("m_a", "t1", 7, "packets", data.clone())
+            .is_none());
+        let unchanged = events.read(raised.seq, &Filter::default(), 20).unwrap();
+        assert_eq!((unchanged.events.len(), unchanged.next), (0, raised.seq));
+        assert!(watcher.try_recv().is_err());
+        events.allow_lines();
+        events.retry_egress_events();
+        events.retry_egress_events();
+        let restarted = events.egress_signals().unwrap();
+        assert_eq!((restarted.log_id, restarted.seq), (raised.log_id, 5));
         assert!(restarted.raised.is_empty());
-        events.emit(Ev::normal(reason::HOST_STARTED, "up again"));
         let after = events.read(raised.seq, &Filter::default(), 20).unwrap();
-        assert_eq!((after.events.len(), after.next), (1, 3));
+        assert_eq!((after.events.len(), after.next), (1, restarted.seq));
         assert_eq!(after.events[0].reason, reason::HOST_STARTED);
+        assert_eq!(watcher.try_recv().unwrap(), after.events[0]);
+        assert!(watcher.try_recv().is_err());
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "packets", data.clone()),
+            Some(6)
+        );
 
         let (_other_dir, reset) = open();
+        reset.activate_egress("m_a", 7);
         assert_eq!(reset.raise_egress("m_a", "t1", 7, "packets", data), Some(1));
-        let reset = reset.egress_signals();
+        let reset = reset.egress_signals().unwrap();
         assert_ne!(reset.log_id, cut.log_id);
         assert_eq!(reset.seq, cut.seq);
     }
@@ -881,6 +932,7 @@ mod tests {
     #[test]
     fn egress_unwritten_clear_keeps_the_raise_at_the_committed_cursor() {
         let (_dir, events) = open();
+        events.activate_egress("m_a", 7);
         events.emit_at(
             Ev::normal(reason::HOST_STARTED, "up"),
             Utc::now() + chrono::Duration::hours(1),
@@ -890,22 +942,22 @@ mod tests {
             events.raise_egress("m_a", "t1", 7, "packets", data),
             Some(2)
         );
-        let cut = events.egress_signals();
+        let cut = events.egress_signals().unwrap();
         let mut watcher = events.inner.tx.subscribe();
         events.refuse_lines();
         assert!(!events.clear_egress("m_a", "packets", 2));
-        assert_eq!(events.egress_signals(), cut);
+        assert_eq!(events.egress_signals().unwrap(), cut);
         assert!(watcher.try_recv().is_err());
         let after = events.read(cut.seq, &Filter::default(), 20).unwrap();
         assert!(after.events.is_empty());
         assert_eq!(after.next, cut.seq);
 
         events.clear_egress_machine("m_a", Some(7));
-        assert_eq!(events.egress_signals(), cut);
+        assert_eq!(events.egress_signals().unwrap(), cut);
         events.inner.log.lock().unwrap().open = None;
-        events.retry_egress_retirements();
-        events.retry_egress_retirements();
-        let settled = events.egress_signals();
+        events.retry_egress_events();
+        events.retry_egress_events();
+        let settled = events.egress_signals().unwrap();
         assert!(settled.raised.is_empty());
         let after = events.read(cut.seq, &Filter::default(), 20).unwrap();
         assert_eq!((after.events.len(), after.next, settled.seq), (1, 5, 5));
@@ -916,6 +968,7 @@ mod tests {
             events.raise_egress("m_a", "t1", 7, "packets", data.clone()),
             None
         );
+        events.activate_egress("m_a", 8);
         assert_eq!(
             events.raise_egress("m_a", "t1", 8, "packets", data),
             Some(6)
