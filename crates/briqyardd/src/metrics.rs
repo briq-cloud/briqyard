@@ -647,10 +647,17 @@ mod tests {
         let mut gw = machine("m_2", "stopped");
         gw.role = Some("gateway".into());
         gw.name = "gate\"way\\".into();
+        gw.egress.new_flows_total = 8;
+        gw.egress.out_packets_total = 21;
         let mut run = machine("m_1", "running");
         run.boot_seconds = Some(1.25);
         run.disk_write_bytes = 64 << 20;
         run.disk_throttled = 12;
+        run.egress.destinations_address = Some(3);
+        run.egress.destinations_port = Some(7);
+        run.egress.signals = ["new_flows", "packets", "address", "port"]
+            .map(String::from)
+            .into();
         let h = Host {
             by_state: BTreeMap::from([("running".into(), 1), ("stopped".into(), 1)]),
             stopped: BTreeMap::from([("idle".into(), 1)]),
@@ -682,6 +689,14 @@ mod tests {
             r#"briqyard_machine_boot_seconds{machine="m_1",namespace="t1",name="db"} 1.25"#,
             r#"briqyard_machine_disk_write_bytes_total{machine="m_1",namespace="t1",name="db"} 67108864"#,
             r#"briqyard_machine_disk_throttled_total{machine="m_1",namespace="t1",name="db"} 12"#,
+            r#"briqyard_machine_internet_new_flows_total{machine="m_2",namespace="t1",name="gate\"way\\",role="gateway"} 8"#,
+            r#"briqyard_machine_internet_out_packets_total{machine="m_2",namespace="t1",name="gate\"way\\",role="gateway"} 21"#,
+            r#"briqyard_machine_internet_destinations{machine="m_1",namespace="t1",name="db",kind="address"} 3"#,
+            r#"briqyard_machine_internet_destinations{machine="m_1",namespace="t1",name="db",kind="port"} 7"#,
+            r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="new_flows"} 1"#,
+            r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="packets"} 1"#,
+            r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="address"} 1"#,
+            r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="port"} 1"#,
             r#"briqyard_machine_restarts_total{machine="m_2",namespace="t1",name="gate\"way\\",role="gateway"} 1"#,
             r#"briqyard_machine_state{machine="m_2",namespace="t1",name="gate\"way\\",role="gateway",state="stopped"} 1"#,
         ] {

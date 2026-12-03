@@ -24,6 +24,21 @@ struct MachineObservation {
     tag: Option<u32>,
     telemetry: EgressMachine,
     measures: [Measure; 4],
+    flows: Counter,
+    packets: Counter,
+}
+
+impl MachineObservation {
+    fn set_tag(&mut self, tag: Option<u32>) {
+        if self.tag != tag {
+            self.tag = tag;
+            self.measures = Default::default();
+            self.telemetry.destinations_address = None;
+            self.telemetry.destinations_port = None;
+            self.flows.at = None;
+            self.packets.at = None;
+        }
+    }
 }
 
 use super::Binding;
@@ -159,11 +174,11 @@ enum Action {
 
 #[derive(Default)]
 struct DistinctWindow {
-    machines: HashMap<String, MachineDistinct>,
+    machines: HashMap<u32, MachineDistinct>,
     host_entries: usize,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct MachineDistinct {
     addresses: HashSet<Ipv4Addr>,
     ports: HashSet<(u8, u16)>,
@@ -175,16 +190,15 @@ struct MachineDistinct {
 impl DistinctWindow {
     fn prepare(&mut self, bindings: &[Binding]) {
         for binding in bindings {
-            self.machines.entry(binding.id.clone()).or_default();
+            self.machines.entry(binding.tag).or_default();
         }
     }
 
-    fn insert(&mut self, flow: NewFlow, bindings: &HashMap<u32, Binding>, config: &EgressSignals) {
-        let Some(binding) = bindings.get(&flow.tag) else {
+    fn insert(&mut self, flow: NewFlow, config: &EgressSignals) {
+        let Some(entry) = self.machines.get_mut(&flow.tag) else {
             return;
         };
-        let entry = self.machines.entry(binding.id.clone()).or_default();
-        if entry.samples.len() < 32 {
+        if entry.samples.len() < config.sample {
             entry.samples.push(format!(
                 "{}:{}/{}",
                 flow.destination,
@@ -223,84 +237,65 @@ impl DistinctWindow {
 }
 
 #[derive(Default)]
-struct CounterBaseline {
+struct Counter {
+    raw: Option<(u32, u64)>,
     at: Option<Instant>,
-    values: HashMap<u32, (String, FlowCounters)>,
 }
 
-#[derive(Clone, Copy)]
-struct CounterWindow {
-    flows: Reading,
-    packets: Reading,
-    flow_delta: u64,
-    packet_delta: u64,
-}
-
-impl CounterBaseline {
-    fn close(
-        &mut self,
-        bindings: &[Binding],
-        counters: &HashMap<String, FlowCounters>,
-        now: Instant,
-    ) -> HashMap<String, CounterWindow> {
-        let elapsed = self.at.map(|at| now.duration_since(at).as_secs_f64());
-        let mut windows = HashMap::new();
-        for binding in bindings {
-            let current = counters.get(&binding.ip).copied();
-            let previous = self.values.get(&binding.tag);
-            let reading = match (previous, current, elapsed) {
-                (Some((_, previous)), Some(current), Some(elapsed))
-                    if elapsed > 0.0
-                        && current.new_flows >= previous.new_flows
-                        && current.packets >= previous.packets =>
-                {
-                    let flow_delta = current.new_flows - previous.new_flows;
-                    let packet_delta = current.packets - previous.packets;
-                    CounterWindow {
-                        flows: Reading::Exact(flow_delta as f64 / elapsed),
-                        packets: Reading::Exact(packet_delta as f64 / elapsed),
-                        flow_delta,
-                        packet_delta,
-                    }
-                }
-                _ => CounterWindow {
-                    flows: Reading::None,
-                    packets: Reading::None,
-                    flow_delta: 0,
-                    packet_delta: 0,
-                },
-            };
-            windows.insert(binding.id.clone(), reading);
+impl Counter {
+    fn observe(&mut self, tag: u32, raw: Option<u64>, now: Instant, total: &mut u64) -> Reading {
+        let Some(raw) = raw else {
+            self.at = None;
+            return Reading::None;
+        };
+        let delta = self
+            .raw
+            .replace((tag, raw))
+            .filter(|(previous_tag, _)| *previous_tag == tag)
+            .and_then(|(_, previous)| raw.checked_sub(previous));
+        *total = total.saturating_add(delta.unwrap_or(raw));
+        let elapsed = self.at.replace(now).map(|at| now.duration_since(at));
+        match (delta, elapsed) {
+            (Some(delta), Some(elapsed)) if !elapsed.is_zero() => {
+                Reading::Exact(delta as f64 / elapsed.as_secs_f64())
+            }
+            _ => Reading::None,
         }
-        self.values = bindings
-            .iter()
-            .filter_map(|binding| {
-                counters
-                    .get(&binding.ip)
-                    .copied()
-                    .map(|counters| (binding.tag, (binding.ip.clone(), counters)))
-            })
-            .collect();
-        self.at = Some(now);
-        windows
     }
+}
 
-    fn missing(bindings: &[Binding]) -> HashMap<String, CounterWindow> {
-        bindings
-            .iter()
-            .map(|binding| {
-                (
-                    binding.id.clone(),
-                    CounterWindow {
-                        flows: Reading::None,
-                        packets: Reading::None,
-                        flow_delta: 0,
-                        packet_delta: 0,
-                    },
-                )
-            })
-            .collect()
+fn distinct_reading(
+    reading: SocketReading,
+    evidence: Option<(usize, bool)>,
+    last_exact: &mut Option<usize>,
+) -> Reading {
+    match (reading, evidence) {
+        (SocketReading::None, _) | (_, None) => Reading::None,
+        (SocketReading::Exact, Some((count, false))) => {
+            *last_exact = Some(count);
+            Reading::Exact(count as f64)
+        }
+        (_, Some((count, _))) => Reading::LowerBound(count as f64),
     }
+}
+
+fn records(manager: &Manager) -> Vec<Record> {
+    manager
+        .inner
+        .machines
+        .lock()
+        .unwrap()
+        .values()
+        .map(|entry| entry.snapshot())
+        .collect()
+}
+
+fn bindings(records: &[Record]) -> Vec<Binding> {
+    super::unique_bindings(
+        records
+            .iter()
+            .filter(|record| matches!(record.state.as_str(), state::STARTING | state::RUNNING)),
+    )
 }
 
 pub(in crate::machine) async fn run(manager: Manager) {
@@ -314,57 +309,27 @@ pub(in crate::machine) async fn run(manager: Manager) {
         health.health.up = connection.up();
     }
     let mut next = Instant::now() + period;
-    let mut distinct = DistinctWindow::default();
-    let mut counters = CounterBaseline::default();
     loop {
         tokio::time::sleep_until(next).await;
         manager.inner.events.retry_egress_events();
-        let records: Vec<Record> = manager
-            .inner
-            .machines
-            .lock()
-            .unwrap()
-            .values()
-            .map(|entry| entry.snapshot())
-            .collect();
-        let bindings =
-            super::unique_bindings(records.iter().filter(|record| {
-                matches!(record.state.as_str(), state::STARTING | state::RUNNING)
-            }));
-        let by_tag: HashMap<u32, Binding> = bindings
-            .iter()
-            .map(|binding| (binding.tag, binding.clone()))
-            .collect();
-        distinct.prepare(&bindings);
+        let mut distinct = DistinctWindow::default();
+        distinct.prepare(&bindings(&records(&manager)));
         let boundary = connection
-            .close_window(&mut |flow| distinct.insert(flow, &by_tag, &config))
+            .close_window(&mut |flow| distinct.insert(flow, &config))
             .await;
-        let tables = nft::flow_counters().await;
+        let counters = nft::flow_counters().await;
         let now = Instant::now();
-        let counter_windows = match &tables {
-            Ok(tables) => counters.close(&bindings, tables, now),
-            Err(error) => {
-                tracing::warn!(err = %error, "egress flow counter read failed");
-                CounterBaseline::missing(&bindings)
-            }
-        };
-        let tracked = distinct.tracked();
-        let capped = distinct
-            .machines
-            .values()
-            .any(|machine| machine.address_cap || machine.port_cap);
+        let records = records(&manager);
         let actions = close_observation(
-            &manager,
+            &mut health(&manager),
             &config,
-            &bindings,
+            &records,
             &distinct,
             boundary,
-            &counter_windows,
-            tracked,
-            capped,
+            &counters,
+            now,
         );
         apply_actions(&manager, actions);
-        distinct = DistinctWindow::default();
         let overruns = connection.reconnect(Instant::now()).await;
         let mut health = health(&manager);
         health.health.overruns += overruns;
@@ -377,20 +342,21 @@ fn health(manager: &Manager) -> std::sync::MutexGuard<'_, Observation> {
     manager.inner.egress_observation.lock().unwrap()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn close_observation(
-    manager: &Manager,
+    observation: &mut Observation,
     config: &EgressSignals,
-    bindings: &[Binding],
+    records: &[Record],
     distinct: &DistinctWindow,
     boundary: super::drain::Boundary,
-    counters: &HashMap<String, CounterWindow>,
-    tracked: usize,
-    capped: bool,
+    counters: &HashMap<u32, FlowCounters>,
+    now: Instant,
 ) -> Vec<Action> {
-    let mut observation = manager.inner.egress_observation.lock().unwrap();
     observation.health.overruns += boundary.overruns;
-    observation.health.tracked = tracked;
+    observation.health.tracked = distinct.tracked();
+    let capped = distinct
+        .machines
+        .values()
+        .any(|machine| machine.address_cap || machine.port_cap);
     let reading = match (boundary.reading, capped) {
         (SocketReading::Exact, true) => "lower_bound",
         (SocketReading::Exact, false) => "exact",
@@ -398,69 +364,55 @@ fn close_observation(
         (SocketReading::None, _) => "none",
     };
     *observation.health.windows.entry(reading).or_default() += 1;
-    let running: HashSet<&str> = bindings.iter().map(|binding| binding.id.as_str()).collect();
-    observation
-        .machines
-        .retain(|id, _| running.contains(id.as_str()));
-    let mut actions = Vec::new();
-    for binding in bindings {
-        let machine = observation.machines.entry(binding.id.clone()).or_default();
-        if machine.tag != Some(binding.tag) {
-            machine.tag = Some(binding.tag);
-            machine.measures = Default::default();
-            machine.telemetry.destinations_address = None;
-            machine.telemetry.destinations_port = None;
+    let bindings = bindings(records);
+    let existing: HashSet<_> = records.iter().map(|record| record.id.as_str()).collect();
+    let running: HashSet<_> = bindings.iter().map(|binding| binding.id.as_str()).collect();
+    observation.machines.retain(|id, machine| {
+        if !running.contains(id.as_str()) {
+            machine.set_tag(None);
         }
-        let counters = counters.get(&binding.id).copied().unwrap_or(CounterWindow {
-            flows: Reading::None,
-            packets: Reading::None,
-            flow_delta: 0,
-            packet_delta: 0,
-        });
-        machine.telemetry.new_flows_total += counters.flow_delta;
-        machine.telemetry.out_packets_total += counters.packet_delta;
-        let evidence = distinct
-            .machines
-            .get(&binding.id)
-            .cloned()
+        existing.contains(id.as_str())
+    });
+    let mut actions = Vec::new();
+    for binding in &bindings {
+        let machine = observation.machines.entry(binding.id.clone()).or_default();
+        machine.set_tag(Some(binding.tag));
+        let counters = counters
+            .get(&(binding.tag | nft::EGRESS_MARK))
+            .copied()
             .unwrap_or_default();
+        let flows = machine.flows.observe(
+            binding.tag,
+            counters.new_flows,
+            now,
+            &mut machine.telemetry.new_flows_total,
+        );
+        let packets = machine.packets.observe(
+            binding.tag,
+            counters.packets,
+            now,
+            &mut machine.telemetry.out_packets_total,
+        );
+        let evidence = distinct.machines.get(&binding.tag);
         for kind in Kind::ALL {
             let reading = match kind {
-                Kind::NewFlows => counters.flows,
-                Kind::Packets => counters.packets,
-                Kind::Addresses | Kind::Ports => {
-                    let capped = match kind {
-                        Kind::Addresses => evidence.address_cap,
-                        Kind::Ports => evidence.port_cap,
-                        _ => unreachable!(),
-                    };
-                    let count = match kind {
-                        Kind::Addresses => evidence.addresses.len(),
-                        Kind::Ports => evidence.ports.len(),
-                        _ => unreachable!(),
-                    };
-                    match (boundary.reading, capped) {
-                        (SocketReading::Exact, false) => Reading::Exact(count as f64),
-                        (SocketReading::None, _) => Reading::None,
-                        _ => Reading::LowerBound(count as f64),
-                    }
-                }
+                Kind::NewFlows => flows,
+                Kind::Packets => packets,
+                Kind::Addresses => distinct_reading(
+                    boundary.reading,
+                    evidence.map(|evidence| (evidence.addresses.len(), evidence.address_cap)),
+                    &mut machine.telemetry.destinations_address,
+                ),
+                Kind::Ports => distinct_reading(
+                    boundary.reading,
+                    evidence.map(|evidence| (evidence.ports.len(), evidence.port_cap)),
+                    &mut machine.telemetry.destinations_port,
+                ),
             };
-            if kind == Kind::Addresses && matches!(reading, Reading::Exact(_)) {
-                machine.telemetry.destinations_address = Some(evidence.addresses.len());
-            }
-            if kind == Kind::Ports && matches!(reading, Reading::Exact(_)) {
-                machine.telemetry.destinations_port = Some(evidence.ports.len());
-            }
             let measure = &mut machine.measures[kind.index()];
             match measure.update(reading, kind.threshold(config), config.sustain) {
                 Some(Step::Raise { value, reading }) => {
-                    let sample: Vec<String> = evidence
-                        .samples
-                        .iter()
-                        .take(config.sample)
-                        .cloned()
-                        .collect();
+                    let sample = evidence.map_or(&[][..], |evidence| evidence.samples.as_slice());
                     actions.push(Action::Raise {
                         binding: binding.clone(),
                         kind,
@@ -562,8 +514,14 @@ fn refresh_signal_metrics(observation: &mut Observation, cut: &briqyard_api::Egr
         machine.telemetry.signals.clear();
     }
     for raised in &cut.raised {
+        let Some(kind) = Kind::ALL
+            .into_iter()
+            .find(|kind| kind.name() == raised.signal)
+        else {
+            continue;
+        };
         if let Some(machine) = observation.machines.get_mut(&raised.machine_id) {
-            machine.telemetry.signals.insert(raised.signal.clone());
+            machine.telemetry.signals.insert(kind.metric_name().into());
         }
     }
 }
@@ -584,7 +542,7 @@ mod tests {
                 raised: vec![briqyard_api::RaisedEgressSignal {
                     machine_id: "m_b".into(),
                     namespace: "t1".into(),
-                    signal: "port".into(),
+                    signal: "distinct_ports".into(),
                     raised_seq: 9,
                     raised_at: "2026-10-20T14:00:00Z".parse().unwrap(),
                     data: json!({}),
@@ -650,7 +608,7 @@ mod tests {
         let config = EgressSignals {
             max_tracked: 1,
             max_tracked_host: 10,
-            sample: 1,
+            sample: 2,
             ..Default::default()
         };
         let binding = Binding {
@@ -659,7 +617,6 @@ mod tests {
             ip: "10.64.1.2".into(),
             tag: 7,
         };
-        let bindings = HashMap::from([(7, binding.clone())]);
         let mut window = DistinctWindow::default();
         window.prepare(&[binding]);
         for (destination, port) in [("203.0.113.1", 80), ("203.0.113.2", 443)] {
@@ -670,7 +627,6 @@ mod tests {
                     protocol: 6,
                     port,
                 },
-                &bindings,
                 &config,
             );
         }
@@ -681,10 +637,9 @@ mod tests {
                 protocol: 17,
                 port: 53,
             },
-            &bindings,
             &config,
         );
-        let machine = &window.machines["m_a"];
+        let machine = &window.machines[&7];
         assert_eq!(machine.addresses.len(), 1);
         assert_eq!(machine.ports.len(), 1);
         assert!(machine.address_cap);
@@ -693,6 +648,96 @@ mod tests {
             machine.samples,
             ["203.0.113.1:80/tcp", "203.0.113.2:443/tcp"]
         );
+    }
+
+    #[test]
+    fn samples_respect_the_configured_limit_even_after_cardinality_saturates() {
+        let binding = binding_for_test();
+        for (sample, expected) in [(0, vec![]), (1, vec!["203.0.113.1:80/tcp"])] {
+            let config = EgressSignals {
+                max_tracked_host: 1,
+                sample,
+                ..Default::default()
+            };
+            let mut window = DistinctWindow::default();
+            window.prepare(std::slice::from_ref(&binding));
+            for (destination, port) in [("203.0.113.1", 80), ("203.0.113.2", 443)] {
+                window.insert(
+                    NewFlow {
+                        tag: binding.tag,
+                        destination: destination.parse().unwrap(),
+                        protocol: 6,
+                        port,
+                    },
+                    &config,
+                );
+            }
+            let machine = &window.machines[&binding.tag];
+            assert!(machine.address_cap && machine.port_cap);
+            assert_eq!(machine.samples, expected);
+        }
+    }
+
+    #[test]
+    fn disabled_samples_remain_empty_in_raises_and_distinct_evidence_stays_with_its_tag() {
+        let mut record = crate::machine::tests::record();
+        record.state = state::RUNNING.into();
+        record.egress_tag = Some(7);
+        let mut records = [record];
+        let config = EgressSignals {
+            sustain: 1,
+            distinct_addresses: 1,
+            ..Default::default()
+        };
+        let mut distinct = DistinctWindow::default();
+        distinct.prepare(&bindings(&records));
+        for address in ["203.0.113.1", "203.0.113.2"] {
+            distinct.insert(
+                NewFlow {
+                    tag: 7,
+                    destination: address.parse().unwrap(),
+                    protocol: 6,
+                    port: 80,
+                },
+                &config,
+            );
+        }
+        let actions = close_observation(
+            &mut Observation::default(),
+            &config,
+            &records,
+            &distinct,
+            super::super::drain::Boundary {
+                reading: SocketReading::Exact,
+                overruns: 0,
+            },
+            &HashMap::new(),
+            Instant::now(),
+        );
+        let [Action::Raise {
+            kind: Kind::Addresses,
+            data,
+            ..
+        }] = actions.as_slice()
+        else {
+            panic!("expected a distinct-address raise, got {actions:?}");
+        };
+        assert_eq!(data["value"], json!(2.0));
+        assert_eq!(data["sample"], json!([]));
+        records[0].egress_tag = Some(8);
+        assert!(close_observation(
+            &mut Observation::default(),
+            &config,
+            &records,
+            &distinct,
+            super::super::drain::Boundary {
+                reading: SocketReading::Exact,
+                overruns: 0,
+            },
+            &HashMap::new(),
+            Instant::now(),
+        )
+        .is_empty());
     }
 
     #[test]
@@ -708,7 +753,6 @@ mod tests {
             ip: "10.64.1.2".into(),
             tag: 7,
         };
-        let bindings = HashMap::from([(7, binding.clone())]);
         let flow = NewFlow {
             tag: 7,
             destination: "203.0.113.1".parse().unwrap(),
@@ -717,9 +761,9 @@ mod tests {
         };
         let mut window = DistinctWindow::default();
         window.prepare(&[binding]);
-        window.insert(flow.clone(), &bindings, &config);
-        window.insert(flow, &bindings, &config);
-        let machine = &window.machines["m_a"];
+        window.insert(flow.clone(), &config);
+        window.insert(flow, &config);
+        let machine = &window.machines[&7];
         assert_eq!(machine.addresses.len(), 1);
         assert!(machine.port_cap);
         assert!(!machine.address_cap);
@@ -729,41 +773,171 @@ mod tests {
     #[test]
     fn counters_need_a_matching_tag_baseline_and_advance_by_actual_time() {
         let now = Instant::now();
-        let mut baseline = CounterBaseline::default();
-        let binding = Binding {
-            id: "m_a".into(),
-            namespace: "t1".into(),
-            ip: "10.64.1.2".into(),
-            tag: 7,
-        };
-        let tables = HashMap::from([(
-            binding.ip.clone(),
-            FlowCounters {
-                new_flows: 100,
-                packets: 500,
-            },
-        )]);
-        let first = baseline.close(std::slice::from_ref(&binding), &tables, now);
-        assert_eq!(first["m_a"].flows, Reading::None);
+        let mut counter = Counter::default();
+        let mut total = 0;
+        assert_eq!(
+            counter.observe(7, Some(100), now, &mut total),
+            Reading::None
+        );
+        assert_eq!(total, 100);
         let later = now + Duration::from_secs(20);
-        let tables = HashMap::from([(
-            binding.ip.clone(),
+        assert_eq!(
+            counter.observe(7, Some(300), later, &mut total),
+            Reading::Exact(10.0)
+        );
+        assert_eq!(total, 300);
+        assert_eq!(
+            counter.observe(7, None, later + Duration::from_secs(10), &mut total),
+            Reading::None
+        );
+        assert_eq!(total, 300);
+        assert_eq!(
+            counter.observe(7, Some(360), later + Duration::from_secs(20), &mut total),
+            Reading::None
+        );
+        assert_eq!(total, 360);
+        assert_eq!(
+            counter.observe(8, Some(450), later + Duration::from_secs(30), &mut total),
+            Reading::None
+        );
+        assert_eq!(total, 810);
+    }
+
+    #[tokio::test]
+    async fn raw_metric_values_survive_stops_and_do_not_follow_reused_addresses() {
+        let h = crate::machine::tests::harness("10.64.0.0/22", 4096).await;
+        let a = h.add("m_a", state::RUNNING, 256);
+        a.rec.lock().unwrap().egress_tag = Some(7);
+        let mut now = Instant::now();
+        let count =
+            |tag, new_flows, packets| (tag | nft::EGRESS_MARK, FlowCounters { new_flows, packets });
+        let mut close = |counters: &[(u32, FlowCounters)]| {
+            now += Duration::from_secs(10);
+            let records = records(&h.m);
+            let actions = close_observation(
+                &mut health(&h.m),
+                &EgressSignals::default(),
+                &records,
+                &DistinctWindow::default(),
+                super::super::drain::Boundary {
+                    reading: SocketReading::None,
+                    overruns: 0,
+                },
+                &counters.iter().copied().collect(),
+                now,
+            );
+            assert!(actions.is_empty());
+        };
+        let assert_metrics = |id, flows, packets| {
+            let text = h.m.metrics();
+            let labels = format!("machine=\"{id}\",namespace=\"t1\",name=\"db\"");
+            for (series, value) in [("new_flows_total", flows), ("out_packets_total", packets)] {
+                let line = format!("briqyard_machine_internet_{series}{{{labels}}} {value}");
+                assert!(text.lines().any(|actual| actual == line), "missing {line}");
+            }
+        };
+        close(&[count(7, Some(100), Some(500))]);
+        assert_metrics("m_a", 100, 500);
+
+        {
+            let mut record = a.rec.lock().unwrap();
+            record.state = state::STOPPED.into();
+            record.egress_tag = None;
+        }
+        let b = h.add("m_b", state::RUNNING, 256);
+        b.rec.lock().unwrap().egress_tag = Some(8);
+        assert_eq!(a.snapshot().ip, b.snapshot().ip);
+        close(&[count(7, Some(1000), Some(5000))]);
+        assert_metrics("m_a", 100, 500);
+        assert_metrics("m_b", 0, 0);
+        close(&[count(7, Some(1000), Some(5000)), count(8, Some(20), None)]);
+        assert_metrics("m_b", 20, 0);
+
+        {
+            let mut record = b.rec.lock().unwrap();
+            record.state = state::STOPPED.into();
+            record.egress_tag = None;
+        }
+        {
+            let mut record = a.rec.lock().unwrap();
+            record.state = state::RUNNING.into();
+            record.egress_tag = Some(9);
+        }
+        close(&[count(9, Some(5), Some(10))]);
+        assert_metrics("m_a", 105, 510);
+        close(&[count(9, None, Some(40))]);
+        assert_metrics("m_a", 105, 540);
+        close(&[count(9, Some(15), None)]);
+        assert_metrics("m_a", 115, 540);
+        assert_metrics("m_b", 20, 0);
+
+        h.m.inner.machines.lock().unwrap().remove("m_b");
+        close(&[]);
+        assert!(!health(&h.m).machines.contains_key("m_b"));
+    }
+
+    #[test]
+    fn handover_reseeds_counters_with_the_retained_mark_but_not_a_stale_mark() {
+        let mut record = crate::machine::tests::record();
+        record.state = state::RUNNING.into();
+        record.egress_tag = Some(7);
+        let mut counter_values = HashMap::from([(
+            nft::EGRESS_MARK | 7,
             FlowCounters {
-                new_flows: 300,
-                packets: 1500,
+                new_flows: Some(100),
+                packets: Some(300),
             },
         )]);
-        let second = baseline.close(&[binding], &tables, later);
-        assert_eq!(second["m_a"].flows, Reading::Exact(10.0));
-        assert_eq!(second["m_a"].packets, Reading::Exact(50.0));
-        assert_eq!(second["m_a"].flow_delta, 200);
-
-        let reused = Binding {
-            tag: 8,
-            ..binding_for_test()
+        let cfg = EgressSignals {
+            new_flows_per_sec: 1,
+            packets_per_sec: 1,
+            sustain: 1,
+            ..Default::default()
         };
-        let third = baseline.close(&[reused], &tables, later + Duration::from_secs(10));
-        assert_eq!(third["m_a"].flows, Reading::None);
+        let close = |observation: &mut Observation,
+                     record: &Record,
+                     counters: &HashMap<u32, FlowCounters>| {
+            close_observation(
+                observation,
+                &cfg,
+                std::slice::from_ref(record),
+                &DistinctWindow::default(),
+                super::super::drain::Boundary {
+                    reading: SocketReading::None,
+                    overruns: 0,
+                },
+                counters,
+                Instant::now(),
+            )
+        };
+        let mut adopted = Observation::default();
+        assert!(close(&mut adopted, &record, &counter_values).is_empty());
+        assert_eq!(adopted.machines[&record.id].telemetry.new_flows_total, 100);
+        assert_eq!(
+            adopted.machines[&record.id].telemetry.out_packets_total,
+            300
+        );
+        record.egress_tag = Some(8);
+        let mut restarted = Observation::default();
+        assert!(close(&mut restarted, &record, &counter_values).is_empty());
+        assert_eq!(restarted.machines[&record.id].telemetry.new_flows_total, 0);
+        assert_eq!(
+            restarted.machines[&record.id].telemetry.out_packets_total,
+            0
+        );
+        counter_values.insert(
+            nft::EGRESS_MARK | 8,
+            FlowCounters {
+                new_flows: Some(7),
+                packets: Some(12),
+            },
+        );
+        assert!(close(&mut restarted, &record, &counter_values).is_empty());
+        assert_eq!(restarted.machines[&record.id].telemetry.new_flows_total, 7);
+        assert_eq!(
+            restarted.machines[&record.id].telemetry.out_packets_total,
+            12
+        );
     }
 
     fn binding_for_test() -> Binding {

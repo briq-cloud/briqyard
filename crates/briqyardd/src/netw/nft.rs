@@ -245,7 +245,7 @@ impl Ruleset {
             s.push_str(&map(name, "ipv4_addr : limit", &elements));
         }
         for name in COUNTERS {
-            s.push_str(&counter_set(name, &self.counted));
+            s.push_str(&counter_set(name, "ipv4_addr", &self.counted));
         }
         let tagged: Vec<String> = self
             .egress_tags
@@ -253,10 +253,13 @@ impl Ruleset {
             .map(|(ip, tag)| format!("{ip} : {}", tag | EGRESS_MARK))
             .collect();
         s.push_str(&map("egress_tags", "ipv4_addr : mark", &tagged));
-        let tagged_addresses: Vec<String> =
-            self.egress_tags.iter().map(|(ip, _)| ip.clone()).collect();
+        let marks: Vec<String> = self
+            .egress_tags
+            .iter()
+            .map(|(_, tag)| (tag | EGRESS_MARK).to_string())
+            .collect();
         for name in EGRESS_COUNTERS {
-            s.push_str(&counter_set(name, &tagged_addresses));
+            s.push_str(&counter_set(name, "mark", &marks));
         }
         let (out, back) = (
             format!("iifname \"by*\" oifname \"{}\"", self.egress),
@@ -291,10 +294,10 @@ impl Ruleset {
         // the flow unmeasured; the mark's high bit distinguishes a measured flow on every
         // later packet, without charging a retransmission to new flows (ADR 0161).
         s.push_str(&format!(
-            "\t\t{out} ip daddr != {PRIVATE_NETS} ct state new ct mark 0 ct mark set ip saddr map @egress_tags ip saddr @egress_new_flows\n"
+            "\t\t{out} ip daddr != {PRIVATE_NETS} ct state new ct mark 0 ct mark set ip saddr map @egress_tags ct mark @egress_new_flows\n"
         ));
         s.push_str(&format!(
-            "\t\t{out} ct direction original ct mark & 0x80000000 != 0 ip saddr @egress_packets\n"
+            "\t\t{out} ct direction original ct mark @egress_packets\n"
         ));
         // Counted after the limits, so what they drop is not traffic, and before the
         // accepts, so replies count too: a lookup in a set with `counter` adds the packet to
@@ -440,8 +443,8 @@ fn collection(kind: &str, name: &str, ty: &str, elements: &[String]) -> String {
 
 /// A set of addresses with a counter on each element: every element, added at start or later,
 /// counts from zero.
-fn counter_set(name: &str, elements: &[String]) -> String {
-    let mut s = format!("\tset {name} {{\n\t\ttype ipv4_addr\n\t\tcounter\n");
+fn counter_set(name: &str, kind: &str, elements: &[String]) -> String {
+    let mut s = format!("\tset {name} {{\n\t\ttype {kind}\n\t\tcounter\n");
     if !elements.is_empty() {
         s.push_str(&format!("\t\telements = {{ {} }}\n", elements.join(", ")));
     }
@@ -497,42 +500,94 @@ pub async fn counters() -> Result<HashMap<String, Counters>> {
     Ok(by_address(&sets))
 }
 
-/// The two exact flow counters of each measured address (ADR 0161).
+/// The exact counter observations for one marked run (ADR 0161).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowCounters {
-    pub new_flows: u64,
-    pub packets: u64,
+    pub new_flows: Option<u64>,
+    pub packets: Option<u64>,
 }
 
-pub async fn flow_counters() -> Result<HashMap<String, FlowCounters>> {
-    let mut sets: [HashMap<String, (u64, u64)>; 2] = Default::default();
-    for (name, into) in EGRESS_COUNTERS.iter().zip(sets.iter_mut()) {
-        let out = crate::host_process::command("nft")
-            .args(["-j", "list", "set", "inet", "briqyard", name])
-            .output()
-            .await
-            .context("run nft")?;
-        if !out.status.success() {
-            return Err(anyhow!(
-                "nft list set {name}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        *into = set_counts(&out.stdout).with_context(|| format!("nft list set {name}"))?;
+pub async fn flow_counters() -> HashMap<u32, FlowCounters> {
+    flow_counters_with(read_flow_set).await
+}
+
+async fn read_flow_set(name: &'static str) -> Result<Vec<u8>> {
+    let out = crate::host_process::command("nft")
+        .args(["-j", "list", "set", "inet", "briqyard", name])
+        .output()
+        .await
+        .with_context(|| format!("run nft list set {name}"))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "nft list set {name}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
-    let [flows, packets] = &sets;
-    Ok(flows
-        .iter()
-        .map(|(ip, (new_flows, _))| {
-            (
-                ip.clone(),
-                FlowCounters {
-                    new_flows: *new_flows,
-                    packets: packets.get(ip).map(|(packets, _)| *packets).unwrap_or(0),
-                },
-            )
+    Ok(out.stdout)
+}
+
+pub(crate) async fn flow_counters_with<Fut>(
+    mut read: impl FnMut(&'static str) -> Fut,
+) -> HashMap<u32, FlowCounters>
+where
+    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    let mut counters = HashMap::<u32, FlowCounters>::new();
+    let [flows, packets] = EGRESS_COUNTERS;
+    for name in [flows, packets] {
+        let counts = match read(name).await.and_then(|json| mark_counts(&json, name)) {
+            Ok(counts) => counts,
+            Err(error) => {
+                tracing::warn!(set = name, err = %error, "egress flow counter set read failed");
+                continue;
+            }
+        };
+        for (mark, count) in counts {
+            let counters = counters.entry(mark).or_default();
+            if name == flows {
+                counters.new_flows = Some(count);
+            } else {
+                counters.packets = Some(count);
+            }
+        }
+    }
+    counters
+}
+
+fn mark_counts(json: &[u8], name: &str) -> Result<HashMap<u32, u64>> {
+    let document: serde_json::Value = serde_json::from_slice(json)?;
+    let set = document["nftables"]
+        .as_array()
+        .and_then(|items| {
+            items.iter().map(|item| &item["set"]).find(|set| {
+                set["family"] == "inet" && set["table"] == "briqyard" && set["name"] == name
+            })
         })
-        .collect())
+        .ok_or_else(|| anyhow!("nft set {name} missing"))?;
+    anyhow::ensure!(set["type"] == "mark", "nft set {name} has wrong type");
+    let Some(elements) = set.get("elem") else {
+        return Ok(HashMap::new());
+    };
+    let elements = elements
+        .as_array()
+        .ok_or_else(|| anyhow!("nft set {name}: invalid elements"))?;
+    let mut counts = HashMap::new();
+    for element in elements {
+        let element = &element["elem"];
+        let mark = element["val"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|mark| *mark > EGRESS_MARK)
+            .ok_or_else(|| anyhow!("nft set {name}: invalid egress mark"))?;
+        let count = element["counter"]["packets"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("nft set {name}: mark {mark} has no packet count"))?;
+        anyhow::ensure!(
+            counts.insert(mark, count).is_none(),
+            "nft set {name}: duplicate mark {mark}"
+        );
+    }
+    Ok(counts)
 }
 
 /// Each address's counters, from the sets' `(packets, bytes)` in the order of `COUNTERS`: bytes

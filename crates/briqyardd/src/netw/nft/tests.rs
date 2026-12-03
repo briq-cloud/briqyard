@@ -204,8 +204,9 @@ fn the_forward_chain_drops_by_default() {
     let private_drop = s.find("ip daddr { 10.0.0.0/8").unwrap();
     assert!(mark < packets && packets < established && established < private_drop);
     assert!(s[..mark].contains("limit name ip saddr map @bandwidth_limits"));
-    assert!(s[..packets].contains("@egress_new_flows"));
-    assert!(s[packets..established].contains("@egress_packets"));
+    assert!(s[mark..packets]
+        .contains("ct mark set ip saddr map @egress_tags ct mark @egress_new_flows"));
+    assert!(s[packets..established].contains("ct direction original ct mark @egress_packets"));
     assert!(s.contains("hook forward priority 0; policy drop;"));
     // The only accepts: replies, and a namespace's way out through the egress interface.
     let accepts: Vec<&str> = s
@@ -397,6 +398,70 @@ fn counters_are_read_from_nft_json() {
             )
         ])
     );
+}
+
+#[tokio::test]
+async fn egress_counter_dumps_keep_old_and_new_marks_separate() {
+    let old = EGRESS_MARK | 7;
+    let new = EGRESS_MARK | 8;
+    let stable = EGRESS_MARK | 9;
+    let fixture = |name, values: &[(u32, u64)]| {
+        let entries: Vec<_> = values.iter().map(|(mark, packets)| {
+            serde_json::json!({"elem": {"val": mark, "counter": {"packets": packets, "bytes": 0}}})
+        }).collect();
+        serde_json::to_vec(&serde_json::json!({"nftables": [{"set": {
+            "family": "inet", "table": "briqyard", "name": name, "type": "mark", "elem": entries,
+        }}]}))
+        .unwrap()
+    };
+    for packets_are_readable in [true, false] {
+        let mut reads = EGRESS_COUNTERS.into_iter();
+        let observed = flow_counters_with(|name| {
+            assert_eq!(reads.next(), Some(name));
+            let payload = match name {
+                "egress_new_flows" => fixture(name, &[(old, 100), (stable, 10)]),
+                "egress_packets" if packets_are_readable => {
+                    fixture(name, &[(new, 900), (stable, 30)])
+                }
+                _ => fixture("another_set", &[(new, 900)]),
+            };
+            std::future::ready(Ok(payload))
+        })
+        .await;
+        assert!(reads.next().is_none());
+        let mut expected = HashMap::from([
+            (
+                old,
+                FlowCounters {
+                    new_flows: Some(100),
+                    packets: None,
+                },
+            ),
+            (
+                stable,
+                FlowCounters {
+                    new_flows: Some(10),
+                    packets: packets_are_readable.then_some(30),
+                },
+            ),
+        ]);
+        if packets_are_readable {
+            expected.insert(
+                new,
+                FlowCounters {
+                    new_flows: None,
+                    packets: Some(900),
+                },
+            );
+        }
+        assert_eq!(observed, expected);
+    }
+    assert!(mark_counts(
+        &fixture("egress_packets", &[(old, 10), (old, 20)]),
+        "egress_packets",
+    )
+    .is_err());
+    assert!(mark_counts(&fixture("egress_packets", &[(7, 10)]), "egress_packets",).is_err());
 }
 
 #[test]
