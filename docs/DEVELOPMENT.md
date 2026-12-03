@@ -783,6 +783,20 @@ cleanup, capability checks for inherited restores, and bounded conntrack diagnos
 kill/reap coverage. Each reviewed failure was reproduced before its fix; Linux network and
 microVM gates remain required before push.
 
+Native e2e adds one nft state check. It loads the production rules in a disposable
+network namespace, then reads the old, removed and replaced egress map entry and
+the per-tag counter memberships around the production attachment calls. It sends
+no packets. To run it on Linux with sudo and nftables:
+
+```sh
+cargo build --locked -p briqyardd --example egress-nft-state
+bash hack/egress-nft-state.sh "${CARGO_TARGET_DIR:-target}/debug/examples/egress-nft-state"
+```
+
+Revocation removes the address key and the attachment's own counter rows. A stale
+map value might point at another active tag, so revocation leaves those rows alone.
+Any orphaned rows disappear at the next nft table rebuild.
+
 Native e2e additionally runs `hack/e2e-seals.sh` (32 checks, disposable CI host only): both sandbox seed disk shapes seal,
 create siblings with distinct network identities and vsock nonces, execute their first commands,
 check restored wall clocks and retain the source exec barrier. The positive-DATA source supplies an observed recipe

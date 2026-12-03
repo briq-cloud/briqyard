@@ -560,7 +560,7 @@ fn an_attachment_has_one_batch_for_membership_pins_and_policy() {
     assert!(script.contains("mac_pins { \"btclient\" . 06:b1:0a:40:01:03 }"));
     assert!(!script.contains("egress_tags"));
     let tagged = attachment_elements(
-        "delete",
+        "add",
         "btclient",
         "by1",
         "10.64.1.3",
@@ -569,24 +569,23 @@ fn an_attachment_has_one_batch_for_membership_pins_and_policy() {
     );
     for element in [
         "egress_tags { 10.64.1.3 : 2147483690 }",
-        "egress_new_flows { 10.64.1.3 }",
-        "egress_packets { 10.64.1.3 }",
+        "egress_new_flows { 2147483690 }",
+        "egress_packets { 2147483690 }",
     ] {
         assert!(tagged.contains(&format!("add element inet briqyard {element}")));
-        assert!(tagged.contains(&format!("delete element inet briqyard {element}")));
     }
 }
 
 #[test]
 fn revocation_is_idempotent_without_swallowing_a_partial_batch_error() {
     let policy = open();
-    let batch = attachment_elements(
-        "delete",
+    let batch = siblings::revocation_elements(
         "btabcdef123456",
         "by0",
         policy.ip(),
         Some(&policy),
         None,
+        false,
     );
     let first_delete = batch.find("delete ").unwrap();
     assert!(batch[..first_delete].contains("add element bridge briqyard pins"));
@@ -594,6 +593,26 @@ fn revocation_is_idempotent_without_swallowing_a_partial_batch_error() {
     assert!(batch[..first_delete].contains("add limit inet briqyard conn_"));
     assert!(batch[first_delete..].contains("delete limit inet briqyard conn_"));
     assert!(!batch[first_delete..].contains("add "));
+}
+
+#[test]
+fn revocation_removes_a_stale_key_without_rewriting_it_or_removing_an_unowned_mark() {
+    let key = "10.64.1.3";
+    for tag in [None, Some(42)] {
+        let batch = siblings::revocation_elements("btclient", "by1", key, None, tag, true);
+        assert!(batch.contains("delete element inet briqyard egress_tags { 10.64.1.3 }"));
+        assert!(!batch.contains("add element inet briqyard egress_tags"));
+        assert!(!batch.contains("2147483689"));
+        for set in EGRESS_COUNTERS {
+            for verb in ["add", "delete"] {
+                let element = format!("{verb} element inet briqyard {set} {{ 2147483690 }}");
+                assert_eq!(batch.contains(&element), tag.is_some());
+            }
+        }
+    }
+    let missing = siblings::revocation_elements("btclient", "by1", key, None, None, false);
+    assert!(!missing.contains("egress_tags"));
+    assert!(missing.contains("delete element bridge briqyard pins"));
 }
 
 #[test]

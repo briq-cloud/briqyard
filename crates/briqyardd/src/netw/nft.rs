@@ -20,6 +20,7 @@ use tokio::time::Instant;
 
 pub(crate) const GATE_TIMEOUT: Duration = Duration::from_secs(3);
 
+mod egress_tag;
 mod siblings;
 pub use siblings::attachment_elements;
 
@@ -643,6 +644,7 @@ fn set_counts(json: &[u8]) -> Result<HashMap<String, (u64, u64)>> {
 }
 
 /// Admit or revoke a complete attachment. A missing revoked attachment is already fenced.
+/// The caller holds the host network update lock across the lookup and the batch.
 pub async fn attachment(
     verb: &str,
     tap: &str,
@@ -651,10 +653,13 @@ pub async fn attachment(
     policy: Option<&Policy>,
     egress_tag: Option<u32>,
 ) -> Result<()> {
-    nft(&attachment_elements(
-        verb, tap, bridge, ip, policy, egress_tag,
-    ))
-    .await
+    let script = if verb == "delete" {
+        let mapped = egress_tag::contains(ip).await?;
+        siblings::revocation_elements(tap, bridge, ip, policy, egress_tag, mapped)
+    } else {
+        attachment_elements(verb, tap, bridge, ip, policy, egress_tag)
+    };
+    nft(&script).await
 }
 
 /// What `gateway_gate` sends: the gateway's address in the gate set; with `delete`, out of it.

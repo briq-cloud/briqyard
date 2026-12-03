@@ -97,6 +97,12 @@ handover() {
 
 
 if [ "${BRIQYARD_TEST_SEALS_ONLY:-}" != 1 ]; then
+  if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+    check "production nft rules load and a reused address takes the new egress tag" '
+      cargo build --quiet --offline --locked --release -p briqyardd --example egress-nft-state &&
+        bash "$(dirname "${BASH_SOURCE[0]}")/egress-nft-state.sh" "${CARGO_TARGET_DIR:-target}/release/examples/egress-nft-state"
+    '
+  fi
   . "$(dirname "${BASH_SOURCE[0]}")/e2e-machines.sh"
   . "$(dirname "${BASH_SOURCE[0]}")/e2e-classes.sh"
   . "$(dirname "${BASH_SOURCE[0]}")/e2e-siblings.sh"
