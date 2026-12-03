@@ -13,7 +13,7 @@ mod retirement;
 const KIND: &str = "execution-idle-protection";
 // Store::inspect admits at most 4096 directory entries, including stray files.
 const MAX_RECEIPTS: usize = 4_096;
-const MAX_PREFLIGHT_ENTRIES: usize = MAX_RECEIPTS + 1;
+const MAX_UNPUBLISHED: usize = MAX_RECEIPTS + 1;
 const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const CLOCK_SKEW_MS: u64 = 5_000;
 
@@ -319,13 +319,10 @@ fn discard_unpublished_receipts(store: &Store, deadline: tokio::time::Instant) -
     );
     let mut committed = 0;
     let mut unpublished = Vec::new();
-    for (index, entry) in std::fs::read_dir(&dir)
-        .with_context(|| format!("inspect {}", dir.display()))?
-        .enumerate()
-    {
+    for entry in std::fs::read_dir(&dir).with_context(|| format!("inspect {}", dir.display()))? {
         anyhow::ensure!(
-            index < MAX_PREFLIGHT_ENTRIES && tokio::time::Instant::now() < deadline,
-            "execution idle protection preflight inspection budget"
+            tokio::time::Instant::now() < deadline,
+            "execution idle protection preflight inspection deadline"
         );
         let entry = entry?;
         let name = entry.file_name();
@@ -337,6 +334,10 @@ fn discard_unpublished_receipts(store: &Store, deadline: tokio::time::Instant) -
             "execution idle protection requires regular files"
         );
         if name.strip_suffix(".json.tmp").is_some_and(safe_id) {
+            anyhow::ensure!(
+                unpublished.len() < MAX_UNPUBLISHED,
+                "execution idle protection temporary file capacity"
+            );
             unpublished.push(entry.path());
         } else {
             anyhow::ensure!(
@@ -567,12 +568,41 @@ mod tests {
         for temp in [&stamp, &other] {
             std::fs::write(temp, b"").unwrap();
         }
+        let mut protection = Protection::load(&store).unwrap();
+        assert!(!stamp.exists() && !other.exists());
+        protection.settle_drained();
+        protection
+            .accept(
+                &store,
+                "next",
+                &[target()],
+                70_000,
+                Retirement::new(60_000, &|| Some(HashSet::from(["m_test".into()]))),
+            )
+            .unwrap();
+        let reopened = Protection::load(&Store::open(dir.path()).unwrap()).unwrap();
+        assert!(reopened.receipts.contains_key("next"));
+        assert_eq!(reopened.ends["m_test"], 70_000);
+    }
+
+    #[test]
+    fn startup_bounds_regular_writer_temps_separately_from_committed_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for i in 0..=MAX_UNPUBLISHED {
+            std::fs::write(store.dir(KIND).join(format!("{i}.json.tmp")), []).unwrap();
+        }
         assert_eq!(
             Protection::load(&store).err().unwrap().to_string(),
-            "execution idle protection preflight inspection budget"
+            "execution idle protection temporary file capacity"
         );
-        assert!(stamp.exists());
-        assert!(other.exists());
+        assert_eq!(
+            std::fs::read_dir(store.dir(KIND)).unwrap().count(),
+            MAX_UNPUBLISHED + 1
+        );
+        std::fs::remove_file(store.dir(KIND).join("0.json.tmp")).unwrap();
+        assert!(Protection::load(&store).unwrap().receipts.is_empty());
+        assert_eq!(std::fs::read_dir(store.dir(KIND)).unwrap().count(), 0);
     }
 
     #[test]

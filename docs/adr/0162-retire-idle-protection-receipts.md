@@ -43,7 +43,9 @@ recover a full directory. Sweep under normal grant traffic as well as under coun
 or byte pressure; a store full of indispensable evidence still refuses.
 
 At startup, a crash during a renewable stamp can leave 4,096 committed files
-and the writer's unpublished temporary file. A bounded pass checks names and
+and unpublished temporary files. An old daemon could inherit up to 4,096
+temporary files and leave one more at its next failed write. Count those
+separately from the 4,096 committed receipts. A bounded pass checks names and
 types before removing regular writer temporaries and syncing the directory.
 Temporary bytes are never interpreted as a receipt. The strict inspection of
 committed records keeps its original count, byte and time bounds.
