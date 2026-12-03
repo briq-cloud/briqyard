@@ -519,7 +519,7 @@ paths:
         "410": { description: "`gone`: the events after `since` were removed, or `since` is past the host's last seq (its log began again); `oldest` is the oldest seq kept" }
   /v1/egress-signals:
     get:
-      summary: "All egress signals still raised at one event-log cut (ADR 0161). `seq` is the log's last seq: every raise at or before it is present iff still raised, and every later change is an event after it. Through the fleet, `host` is required because hosts have different log identities and seq cursors; `x-briqyard-host` names it"
+      summary: "All egress signals still raised at one event-log cut (ADR 0161). `seq` is the last committed event's seq: every raise at or before it is present iff still raised, and every later change is an event after it. Through the fleet, `host` is required because hosts have different log identities and seq cursors; `x-briqyard-host` names it"
       parameters:
         - { name: host, in: query, required: false, description: "the host to read (required through the fleet)", schema: { type: string } }
       responses:

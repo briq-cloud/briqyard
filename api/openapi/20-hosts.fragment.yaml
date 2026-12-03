@@ -198,7 +198,7 @@
       required: [log_id, seq, raised]
       properties:
         log_id: { type: string, description: "the event log's identity; a cursor from another log means nothing here" }
-        seq: { type: integer, description: the event log's last seq at this cut }
+        seq: { type: integer, description: the last committed event's seq at this cut }
         raised: { type: array, items: { $ref: "#/components/schemas/RaisedEgressSignal" } }
     RuntimeClass:
       type: object

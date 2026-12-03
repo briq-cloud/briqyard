@@ -318,6 +318,7 @@ pub(in crate::machine) async fn run(manager: Manager) {
     let mut counters = CounterBaseline::default();
     loop {
         tokio::time::sleep_until(next).await;
+        manager.inner.events.retry_egress_retirements();
         let records: Vec<Record> = manager
             .inner
             .machines

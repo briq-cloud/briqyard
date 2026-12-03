@@ -24,9 +24,14 @@ pub(super) struct Log {
     /// The repeats folded since an event's line, by namespace, machine and reason.
     pub(super) series: BTreeMap<Key, Series>,
     /// Raised egress signals, in memory for this daemon only (ADR 0161).
-    pub(super) egress_raised: BTreeMap<(String, String), api::RaisedEgressSignal>,
+    pub(super) egress_raised: BTreeMap<(String, String), EgressRaise>,
     /// The last retired tag of each machine: a late window of it cannot raise again.
     pub(super) egress_retired: BTreeMap<String, u32>,
+}
+
+pub(super) struct EgressRaise {
+    pub(super) tag: u32,
+    pub(super) snapshot: api::RaisedEgressSignal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -207,6 +212,16 @@ impl Log {
         // Under the lock: watchers get the events in seq order.
         let _ = tx.send(e);
         self.seq
+    }
+
+    pub(super) fn observation_line(
+        &mut self,
+        tx: &broadcast::Sender<api::Event>,
+        ev: Ev,
+        at: DateTime<Utc>,
+    ) -> Option<u64> {
+        let seq = self.line(tx, ev, at, 1, None);
+        (self.written == seq).then_some(seq)
     }
 
     /// Logs the folded repeats of the series `pick` selects, each series' as one line, the
