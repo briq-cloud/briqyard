@@ -64,6 +64,28 @@ async fn a_scoped_read_goes_to_one_host_with_its_own_cursor() {
 }
 
 #[tokio::test]
+async fn an_egress_snapshot_is_read_from_the_named_host_only() {
+    let (f, ds) = fleet_with_daemons(2).await;
+    let (status, headers, body) =
+        call(&f.st, "GET", "/v1/egress-signals?host=d2", "api", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers["x-briqyard-host"], "d2");
+    let cut: api::EgressSignals = serde_json::from_str(&body).unwrap();
+    assert_eq!((cut.log_id.as_str(), cut.seq), ("log-d2", 9));
+    assert_eq!(ds[1].stub.calls().last().unwrap(), "GET /v1/egress-signals");
+    assert!(!ds[0]
+        .stub
+        .calls()
+        .iter()
+        .any(|call| call.starts_with("GET /v1/egress-signals")));
+
+    let (status, _, body) = call(&f.st, "GET", "/v1/egress-signals", "api", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _, _) = call(&f.st, "GET", "/v1/egress-signals?host=d3", "api", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_fleet_wide_read_merges_every_host_by_time_and_is_never_partial() {
     let (f, ds) = fleet_with_daemons(2).await;
     ds[0].stub.log(1, "t1", "created");

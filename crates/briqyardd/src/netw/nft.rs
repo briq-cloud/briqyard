@@ -166,6 +166,8 @@ pub struct Ruleset {
     /// The address of every machine on the host: its internet traffic and its drops are
     /// counted.
     pub counted: Vec<String>,
+    /// The conntrack tag of every machine whose start is measured (ADR 0161).
+    pub egress_tags: Vec<(String, u32)>,
     /// The addresses of the gateways whose loaded policy is not proven for their current
     /// process (ADR 0143): the namespace's machines and they exchange no ARP or IP.
     pub gated: Vec<String>,
@@ -180,6 +182,8 @@ const COUNTERS: [&str; 5] = [
     "dropped_rate",
     "dropped_bandwidth",
 ];
+const EGRESS_COUNTERS: [&str; 2] = ["egress_new_flows", "egress_packets"];
+pub const EGRESS_MARK: u32 = 0x8000_0000;
 
 impl Ruleset {
     pub fn render(&self) -> String {
@@ -241,7 +245,21 @@ impl Ruleset {
             s.push_str(&map(name, "ipv4_addr : limit", &elements));
         }
         for name in COUNTERS {
-            s.push_str(&counter_set(name, &self.counted));
+            s.push_str(&counter_set(name, "ipv4_addr", &self.counted));
+        }
+        let tagged: Vec<String> = self
+            .egress_tags
+            .iter()
+            .map(|(ip, tag)| format!("{ip} : {}", tag | EGRESS_MARK))
+            .collect();
+        s.push_str(&map("egress_tags", "ipv4_addr : mark", &tagged));
+        let marks: Vec<String> = self
+            .egress_tags
+            .iter()
+            .map(|(_, tag)| (tag | EGRESS_MARK).to_string())
+            .collect();
+        for name in EGRESS_COUNTERS {
+            s.push_str(&counter_set(name, "mark", &marks));
         }
         let (out, back) = (
             format!("iifname \"by*\" oifname \"{}\"", self.egress),
@@ -271,6 +289,15 @@ impl Ruleset {
         ));
         s.push_str(&format!(
             "\t\t{back} limit name ip daddr map @bandwidth_limits ip daddr @dropped_bandwidth drop\n"
+        ));
+        // Mark and measure only an internet-bound flow's first packet. A map miss leaves
+        // the flow unmeasured; the mark's high bit distinguishes a measured flow on every
+        // later packet, without charging a retransmission to new flows (ADR 0161).
+        s.push_str(&format!(
+            "\t\t{out} ip daddr != {PRIVATE_NETS} ct state new ct mark 0 ct mark set ip saddr map @egress_tags ct mark @egress_new_flows\n"
+        ));
+        s.push_str(&format!(
+            "\t\t{out} ct direction original ct mark @egress_packets\n"
         ));
         // Counted after the limits, so what they drop is not traffic, and before the
         // accepts, so replies count too: a lookup in a set with `counter` adds the packet to
@@ -416,8 +443,8 @@ fn collection(kind: &str, name: &str, ty: &str, elements: &[String]) -> String {
 
 /// A set of addresses with a counter on each element: every element, added at start or later,
 /// counts from zero.
-fn counter_set(name: &str, elements: &[String]) -> String {
-    let mut s = format!("\tset {name} {{\n\t\ttype ipv4_addr\n\t\tcounter\n");
+fn counter_set(name: &str, kind: &str, elements: &[String]) -> String {
+    let mut s = format!("\tset {name} {{\n\t\ttype {kind}\n\t\tcounter\n");
     if !elements.is_empty() {
         s.push_str(&format!("\t\telements = {{ {} }}\n", elements.join(", ")));
     }
@@ -473,6 +500,98 @@ pub async fn counters() -> Result<HashMap<String, Counters>> {
     Ok(by_address(&sets))
 }
 
+/// The exact counter observations for one marked run (ADR 0161).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowCounters {
+    pub new_flows: Option<(u64, Instant)>,
+    pub packets: Option<(u64, Instant)>,
+}
+
+pub async fn flow_counters() -> HashMap<u32, FlowCounters> {
+    flow_counters_with(read_flow_set).await
+}
+
+async fn read_flow_set(name: &'static str) -> Result<Vec<u8>> {
+    let out = crate::host_process::command("nft")
+        .args(["-j", "list", "set", "inet", "briqyard", name])
+        .output()
+        .await
+        .with_context(|| format!("run nft list set {name}"))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "nft list set {name}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+pub(crate) async fn flow_counters_with<Fut>(
+    mut read: impl FnMut(&'static str) -> Fut,
+) -> HashMap<u32, FlowCounters>
+where
+    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    let mut counters = HashMap::<u32, FlowCounters>::new();
+    let [flows, packets] = EGRESS_COUNTERS;
+    for name in [flows, packets] {
+        let bytes = read(name).await;
+        let at = Instant::now();
+        let counts = match bytes.and_then(|json| mark_counts(&json, name)) {
+            Ok(counts) => counts,
+            Err(error) => {
+                tracing::warn!(set = name, err = %error, "egress flow counter set read failed");
+                continue;
+            }
+        };
+        for (mark, count) in counts {
+            let counters = counters.entry(mark).or_default();
+            if name == flows {
+                counters.new_flows = Some((count, at));
+            } else {
+                counters.packets = Some((count, at));
+            }
+        }
+    }
+    counters
+}
+
+fn mark_counts(json: &[u8], name: &str) -> Result<HashMap<u32, u64>> {
+    let document: serde_json::Value = serde_json::from_slice(json)?;
+    let set = document["nftables"]
+        .as_array()
+        .and_then(|items| {
+            items.iter().map(|item| &item["set"]).find(|set| {
+                set["family"] == "inet" && set["table"] == "briqyard" && set["name"] == name
+            })
+        })
+        .ok_or_else(|| anyhow!("nft set {name} missing"))?;
+    anyhow::ensure!(set["type"] == "mark", "nft set {name} has wrong type");
+    let Some(elements) = set.get("elem") else {
+        return Ok(HashMap::new());
+    };
+    let elements = elements
+        .as_array()
+        .ok_or_else(|| anyhow!("nft set {name}: invalid elements"))?;
+    let mut counts = HashMap::new();
+    for element in elements {
+        let element = &element["elem"];
+        let mark = element["val"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|mark| *mark > EGRESS_MARK)
+            .ok_or_else(|| anyhow!("nft set {name}: invalid egress mark"))?;
+        let count = element["counter"]["packets"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("nft set {name}: mark {mark} has no packet count"))?;
+        anyhow::ensure!(
+            counts.insert(mark, count).is_none(),
+            "nft set {name}: duplicate mark {mark}"
+        );
+    }
+    Ok(counts)
+}
+
 /// Each address's counters, from the sets' `(packets, bytes)` in the order of `COUNTERS`: bytes
 /// for the internet, packets for the drops. An address missing from a set has zero there.
 fn by_address(sets: &[HashMap<String, (u64, u64)>; 5]) -> HashMap<String, Counters> {
@@ -526,14 +645,39 @@ fn set_counts(json: &[u8]) -> Result<HashMap<String, (u64, u64)>> {
 }
 
 /// Admit or revoke a complete attachment. A missing revoked attachment is already fenced.
+/// The caller holds the host network update lock across the revoke attempts.
+/// A conflicting value rejects the guarded batch before anything changes. In that
+/// case the bare delete revokes the stale key without touching its unknown owner.
 pub async fn attachment(
     verb: &str,
     tap: &str,
     bridge: &str,
     ip: &str,
     policy: Option<&Policy>,
+    egress_tag: Option<u32>,
 ) -> Result<()> {
-    nft(&attachment_elements(verb, tap, bridge, ip, policy)).await
+    if verb != "delete" {
+        return nft(&attachment_elements(
+            verb, tap, bridge, ip, policy, egress_tag,
+        ))
+        .await;
+    }
+    let owned_mark = egress_tag.map(|tag| tag | EGRESS_MARK);
+    let guard = format!(
+        "add element inet briqyard egress_tags {{ {ip} : {} }}",
+        owned_mark.unwrap_or(0)
+    );
+    let revoke = siblings::revocation_elements(tap, bridge, ip, policy, owned_mark);
+    match nft(&format!("{guard}\n{revoke}")).await {
+        Err(error)
+            if error
+                .downcast_ref::<NftFailure>()
+                .is_some_and(|failure| failure.conflicting_guard(&guard)) =>
+        {
+            nft(&revoke).await
+        }
+        result => result,
+    }
 }
 
 /// What `gateway_gate` sends: the gateway's address in the gate set; with `delete`, out of it.
@@ -619,10 +763,35 @@ fn missing_is_fine(r: Result<()>) -> Result<()> {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("nft: {stderr}")]
+struct NftFailure {
+    code: Option<i32>,
+    stderr: String,
+}
+
+impl NftFailure {
+    fn conflicting_guard(&self, guard: &str) -> bool {
+        let mut lines = self.stderr.lines();
+        self.code == Some(1)
+            && lines.next().is_some_and(|line| {
+                line.starts_with("/dev/stdin:1:")
+                    && line.ends_with(": Error: Could not process rule: File exists")
+            })
+            && lines.next() == Some(guard)
+            && lines.next().is_some_and(|line| {
+                let caret = line.trim();
+                !caret.is_empty() && caret.bytes().all(|b| b == b'^')
+            })
+            && lines.next().is_none()
+    }
+}
+
 /// Runs a script through `nft -f -`: one transaction, applied whole or not at all.
 async fn nft(script: &str) -> Result<()> {
     let mut child = crate::host_process::command("nft")
         .args(["-f", "-"])
+        .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
@@ -636,10 +805,11 @@ async fn nft(script: &str) -> Result<()> {
         .await?;
     let out = child.wait_with_output().await?;
     if !out.status.success() {
-        return Err(anyhow!(
-            "nft: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(NftFailure {
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        }
+        .into());
     }
     Ok(())
 }

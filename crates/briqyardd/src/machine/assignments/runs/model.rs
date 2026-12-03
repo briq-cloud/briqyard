@@ -234,6 +234,7 @@ impl Manager {
         }
         target.assigned_run = Some(reference.clone());
         target.state = state::STARTING.into();
+        target.egress_tag = None;
         target.pid = 0;
         target.suspended = checkpoint;
         target.clone_origin.as_mut().unwrap().mapping_exited = true;

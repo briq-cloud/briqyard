@@ -115,6 +115,7 @@ impl Manager {
             *entry.live.lock().unwrap() = Some(vm.clone());
             entry.identity_trusted.store(true, Relaxed);
             self.inner.net.count(&current.target.ip).await?;
+            entry.reclaim_egress_attachment()?;
             self.activate_clone_network(&entry.snapshot()).await?;
             self.verify_run_process(&current, &vm)?;
             let (_, _, generation) = self.reset_probes(entry);

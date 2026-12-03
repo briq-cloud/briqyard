@@ -64,6 +64,23 @@ pub(super) async fn top(State(st): S, Query(q): Query<ListQuery>) -> Json<Vec<ap
     Json(st.mgr.top(q.namespace.as_deref()))
 }
 
+/// All egress signals still raised at one atomic event-log cut (ADR 0161).
+pub(super) async fn egress_signals(State(st): S) -> Result<Json<api::EgressSignals>, AppError> {
+    st.mgr
+        .events()
+        .egress_signals()
+        .map(Json)
+        .ok_or_else(|| AppError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "egress_snapshot_unavailable",
+            error: "daemon start has not committed its event-log reset".into(),
+            machine: None,
+            oldest: None,
+            quota: None,
+            retry_after: None,
+        })
+}
+
 #[derive(Deserialize)]
 pub(super) struct UsageQuery {
     pub(super) from: Option<String>,

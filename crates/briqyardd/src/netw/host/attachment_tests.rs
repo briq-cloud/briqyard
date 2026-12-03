@@ -97,7 +97,8 @@ async fn retry_after_link_up_child() {
             opted.ip(),
             None,
             Some(&opted),
-            true
+            true,
+            None
         )
         .await
         .is_err());
@@ -119,6 +120,7 @@ async fn retry_after_link_up_child() {
         None,
         Some(&strict),
         true,
+        None,
     )
     .await
     .unwrap();

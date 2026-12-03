@@ -211,6 +211,7 @@ impl Manager {
                     )?;
                     *e.memory_protection.lock().unwrap() = None;
                     e.set_state(state::STARTING, |r| {
+                        r.egress_tag = None;
                         r.error.clear();
                         r.error_reason.clear();
                         r.start = false;

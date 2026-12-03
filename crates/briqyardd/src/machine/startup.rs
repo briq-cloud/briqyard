@@ -72,6 +72,7 @@ impl Manager {
         )
         .await?;
         let events = Events::open(&store.dir("events")).context("events")?;
+        let egress_tags = egress::Tags::load(&store).context("egress tags")?;
         images.events = Some(events.clone());
         let advertise = advertise_address(
             &cfg.ingress.advertise,
@@ -151,6 +152,8 @@ impl Manager {
             endpoints: Mutex::new(HashMap::new()),
             endpoint_events,
             policies: Mutex::new(HashMap::new()),
+            egress_tags: Mutex::new(egress_tags),
+            egress_observation: Mutex::new(egress::Observation::default()),
             namespace_create: tokio::sync::Mutex::new(()),
             namespace_reserved: Mutex::new(HashMap::new()),
             namespace_turns: Default::default(),
@@ -198,6 +201,7 @@ impl Manager {
             }
             return Ok(m);
         }
+        m.restore_egress_tags()?;
         let phase = std::time::Instant::now();
         let namespaces: Vec<Namespace> = m
             .inner

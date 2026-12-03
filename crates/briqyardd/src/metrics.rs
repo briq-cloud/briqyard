@@ -37,6 +37,24 @@ pub struct Host {
     pub resident_bytes: Option<u64>,
     /// VMM cgroup leaves at the last pass; none when it could not read them.
     pub cgroup_leaves: Option<crate::machine::Leaves>,
+    pub egress: EgressHealth,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EgressHealth {
+    pub up: bool,
+    pub overruns: u64,
+    pub windows: BTreeMap<&'static str, u64>,
+    pub tracked: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EgressMachine {
+    pub new_flows_total: u64,
+    pub out_packets_total: u64,
+    pub destinations_address: Option<usize>,
+    pub destinations_port: Option<usize>,
+    pub signals: std::collections::BTreeSet<String>,
 }
 
 /// The process's resident memory, from `VmRSS` in `/proc/self/status`; none off Linux.
@@ -70,6 +88,7 @@ pub struct Machine {
     pub disk_read_bytes: u64,
     pub disk_write_bytes: u64,
     pub disk_throttled: u64,
+    pub egress: EgressMachine,
 }
 
 impl Machine {
@@ -108,7 +127,19 @@ type Series = (
 );
 
 /// The per-machine series, but the state.
-const MACHINE_SERIES: [Series; 29] = [
+const MACHINE_SERIES: [Series; 31] = [
+    (
+        "briqyard_machine_internet_new_flows_total",
+        "counter",
+        "Outbound internet flows first marked since the daemon started.",
+        |m| Some(m.egress.new_flows_total.to_string()),
+    ),
+    (
+        "briqyard_machine_internet_out_packets_total",
+        "counter",
+        "Original-direction packets of marked outbound internet flows.",
+        |m| Some(m.egress.out_packets_total.to_string()),
+    ),
     (
         "briqyard_machine_cpu_seconds_total",
         "counter",
@@ -479,6 +510,47 @@ pub fn render(h: &Host, machines: &[Machine]) -> String {
             one(n),
         );
     }
+    family(
+        o,
+        "briqyard_egress_detector_up",
+        "gauge",
+        "1 while conntrack NEW events are joined.",
+        one(h.egress.up as u8),
+    );
+    family(
+        o,
+        "briqyard_egress_detector_overruns_total",
+        "counter",
+        "Conntrack event overruns reported by the kernel.",
+        one(h.egress.overruns),
+    );
+    family(
+        o,
+        "briqyard_egress_detector_windows_total",
+        "counter",
+        "Distinct-event windows closed, by reading.",
+        ["exact", "lower_bound", "none"]
+            .into_iter()
+            .map(|reading| {
+                (
+                    format!("reading=\"{reading}\""),
+                    h.egress
+                        .windows
+                        .get(reading)
+                        .copied()
+                        .unwrap_or(0)
+                        .to_string(),
+                )
+            })
+            .collect(),
+    );
+    family(
+        o,
+        "briqyard_egress_detector_tracked",
+        "gauge",
+        "Destination entries currently tracked.",
+        one(h.egress.tracked),
+    );
     for (name, kind, help, value) in MACHINE_SERIES {
         let samples = machines
             .iter()
@@ -486,6 +558,43 @@ pub fn render(h: &Host, machines: &[Machine]) -> String {
             .collect();
         family(o, name, kind, help, samples);
     }
+    let destinations = machines.iter().flat_map(|m| {
+        [
+            ("address", m.egress.destinations_address),
+            ("port", m.egress.destinations_port),
+        ]
+        .into_iter()
+        .filter_map(|(kind, value)| {
+            value.map(|value| (format!("{},kind=\"{kind}\"", m.labels()), value.to_string()))
+        })
+        .collect::<Vec<_>>()
+    });
+    family(
+        o,
+        "briqyard_machine_internet_destinations",
+        "gauge",
+        "Distinct destinations in the last exact window.",
+        destinations.collect(),
+    );
+    let signals = machines.iter().flat_map(|m| {
+        m.egress
+            .signals
+            .iter()
+            .map(|signal| {
+                (
+                    format!("{},signal=\"{signal}\"", m.labels()),
+                    "1".to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    family(
+        o,
+        "briqyard_machine_egress_signal",
+        "gauge",
+        "1 while an egress signal is raised.",
+        signals.collect(),
+    );
     let states = machines
         .iter()
         .map(|m| (format!("{},state=\"{}\"", m.labels(), m.state), "1".into()))
@@ -529,6 +638,7 @@ mod tests {
             disk_read_bytes: 0,
             disk_write_bytes: 0,
             disk_throttled: 0,
+            egress: EgressMachine::default(),
         }
     }
 
@@ -537,10 +647,22 @@ mod tests {
         let mut gw = machine("m_2", "stopped");
         gw.role = Some("gateway".into());
         gw.name = "gate\"way\\".into();
+        gw.egress.new_flows_total = 8;
+        gw.egress.out_packets_total = 21;
         let mut run = machine("m_1", "running");
         run.boot_seconds = Some(1.25);
         run.disk_write_bytes = 64 << 20;
         run.disk_throttled = 12;
+        run.egress.destinations_address = Some(3);
+        run.egress.destinations_port = Some(7);
+        run.egress.signals = [
+            "new_flows",
+            "packets",
+            "distinct_addresses",
+            "distinct_ports",
+        ]
+        .map(String::from)
+        .into();
         let h = Host {
             by_state: BTreeMap::from([("running".into(), 1), ("stopped".into(), 1)]),
             stopped: BTreeMap::from([("idle".into(), 1)]),
@@ -572,6 +694,14 @@ mod tests {
             r#"briqyard_machine_boot_seconds{machine="m_1",namespace="t1",name="db"} 1.25"#,
             r#"briqyard_machine_disk_write_bytes_total{machine="m_1",namespace="t1",name="db"} 67108864"#,
             r#"briqyard_machine_disk_throttled_total{machine="m_1",namespace="t1",name="db"} 12"#,
+            r#"briqyard_machine_internet_new_flows_total{machine="m_2",namespace="t1",name="gate\"way\\",role="gateway"} 8"#,
+            r#"briqyard_machine_internet_out_packets_total{machine="m_2",namespace="t1",name="gate\"way\\",role="gateway"} 21"#,
+            r#"briqyard_machine_internet_destinations{machine="m_1",namespace="t1",name="db",kind="address"} 3"#,
+            r#"briqyard_machine_internet_destinations{machine="m_1",namespace="t1",name="db",kind="port"} 7"#,
+            r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="new_flows"} 1"#,
+            r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="packets"} 1"#,
+            r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="distinct_addresses"} 1"#,
+            r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="distinct_ports"} 1"#,
             r#"briqyard_machine_restarts_total{machine="m_2",namespace="t1",name="gate\"way\\",role="gateway"} 1"#,
             r#"briqyard_machine_state{machine="m_2",namespace="t1",name="gate\"way\\",role="gateway",state="stopped"} 1"#,
         ] {

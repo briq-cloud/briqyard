@@ -242,6 +242,13 @@ grep "mirror failed"`); `image_pulled` events say `through <mirror>` when it ser
 | `egress_limits.blocked_ports` | `[25]` | Destination ports no machine reaches on the internet, TCP and UDP (ADR 0018). A machine's own `limits` override each field |
 | `egress_limits.new_connections_per_minute` | `0` (none) | New internet connections a machine may open a minute, as many at once |
 | `egress_limits.bandwidth_mbit` | `0` (none) | A machine's internet bandwidth, in and out together; at most 100000 |
+| `egress_signals.window_sec` | `10` | Seconds in an egress detector window, 5 to 60 |
+| `egress_signals.sustain` | `2` | Consecutive windows over a threshold to raise, or under it to clear; at least 1 |
+| `egress_signals.new_flows_per_sec` | `1000` | New internet flows a second that raise `new_flows`; `0` disables that signal |
+| `egress_signals.packets_per_sec` | `100000` | Original-direction packets a second that raise `packets`; `0` disables it |
+| `egress_signals.distinct_addresses`, `egress_signals.distinct_ports` | `1000` | Distinct internet destination addresses or `(protocol, port)` pairs in a window that raise; `0` disables each. An enabled threshold must be below `min(max_tracked, max_tracked_host - 1)` because addresses and ports share the host cap |
+| `egress_signals.sample` | `0` | First-seen destinations kept with a raise, 0 to 32, as `<address>:<port>/<protocol>` |
+| `egress_signals.max_tracked`, `egress_signals.max_tracked_host` | `4096`, `1048576` | The per-machine cap of each distinct set and the host's total destination-entry cap |
 | `disk_limits.bandwidth_mb_per_vcpu` | `32` | MB a second on each disk of a machine (root and volume), per vCPU of its size (ADR 0030). A machine's own `disk_limits` override each field with an absolute value. `0`: none |
 | `disk_limits.iops_per_vcpu` | `4000` | Disk requests a second, per vCPU, on each disk. `0`: none |
 | `disk_limits.burst_sec` | `10` | Seconds at those rates let through at full speed once after a start, a wake or a change |
@@ -254,6 +261,20 @@ grep "mirror failed"`); `image_pulled` events say `through <mirror>` when it ser
 | `capacity.memory_mb`, `capacity.vcpus` | host memory − `reserved_memory_mb` − the ZFS cache's ceiling (`zfs_arc_max`, when set), (threads − `reserved_threads`) × 4 | What the host hands out; shared vCPUs oversubscribe |
 | `capacity.reserved_memory_mb`, `capacity.reserved_threads` | `2048`, `0` | What the host keeps for itself and its other services (an edge: 3072). `memory_mb` plus this plus the ZFS cache ceiling must fit in physical memory, else the host takes nothing new (`memory_protection`: `capacity_exceeds_physical_memory`; the daemon logs the figures): lower `memory_mb` or this, or leave `memory_mb` unset |
 | `fleet.url`, `fleet.advertise`, `fleet.region` | none | Register with a fleet every 15 s, presenting `token` and the certificate's fingerprint. `advertise` has the API's scheme (`https://` for TLS), or the daemon refuses to start. An `http://` `url` must be a loopback or private address (ADR 0026) |
+
+## Egress flow signals (ADR 0161)
+
+The daemon measures NAT'd IPv4 internet traffic per start. `via` and `none` machines do not cross that NAT. Every start gets a durable, never-recycled conntrack tag if the 31-bit range is not exhausted; exhaustion leaves starts unmeasured. New flows and original-direction packets use nftables counters keyed by the full run mark. Known counts contribute to the per-machine totals even before a rate baseline exists; stopping retains the last observed totals. Distinct destinations come from conntrack `NEW` events, attributed by that tag.
+
+A window is `exact`, `lower_bound`, or `none`. Kernel overruns, a drain that takes over a second, or a tracking-cap hit make distinct evidence a lower bound: it can raise but cannot clear. Socket loss or backlog discard gives `none`, which breaks both sustain runs without raising or clearing. Nft counter windows continue independently. A stop clears all of the machine's signals; daemon start also begins with none raised.
+
+`egress_signal` is a warning with the measure, value, threshold, window and reading in `data`. `egress_signal_cleared` names its raise. Neither event moves the machine version. `GET /v1/egress-signals` gives `log_id`, the last committed `seq`, and each raised signal's original event sequence and timestamp. Read it, then events after `seq`. Through the fleet use `GET /v1/egress-signals?host=<host-id>` and follow each host separately.
+
+If a restarted daemon has not committed its `host_started` event, the snapshot returns 503 `egress_snapshot_unavailable`. Keep the cursor and retry. The daemon retries the marker without blocking other event reads.
+
+Watch `briqyard_egress_detector_up`, `briqyard_egress_detector_overruns_total`, `briqyard_egress_detector_windows_total{reading}` and `briqyard_egress_detector_tracked`. Per machine are `briqyard_machine_internet_new_flows_total`, `briqyard_machine_internet_out_packets_total`, `briqyard_machine_internet_destinations{kind}` (the last exact window), and `briqyard_machine_egress_signal{signal}`. Destinations never become metric labels; the optional sample lives only on the event and its raised state.
+
+Thresholds are an observation profile, not an abuse verdict. Calibrate them against normal workloads before a control plane acts. The daemon itself takes no action on a signal.
 
 ## A proxy in front
 

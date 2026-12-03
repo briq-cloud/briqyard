@@ -149,6 +149,13 @@ impl Manager {
             .collect();
         gated.sort();
         let running = all.iter().filter(|r| r.state == state::RUNNING);
+        let mut egress_tags = Vec::new();
+        for record in running.clone() {
+            if let Some(tag) = self.entry(&record.id)?.reclaim_egress_attachment()? {
+                egress_tags.push((record.ip.clone(), tag));
+            }
+        }
+        egress_tags.sort();
         let unsupported = self.unsupported_policy_records();
         let mut pins = Vec::new();
         let mut members = Vec::new();
@@ -200,6 +207,7 @@ impl Manager {
             members,
             policies,
             counted,
+            egress_tags,
             gated,
         })
     }
@@ -405,10 +413,11 @@ impl Manager {
     }
 
     pub(super) async fn activate_clone_network(&self, r: &Record) -> Result<()> {
+        let tag = self.prepare_egress_attachment(&r.id)?;
         self.execution_mutation(
             &r.namespace,
             execution_fence::MutationMode::Broaden,
-            self.activate_clone_network_unfenced(r),
+            self.activate_clone_network_unfenced(r, tag),
         )
         .await
     }
@@ -419,10 +428,11 @@ impl Manager {
         namespace: &Namespace,
         new: Option<(Ipv4Addr, nft::Policy)>,
     ) -> Result<String> {
+        let tag = self.prepare_egress_attachment(&r.id)?;
         self.execution_mutation(
             &r.namespace,
             execution_fence::MutationMode::Broaden,
-            self.attach_network_unfenced(r, namespace, new),
+            self.attach_network_unfenced(r, namespace, new, tag),
         )
         .await
     }
@@ -475,7 +485,7 @@ impl Manager {
     }
 
     /// Atomic network admission. DNS is restricted before the bridge policy becomes visible.
-    async fn activate_clone_network_unfenced(&self, r: &Record) -> Result<()> {
+    async fn activate_clone_network_unfenced(&self, r: &Record, tag: Option<u32>) -> Result<()> {
         let policy = self.policy_for(r)?;
         self.inner
             .net
@@ -484,6 +494,7 @@ impl Manager {
                 &netw::bridge_name(r.subnet_index),
                 &r.ip,
                 policy.as_ref().map(|(_, p)| p),
+                tag,
             )
             .await?;
         if let Some((gateway, policy)) = policy {
@@ -498,6 +509,7 @@ impl Manager {
         r: &Record,
         namespace: &Namespace,
         new: Option<(Ipv4Addr, nft::Policy)>,
+        tag: Option<u32>,
     ) -> Result<String> {
         let held = self.inner.policies.lock().unwrap().get(&r.id).cloned();
         if let Some((gateway, policy)) = &new {
@@ -513,6 +525,7 @@ impl Manager {
                 held.as_ref().map(|(_, p)| p),
                 new.as_ref().map(|(_, p)| p),
                 r.boots == 0,
+                tag,
             )
             .await;
         if result.is_ok() {
@@ -541,7 +554,9 @@ impl Manager {
 
     /// Revoke membership and policy before the address can be released or reused.
     async fn unplug_unfenced(&self, id: &str, ip: &str) -> Result<()> {
-        let rec = self.entry(id).map_err(anyhow::Error::from)?.snapshot();
+        let entry = self.entry(id).map_err(anyhow::Error::from)?;
+        let rec = entry.snapshot();
+        let tag = entry.egress_attachment.lock().unwrap().owned();
         let held = self.inner.policies.lock().unwrap().get(id).cloned();
         if let Err(error) = self
             .inner
@@ -551,6 +566,7 @@ impl Manager {
                 &netw::bridge_name(rec.subnet_index),
                 ip,
                 held.as_ref().map(|(_, p)| p),
+                tag,
             )
             .await
         {
@@ -560,17 +576,24 @@ impl Manager {
         if rec.is_gateway() && rec.gateway_policy.is_some() {
             // The address may serve another machine next: nothing of it stays gated.
             self.inner.net.gateway_gate(ip, false).await?;
-            *self
-                .entry(id)
-                .map_err(anyhow::Error::from)?
-                .gateway_proof
-                .lock()
-                .unwrap() = None;
+            *entry.gateway_proof.lock().unwrap() = None;
         }
         if let Some((gateway, policy)) = held {
             self.internal_dns(gateway, &policy, false);
         }
         self.inner.policies.lock().unwrap().remove(id);
+        if let Some(tag) = tag {
+            let current = entry.rec.lock().unwrap();
+            let mut attachment = entry.egress_attachment.lock().unwrap();
+            if attachment.owned() == Some(tag) {
+                *attachment = if current.state == state::RUNNING && current.egress_tag == Some(tag)
+                {
+                    egress::Attachment::Restorable(tag)
+                } else {
+                    egress::Attachment::None
+                };
+            }
+        }
         Ok(())
     }
 
@@ -601,6 +624,14 @@ impl Manager {
         }
         names
     }
+}
+
+pub(super) fn startup_egress_bindings(records: &[Record]) -> Vec<egress::Binding> {
+    egress::unique_bindings(
+        records
+            .iter()
+            .filter(|record| record.state == state::RUNNING),
+    )
 }
 
 fn checked_via_target(

@@ -21,6 +21,7 @@ const ADVISORY: &[&str] = &[
     "version",
     "backup_bytes",
     "init_version",
+    "egress_tag",
 ];
 
 pub(super) fn authority(record: &Record) -> Result<serde_json::Value> {

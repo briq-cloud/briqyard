@@ -63,6 +63,10 @@ pub mod reason {
     pub const QUOTA_EXCEEDED: &str = "quota_exceeded";
     /// An exec session began (ADR 0029): someone is in the machine. A use: no new version.
     pub const SESSION_OPENED: &str = "session_opened";
+    /// An egress measure stayed over its threshold (ADR 0161); no machine version change.
+    pub const EGRESS_SIGNAL: &str = "egress_signal";
+    /// An egress signal cleared, or its machine stopped (ADR 0161); no machine version change.
+    pub const EGRESS_SIGNAL_CLEARED: &str = "egress_signal_cleared";
     pub const ALL: &[&str] = &[
         CREATED,
         FORKED,
@@ -106,6 +110,8 @@ pub mod reason {
         IMAGE_REMOVED,
         QUOTA_EXCEEDED,
         SESSION_OPENED,
+        EGRESS_SIGNAL,
+        EGRESS_SIGNAL_CLEARED,
     ];
 }
 
@@ -158,6 +164,28 @@ pub struct EventsPage {
     pub events: Vec<Event>,
     /// What to send as `since` next: a host's seq, or the fleet's `<host>:<seq>,…`.
     pub next: String,
+}
+
+/// One egress measure raised at this event-log cut (ADR 0161).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RaisedEgressSignal {
+    pub machine_id: String,
+    #[serde(alias = "tenant")]
+    pub namespace: String,
+    pub signal: String,
+    /// The `egress_signal` event's seq in this response's `log_id`.
+    pub raised_seq: u64,
+    /// The original `egress_signal` event's timestamp.
+    pub raised_at: DateTime<Utc>,
+    pub data: serde_json::Value,
+}
+
+/// All signals still raised at one event-log cut (ADR 0161).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EgressSignals {
+    pub log_id: String,
+    pub seq: u64,
+    pub raised: Vec<RaisedEgressSignal>,
 }
 
 /// Events a page holds: 500 unless asked, 5000 at most.

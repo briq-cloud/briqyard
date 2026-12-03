@@ -23,6 +23,21 @@ pub(super) struct Log {
     pub(super) emitted: BTreeMap<(&'static str, &'static str), u64>,
     /// The repeats folded since an event's line, by namespace, machine and reason.
     pub(super) series: BTreeMap<Key, Series>,
+    /// Raised egress signals, in memory for this daemon only (ADR 0161).
+    pub(super) egress_raised: BTreeMap<(String, String), EgressRaise>,
+    pub(super) egress_active: BTreeMap<String, u32>,
+    pub(super) egress_reset: EgressReset,
+}
+
+pub(super) enum EgressReset {
+    AwaitingStart,
+    Pending(Ev, DateTime<Utc>),
+    Ready,
+}
+
+pub(super) struct EgressRaise {
+    pub(super) tag: u32,
+    pub(super) snapshot: api::RaisedEgressSignal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -205,6 +220,33 @@ impl Log {
         self.seq
     }
 
+    pub(super) fn observation_line(
+        &mut self,
+        tx: &broadcast::Sender<api::Event>,
+        ev: Ev,
+        at: DateTime<Utc>,
+    ) -> Option<u64> {
+        let seq = self.line(tx, ev, at, 1, None);
+        (self.written == seq).then_some(seq)
+    }
+
+    pub(super) fn commit_egress_reset(
+        &mut self,
+        tx: &broadcast::Sender<api::Event>,
+    ) -> Option<u64> {
+        let EgressReset::Pending(ev, at) = &self.egress_reset else {
+            return None;
+        };
+        let seq = self.observation_line(tx, ev.clone(), *at)?;
+        self.egress_raised.clear();
+        self.egress_reset = EgressReset::Ready;
+        *self
+            .emitted
+            .entry((event::NORMAL, reason::HOST_STARTED))
+            .or_default() += 1;
+        Some(seq)
+    }
+
     /// Logs the folded repeats of the series `pick` selects, each series' as one line, the
     /// last seen last; the series go on. The last seq given, if any.
     pub(super) fn flush(
@@ -312,6 +354,37 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ev.read(0, &f, 100).unwrap().events.len(), 1);
+    }
+
+    #[test]
+    fn egress_run_bookkeeping_tracks_only_live_runs_and_unwritten_clears() {
+        let (_dir, events) = open();
+        let data = serde_json::json!({"signal": "packets", "value": 12, "threshold": 10});
+        events.activate_egress("m_pending", 1);
+        let seq = events
+            .raise_egress("m_pending", "t1", 1, "packets", data.clone())
+            .unwrap();
+        events.refuse_lines();
+        events.clear_egress_machine("m_pending", Some(1));
+        for i in 2..102 {
+            let id = format!("m_{i}");
+            events.activate_egress(&id, i);
+            events.clear_egress_machine(&id, Some(i));
+        }
+        {
+            let log = events.inner.log.lock().unwrap();
+            assert!(log.egress_active.is_empty());
+            assert_eq!(log.egress_raised.len(), 1);
+        }
+        events.allow_lines();
+        events.retry_egress_events();
+        assert!(events.inner.log.lock().unwrap().egress_raised.is_empty());
+        assert!(events
+            .raise_egress("m_pending", "t1", 1, "packets", data)
+            .is_none());
+        let page = events.read(seq, &Default::default(), 100).unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].reason, reason::EGRESS_SIGNAL_CLEARED);
     }
 
     #[test]

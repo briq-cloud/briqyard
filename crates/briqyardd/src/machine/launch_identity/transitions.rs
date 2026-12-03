@@ -43,6 +43,7 @@ pub(in crate::machine) fn record_fingerprint(record: &Record) -> Result<String> 
         "console_offset",
         "version",
         "backup_bytes",
+        "egress_tag",
     ] {
         object.remove(name);
     }

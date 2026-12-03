@@ -25,6 +25,7 @@ fn ruleset() -> Ruleset {
             },
         ],
         counted: vec!["10.64.0.2".into(), "10.64.0.3".into()],
+        egress_tags: vec![("10.64.0.2".into(), 42)],
         gated: vec![],
     }
 }
@@ -109,6 +110,20 @@ table inet briqyard {
 		counter
 		elements = { 10.64.0.2, 10.64.0.3 }
 	}
+	map egress_tags {
+		type ipv4_addr : mark
+		elements = { 10.64.0.2 : 2147483690 }
+	}
+	set egress_new_flows {
+		type mark
+		counter
+		elements = { 2147483690 }
+	}
+	set egress_packets {
+		type mark
+		counter
+		elements = { 2147483690 }
+	}
 	chain forward {
 		type filter hook forward priority 0; policy drop;
 		meta nfproto ipv6 iifname "by*" drop
@@ -118,6 +133,8 @@ table inet briqyard {
 		iifname "by*" oifname "eth0" ct state new limit name ip saddr map @conn_limits ip saddr @dropped_rate drop
 		iifname "by*" oifname "eth0" limit name ip saddr map @bandwidth_limits ip saddr @dropped_bandwidth drop
 		iifname "eth0" oifname "by*" limit name ip daddr map @bandwidth_limits ip daddr @dropped_bandwidth drop
+		iifname "by*" oifname "eth0" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } ct state new ct mark 0 ct mark set ip saddr map @egress_tags ct mark @egress_new_flows
+		iifname "by*" oifname "eth0" ct direction original ct mark @egress_packets
 		iifname "by*" oifname "eth0" ip saddr @internet_out
 		iifname "eth0" oifname "by*" ip daddr @internet_in
 		ct state established,related accept
@@ -158,6 +175,7 @@ fn no_clients_means_no_port_rules_and_empty_sets_have_no_elements() {
         members: vec![],
         policies: vec![],
         counted: vec![],
+        egress_tags: vec![],
         gated: vec![],
         ..ruleset()
     };
@@ -180,6 +198,15 @@ fn no_clients_means_no_port_rules_and_empty_sets_have_no_elements() {
 #[test]
 fn the_forward_chain_drops_by_default() {
     let s = ruleset().render();
+    let mark = s.find("ct state new ct mark 0").unwrap();
+    let packets = s.find("ct direction original").unwrap();
+    let established = s.find("ct state established,related accept").unwrap();
+    let private_drop = s.find("ip daddr { 10.0.0.0/8").unwrap();
+    assert!(mark < packets && packets < established && established < private_drop);
+    assert!(s[..mark].contains("limit name ip saddr map @bandwidth_limits"));
+    assert!(s[mark..packets]
+        .contains("ct mark set ip saddr map @egress_tags ct mark @egress_new_flows"));
+    assert!(s[packets..established].contains("ct direction original ct mark @egress_packets"));
     assert!(s.contains("hook forward priority 0; policy drop;"));
     // The only accepts: replies, and a namespace's way out through the egress interface.
     let accepts: Vec<&str> = s
@@ -373,6 +400,71 @@ fn counters_are_read_from_nft_json() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn egress_counter_dumps_keep_old_and_new_marks_separate() {
+    let at = Instant::now();
+    let old = EGRESS_MARK | 7;
+    let new = EGRESS_MARK | 8;
+    let stable = EGRESS_MARK | 9;
+    let fixture = |name, values: &[(u32, u64)]| {
+        let entries: Vec<_> = values.iter().map(|(mark, packets)| {
+            serde_json::json!({"elem": {"val": mark, "counter": {"packets": packets, "bytes": 0}}})
+        }).collect();
+        serde_json::to_vec(&serde_json::json!({"nftables": [{"set": {
+            "family": "inet", "table": "briqyard", "name": name, "type": "mark", "elem": entries,
+        }}]}))
+        .unwrap()
+    };
+    for packets_are_readable in [true, false] {
+        let mut reads = EGRESS_COUNTERS.into_iter();
+        let observed = flow_counters_with(|name| {
+            assert_eq!(reads.next(), Some(name));
+            let payload = match name {
+                "egress_new_flows" => fixture(name, &[(old, 100), (stable, 10)]),
+                "egress_packets" if packets_are_readable => {
+                    fixture(name, &[(new, 900), (stable, 30)])
+                }
+                _ => fixture("another_set", &[(new, 900)]),
+            };
+            std::future::ready(Ok(payload))
+        })
+        .await;
+        assert!(reads.next().is_none());
+        let mut expected = HashMap::from([
+            (
+                old,
+                FlowCounters {
+                    new_flows: Some((100, at)),
+                    packets: None,
+                },
+            ),
+            (
+                stable,
+                FlowCounters {
+                    new_flows: Some((10, at)),
+                    packets: packets_are_readable.then_some((30, at)),
+                },
+            ),
+        ]);
+        if packets_are_readable {
+            expected.insert(
+                new,
+                FlowCounters {
+                    new_flows: None,
+                    packets: Some((900, at)),
+                },
+            );
+        }
+        assert_eq!(observed, expected);
+    }
+    assert!(mark_counts(
+        &fixture("egress_packets", &[(old, 10), (old, 20)]),
+        "egress_packets",
+    )
+    .is_err());
+    assert!(mark_counts(&fixture("egress_packets", &[(7, 10)]), "egress_packets",).is_err());
+}
+
 #[test]
 fn ports() {
     assert_eq!(
@@ -454,7 +546,7 @@ fn every_peer_allowance_follows_source_pins_and_both_forward_checks_return() {
 
 #[test]
 fn an_attachment_has_one_batch_for_membership_pins_and_policy() {
-    let script = attachment_elements("add", "btclient", "by1", "10.64.1.3", Some(&via()));
+    let script = attachment_elements("add", "btclient", "by1", "10.64.1.3", Some(&via()), None);
     for object in [
         " pins ",
         " mac_pins ",
@@ -467,24 +559,75 @@ fn an_attachment_has_one_batch_for_membership_pins_and_policy() {
     }
     assert!(script.contains("members { \"by1\" . 10.64.1.3 }"));
     assert!(script.contains("mac_pins { \"btclient\" . 06:b1:0a:40:01:03 }"));
+    assert!(!script.contains("egress_tags"));
+    let tagged = attachment_elements(
+        "add",
+        "btclient",
+        "by1",
+        "10.64.1.3",
+        Some(&via()),
+        Some(42),
+    );
+    for element in [
+        "egress_tags { 10.64.1.3 : 2147483690 }",
+        "egress_new_flows { 2147483690 }",
+        "egress_packets { 2147483690 }",
+    ] {
+        assert!(tagged.contains(&format!("add element inet briqyard {element}")));
+    }
 }
 
 #[test]
 fn revocation_is_idempotent_without_swallowing_a_partial_batch_error() {
     let policy = open();
-    let batch = attachment_elements(
-        "delete",
-        "btabcdef123456",
-        "by0",
-        policy.ip(),
-        Some(&policy),
-    );
+    let batch =
+        siblings::revocation_elements("btabcdef123456", "by0", policy.ip(), Some(&policy), None);
     let first_delete = batch.find("delete ").unwrap();
     assert!(batch[..first_delete].contains("add element bridge briqyard pins"));
     assert!(batch[..first_delete].contains("add element bridge briqyard members"));
     assert!(batch[..first_delete].contains("add limit inet briqyard conn_"));
     assert!(batch[first_delete..].contains("delete limit inet briqyard conn_"));
     assert!(!batch[first_delete..].contains("add "));
+}
+
+#[test]
+fn revocation_removes_a_stale_key_without_rewriting_it_or_removing_an_unowned_mark() {
+    let key = "10.64.1.3";
+    for mark in [None, Some(EGRESS_MARK | 42)] {
+        let batch = siblings::revocation_elements("btclient", "by1", key, None, mark);
+        assert!(batch.contains("delete element inet briqyard egress_tags { 10.64.1.3 }"));
+        assert!(!batch.contains("add element inet briqyard egress_tags"));
+        assert!(!batch.contains("2147483689"));
+        for set in EGRESS_COUNTERS {
+            for verb in ["add", "delete"] {
+                let element = format!("{verb} element inet briqyard {set} {{ 2147483690 }}");
+                assert_eq!(batch.contains(&element), mark.is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn only_a_single_eexist_at_the_map_guard_allows_the_bare_revoke() {
+    let guard = "add element inet briqyard egress_tags { 10.64.1.3 : 2147483690 }";
+    let conflict = format!(
+        "/dev/stdin:1:41-49: Error: Could not process rule: File exists\n{guard}\n                                        ^^^^^^^^^"
+    );
+    let matches = |code, stderr| NftFailure { code, stderr }.conflicting_guard(guard);
+    assert!(matches(Some(1), conflict.clone()));
+    assert!(!matches(Some(2), conflict.clone()));
+    assert!(!matches(None, conflict.clone()));
+    for unexpected in [
+        conflict.replace(":1:", ":2:"),
+        conflict.replace("File exists", "Permission denied"),
+        conflict.replace(
+            guard,
+            "add element bridge briqyard pins { \"bt1\" . 10.64.1.3 }",
+        ),
+        format!("{conflict}\n/dev/stdin:2:1-3: Error: another error"),
+    ] {
+        assert!(!matches(Some(1), unexpected));
+    }
 }
 
 #[test]
