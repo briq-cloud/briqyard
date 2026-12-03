@@ -425,6 +425,7 @@ impl Manager {
     ) -> Result<String> {
         let entry = self.entry(&r.id).map_err(anyhow::Error::from)?;
         let tag = self.ensure_egress_tag(&entry)?;
+        *entry.egress_attachment_tag.lock().unwrap() = tag;
         self.execution_mutation(
             &r.namespace,
             execution_fence::MutationMode::Broaden,
@@ -550,7 +551,13 @@ impl Manager {
 
     /// Revoke membership and policy before the address can be released or reused.
     async fn unplug_unfenced(&self, id: &str, ip: &str) -> Result<()> {
-        let rec = self.entry(id).map_err(anyhow::Error::from)?.snapshot();
+        let entry = self.entry(id).map_err(anyhow::Error::from)?;
+        let rec = entry.snapshot();
+        let tag = entry
+            .egress_attachment_tag
+            .lock()
+            .unwrap()
+            .or(rec.egress_tag);
         let held = self.inner.policies.lock().unwrap().get(id).cloned();
         if let Err(error) = self
             .inner
@@ -560,7 +567,7 @@ impl Manager {
                 &netw::bridge_name(rec.subnet_index),
                 ip,
                 held.as_ref().map(|(_, p)| p),
-                rec.egress_tag,
+                tag,
             )
             .await
         {
@@ -570,17 +577,16 @@ impl Manager {
         if rec.is_gateway() && rec.gateway_policy.is_some() {
             // The address may serve another machine next: nothing of it stays gated.
             self.inner.net.gateway_gate(ip, false).await?;
-            *self
-                .entry(id)
-                .map_err(anyhow::Error::from)?
-                .gateway_proof
-                .lock()
-                .unwrap() = None;
+            *entry.gateway_proof.lock().unwrap() = None;
         }
         if let Some((gateway, policy)) = held {
             self.internal_dns(gateway, &policy, false);
         }
         self.inner.policies.lock().unwrap().remove(id);
+        let mut attachment_tag = entry.egress_attachment_tag.lock().unwrap();
+        if *attachment_tag == tag {
+            *attachment_tag = None;
+        }
         Ok(())
     }
 

@@ -99,6 +99,8 @@ pub(super) struct Mock {
     pub(super) network_arrived: std::sync::atomic::AtomicUsize,
     pub(super) cleared_ips: Mutex<Vec<String>>,
     pub(super) attachments: Mutex<HashMap<String, Attachment>>,
+    pub(super) egress_counters: Mutex<std::collections::BTreeSet<u32>>,
+    pub(super) refuse_detach: AtomicBool,
     /// No guest port accepts: `wait_port` answers only at its deadline.
     pub(super) silent_ports: AtomicBool,
     /// Each machine's cgroup; none without an entry.
@@ -217,6 +219,8 @@ impl Mock {
             network_arrived: std::sync::atomic::AtomicUsize::new(0),
             cleared_ips: Mutex::new(Vec::new()),
             attachments: Mutex::new(HashMap::new()),
+            egress_counters: Default::default(),
+            refuse_detach: AtomicBool::new(false),
             silent_ports: AtomicBool::new(false),
             orphans: Default::default(),
             cgroups: Mutex::new(HashMap::new()),
@@ -1050,7 +1054,7 @@ impl host::Net for Mock {
         old: Option<&nft::Policy>,
         new: Option<&nft::Policy>,
         new_owner: bool,
-        _egress_tag: Option<u32>,
+        egress_tag: Option<u32>,
     ) -> Result<String> {
         let tap = self.ensure_tap(machine, bridge, ip).await?;
         self.attachments.lock().unwrap().remove(machine);
@@ -1067,6 +1071,10 @@ impl host::Net for Mock {
             .lock()
             .unwrap()
             .insert(machine.into(), (bridge.into(), ip.into(), new.cloned()));
+        if let Some(tag) = egress_tag {
+            self.egress_counters.lock().unwrap().insert(tag);
+        }
+        self.wait_network("attached", ip).await;
         Ok(tap)
     }
     async fn detach(
@@ -1075,13 +1083,20 @@ impl host::Net for Mock {
         _bridge: &str,
         ip: &str,
         policy: Option<&nft::Policy>,
-        _egress_tag: Option<u32>,
+        egress_tag: Option<u32>,
     ) -> Result<()> {
         self.delete_tap(machine, ip).await?;
+        anyhow::ensure!(
+            !self.refuse_detach.load(Relaxed),
+            "synthetic network revocation refusal"
+        );
         if let Some(policy) = policy {
             self.unset_policy(policy).await?;
         }
         self.attachments.lock().unwrap().remove(machine);
+        if let Some(tag) = egress_tag {
+            self.egress_counters.lock().unwrap().remove(&tag);
+        }
         Ok(())
     }
     async fn gateway_gate(&self, ip: &str, closed: bool) -> Result<()> {

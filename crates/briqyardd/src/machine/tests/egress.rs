@@ -1,5 +1,106 @@
 use super::*;
 
+async fn fail_start_after_attach(h: &Harness) -> (api::Machine, u32) {
+    let mut request = h.request("bad-config");
+    request.start = Some(false);
+    let machine = h.m.create_made(request).await.unwrap();
+    let drive = h.m.inner.cfg.run_dir().join(&machine.id).join("config.tar");
+    std::fs::create_dir_all(&drive).unwrap();
+    *h.host.pause_network.lock().unwrap() = Some(("attached", machine.ip.clone()));
+    h.host.refuse_detach.store(true, Relaxed);
+
+    let observe_attachment = async {
+        tokio::time::timeout(Duration::from_secs(3), h.host.network_started.notified())
+            .await
+            .expect("network attachment did not complete");
+        let tag = h.stored(&machine.id).unwrap().egress_tag.unwrap();
+        assert!(h.host.egress_counters.lock().unwrap().contains(&tag));
+        assert!(raise_packets(h, &machine, tag).is_some());
+        *h.host.pause_network.lock().unwrap() = None;
+        h.host.network_release.notify_one();
+        tag
+    };
+    let (result, tag) = tokio::join!(h.m.start(&machine.id, None), observe_attachment);
+    let err = result.unwrap_err();
+    assert!(format!("{err:#}").contains("config.tar"), "{err:#}");
+    assert!(!h
+        .host
+        .procs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p.id == machine.id));
+    let record = h.stored(&machine.id).unwrap();
+    assert_eq!(record.state, state::ERROR);
+    assert_eq!(record.egress_tag, None);
+    assert!(h.m.events().egress_signals().unwrap().raised.is_empty());
+    assert!(raise_packets(h, &machine, tag).is_none());
+    std::fs::remove_dir(&drive).unwrap();
+    (machine, tag)
+}
+
+fn raise_packets(h: &Harness, machine: &api::Machine, tag: u32) -> Option<u64> {
+    h.m.events().raise_egress(
+        &machine.id,
+        &machine.namespace,
+        tag,
+        "packets",
+        json!({"signal": "packets", "value": 20, "threshold": 10}),
+    )
+}
+
+#[tokio::test]
+async fn failed_start_revokes_its_counters_before_retry() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let other = h.m.create_made(h.request("other")).await.unwrap();
+    let other_tag = h.stored(&other.id).unwrap().egress_tag.unwrap();
+    let (machine, old_tag) = fail_start_after_attach(&h).await;
+
+    let retry = h.m.start(&machine.id, None).await;
+    assert!(retry.is_err(), "a new run must wait for revocation");
+    assert_eq!(h.stored(&machine.id).unwrap().state, state::ERROR);
+    assert!(raise_packets(&h, &machine, old_tag).is_none());
+    assert_eq!(
+        *h.host.egress_counters.lock().unwrap(),
+        [other_tag, old_tag].into()
+    );
+
+    h.host.refuse_detach.store(false, Relaxed);
+    let restarted = h.m.start(&machine.id, None).await.unwrap();
+    assert_eq!(restarted.state, state::RUNNING);
+    let new_tag = h.stored(&machine.id).unwrap().egress_tag.unwrap();
+    assert!(new_tag > old_tag);
+    assert_eq!(
+        *h.host.egress_counters.lock().unwrap(),
+        [other_tag, new_tag].into()
+    );
+    assert!(raise_packets(&h, &machine, old_tag).is_none());
+    assert!(raise_packets(&h, &machine, new_tag).is_some());
+}
+
+#[tokio::test]
+async fn failed_start_revokes_its_counters_before_destroy_releases_the_address() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let other = h.m.create_made(h.request("other")).await.unwrap();
+    let other_tag = h.stored(&other.id).unwrap().egress_tag.unwrap();
+    let (machine, old_tag) = fail_start_after_attach(&h).await;
+
+    assert!(h.m.destroy(&machine.id, None).await.is_err());
+    assert_eq!(h.stored(&machine.id).unwrap().state, state::DESTROYING);
+    assert_eq!(
+        *h.host.egress_counters.lock().unwrap(),
+        [other_tag, old_tag].into()
+    );
+
+    h.host.refuse_detach.store(false, Relaxed);
+    h.m.destroy(&machine.id, None).await.unwrap();
+    assert!(h.stored(&machine.id).is_none());
+    assert_eq!(*h.host.egress_counters.lock().unwrap(), [other_tag].into());
+    assert!(raise_packets(&h, &machine, old_tag).is_none());
+}
+
 #[tokio::test]
 async fn tags_follow_start_restore_and_retirement() {
     let h = harness("10.64.0.0/22", 4096).await;

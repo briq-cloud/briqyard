@@ -159,6 +159,11 @@ impl Manager {
         };
         // Resolved before anything moves: a `via` whose machine is gone refuses the start.
         let policy = self.policy_for(&rec)?;
+        if e.egress_attachment_tag.lock().unwrap().is_some() {
+            self.unplug(&rec.id, &rec.ip)
+                .await
+                .context("revoke previous start's network attachment")?;
+        }
         // Cover the whole boot publication, not only its network attachment. A scoped
         // resource snapshot must not observe a trusted run before its record is durable.
         let publication = self.begin_execution_mutation(

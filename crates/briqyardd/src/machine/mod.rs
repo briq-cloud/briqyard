@@ -693,6 +693,9 @@ struct Entry {
     disk_io: Arc<fc::DiskIo>,
     /// The host's event log: what an event about it goes to.
     events: Events,
+    /// The ordinary attachment's tag until revocation succeeds, even after signal retirement.
+    /// Daemon startup replaces the nft tables before serving requests.
+    egress_attachment_tag: Mutex<Option<u32>>,
     /// Held by each backup and deletion of its backups.
     backup_turn: Turn,
     /// While a stop that released the lock is under way: by when it has settled (ADR 0031).
@@ -734,6 +737,7 @@ impl Entry {
             traffic: Arc::default(),
             disk_io: Arc::default(),
             events,
+            egress_attachment_tag: Mutex::new(None),
             backup_turn: Turn::default(),
             stop_deadline: Mutex::new(None),
             probe: Mutex::default(),
