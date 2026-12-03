@@ -16,6 +16,8 @@ fn main() -> anyhow::Result<()> {
             let tap = "btnew";
             let old_mark = 0x8000_0029u64;
             let new_mark = 0x8000_002au64;
+            let other_mark = 0x8000_002bu64;
+            let untagged_old_mark = 0x8000_002cu64;
             Ruleset {
                 egress: "uplink".into(),
                 range: "10.64.0.0/16".into(),
@@ -28,8 +30,8 @@ fn main() -> anyhow::Result<()> {
                 counted: vec![],
                 egress_tags: vec![
                     (ip.into(), 41),
-                    (other_ip.into(), 41),
-                    (untagged_ip.into(), 41),
+                    (other_ip.into(), 43),
+                    (untagged_ip.into(), 44),
                 ],
                 gated: vec![],
             }
@@ -38,14 +40,15 @@ fn main() -> anyhow::Result<()> {
             .context("load production nft rules")?;
             expect_map(&[
                 (ip, old_mark),
-                (other_ip, old_mark),
-                (untagged_ip, old_mark),
+                (other_ip, other_mark),
+                (untagged_ip, untagged_old_mark),
             ])?;
+            expect_counters(&[old_mark, other_mark, untagged_old_mark])?;
             attachment("delete", tap, bridge, ip, None, Some(42))
                 .await
                 .context("revoke the stale binding")?;
-            expect_map(&[(other_ip, old_mark), (untagged_ip, old_mark)])?;
-            expect_counters(&[old_mark])?;
+            expect_map(&[(other_ip, other_mark), (untagged_ip, untagged_old_mark)])?;
+            expect_counters(&[old_mark, other_mark, untagged_old_mark])?;
             attachment("delete", tap, bridge, ip, None, Some(42))
                 .await
                 .context("revoke the already-absent binding")?;
@@ -54,23 +57,23 @@ fn main() -> anyhow::Result<()> {
                 .context("bind the reused address")?;
             expect_map(&[
                 (ip, new_mark),
-                (other_ip, old_mark),
-                (untagged_ip, old_mark),
+                (other_ip, other_mark),
+                (untagged_ip, untagged_old_mark),
             ])?;
-            expect_counters(&[old_mark, new_mark])?;
+            expect_counters(&[old_mark, new_mark, other_mark, untagged_old_mark])?;
             attachment("delete", "btuntagged", bridge, untagged_ip, None, None)
                 .await
                 .context("revoke a stale binding before an untagged attachment")?;
             attachment("add", "btuntagged", bridge, untagged_ip, None, None)
                 .await
                 .context("bind without an egress tag")?;
-            expect_map(&[(ip, new_mark), (other_ip, old_mark)])?;
-            expect_counters(&[old_mark, new_mark])?;
+            expect_map(&[(ip, new_mark), (other_ip, other_mark)])?;
+            expect_counters(&[old_mark, new_mark, other_mark, untagged_old_mark])?;
             attachment("delete", tap, bridge, ip, None, Some(42))
                 .await
                 .context("revoke the new owner")?;
-            expect_map(&[(other_ip, old_mark)])?;
-            expect_counters(&[old_mark])
+            expect_map(&[(other_ip, other_mark)])?;
+            expect_counters(&[old_mark, other_mark, untagged_old_mark])
         })
 }
 
