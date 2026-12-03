@@ -155,6 +155,7 @@ impl Manager {
         if origin.stage == templates::CloneStage::Active {
             // Fresh continuity precedes rebuilding any destination network/readiness.
             self.inner.net.count(&record.ip).await?;
+            entry.reclaim_egress_attachment()?;
             self.activate_clone_network(&entry.snapshot()).await?;
         }
         self.verify_live_launch(entry, &vm)?;

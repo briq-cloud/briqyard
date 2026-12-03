@@ -9,6 +9,23 @@ pub(super) use detector::{metrics, run, Observation};
 pub(super) const MAX_TAG: u32 = 0x7fff_ffff;
 const HIGH_WATER: &str = "egress_tag_high_water";
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Attachment {
+    #[default]
+    None,
+    Restorable(u32),
+    Owned(u32),
+}
+
+impl Attachment {
+    pub(super) fn owned(self) -> Option<u32> {
+        match self {
+            Self::Owned(tag) => Some(tag),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Tags {
     pub(super) high_water: u32,
@@ -97,9 +114,18 @@ impl Manager {
                 tags.high_water = highest;
             }
         }
-        for entry in entries {
-            if entry.snapshot().state == state::RUNNING {
-                self.ensure_egress_tag(&entry)?;
+        for entry in &entries {
+            let record = entry.snapshot();
+            if record.state == state::RUNNING && !record.egress_tag.is_some_and(valid_tag) {
+                self.allocate_egress_tag(entry)?;
+            }
+        }
+        let records: Vec<_> = entries.iter().map(|entry| entry.snapshot()).collect();
+        for binding in network::startup_egress_bindings(&records) {
+            let entry = self.entry(&binding.id)?;
+            let mut attachment = entry.egress_attachment.lock().unwrap();
+            if *attachment == Attachment::None {
+                *attachment = Attachment::Restorable(binding.tag);
             }
         }
         Ok(())
@@ -107,33 +133,51 @@ impl Manager {
 
     /// Persist the floor first: a crash may burn a tag, never issue it twice. Exhaustion is
     /// deliberately not a start failure; this run simply has no flow measurements.
-    fn ensure_egress_tag(&self, entry: &Arc<Entry>) -> Result<Option<u32>> {
-        let mut tags = self.inner.egress_tags.lock().unwrap();
-        let record = entry.snapshot();
-        if record.ip.parse::<Ipv4Addr>().is_err() {
-            return Ok(None);
-        }
-        if !record.egress_tag.is_some_and(valid_tag) {
-            let Some(next) = tags.draw(&self.inner.store)? else {
-                return Ok(None);
-            };
-            self.save_edit(entry, |record| {
-                record.egress_tag = Some(next);
-                true
-            })?;
-        }
-        Ok(entry.rec.lock().unwrap().egress_tag)
+    fn allocate_egress_tag(&self, entry: &Entry) -> Result<Option<u32>> {
+        let tag = if entry.snapshot().ip.parse::<Ipv4Addr>().is_ok() {
+            self.inner
+                .egress_tags
+                .lock()
+                .unwrap()
+                .draw(&self.inner.store)?
+        } else {
+            None
+        };
+        self.save_edit(entry, |record| {
+            let changed = record.egress_tag != tag;
+            record.egress_tag = tag;
+            changed
+        })?;
+        Ok(tag)
     }
 
     pub(super) fn prepare_egress_attachment(&self, id: &str) -> Result<Option<u32>> {
         let entry = self.entry(id)?;
-        let tag = self.ensure_egress_tag(&entry)?;
+        let owner = entry.egress_attachment.lock().unwrap().owned();
+        let tag = match owner {
+            Some(_) => owner,
+            None => self.allocate_egress_tag(&entry)?,
+        };
         entry.claim_egress_attachment(tag)?;
         Ok(tag)
     }
 }
 
 impl Entry {
+    pub(super) fn reclaim_egress_attachment(&self) -> Result<Option<u32>> {
+        let record = self.snapshot();
+        let attachment = *self.egress_attachment.lock().unwrap();
+        match attachment {
+            Attachment::Restorable(tag) | Attachment::Owned(tag)
+                if record.state == state::RUNNING && record.egress_tag == Some(tag) =>
+            {
+                self.claim_egress_attachment(Some(tag))?;
+                Ok(Some(tag))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn claim_egress_attachment(&self, tag: Option<u32>) -> Result<()> {
         let record = self.rec.lock().unwrap();
         anyhow::ensure!(
@@ -142,13 +186,13 @@ impl Entry {
             "egress attachment no longer matches machine {}",
             record.id
         );
-        let mut owner = self.egress_attachment_tag.lock().unwrap();
+        let mut owner = self.egress_attachment.lock().unwrap();
         anyhow::ensure!(
-            owner.is_none() || *owner == tag,
+            owner.owned().is_none() || owner.owned() == tag,
             "previous egress attachment of machine {} is not revoked",
             record.id
         );
-        *owner = tag;
+        *owner = tag.map_or(Attachment::None, Attachment::Owned);
         if let Some(tag) = tag {
             self.events.activate_egress(&record.id, tag);
         }

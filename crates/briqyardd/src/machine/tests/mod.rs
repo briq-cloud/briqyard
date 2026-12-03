@@ -442,7 +442,13 @@ impl Harness {
     }
 
     pub(super) fn egress_counter_tags(&self) -> std::collections::BTreeSet<u32> {
-        self.host.egress_counters.lock().unwrap().clone()
+        self.host
+            .egress_counters
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect()
     }
 
     /// Registers a machine in `state`, as if loaded, and returns its entry.

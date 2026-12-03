@@ -18,6 +18,7 @@ async fn activated_clone_egress_binding_survives_failed_revoke_until_destroy() {
         )
         .await
         .unwrap();
+    let before = h.m.inner.egress_tags.lock().unwrap().high_water;
     let clone =
         h.m.create_made(api::CreateMachineRequest {
             namespace: "t1".into(),
@@ -34,6 +35,8 @@ async fn activated_clone_egress_binding_survives_failed_revoke_until_destroy() {
         .unwrap();
     assert_eq!(clone.memory_origin.unwrap().stage, "active");
     let tag = h.stored(&clone.id).unwrap().egress_tag.unwrap();
+    assert_eq!(tag, before + 1);
+    assert_eq!(h.m.inner.egress_tags.lock().unwrap().high_water, tag);
     let mut expected = h.egress_counter_tags();
     assert!(expected.contains(&other_tag));
     assert!(expected.remove(&tag));

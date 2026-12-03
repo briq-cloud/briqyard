@@ -150,11 +150,12 @@ impl Manager {
         gated.sort();
         let running = all.iter().filter(|r| r.state == state::RUNNING);
         let mut egress_tags = Vec::new();
-        for binding in startup_egress_bindings(&all) {
-            self.entry(&binding.id)?
-                .claim_egress_attachment(Some(binding.tag))?;
-            egress_tags.push((binding.ip, binding.tag));
+        for record in running.clone() {
+            if let Some(tag) = self.entry(&record.id)?.reclaim_egress_attachment()? {
+                egress_tags.push((record.ip.clone(), tag));
+            }
         }
+        egress_tags.sort();
         let unsupported = self.unsupported_policy_records();
         let mut pins = Vec::new();
         let mut members = Vec::new();
@@ -555,7 +556,7 @@ impl Manager {
     async fn unplug_unfenced(&self, id: &str, ip: &str) -> Result<()> {
         let entry = self.entry(id).map_err(anyhow::Error::from)?;
         let rec = entry.snapshot();
-        let tag = *entry.egress_attachment_tag.lock().unwrap();
+        let tag = entry.egress_attachment.lock().unwrap().owned();
         let held = self.inner.policies.lock().unwrap().get(id).cloned();
         if let Err(error) = self
             .inner
@@ -581,9 +582,17 @@ impl Manager {
             self.internal_dns(gateway, &policy, false);
         }
         self.inner.policies.lock().unwrap().remove(id);
-        let mut attachment_tag = entry.egress_attachment_tag.lock().unwrap();
-        if *attachment_tag == tag {
-            *attachment_tag = None;
+        if let Some(tag) = tag {
+            let current = entry.rec.lock().unwrap();
+            let mut attachment = entry.egress_attachment.lock().unwrap();
+            if attachment.owned() == Some(tag) {
+                *attachment = if current.state == state::RUNNING && current.egress_tag == Some(tag)
+                {
+                    egress::Attachment::Restorable(tag)
+                } else {
+                    egress::Attachment::None
+                };
+            }
         }
         Ok(())
     }

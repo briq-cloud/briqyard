@@ -99,7 +99,7 @@ pub(super) struct Mock {
     pub(super) network_arrived: std::sync::atomic::AtomicUsize,
     pub(super) cleared_ips: Mutex<Vec<String>>,
     pub(super) attachments: Mutex<HashMap<String, Attachment>>,
-    pub(super) egress_counters: Mutex<std::collections::BTreeSet<u32>>,
+    pub(super) egress_counters: Mutex<BTreeMap<u32, (u64, u64)>>,
     pub(super) refuse_detach: AtomicBool,
     /// No guest port accepts: `wait_port` answers only at its deadline.
     pub(super) silent_ports: AtomicBool,
@@ -1023,7 +1023,7 @@ impl host::Net for Mock {
     ) -> Result<()> {
         self.record(format!("activate_quarantined {machine} {bridge} {ip}"));
         if let Some(tag) = egress_tag {
-            self.egress_counters.lock().unwrap().insert(tag);
+            self.egress_counters.lock().unwrap().insert(tag, (0, 0));
         }
         Ok(())
     }
@@ -1075,7 +1075,7 @@ impl host::Net for Mock {
             .unwrap()
             .insert(machine.into(), (bridge.into(), ip.into(), new.cloned()));
         if let Some(tag) = egress_tag {
-            self.egress_counters.lock().unwrap().insert(tag);
+            self.egress_counters.lock().unwrap().insert(tag, (0, 0));
         }
         self.wait_network("attached", ip).await;
         Ok(tap)

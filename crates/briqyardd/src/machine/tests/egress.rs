@@ -14,7 +14,7 @@ async fn fail_start_after_attach(h: &Harness) -> (api::Machine, u32) {
             .await
             .expect("network attachment did not complete");
         let tag = h.stored(&machine.id).unwrap().egress_tag.unwrap();
-        assert!(h.host.egress_counters.lock().unwrap().contains(&tag));
+        assert!(h.egress_counter_tags().contains(&tag));
         assert!(raise_packets(h, &machine, tag).is_some());
         *h.host.pause_network.lock().unwrap() = None;
         h.host.network_release.notify_one();
@@ -61,20 +61,14 @@ async fn failed_start_revokes_its_counters_before_retry() {
     assert!(retry.is_err(), "a new run must wait for revocation");
     assert_eq!(h.stored(&machine.id).unwrap().state, state::ERROR);
     assert!(raise_packets(&h, &machine, old_tag).is_none());
-    assert_eq!(
-        *h.host.egress_counters.lock().unwrap(),
-        [other_tag, old_tag].into()
-    );
+    assert_eq!(h.egress_counter_tags(), [other_tag, old_tag].into());
 
     h.host.refuse_detach.store(false, Relaxed);
     let restarted = h.m.start(&machine.id, None).await.unwrap();
     assert_eq!(restarted.state, state::RUNNING);
     let new_tag = h.stored(&machine.id).unwrap().egress_tag.unwrap();
     assert!(new_tag > old_tag);
-    assert_eq!(
-        *h.host.egress_counters.lock().unwrap(),
-        [other_tag, new_tag].into()
-    );
+    assert_eq!(h.egress_counter_tags(), [other_tag, new_tag].into());
     assert!(raise_packets(&h, &machine, old_tag).is_none());
     assert!(raise_packets(&h, &machine, new_tag).is_some());
 }
@@ -89,15 +83,12 @@ async fn failed_start_revokes_its_counters_before_destroy_releases_the_address()
 
     assert!(h.m.destroy(&machine.id, None).await.is_err());
     assert_eq!(h.stored(&machine.id).unwrap().state, state::DESTROYING);
-    assert_eq!(
-        *h.host.egress_counters.lock().unwrap(),
-        [other_tag, old_tag].into()
-    );
+    assert_eq!(h.egress_counter_tags(), [other_tag, old_tag].into());
 
     h.host.refuse_detach.store(false, Relaxed);
     h.m.destroy(&machine.id, None).await.unwrap();
     assert!(h.stored(&machine.id).is_none());
-    assert_eq!(*h.host.egress_counters.lock().unwrap(), [other_tag].into());
+    assert_eq!(h.egress_counter_tags(), [other_tag].into());
     assert!(raise_packets(&h, &machine, old_tag).is_none());
 }
 
@@ -231,16 +222,19 @@ async fn restored_egress_binding_survives_failed_revoke_until_destroy() {
     h.m.restore_egress_tags().unwrap();
     let restored_tags = h.m.rules().unwrap().egress_tags;
     assert!(restored_tags.contains(&("10.64.1.99".to_owned(), 311)));
-    *h.host.egress_counters.lock().unwrap() =
-        restored_tags.into_iter().map(|(_, tag)| tag).collect();
+    assert_eq!(h.m.inner.egress_tags.lock().unwrap().high_water, 311);
+    *h.host.egress_counters.lock().unwrap() = restored_tags
+        .into_iter()
+        .map(|(_, tag)| (tag, (0, 0)))
+        .collect();
     h.host.refuse_detach.store(true, Relaxed);
     assert!(h.m.unplug("m_restored", "10.64.1.99").await.is_err());
     restored.set_state(state::ERROR, |_| None);
     assert_eq!(restored.snapshot().egress_tag, None);
-    assert!(h.host.egress_counters.lock().unwrap().contains(&311));
+    assert!(h.egress_counter_tags().contains(&311));
     h.host.refuse_detach.store(false, Relaxed);
     h.m.destroy("m_restored", None).await.unwrap();
-    assert_eq!(*h.host.egress_counters.lock().unwrap(), [other_tag].into());
+    assert_eq!(h.egress_counter_tags(), [other_tag].into());
 }
 
 #[tokio::test]
@@ -249,21 +243,58 @@ async fn unadmitted_egress_tag_is_not_authority_to_revoke_another_run() {
     h.ready().await;
     let other = h.m.create_made(h.request("other")).await.unwrap();
     let other_tag = h.stored(&other.id).unwrap().egress_tag.unwrap();
-    let unadmitted = h.add("m_unadmitted", state::ERROR, 256);
-    {
-        let mut r = unadmitted.rec.lock().unwrap();
-        r.ip = "10.64.1.99".into();
-        r.egress_tag = Some(other_tag);
-    }
-    assert!(!h
-        .m
-        .rules()
+    let counts = (13, 517);
+    *h.host
+        .egress_counters
+        .lock()
         .unwrap()
-        .egress_tags
-        .iter()
-        .any(|(ip, _)| ip == "10.64.1.99"));
-    h.m.destroy("m_unadmitted", None).await.unwrap();
-    assert_eq!(h.egress_counter_tags(), [other_tag].into());
+        .get_mut(&other_tag)
+        .unwrap() = counts;
+    for (start, exhausted) in [(false, false), (true, false), (true, true)] {
+        let mut request = h.request("unadmitted");
+        request.start = Some(false);
+        let machine = h.m.create_made(request).await.unwrap();
+        let entry = h.m.entry(&machine.id).unwrap();
+        h.m.save_edit(&entry, |r| {
+            r.state = state::ERROR.into();
+            r.egress_tag = Some(other_tag);
+            true
+        })
+        .unwrap();
+        assert!(!h
+            .m
+            .rules()
+            .unwrap()
+            .egress_tags
+            .iter()
+            .any(|(ip, _)| ip == &machine.ip));
+        if start {
+            if exhausted {
+                h.m.inner.egress_tags.lock().unwrap().high_water = crate::machine::egress::MAX_TAG;
+            }
+            assert_eq!(
+                h.m.start(&machine.id, None).await.unwrap().state,
+                state::RUNNING
+            );
+            let rows = h.host.egress_counters.lock().unwrap().clone();
+            assert_eq!(rows.get(&other_tag), Some(&counts));
+            let tag = h.stored(&machine.id).unwrap().egress_tag;
+            if exhausted {
+                assert_eq!(tag, None);
+                assert_eq!(rows.len(), 1);
+            } else {
+                let tag = tag.unwrap();
+                assert!(tag > other_tag);
+                assert_eq!(rows.get(&tag), Some(&(0, 0)));
+                assert_eq!(rows.len(), 2);
+            }
+        }
+        h.m.destroy(&machine.id, None).await.unwrap();
+        assert_eq!(
+            *h.host.egress_counters.lock().unwrap(),
+            [(other_tag, counts)].into()
+        );
+    }
 }
 
 #[tokio::test]

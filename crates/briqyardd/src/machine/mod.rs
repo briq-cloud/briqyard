@@ -693,9 +693,8 @@ struct Entry {
     disk_io: Arc<fc::DiskIo>,
     /// The host's event log: what an event about it goes to.
     events: Events,
-    /// The admitted or reconstructed attachment's tag until revocation succeeds, even after signal retirement.
-    /// Daemon startup replaces the nft tables before serving requests.
-    egress_attachment_tag: Mutex<Option<u32>>,
+    /// One mark per entry. Only an owned attachment authorizes revocation.
+    egress_attachment: Mutex<egress::Attachment>,
     /// Held by each backup and deletion of its backups.
     backup_turn: Turn,
     /// While a stop that released the lock is under way: by when it has settled (ADR 0031).
@@ -737,7 +736,7 @@ impl Entry {
             traffic: Arc::default(),
             disk_io: Arc::default(),
             events,
-            egress_attachment_tag: Mutex::new(None),
+            egress_attachment: Mutex::default(),
             backup_turn: Turn::default(),
             stop_deadline: Mutex::new(None),
             probe: Mutex::default(),
@@ -887,6 +886,10 @@ impl Entry {
             let retired_tag = r.egress_tag;
             if matches!(state, state::STOPPED | state::ERROR) {
                 r.egress_tag = None;
+                let mut attachment = self.egress_attachment.lock().unwrap();
+                if matches!(*attachment, egress::Attachment::Restorable(_)) {
+                    *attachment = egress::Attachment::None;
+                }
             }
             (
                 r.id.clone(),
