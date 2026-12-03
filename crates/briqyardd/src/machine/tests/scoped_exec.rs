@@ -431,6 +431,7 @@ async fn scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_in
         receipt
     );
     assert_eq!(entry.snapshot().version, version);
+    drop(receipt);
     assert_eq!(entry.snapshot().last_used_at, machine.last_used_at);
     // Namespace protection and a freshly computed hash do not attest completeness.
     // Keep the independently installed seeds while proposing only the primary run.
@@ -646,6 +647,7 @@ async fn scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_in
                     tokio::time::advance(Duration::from_secs(60)).await;
                     assert_eq!(held.status(&permit.admission).unwrap(), Some(Status::Consumed));
                     assert_eq!(std::fs::read(path.join("journal.json")).unwrap(), consumed);
+                    assert!(h.m.inner.idle_protection.lock().unwrap().receipt_is_pinned(&grant.idle.admission));
                     drop(held);
                 }
             }
@@ -668,6 +670,13 @@ async fn scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_in
     }
     .unwrap();
     assert_eq!(out.exit_code, 0);
+    assert!(!h
+        .m
+        .inner
+        .idle_protection
+        .lock()
+        .unwrap()
+        .receipt_is_pinned(&grant.idle.admission));
     assert_eq!(
         journal.lock().await.status(&permit.admission).unwrap(),
         Some(Status::Finished)

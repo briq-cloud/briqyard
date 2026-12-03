@@ -1,9 +1,14 @@
 //! Durable idle protection for accepted execution admissions. The receipt is the
 //! authority; the per-machine maximum is rebuilt before startup can run a tick.
+use super::execution_fence::{ExecutionFence, GenerationSnapshot, CLOCK_UNCERTAINTY_MS};
 use super::*;
 use crate::store::InspectionBudget;
 use briqyard_api::execution::{self, Target};
 use sha2::Digest;
+use std::{collections::HashSet, time::Instant};
+
+mod pending;
+mod retirement;
 
 const KIND: &str = "execution-idle-protection";
 // Store::inspect admits at most 4096 directory entries, including stray files.
@@ -28,10 +33,33 @@ pub(super) struct Protection {
     /// time (ADR 0156). A receipt read from disk has none until a start proves it past or
     /// a witness carries it. Never persisted.
     monotonic: BTreeMap<String, std::time::Instant>,
+    drained_through: Option<Instant>,
     ends: HashMap<String, u64>,
     bytes: usize,
+    accepted_since_sweep: usize,
+    pins: pending::Pins,
     poisoned: bool,
 }
+
+pub(super) struct Retirement<'a> {
+    committed_lower_ms: u64,
+    live_machines: &'a dyn Fn() -> Option<HashSet<String>>,
+}
+
+impl<'a> Retirement<'a> {
+    pub(super) const fn new(
+        committed_lower_ms: u64,
+        live_machines: &'a dyn Fn() -> Option<HashSet<String>>,
+    ) -> Self {
+        Self {
+            committed_lower_ms,
+            live_machines,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) const EARLY_TEST_CLOCK: Retirement<'static> = Retirement::new(1, &|| None);
 
 impl Protection {
     pub(super) fn load(store: &Store) -> Result<Self> {
@@ -43,17 +71,11 @@ impl Protection {
             "execution idle protection capacity"
         );
         let mut result = Self {
+            accepted_since_sweep: receipts.len(),
             receipts,
-            monotonic: BTreeMap::new(),
-            ends: HashMap::new(),
-            bytes: 0,
-            poisoned: false,
+            ..Self::default()
         };
         for (key, receipt) in &result.receipts {
-            result.bytes = result
-                .bytes
-                .checked_add(serde_json::to_vec_pretty(receipt)?.len())
-                .context("execution idle protection byte capacity")?;
             anyhow::ensure!(
                 key == &receipt.admission
                     && safe_id(key)
@@ -69,19 +91,15 @@ impl Protection {
                         .is_some(),
                 "invalid execution idle protection receipt"
             );
-            let mut names = std::collections::HashSet::new();
+            let mut names = HashSet::new();
             for target in &receipt.targets {
                 anyhow::ensure!(
                     safe_id(&target.machine) && names.insert(&target.machine),
                     "invalid execution idle protection target"
                 );
-                result
-                    .ends
-                    .entry(target.machine.clone())
-                    .and_modify(|end| *end = (*end).max(receipt.expires_at_ms))
-                    .or_insert(receipt.expires_at_ms);
             }
         }
+        (result.ends, result.bytes) = receipt_summary(result.receipts.values())?;
         anyhow::ensure!(
             result.bytes <= MAX_TOTAL_BYTES,
             "execution idle protection byte capacity"
@@ -95,6 +113,7 @@ impl Protection {
         admission: &str,
         targets: &[Target],
         expires_at_ms: u64,
+        retirement: Retirement<'_>,
     ) -> Result<()> {
         anyhow::ensure!(
             !self.poisoned,
@@ -111,35 +130,32 @@ impl Protection {
                 .is_some(),
             "invalid execution idle protection deadline"
         );
-        let receipt = Receipt {
+        let mut receipt = Receipt {
             admission: admission.into(),
             targets: targets.to_vec(),
             expires_at_ms,
-            operation_envelope_ms: self
-                .receipts
-                .get(admission)
-                .and_then(|r| r.operation_envelope_ms),
+            operation_envelope_ms: None,
         };
         if let Some(old) = self.receipts.get(admission) {
-            anyhow::ensure!(
-                old == &receipt,
-                "execution idle protection receipt collision"
-            );
-            return Ok(());
+            receipt.operation_envelope_ms = old.operation_envelope_ms;
+            if old == &receipt {
+                return Ok(());
+            }
+            receipt.operation_envelope_ms = None;
         }
+        let bytes = serde_json::to_vec_pretty(&receipt)?.len();
+        anyhow::ensure!(bytes <= 64 * 1024, "execution idle protection receipt size");
+        self.sweep_if_due(store, bytes, retirement)?;
+        anyhow::ensure!(
+            !self.receipts.contains_key(admission),
+            "execution idle protection receipt collision"
+        );
         anyhow::ensure!(
             self.receipts.len() < MAX_RECEIPTS,
             "execution idle protection capacity"
         );
-        let bytes = serde_json::to_vec_pretty(&receipt)?;
         anyhow::ensure!(
-            bytes.len() <= 64 * 1024,
-            "execution idle protection receipt size"
-        );
-        anyhow::ensure!(
-            self.bytes
-                .checked_add(bytes.len())
-                .is_some_and(|total| total <= MAX_TOTAL_BYTES),
+            !self.exceeds_byte_capacity(bytes),
             "execution idle protection byte capacity"
         );
         // One atomic durable record covers every target. An uncertain write never
@@ -148,14 +164,10 @@ impl Protection {
             self.poisoned = true;
             return Err(err);
         }
-        for target in targets {
-            self.ends
-                .entry(target.machine.clone())
-                .and_modify(|end| *end = (*end).max(expires_at_ms))
-                .or_insert(expires_at_ms);
-        }
+        extend_ends(&mut self.ends, &receipt);
         self.receipts.insert(admission.into(), receipt);
-        self.bytes += bytes.len();
+        self.bytes += bytes;
+        self.accepted_since_sweep += 1;
         Ok(())
     }
 
@@ -215,10 +227,11 @@ impl Protection {
 
     /// Once the start's drain returned, every retained receipt is past.
     pub(super) fn settle_drained(&mut self) {
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         for admission in self.receipts.keys() {
             self.monotonic.entry(admission.clone()).or_insert(now);
         }
+        self.drained_through = Some(now);
     }
 
     pub(super) fn recovery_millis(&self) -> u64 {
@@ -266,6 +279,28 @@ impl Protection {
     }
 }
 
+fn receipt_summary<'a>(
+    receipts: impl Iterator<Item = &'a Receipt>,
+) -> Result<(HashMap<String, u64>, usize)> {
+    let mut ends = HashMap::new();
+    let mut bytes = 0usize;
+    for receipt in receipts {
+        extend_ends(&mut ends, receipt);
+        bytes = bytes
+            .checked_add(serde_json::to_vec_pretty(receipt)?.len())
+            .context("execution idle protection byte capacity")?;
+    }
+    Ok((ends, bytes))
+}
+
+fn extend_ends(ends: &mut HashMap<String, u64>, receipt: &Receipt) {
+    for target in &receipt.targets {
+        ends.entry(target.machine.clone())
+            .and_modify(|end| *end = (*end).max(receipt.expires_at_ms))
+            .or_insert(receipt.expires_at_ms);
+    }
+}
+
 fn safe_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -274,7 +309,57 @@ fn safe_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+fn commit_namespace_protection(
+    fence: &mut ExecutionFence,
+    store: &Store,
+    snapshot: &GenerationSnapshot,
+    expires_at_ms: u64,
+    qualified_lower_ms: Result<u64>,
+) -> Result<(u64, Instant), MError> {
+    let lower_ms = qualified_lower_ms?;
+    let end = fence
+        .protect(store, snapshot, expires_at_ms, lower_ms)
+        .map_err(|_| MError::Conflict("execution namespace protection unresolved".into()))?;
+    Ok((lower_ms, end))
+}
+
 impl Manager {
+    pub(super) fn persist_execution_protection(
+        &self,
+        snapshot: &GenerationSnapshot,
+        admission: &str,
+        targets: &[Target],
+        expires_at_ms: u64,
+    ) -> Result<Arc<()>, MError> {
+        let (lower_ms, end) = {
+            let mut fence = self.inner.execution_fence.lock().unwrap();
+            commit_namespace_protection(
+                &mut fence,
+                &self.inner.store,
+                snapshot,
+                expires_at_ms,
+                execution_mutations::execution_now_ms(),
+            )?
+        };
+        let mut idle = self.inner.idle_protection.lock().unwrap();
+        idle.accept(
+            &self.inner.store,
+            admission,
+            targets,
+            expires_at_ms,
+            Retirement::new(lower_ms, &|| {
+                self.inner
+                    .machines
+                    .try_lock()
+                    .ok()
+                    .map(|machines| machines.keys().cloned().collect())
+            }),
+        )
+        .map_err(|_| MError::Conflict("execution protection persistence unresolved".into()))?;
+        idle.note_end(admission, end);
+        Ok(idle.pins.hold(admission))
+    }
+
     /// The final stop decision shares the record mutex with activity registration.
     /// A refused idle stop changes neither its state nor its stop intent.
     pub(super) fn admit_stop(
@@ -397,9 +482,30 @@ mod tests {
         }
         let mut protection = Protection::load(&store).unwrap();
         assert_eq!(protection.receipts.len(), MAX_RECEIPTS);
+        let snapshot = || Some(HashSet::from(["m_test".into()]));
+        let target = [target];
+        assert_eq!(
+            protection
+                .accept(
+                    &store,
+                    "pinned",
+                    &target,
+                    70_000,
+                    Retirement::new(60_000, &snapshot)
+                )
+                .unwrap_err()
+                .to_string(),
+            "execution idle protection capacity"
+        );
         protection.settle_drained();
         protection
-            .accept(&store, "pinned", &[target], 70_000)
+            .accept(
+                &store,
+                "pinned",
+                &target,
+                70_000,
+                Retirement::new(60_000, &snapshot),
+            )
             .unwrap();
         let reopened = Protection::load(&store).unwrap();
         assert_eq!(reopened.ends["m_test"], 70_000);
@@ -414,19 +520,21 @@ mod tests {
         let mut protection = Protection::load(&store).unwrap();
         let end = (Utc::now().timestamp() as u64 + 30) * 1000;
         protection
-            .accept(&store, "a_one", &[target()], end)
+            .accept(&store, "a_one", &[target()], end, EARLY_TEST_CLOCK)
             .unwrap();
         protection
-            .accept(&store, "a_one", &[target()], end)
+            .accept(&store, "a_one", &[target()], end, EARLY_TEST_CLOCK)
             .unwrap();
         assert!(protection
-            .accept(&store, "a_one", &[target()], end + 1000)
+            .accept(&store, "a_one", &[target()], end + 1000, EARLY_TEST_CLOCK)
             .is_err());
         let mut changed = target();
         changed.run = "other_run".into();
-        assert!(protection.accept(&store, "a_one", &[changed], end).is_err());
+        assert!(protection
+            .accept(&store, "a_one", &[changed], end, EARLY_TEST_CLOCK)
+            .is_err());
         protection
-            .accept(&store, "a_two", &[target()], end + 1000)
+            .accept(&store, "a_two", &[target()], end + 1000, EARLY_TEST_CLOCK)
             .unwrap();
         let restored = Protection::load(&store).unwrap();
         assert_eq!(restored.receipts.len(), 2);
@@ -439,7 +547,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         let mut protection = Protection::load(&store).unwrap();
         protection
-            .accept(&store, "a_one", &[target()], 50_000)
+            .accept(&store, "a_one", &[target()], 50_000, EARLY_TEST_CLOCK)
             .unwrap();
         assert!(protection.monotonic_ends().is_none());
         let soon = std::time::Instant::now() + Duration::from_secs(60);
@@ -460,7 +568,7 @@ mod tests {
         let mut protection = Protection::load(&store).unwrap();
         let began = std::time::Instant::now();
         protection
-            .accept(&store, "operation", &[target()], 50_000)
+            .accept(&store, "operation", &[target()], 50_000, EARLY_TEST_CLOCK)
             .unwrap();
         protection.note_end("operation", began + Duration::from_secs(60));
         protection
@@ -487,11 +595,11 @@ mod tests {
         std::fs::write(store.dir(KIND), b"unavailable").unwrap();
         let end = (Utc::now().timestamp() as u64 + 30) * 1000;
         assert!(protection
-            .accept(&store, "a_one", &[target()], end)
+            .accept(&store, "a_one", &[target()], end, EARLY_TEST_CLOCK)
             .is_err());
         assert!(protection.poisoned);
         assert!(protection
-            .accept(&store, "a_two", &[target()], end)
+            .accept(&store, "a_two", &[target()], end, EARLY_TEST_CLOCK)
             .is_err());
         assert!(protection.receipts.is_empty());
     }
@@ -502,12 +610,12 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         let mut protection = Protection::load(&store).unwrap();
         protection
-            .accept(&store, "operation", &[target()], 50_000)
+            .accept(&store, "operation", &[target()], 50_000, EARLY_TEST_CLOCK)
             .unwrap();
         assert_eq!(protection.recovery_millis(), 60_000);
         protection.require_renewable(&store, "operation").unwrap();
         protection
-            .accept(&store, "operation", &[target()], 50_000)
+            .accept(&store, "operation", &[target()], 50_000, EARLY_TEST_CLOCK)
             .unwrap();
         assert_eq!(protection.recovery_millis(), 80_000);
         let bytes = std::fs::read(store.dir(KIND).join("operation.json")).unwrap();
@@ -547,7 +655,7 @@ mod tests {
         let size = serde_json::to_vec_pretty(&receipt).unwrap().len();
         protection.bytes = MAX_TOTAL_BYTES - size + 1;
         assert!(protection
-            .accept(&store, "a_one", &[target()], end)
+            .accept(&store, "a_one", &[target()], end, EARLY_TEST_CLOCK)
             .is_err());
         assert!(!store.dir(KIND).join("a_one.json").exists());
     }

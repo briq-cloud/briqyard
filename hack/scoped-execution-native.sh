@@ -76,7 +76,10 @@ sudo "$DRIVER" provision "$D"
 PHASE=certificate
 sudo openssl req -x509 -newkey ed25519 -nodes -keyout "$D/key.pem" -out "$D/cert.pem" -days 1 -subj /CN=scoped-native >/dev/null 2>&1
 PHASE=configure
-sudo python3 - "$D" <<'PY'
+if [ "$MODE" = full ]; then
+  sudo systemctl stop briqyardd
+fi
+sudo python3 - "$D" "$MODE" <<'PY'
 import json, os, secrets, sys
 from pathlib import Path
 import yaml
@@ -95,7 +98,21 @@ channel=dict(listen='127.0.0.1:7441',cert=str(p/'cert.pem'),key=str(p/'key.pem')
 host['execution']=channel
 config.write_text(yaml.safe_dump(host,sort_keys=False))
 # Host identity comes from the daemon's persisted operator-owned metadata, not the request.
-host_id=(Path(host['data_dir'])/'state/meta/host_id.json').read_text()
+state=Path(host['data_dir'])/'state'
+host_id=(state/'meta/host_id.json').read_text()
+if sys.argv[2] == 'full':
+    receipts = state / 'execution-idle-protection'
+    if any(receipts.iterdir()):
+        raise SystemExit('expected empty disposable receipt store')
+    os.umask(0o077)
+    for i in range(4096):
+        admission = 'idle-2' if i == 0 else f'legacy-{i}'
+        target = dict(host=host_id, machine=f'm_gone_{i}', namespace='gone', run='old', placement='old')
+        record = dict(admission=admission, targets=[target], expires_at_ms=1)
+        if i == 4095:
+            record['operation_envelope_ms'] = 80000
+        with (receipts / f'{admission}.json').open('x') as f:
+            json.dump(record, f)
 import subprocess
 fingerprint=subprocess.check_output(['openssl','x509','-in',str(p/'cert.pem'),'-noout','-fingerprint','-sha256'],text=True).strip().split('=',1)[1].replace(':','').lower()
 authority_channel=dict(channel,listen='127.0.0.1:7442',journal=str(p/'authority-journal'))
@@ -114,7 +131,7 @@ sudo env BRIQYARD_LOG=off,execution_installation=warn bash -c 'umask 077; echo "
 AUTHORITY_PID=$!
 # A single bounded startup observation; no exec request is retried.
 PHASE=host_ready
-timeout 75 bash -c 'until briqyard status >/dev/null 2>&1; do sleep 1; done'
+timeout 120 bash -c 'until briqyard status >/dev/null 2>&1; do sleep 1; done'
 PHASE=gateway
 # Reuse the native suite's server image; Alpine does not ship an httpd executable.
 briqyard namespace gateway set "$T" --image python:3.12-alpine --memory 128 --port 3128 -- python3 -m http.server 3128 >/dev/null

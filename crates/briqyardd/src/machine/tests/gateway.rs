@@ -51,7 +51,13 @@ async fn gateway_idle_stop_respects_protection_and_user_stop() {
         .idle_protection
         .lock()
         .unwrap()
-        .accept(&h.m.inner.store, "gateway_admission", &[target], expiry)
+        .accept(
+            &h.m.inner.store,
+            "gateway_admission",
+            &[target],
+            expiry,
+            crate::machine::idle_protection::EARLY_TEST_CLOCK,
+        )
         .unwrap();
     h.m.sleep_gateway(&entry).await;
     #[cfg(not(target_os = "linux"))]

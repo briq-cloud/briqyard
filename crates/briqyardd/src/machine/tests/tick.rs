@@ -62,7 +62,13 @@ async fn queued_idle_stop_rechecks_new_protection_and_explicit_stop_wins() {
         .idle_protection
         .lock()
         .unwrap()
-        .accept(&h.m.inner.store, "admission_test", &[target], expiry)
+        .accept(
+            &h.m.inner.store,
+            "admission_test",
+            &[target],
+            expiry,
+            crate::machine::idle_protection::EARLY_TEST_CLOCK,
+        )
         .unwrap();
     #[cfg(not(target_os = "linux"))]
     assert!(

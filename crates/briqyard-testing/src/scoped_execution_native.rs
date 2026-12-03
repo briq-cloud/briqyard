@@ -576,6 +576,30 @@ async fn main() -> Result<()> {
     let idle_expiry = initial_idle_expiry_from_qualified_issue(issued, expiry, renewable);
     let idle_admission = initial_idle_admission(generation);
     let delegation_id = initial_delegation_id(generation);
+    if generation == 2 {
+        let protect = |token: &str, expiry_ms: u64| {
+            channel
+                .client
+                .post("https://127.0.0.1:7441/internal/execution/v1/protect")
+                .bearer_auth(token)
+                .json(
+                    &json!({"installation":"ownership-installation","generation":generation,
+                    "admission":idle_admission,"expires_at_ms":expiry_ms}),
+                )
+        };
+        ensure!(
+            protect(&channel.host_execution, idle_expiry * 1000)
+                .send()
+                .await?
+                .status()
+                == StatusCode::UNAUTHORIZED,
+            "execution role accepted for retired protection ID"
+        );
+        ensure!(
+            protect(&channel.host_installer, 1).send().await?.status() == StatusCode::CONFLICT,
+            "expired protection accepted after retirement"
+        );
+    }
     std::fs::write(
         dir.join("protection-deadline"),
         (idle_expiry * 1000).to_string(),
