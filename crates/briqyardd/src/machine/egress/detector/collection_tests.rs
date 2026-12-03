@@ -53,7 +53,6 @@ async fn same_address_replacement_gets_neither_old_samples_nor_a_partial_exact_z
         &first,
         boundary,
         &HashMap::new(),
-        Instant::now(),
     )
     .is_empty());
     let replacement = &observation.machines["m_new"];
@@ -74,7 +73,6 @@ async fn same_address_replacement_gets_neither_old_samples_nor_a_partial_exact_z
         &second,
         boundary,
         &HashMap::new(),
-        Instant::now(),
     );
     let [Action::Raise {
         binding,

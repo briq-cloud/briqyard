@@ -31,7 +31,11 @@ Internet traffic only, the scope of ADR 0018: flows a machine opens through the 
 
 The address map marks new flows; the two counter sets and their reads use the full mark, never the address. Reusing an address cannot charge an old flow's packets to a new run, even if its conntrack entry survives the restart. A known raw count contributes to the machine total even without a rate baseline. A stopped machine retains its last observed cumulative total until deletion. The existing `internet_out` and `internet_in` byte counters, and the usage they feed, are unchanged.
 
-**Distinct destinations come from conntrack's `NEW` events, read on a netlink socket.** The daemon subscribes to `NFNLGRP_CONNTRACK_NEW` and keeps, per machine and window, the sets of destination addresses and `(protocol, port)` pairs of marked flows. Each set holds at most `max_tracked` (4096) entries and then saturates; the host holds at most `max_tracked_host` (1,048,576). A `distinct_addresses` or `distinct_ports` threshold above `max_tracked` is refused when the config loads. Events are placed by when they are read: at each window's end the daemon reads the socket until it is empty (`EAGAIN`) and only then closes the window, so every event queued before the boundary is in it. If the drain does not reach `EAGAIN` within a second, that window may give what it saw as a lower bound; the backlog left is read and discarded until `EAGAIN`, the distinct windows in between read none, and a fresh window begins at `EAGAIN`. Leftover events never count toward a later window. Counter windows go on independently. The counts are not used for flows or packets, which nftables counts exactly.
+**Distinct destinations come from conntrack's `NEW` events, read on one netlink socket.** At the start of each window the daemon captures the live run tags. It keeps distinct destination addresses and `(protocol, port)` pairs only for those tags; before publishing it checks that the same run still owns the observation. A run that began partway through a window has no exact reading for that window.
+
+Each set holds at most `max_tracked` (4096) entries and the two kinds share `max_tracked_host` (1,048,576) across machines. A raise requires a count strictly above its threshold. An enabled distinct threshold must be below `min(max_tracked, max_tracked_host - 1)`: even for one machine, one address and one port share the host budget. A zero threshold disables that signal.
+
+Events belong to the window that reads them. The reader handles bounded batches as the socket becomes readable, without delaying the monotonic window deadline under continuous input. Before the deadline an empty socket parks the reader; only the final drain to `EAGAIN` closes an exact window. Overruns and cap drops in any batch carry through to the close. If the final drain does not reach `EAGAIN` within one second, trustworthy distinct evidence is a lower bound for this window only. The reader discards the remaining backlog until `EAGAIN`; a partial window while discarding or reconnecting never becomes an exact quiet window. A late wake closes one window rather than inventing windows it did not observe. New flows and packets use independent nftables counter samples, each timed when its own set read completes.
 
 Rejected:
 
@@ -70,8 +74,8 @@ egress_signals:
   sustain: 2                # windows in a row, to raise and to clear
   new_flows_per_sec: 1000   # per second over the window; 0: this signal is off
   packets_per_sec: 100000   # packets out, per second over the window
-  distinct_addresses: 1000  # in one window, at most max_tracked
-  distinct_ports: 1000      # in one window, at most max_tracked
+  distinct_addresses: 1000  # in one window, strictly below the achievable count
+  distinct_ports: 1000      # in one window, strictly below the achievable count
   sample: 0                 # destinations kept with a raise, 0 to 32
 ```
 
