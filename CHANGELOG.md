@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.22 — 2026-12-03
+
+### Upgrade notes
+
+- **Egress signals are observations, not enforcement** (#307, #309). The daemon measures NAT'd IPv4 internet egress. Flows already open when an older daemon hands over a running machine are not counted. Read the raised-signal snapshot and follow events from its committed cursor, separately for each host. A host with unresolved recovery returns 503 on both reads and omits per-machine measurements; this does not mean zero traffic. Destination sampling defaults to off.
+- **Conditional quota writes use a separate route** (#308). Use `PUT /v1/namespaces/{id}/quota/at/{version}` when a write must match the version read. An older server does not serve this route; never retry on the unconditional route. Quota reads and writes can return 503 `quota_unsynced` while the revision is not durable.
+- **Idle-protection receipts can be retired** (#310). A receipt that still protects a machine or has a pending owner is retained. Only after retirement can a fresh authenticated, journaled grant reuse the ID; the expired request stays invalid. The committed-receipt limit remains 4,096. An older compatible daemon can read surviving receipts but will not retire new history (ADR 0162).
+- **Downgrade and guest init.** Remove any explicit `egress_signals` section before starting a 0.2.21 daemon; it does not recognize that configuration. The guest init and its toolchain did not change. Its digest is expected, not verified, to match 0.2.21: compare both architectures' `briqyard-init` entries in the candidate's `SHA256SUMS` before reusing sealed seeds (ADR 0101).
+
+### Features
+
+- conditional tenant quota writes and event filters by reason and host (ADR 0161) (#308) ([89073b7c](https://github.com/briq-cloud/briqyard/commit/89073b7c44f392e59b85c0cbd4ea5264fb0bfd4b))
+
+- egress flow signals per machine (ADR 0161) (#307) ([8864d003](https://github.com/briq-cloud/briqyard/commit/8864d003738f8179a30c8a797d7e94e6f7bada65))
+
+
+### Fixes
+
+- withhold measurements after unresolved startup (#309) ([9dfea66e](https://github.com/briq-cloud/briqyard/commit/9dfea66ee3aba05b473cf122bc3246a5b9b38927))
+
+- retire drained idle-protection receipts (#310) ([6d6a0596](https://github.com/briq-cloud/briqyard/commit/6d6a059614ee6529701892c4c308732eb1674ef7))
+
 ## 0.2.21 — 2026-12-02
 
 ### Upgrade notes
