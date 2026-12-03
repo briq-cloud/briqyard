@@ -246,7 +246,7 @@ grep "mirror failed"`); `image_pulled` events say `through <mirror>` when it ser
 | `egress_signals.sustain` | `2` | Consecutive windows over a threshold to raise, or under it to clear; at least 1 |
 | `egress_signals.new_flows_per_sec` | `1000` | New internet flows a second that raise `new_flows`; `0` disables that signal |
 | `egress_signals.packets_per_sec` | `100000` | Original-direction packets a second that raise `packets`; `0` disables it |
-| `egress_signals.distinct_addresses`, `egress_signals.distinct_ports` | `1000` | Distinct internet destination addresses or `(protocol, port)` pairs in a window that raise; `0` disables each. At most `max_tracked` |
+| `egress_signals.distinct_addresses`, `egress_signals.distinct_ports` | `1000` | Distinct internet destination addresses or `(protocol, port)` pairs in a window that raise; `0` disables each. An enabled threshold must be below `min(max_tracked, max_tracked_host - 1)` because addresses and ports share the host cap |
 | `egress_signals.sample` | `0` | First-seen destinations kept with a raise, 0 to 32, as `<address>:<port>/<protocol>` |
 | `egress_signals.max_tracked`, `egress_signals.max_tracked_host` | `4096`, `1048576` | The per-machine cap of each distinct set and the host's total destination-entry cap |
 | `disk_limits.bandwidth_mb_per_vcpu` | `32` | MB a second on each disk of a machine (root and volume), per vCPU of its size (ADR 0030). A machine's own `disk_limits` override each field with an absolute value. `0`: none |

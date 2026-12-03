@@ -140,16 +140,20 @@ impl Config {
         if signals.sustain == 0 {
             bail!("egress_signals.sustain: at least 1");
         }
-        if signals.distinct_addresses > signals.max_tracked
-            || signals.distinct_ports > signals.max_tracked
-        {
-            bail!("egress_signals: distinct thresholds must not exceed max_tracked");
-        }
         if signals.sample > 32 {
             bail!("egress_signals.sample: 0 to 32");
         }
         if signals.max_tracked == 0 || signals.max_tracked_host == 0 {
             bail!("egress_signals: tracking caps must be positive");
+        }
+        let maximum = signals.max_tracked.min(signals.max_tracked_host - 1);
+        for (name, threshold) in [
+            ("distinct_addresses", signals.distinct_addresses),
+            ("distinct_ports", signals.distinct_ports),
+        ] {
+            if threshold != 0 && threshold >= maximum {
+                bail!("egress_signals.{name}: an enabled threshold must be below max_tracked and leave room for both an address and a port in max_tracked_host");
+            }
         }
         // The largest size's limits must be ones a machine could ask for.
         let largest = self.disk_limits.with(32, &api::DiskLimits::default());

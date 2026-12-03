@@ -539,8 +539,8 @@ mod tests {
     fn egress_signal_bounds_are_checked() {
         let mut cfg = Config::default();
         cfg.egress_signals.window_sec = 5;
-        cfg.egress_signals.distinct_addresses = cfg.egress_signals.max_tracked;
-        cfg.egress_signals.distinct_ports = cfg.egress_signals.max_tracked;
+        cfg.egress_signals.distinct_addresses = cfg.egress_signals.max_tracked - 1;
+        cfg.egress_signals.distinct_ports = cfg.egress_signals.max_tracked - 1;
         cfg.validate().unwrap();
         for (field, value) in [("window_sec", 4), ("window_sec", 61)] {
             let mut bad = cfg.clone();
@@ -561,6 +561,32 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("max_tracked"));
+    }
+
+    #[test]
+    fn enabled_distinct_thresholds_leave_room_to_cross_both_caps() {
+        for (machine_cap, host_cap, threshold, valid) in [
+            (5, 20, 4, true),
+            (5, 20, 5, false),
+            (10, 5, 3, true),
+            (10, 5, 4, false),
+            (10, 5, 5, false),
+            (1, 1, 0, true),
+            (1, 1, 1, false),
+        ] {
+            for addresses in [true, false] {
+                let mut cfg = Config::default();
+                cfg.egress_signals.max_tracked = machine_cap;
+                cfg.egress_signals.max_tracked_host = host_cap;
+                cfg.egress_signals.distinct_addresses = if addresses { threshold } else { 0 };
+                cfg.egress_signals.distinct_ports = if addresses { 0 } else { threshold };
+                assert_eq!(
+                    cfg.validate().is_ok(),
+                    valid,
+                    "{machine_cap}/{host_cap}: {threshold}"
+                );
+            }
+        }
     }
 
     #[test]
