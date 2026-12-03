@@ -278,6 +278,13 @@ jobs:
         env:
           NATIVE_SUITE: ${{ matrix.suite }}
         run: |
+          if [ "$NATIVE_SUITE" = qualification ] && dir=$(mktemp -d "$RUNNER_TEMP/qualification-case.XXXXXXXX"); then
+            export QUAL_CASE_DIR="$dir"
+            echo "QUAL_CASE_DIR=$dir" >> "$GITHUB_ENV" || :
+            if [ -f hack/qualification-case.py ]; then
+              python3 -I .native-harness/hack/qualification-case.py stage setup >/dev/null 2>&1 || :
+            fi
+          fi
           mkdir -p native-logs
           start=$SECONDS
           set +e
@@ -287,6 +294,30 @@ jobs:
           if [ "${statuses[1]}" != 0 ]; then rc=${statuses[1]}; fi
           echo "duration=$((SECONDS-start))" >> "$GITHUB_OUTPUT"
           exit "$rc"
+      - name: Qualification failure ID
+        id: qualification_case
+        if: ${{ failure() && !cancelled() && matrix.suite == 'qualification' }}
+        continue-on-error: true
+        env:
+          SUITE_OUTCOME: ${{ steps.suite.outcome }}
+        run: |
+          case "$SUITE_OUTCOME" in
+            skipped) receipt='{"failure_id":"setup"}' ;;
+            failure) receipt=$(python3 -I .native-harness/hack/qualification-case.py publish 2>/dev/null) || receipt='{"failure_id":"unknown"}' ;;
+            *) receipt='{"failure_id":"unknown"}' ;;
+          esac
+          echo "$receipt" >> "$GITHUB_STEP_SUMMARY"
+          out=$(mktemp -d "$RUNNER_TEMP/qualification-result.XXXXXXXX")
+          printf '%s\n' "$receipt" > "$out/qualification-case.json"
+          echo "file=$out/qualification-case.json" >> "$GITHUB_OUTPUT"
+      - name: Upload qualification failure ID
+        if: ${{ failure() && !cancelled() && matrix.suite == 'qualification' && steps.qualification_case.outputs.file != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-qualification-case
+          path: ${{ steps.qualification_case.outputs.file }}
+          if-no-files-found: error
       - name: Daemon journal on failure
         if: failure()
         run: sudo journalctl -u briqyardd -b -o cat --no-pager -n 80 | cut -c1-600
