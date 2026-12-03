@@ -742,7 +742,7 @@ class HarnessShell(unittest.TestCase):
     src = (HERE / "qualify.sh").read_text()
 
     def section(self):
-        return self.src[self.src.index("\ngateway_policy() {\n"):self.src.index("\ngateway_policy || bad")]
+        return self.src[self.src.index("\ngateway_policy() {\n"):self.src.index("\ngateway_policy || QUAL_CASE=security_checks bad")]
 
     def test_the_gateways_api_url_is_the_uplink_address_never_a_bridge(self):
         self.assertIn('-e "BRIQ_API_URL=$GWP_API"', self.src)

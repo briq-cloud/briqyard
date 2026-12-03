@@ -171,3 +171,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0160: Reclaim VMM page cache before its hard ceiling](0160-vmm-page-cache-reclaim-before-ceiling.md)
 - [0161: Egress flow signals per machine](0161-egress-flow-signals.md)
 - [0162: Retire idle-protection receipts after their effects end](0162-retire-idle-protection-receipts.md)
+- [0163: Report one bounded qualification failure ID](0163-qualification-failure-id.md)

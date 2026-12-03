@@ -10,6 +10,11 @@
 - **Idle-protection receipts can be retired** (#310). A receipt that still protects a machine or has a pending owner is retained. Only after retirement can a fresh authenticated, journaled grant reuse the ID; the expired request stays invalid. The committed-receipt limit remains 4,096. An older compatible daemon can read surviving receipts but will not retire new history (ADR 0162).
 - **Downgrade and guest init.** Remove any explicit `egress_signals` section before starting a 0.2.21 daemon; it does not recognize that configuration. The guest init's own source and toolchain did not change, but its shared dependency `briqyard-api` did. The init digest is expected, not verified, to match 0.2.21: compare both architectures' `briqyard-init` entries in the candidate's `SHA256SUMS` before reusing sealed seeds (ADR 0101).
 
+### Documentation
+
+- record the qualification failure disclosure boundary (#313) ([fc155c8b](https://github.com/briq-cloud/briqyard/commit/fc155c8b6dabe57f74a4142b24029694cd442434))
+
+
 ### Features
 
 - conditional tenant quota writes and event filters by reason and host (ADR 0161) (#308) ([89073b7c](https://github.com/briq-cloud/briqyard/commit/89073b7c44f392e59b85c0cbd4ea5264fb0bfd4b))
@@ -22,6 +27,11 @@
 - withhold measurements after unresolved startup (#309) ([9dfea66e](https://github.com/briq-cloud/briqyard/commit/9dfea66ee3aba05b473cf122bc3246a5b9b38927))
 
 - retire drained idle-protection receipts (#310) ([6d6a0596](https://github.com/briq-cloud/briqyard/commit/6d6a059614ee6529701892c4c308732eb1674ef7))
+
+
+### Maintenance
+
+- report a fixed failure ID for native qualification (#312) ([766213c2](https://github.com/briq-cloud/briqyard/commit/766213c258f6512b8b33f366b9354f1322b4c01d))
 
 ## 0.2.21 — 2026-12-02
 
