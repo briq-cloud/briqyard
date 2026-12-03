@@ -655,9 +655,14 @@ mod tests {
         run.disk_throttled = 12;
         run.egress.destinations_address = Some(3);
         run.egress.destinations_port = Some(7);
-        run.egress.signals = ["new_flows", "packets", "address", "port"]
-            .map(String::from)
-            .into();
+        run.egress.signals = [
+            "new_flows",
+            "packets",
+            "distinct_addresses",
+            "distinct_ports",
+        ]
+        .map(String::from)
+        .into();
         let h = Host {
             by_state: BTreeMap::from([("running".into(), 1), ("stopped".into(), 1)]),
             stopped: BTreeMap::from([("idle".into(), 1)]),
@@ -695,8 +700,8 @@ mod tests {
             r#"briqyard_machine_internet_destinations{machine="m_1",namespace="t1",name="db",kind="port"} 7"#,
             r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="new_flows"} 1"#,
             r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="packets"} 1"#,
-            r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="address"} 1"#,
-            r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="port"} 1"#,
+            r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="distinct_addresses"} 1"#,
+            r#"briqyard_machine_egress_signal{machine="m_1",namespace="t1",name="db",signal="distinct_ports"} 1"#,
             r#"briqyard_machine_restarts_total{machine="m_2",namespace="t1",name="gate\"way\\",role="gateway"} 1"#,
             r#"briqyard_machine_state{machine="m_2",namespace="t1",name="gate\"way\\",role="gateway",state="stopped"} 1"#,
         ] {

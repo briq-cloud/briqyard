@@ -115,14 +115,14 @@ table inet briqyard {
 		elements = { 10.64.0.2 : 2147483690 }
 	}
 	set egress_new_flows {
-		type ipv4_addr
+		type mark
 		counter
-		elements = { 10.64.0.2 }
+		elements = { 2147483690 }
 	}
 	set egress_packets {
-		type ipv4_addr
+		type mark
 		counter
-		elements = { 10.64.0.2 }
+		elements = { 2147483690 }
 	}
 	chain forward {
 		type filter hook forward priority 0; policy drop;
@@ -133,8 +133,8 @@ table inet briqyard {
 		iifname "by*" oifname "eth0" ct state new limit name ip saddr map @conn_limits ip saddr @dropped_rate drop
 		iifname "by*" oifname "eth0" limit name ip saddr map @bandwidth_limits ip saddr @dropped_bandwidth drop
 		iifname "eth0" oifname "by*" limit name ip daddr map @bandwidth_limits ip daddr @dropped_bandwidth drop
-		iifname "by*" oifname "eth0" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } ct state new ct mark 0 ct mark set ip saddr map @egress_tags ip saddr @egress_new_flows
-		iifname "by*" oifname "eth0" ct direction original ct mark & 0x80000000 != 0 ip saddr @egress_packets
+		iifname "by*" oifname "eth0" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } ct state new ct mark 0 ct mark set ip saddr map @egress_tags ct mark @egress_new_flows
+		iifname "by*" oifname "eth0" ct direction original ct mark @egress_packets
 		iifname "by*" oifname "eth0" ip saddr @internet_out
 		iifname "eth0" oifname "by*" ip daddr @internet_in
 		ct state established,related accept

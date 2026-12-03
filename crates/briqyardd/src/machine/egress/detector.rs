@@ -72,15 +72,6 @@ impl Kind {
         }
     }
 
-    fn metric_name(self) -> &'static str {
-        match self {
-            Kind::NewFlows => "new_flows",
-            Kind::Packets => "packets",
-            Kind::Addresses => "address",
-            Kind::Ports => "port",
-        }
-    }
-
     fn threshold(self, config: &EgressSignals) -> f64 {
         match self {
             Kind::NewFlows => config.new_flows_per_sec as f64,
@@ -462,7 +453,6 @@ fn apply_actions(manager: &Manager, actions: Vec<Action>) {
                     if let Some(machine) = observation.machines.get_mut(&binding.id) {
                         if machine.tag == Some(binding.tag) {
                             machine.measures[kind.index()].raised_seq = Some(seq);
-                            machine.telemetry.signals.insert(kind.metric_name().into());
                         }
                     }
                 }
@@ -482,7 +472,6 @@ fn apply_actions(manager: &Manager, actions: Vec<Action>) {
                     if let Some(machine) = observation.machines.get_mut(&id) {
                         if machine.tag == Some(tag) {
                             machine.measures[kind.index()].raised_seq = None;
-                            machine.telemetry.signals.remove(kind.metric_name());
                         }
                     }
                 }
@@ -514,14 +503,8 @@ fn refresh_signal_metrics(observation: &mut Observation, cut: &briqyard_api::Egr
         machine.telemetry.signals.clear();
     }
     for raised in &cut.raised {
-        let Some(kind) = Kind::ALL
-            .into_iter()
-            .find(|kind| kind.name() == raised.signal)
-        else {
-            continue;
-        };
         if let Some(machine) = observation.machines.get_mut(&raised.machine_id) {
-            machine.telemetry.signals.insert(kind.metric_name().into());
+            machine.telemetry.signals.insert(raised.signal.clone());
         }
     }
 }
@@ -553,7 +536,7 @@ mod tests {
         assert!(observation.machines["m_a"].telemetry.signals.is_empty());
         assert_eq!(
             observation.machines["m_b"].telemetry.signals,
-            ["port".to_string()].into_iter().collect()
+            ["distinct_ports".to_string()].into_iter().collect()
         );
         refresh_signal_metrics(&mut observation, &Default::default());
         assert!(observation.machines["m_b"].telemetry.signals.is_empty());
