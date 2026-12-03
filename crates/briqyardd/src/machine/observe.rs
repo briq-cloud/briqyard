@@ -173,7 +173,12 @@ impl Manager {
             warm_operations: self.inner.stats.warm.lock().unwrap().clone(),
             ..Default::default()
         };
-        let (egress_health, mut egress_machines) = self.egress_metrics();
+        let recovered = self.recovery_fault().is_none();
+        let (egress_health, mut egress_machines) = if recovered {
+            self.egress_metrics()
+        } else {
+            Default::default()
+        };
         let machines: Vec<metrics::Machine> = entries
             .iter()
             .map(|e| {
@@ -205,7 +210,7 @@ impl Manager {
                     disk_read_bytes: e.disk_io.read_bytes.load(Relaxed),
                     disk_write_bytes: e.disk_io.write_bytes.load(Relaxed),
                     disk_throttled: e.disk_io.throttled.load(Relaxed),
-                    egress: egress_machines.remove(&r.id).unwrap_or_default(),
+                    egress: recovered.then(|| egress_machines.remove(&r.id).unwrap_or_default()),
                 }
             })
             .collect();

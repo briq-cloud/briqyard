@@ -267,6 +267,7 @@ impl Manager {
             // Nothing is reconciled against records that recovery could not settle.
             return Ok(m);
         }
+        tokio::spawn(egress::run(m.clone()));
         m.resume_recovery_workers().await;
         m.start_stopped_by_host();
         let sleeper = m.clone();

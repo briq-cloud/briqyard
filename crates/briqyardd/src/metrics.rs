@@ -88,7 +88,7 @@ pub struct Machine {
     pub disk_read_bytes: u64,
     pub disk_write_bytes: u64,
     pub disk_throttled: u64,
-    pub egress: EgressMachine,
+    pub egress: Option<EgressMachine>,
 }
 
 impl Machine {
@@ -132,13 +132,13 @@ const MACHINE_SERIES: [Series; 31] = [
         "briqyard_machine_internet_new_flows_total",
         "counter",
         "Outbound internet flows first marked since the daemon started.",
-        |m| Some(m.egress.new_flows_total.to_string()),
+        |m| Some(m.egress.as_ref()?.new_flows_total.to_string()),
     ),
     (
         "briqyard_machine_internet_out_packets_total",
         "counter",
         "Original-direction packets of marked outbound internet flows.",
-        |m| Some(m.egress.out_packets_total.to_string()),
+        |m| Some(m.egress.as_ref()?.out_packets_total.to_string()),
     ),
     (
         "briqyard_machine_cpu_seconds_total",
@@ -558,10 +558,13 @@ pub fn render(h: &Host, machines: &[Machine]) -> String {
             .collect();
         family(o, name, kind, help, samples);
     }
-    let destinations = machines.iter().flat_map(|m| {
+    let observed = machines
+        .iter()
+        .filter_map(|m| m.egress.as_ref().map(|egress| (m, egress)));
+    let destinations = observed.clone().flat_map(|(m, egress)| {
         [
-            ("address", m.egress.destinations_address),
-            ("port", m.egress.destinations_port),
+            ("address", egress.destinations_address),
+            ("port", egress.destinations_port),
         ]
         .into_iter()
         .filter_map(|(kind, value)| {
@@ -576,8 +579,8 @@ pub fn render(h: &Host, machines: &[Machine]) -> String {
         "Distinct destinations in the last exact window.",
         destinations.collect(),
     );
-    let signals = machines.iter().flat_map(|m| {
-        m.egress
+    let signals = observed.flat_map(|(m, egress)| {
+        egress
             .signals
             .iter()
             .map(|signal| {
@@ -638,7 +641,7 @@ mod tests {
             disk_read_bytes: 0,
             disk_write_bytes: 0,
             disk_throttled: 0,
-            egress: EgressMachine::default(),
+            egress: Some(EgressMachine::default()),
         }
     }
 
@@ -647,15 +650,17 @@ mod tests {
         let mut gw = machine("m_2", "stopped");
         gw.role = Some("gateway".into());
         gw.name = "gate\"way\\".into();
-        gw.egress.new_flows_total = 8;
-        gw.egress.out_packets_total = 21;
+        let egress = gw.egress.as_mut().unwrap();
+        egress.new_flows_total = 8;
+        egress.out_packets_total = 21;
         let mut run = machine("m_1", "running");
         run.boot_seconds = Some(1.25);
         run.disk_write_bytes = 64 << 20;
         run.disk_throttled = 12;
-        run.egress.destinations_address = Some(3);
-        run.egress.destinations_port = Some(7);
-        run.egress.signals = [
+        let egress = run.egress.as_mut().unwrap();
+        egress.destinations_address = Some(3);
+        egress.destinations_port = Some(7);
+        egress.signals = [
             "new_flows",
             "packets",
             "distinct_addresses",

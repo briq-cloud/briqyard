@@ -205,10 +205,6 @@ pub(super) fn valid_tag(tag: u32) -> bool {
 }
 
 impl Manager {
-    pub async fn run_egress_detector(self) {
-        run(self).await;
-    }
-
     pub(super) fn egress_metrics(
         &self,
     ) -> (
