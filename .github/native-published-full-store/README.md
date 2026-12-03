@@ -1,0 +1,11 @@
+# Published v0.2.22 full-store qualification
+
+This lane is manual-only. It qualifies only the published v0.2.22 Linux x86_64 release on a disposable runner; it does not qualify rollout continuity, the renewable callback, or another release or architecture. It needs separate approval for one dispatch from the reviewed main commit. Never rerun a failed or ambiguous attempt.
+
+The standard GitHub-hosted `ubuntu-24.04` runner must expose x86_64 KVM and have no existing briqyard installation. The job has a 35-minute ceiling. The standard runner is unbilled for this public repository; this adds no service, runner group, or deployment environment.
+
+The runner first checks the release tag and peeled source and hashes the official sums, CLI, fleet, daemon, init and checked Firecracker bundle. It rejects a non-x86_64 runtime binary even when its supplied digest matches. Stock bootstrap sees only those locally verified files. The fixture binds the running daemon and standalone authority executable through `/proc`, the actual host CLI by bytes, and the primary and sibling guest PID 1 executables through the installed CLI. None of those binaries is built in this lane. The scoped execution driver is a test client, built from the pinned source.
+
+The reviewable overlay applies only in the disposable checkout of the exact stock fixture. It keeps the 4,096 old-format receipts and exercises fresh authenticated protection, a signed grant, and duplicate dispatch through the released binaries. It proves eligible retirement and byte-identical survival of the deliberately retained future deadline and operation-envelope witnesses. The stock driver requires host-journal completion and exactly one guest counter effect after duplicate dispatch. It does not force a second retirement while a distinct operation is pinned in memory; the pending-installation/shared-grant/continuation sweep remains covered by the source-level regression.
+
+Only a completed fixture and teardown produce a credential-free report, kept seven days. The fixture terminates its authority, respects protected lifetimes and removes its own disposable guests and namespace; the wrapper stops the daemon and GitHub discards the VM, local pool and all ephemeral credentials. The release, stock native workflow, and deployment systems are untouched.
