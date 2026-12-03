@@ -50,6 +50,7 @@ async fn failed_adoption_publication_keeps_process_and_pending_evidence() {
     assert_eq!(entry.snapshot().pid, pid);
     assert_eq!(entry.snapshot().state, state::RUNNING);
     assert!(entry.live.lock().unwrap().is_some());
+    super::egress::assert_diagnostic_egress(&h, "m_kept").await;
     assert!(!h
         .host
         .calls()

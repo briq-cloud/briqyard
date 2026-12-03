@@ -1,5 +1,85 @@
 use super::*;
 
+pub(super) async fn assert_diagnostic_egress(h: &Harness, id: &str) {
+    use axum::{body, http::Request, http::StatusCode};
+    use tower::ServiceExt;
+
+    assert!(h.m.recovery_fault().is_some());
+    let router = crate::api::router(Arc::new(crate::api::AppState {
+        mgr: h.m.clone(),
+        token: String::new(),
+        metrics_token: String::new(),
+        loopback: true,
+        openapi: "",
+        tls_fingerprint: String::new(),
+    }));
+    for path in ["/v1/egress-signals", "/v1/events"] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .body(body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body::to_bytes(response.into_body(), 8192).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<api::ApiError>(&body).unwrap().code,
+            "capacity"
+        );
+    }
+    let metrics = h.m.metrics();
+    assert!(metrics
+        .lines()
+        .any(|l| l == "briqyard_egress_detector_up 0"));
+    for reading in ["exact", "lower_bound", "none"] {
+        assert!(metrics
+            .lines()
+            .any(|l| l
+                == format!("briqyard_egress_detector_windows_total{{reading=\"{reading}\"}} 0")));
+    }
+    assert!(metrics.contains(&format!("briqyard_machine_state{{machine=\"{id}\"")));
+    for series in [
+        "internet_new_flows_total",
+        "internet_out_packets_total",
+        "internet_destinations",
+        "egress_signal",
+    ] {
+        assert!(
+            !metrics.contains(&format!("briqyard_machine_{series}{{machine=\"{id}\"")),
+            "published {series} without coverage"
+        );
+    }
+}
+
+#[tokio::test]
+async fn diagnostic_egress_does_not_measure_read_only_or_failed_backing_recovery() {
+    for read_only in [true, false] {
+        let h = harness("10.64.0.0/22", 4096).await;
+        let id = "m_unverified";
+        let entry = h.add(id, state::RUNNING, 256);
+        entry.rec.lock().unwrap().egress_tag = Some(97);
+        h.m.save(&entry).unwrap();
+        h.m.inner.machines.lock().unwrap().clear();
+        h.host.refuse_recovery.store(true, Relaxed);
+        if read_only {
+            h.m.load_records(true).unwrap();
+            let error = h.m.inner.vmm.initialize_recovery(&[]).await.unwrap_err();
+            h.m.recovery_failed("native recovery barrier", error);
+        } else {
+            h.m.load_backing_at_start().await.unwrap();
+        }
+        assert!(h.m.rules().unwrap().egress_tags.is_empty());
+        assert_eq!(h.stored(id).unwrap().egress_tag, Some(97));
+        assert_eq!(h.m.inner.egress_tags.lock().unwrap().high_water, 0);
+        assert!(h.egress_counter_tags().is_empty());
+        assert_diagnostic_egress(&h, id).await;
+    }
+}
+
 async fn fail_start_after_attach(h: &Harness) -> (api::Machine, u32) {
     let mut request = h.request("bad-config");
     request.start = Some(false);
@@ -341,6 +421,12 @@ async fn an_uncommitted_start_only_withholds_the_egress_snapshot() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = body::to_bytes(response.into_body(), 8192).await.unwrap();
     let snapshot: api::EgressSignals = serde_json::from_slice(&body).unwrap();
+    assert!(snapshot.raised.is_empty());
+    assert!(h
+        .m
+        .metrics()
+        .lines()
+        .any(|line| line == "briqyard_egress_detector_up 0"));
     assert_eq!(snapshot.log_id, events.log_id());
     assert_eq!(
         snapshot.seq,
