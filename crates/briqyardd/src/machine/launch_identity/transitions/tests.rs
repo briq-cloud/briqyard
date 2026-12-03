@@ -78,6 +78,7 @@ async fn reconciliation_preserves_terminal_exit_proof_and_error_observations() {
         };
         current.state = state::ERROR.into();
         current.error = "owned launch failed; confirmed exit".into();
+        current.egress_tag = Some(42);
         current.clone_origin.as_mut().unwrap().mapping_exited = true;
         h.m.inner
             .store
@@ -92,6 +93,7 @@ async fn reconciliation_preserves_terminal_exit_proof_and_error_observations() {
                 .unwrap();
         assert_eq!(recovered.state, state::ERROR);
         assert_eq!(recovered.error, current.error);
+        assert_eq!(recovered.egress_tag, current.egress_tag);
         assert!(recovered.clone_origin.as_ref().unwrap().mapping_exited);
         h.m.validate_launch_record(&recovered).unwrap();
     }

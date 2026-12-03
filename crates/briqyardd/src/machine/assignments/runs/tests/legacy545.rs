@@ -219,6 +219,46 @@ impl OldCurrent {
 }
 
 #[tokio::test]
+async fn legacy_observed_run_adopts_and_reloads_after_egress_tag_restoration() {
+    for checkpoint in [false, true] {
+        let (h, entry) = stopped(checkpoint).await;
+        h.m.launch_assigned_run(&entry, checkpoint).await.unwrap();
+        let id = entry.snapshot().id;
+        let current: Current = h.m.inner.store.get(RUNS, &id).unwrap().unwrap();
+        let historical = OldCurrent::observed(&current);
+        historical.check_current_wire();
+        let reader = historical.reader();
+        let mut machine = historical.target.clone();
+        machine.state = state::RUNNING.into();
+        assert_eq!(machine.egress_tag, None);
+        h.m.inner.store.put_durable(RUNS, &id, &historical).unwrap();
+        h.m.inner.store.put_durable(READERS, &id, &reader).unwrap();
+        h.m.inner
+            .store
+            .put_durable("machines", &id, &machine)
+            .unwrap();
+
+        restart(&h).unwrap();
+        h.m.restore_egress_tags().unwrap();
+        let entry = h.m.entry(&id).unwrap();
+        let tag = entry.snapshot().egress_tag.expect("legacy run gets a tag");
+        assert_eq!(h.stored(&id).unwrap().egress_tag, Some(tag));
+
+        h.m.publish_observed_run(&entry, false, None).await.unwrap();
+        let live = entry.live.lock().unwrap().clone().unwrap();
+        assert_eq!(live.pid, machine.pid);
+        assert_eq!(live.incarnation, machine.boot_incarnation);
+        assert!(entry.identity_trusted.load(Relaxed));
+
+        restart(&h).unwrap();
+        assert_eq!(h.m.entry(&id).unwrap().snapshot().egress_tag, Some(tag));
+        let loaded: Current = h.m.inner.store.get(RUNS, &id).unwrap().unwrap();
+        assert_eq!(loaded.authority_sha256().unwrap(), reader.current_sha256);
+        assert_eq!(loaded.target.egress_tag, None);
+    }
+}
+
+#[tokio::test]
 async fn independent_545_reader_and_interrupted_observation_recover_then_upgrade_exactly() {
     for checkpoint in [false, true] {
         for boundary in 0..4 {
