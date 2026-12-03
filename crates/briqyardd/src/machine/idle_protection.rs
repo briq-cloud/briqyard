@@ -378,6 +378,36 @@ mod tests {
     }
 
     #[test]
+    fn a_drained_full_legacy_store_accepts_the_next_pinned_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let target = target();
+        for n in 0..4_096 {
+            let admission = format!("legacy_{n}");
+            let receipt = serde_json::json!({
+                "admission": admission,
+                "targets": [&target],
+                "expires_at_ms": 50_000 + n,
+            });
+            std::fs::write(
+                store.dir(KIND).join(format!("{admission}.json")),
+                serde_json::to_vec(&receipt).unwrap(),
+            )
+            .unwrap();
+        }
+        let mut protection = Protection::load(&store).unwrap();
+        assert_eq!(protection.receipts.len(), MAX_RECEIPTS);
+        protection.settle_drained();
+        protection
+            .accept(&store, "pinned", &[target], 70_000)
+            .unwrap();
+        let reopened = Protection::load(&store).unwrap();
+        assert_eq!(reopened.ends["m_test"], 70_000);
+        assert!(reopened.receipts.contains_key("pinned"));
+        assert!(reopened.receipts.len() < MAX_RECEIPTS);
+    }
+
+    #[test]
     fn exact_receipt_is_idempotent_and_rebuilds_the_maximum() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
