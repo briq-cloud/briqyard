@@ -88,6 +88,14 @@ pub struct NamespaceQuota {
     pub namespace: String,
     pub quota: Quota,
     pub used: QuotaUse,
+    /// Compared with the version in `PUT /v1/namespaces/{id}/quota/at/{version}`. Changes on
+    /// every write and when a namespace is deleted and made again. 0 from a host without versions.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub version: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// `PUT /v1/namespaces/{id}/gateway`: the namespace's gateway, a machine the daemon runs while a

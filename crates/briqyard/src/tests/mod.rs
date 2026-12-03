@@ -35,6 +35,7 @@ struct Seen {
     path: String,
     authorization: Option<String>,
     content_type: Option<String>,
+    if_match: Option<String>,
     body: String,
 }
 
@@ -67,6 +68,7 @@ async fn answer(State(stub): State<Arc<Stub>>, req: Request) -> axum::response::
             .unwrap_or_default(),
         authorization: header(&req, "authorization"),
         content_type: header(&req, "content-type"),
+        if_match: header(&req, "if-match"),
         body: String::new(),
     };
     let data = axum::body::to_bytes(req.into_body(), 1 << 20)

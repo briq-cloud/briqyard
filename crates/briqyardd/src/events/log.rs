@@ -10,6 +10,12 @@ pub(super) struct Log {
     /// file kept): a cursor before it misses lines; one at or past it misses none, even on a
     /// seq no line carries.
     pub(super) pruned: u64,
+    /// The last seq whose line is on disk: a cursor a read hands out never goes past it, so a
+    /// seq that was spent without a line, and given out again after a restart, is above every
+    /// cursor a reader holds.
+    pub(super) written: u64,
+    #[cfg(test)]
+    pub(super) dir_sync_fails: bool,
     /// The newest file, open for appending.
     pub(super) open: Option<(String, std::fs::File)>,
     /// Events logged since the daemon started, by type and reason, folded ones included:
@@ -65,6 +71,40 @@ pub(super) fn cut_torn_tail(p: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The identity of the log in `dir`: read from `log_id`, or made there when the log has none
+/// (a new directory, or a host from before it). `had_events`: the directory holds a log whose
+/// readers hold seqs, which a new identity tells to start again, so it is warned about.
+pub(super) fn log_id(dir: &Path, had_events: bool) -> Result<String> {
+    let p = dir.join("log_id");
+    let read = std::fs::read_to_string(&p);
+    if let Ok(text) = &read {
+        let id = text.trim();
+        if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(id.to_owned());
+        }
+    }
+    if read.is_ok() || had_events {
+        tracing::warn!(
+            file = %p.display(),
+            "event log identity missing or unreadable: a new one is made, readers of the old one start again"
+        );
+    }
+    let id = hex::encode(rand::random::<[u8; 16]>());
+    let tmp = dir.join("log_id.tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("write {}", tmp.display()))?;
+    f.write_all(id.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, &p).with_context(|| format!("write {}", p.display()))?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(id)
+}
+
 /// A message as kept: at most `MAX_MESSAGE` bytes, cut on a character.
 pub(super) fn bounded(mut s: String) -> String {
     if s.len() > MAX_MESSAGE {
@@ -94,6 +134,10 @@ impl Log {
                 .mode(0o600)
                 .open(&p)
                 .with_context(|| format!("open {}", p.display()))?;
+            // The new file's name is in the directory's record before a line is, or a crash
+            // takes the file and the lines acknowledged in it.
+            self.sync_dir()
+                .with_context(|| format!("sync {}", self.dir.display()))?;
             self.open = Some((key.clone(), f));
         }
         let (_, f) = self.open.as_mut().expect("opened above");
@@ -111,7 +155,16 @@ impl Log {
         });
         file.lines += 1;
         file.last = e.seq;
+        self.written = self.written.max(e.seq);
         Ok(())
+    }
+
+    fn sync_dir(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.dir_sync_fails {
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
+        std::fs::File::open(&self.dir).and_then(|d| d.sync_all())
     }
 
     pub(super) fn oldest(&self) -> u64 {
@@ -119,7 +172,8 @@ impl Log {
     }
 
     /// Logs a line with the next seq and sends it to the watchers; its seq. A log that cannot
-    /// be written is warned about and the event still goes out: the seq is not taken back.
+    /// be written is warned about and the event does not go out: it is announced to no one, but
+    /// the seq is spent, so the version of what changed still moves with it.
     pub(super) fn line(
         &mut self,
         tx: &broadcast::Sender<api::Event>,
@@ -144,6 +198,7 @@ impl Log {
         };
         if let Err(err) = self.append(&e) {
             tracing::warn!(seq = e.seq, reason = e.reason, err = %err, "event not written");
+            return self.seq;
         }
         // Under the lock: watchers get the events in seq order.
         let _ = tx.send(e);
@@ -206,12 +261,7 @@ mod tests {
         ev.emit(Ev::normal(reason::CREATED, "a"));
         ev.emit(Ev::normal(reason::STARTED, "b"));
         drop(ev);
-        let file = std::fs::read_dir(dir.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+        let file = ndjson_files(dir.path()).remove(0);
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(&file)
@@ -230,13 +280,152 @@ mod tests {
     }
 
     #[test]
+    fn a_reason_filter_keeps_the_reasons_listed_and_none_keeps_every_one() {
+        let (_dir, ev) = open();
+        ev.emit(Ev::normal(reason::CREATED, "a"));
+        ev.emit(Ev::normal(reason::STARTED, "b"));
+        ev.emit(Ev::warning(reason::BOOT_FAILED, "c"));
+        ev.emit(Ev::normal(reason::STOPPED, "d"));
+        let by = |reasons: &[&str], since, limit| {
+            let f = Filter {
+                reasons: reasons.iter().map(|r| r.to_string()).collect(),
+                ..Default::default()
+            };
+            ev.read(since, &f, limit).unwrap()
+        };
+        let seqs = |p: &Page| p.events.iter().map(|e| e.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(&by(&[], 0, 100)), [1, 2, 3, 4]);
+        assert_eq!(seqs(&by(&["started", "stopped"], 0, 100)), [2, 4]);
+        assert_eq!(seqs(&by(&["boot_failed"], 0, 100)), [3]);
+        assert_eq!(seqs(&by(&["boot_failed"], 3, 100)), Vec::<u64>::new());
+        // A full page's cursor is its last event, a short one's the log's last seq.
+        let page = by(&["started", "stopped"], 0, 1);
+        assert_eq!((seqs(&page), page.next), (vec![2], 2));
+        let rest = by(&["started", "stopped"], page.next, 1);
+        assert_eq!((seqs(&rest), rest.next), (vec![4], 4));
+        let none = by(&["destroyed"], 0, 100);
+        assert_eq!((seqs(&none), none.next), (vec![], 4));
+        // With the type, both must hold.
+        let f = Filter {
+            kind: Some("warning".into()),
+            reasons: vec!["started".into(), "boot_failed".into()],
+            ..Default::default()
+        };
+        assert_eq!(ev.read(0, &f, 100).unwrap().events.len(), 1);
+    }
+
+    #[test]
+    fn a_line_not_written_is_announced_to_no_one_and_no_cursor_is_handed_past_it() {
+        let (dir, ev) = open();
+        ev.emit(Ev::normal(reason::CREATED, "a"));
+        ev.emit(Ev::normal(reason::STARTED, "b"));
+        let mut watcher = ev.inner.tx.subscribe();
+        ev.refuse_lines();
+        // The seq is spent, so what changed still moves its version; the line is not on disk
+        // and no one is told of it.
+        assert_eq!(ev.emit(Ev::normal(reason::STOPPED, "c")), Some(3));
+        assert!(watcher.try_recv().is_err(), "nothing went out");
+        let page = ev.read(0, &Filter::default(), 100).unwrap();
+        assert_eq!((all(&ev, 0), page.next), (vec![1, 2], 2));
+        // A reader that holds the cursor it was given, across a restart that gives seq 3 out
+        // again for another event, receives it.
+        let cursor = page.next;
+        drop(ev);
+        let ev = Events::open(dir.path()).unwrap();
+        assert_eq!(ev.emit(Ev::normal(reason::DESTROYED, "d")), Some(3));
+        let after = ev.read(cursor, &Filter::default(), 100).unwrap();
+        assert_eq!(
+            after
+                .events
+                .iter()
+                .map(|e| (e.seq, e.reason.as_str()))
+                .collect::<Vec<_>>(),
+            [(3, "destroyed")]
+        );
+    }
+
+    #[test]
+    fn a_new_hours_file_is_not_written_to_before_its_directory_is_synced() {
+        let (dir, ev) = open();
+        ev.emit_at(Ev::normal(reason::CREATED, "a"), t("2026-10-28T10:05:00Z"));
+        ev.inner.log.lock().unwrap().dir_sync_fails = true;
+        // The next hour's file: its creation is not certain, so no line goes into it.
+        ev.emit_at(Ev::normal(reason::STARTED, "b"), t("2026-10-28T11:05:00Z"));
+        assert_eq!(all(&ev, 0), [1]);
+        assert_eq!(ev.read(0, &Filter::default(), 10).unwrap().next, 1);
+        // Once the directory can be synced the file is the one lines go to.
+        ev.inner.log.lock().unwrap().dir_sync_fails = false;
+        ev.emit_at(Ev::normal(reason::STOPPED, "c"), t("2026-10-28T11:06:00Z"));
+        assert_eq!(all(&ev, 0), [1, 3]);
+        drop(ev);
+        assert_eq!(all(&Events::open(dir.path()).unwrap(), 0), [1, 3]);
+    }
+
+    #[test]
+    fn the_cursor_of_an_empty_or_short_filtered_page_stays_at_the_last_line_written() {
+        let (_dir, ev) = open();
+        ev.emit(Ev::normal(reason::CREATED, "a"));
+        ev.emit(Ev::normal(reason::STARTED, "b"));
+        ev.refuse_lines();
+        ev.emit(Ev::normal(reason::STOPPED, "c"));
+        ev.emit(Ev::normal(reason::STARTED, "d"));
+        let only = |reasons: &[&str], since| {
+            let f = Filter {
+                reasons: reasons.iter().map(|r| r.to_string()).collect(),
+                ..Default::default()
+            };
+            ev.read(since, &f, 100).unwrap()
+        };
+        let short = only(&["started"], 0);
+        assert_eq!((short.events.len(), short.next), (1, 2), "a short page");
+        let empty = only(&["started"], 2);
+        assert_eq!((empty.events.len(), empty.next), (0, 2), "an empty page");
+        let none = only(&["destroyed"], 0);
+        assert_eq!((none.events.len(), none.next), (0, 2), "nothing matched");
+    }
+
+    #[test]
+    fn the_log_has_an_identity_that_lives_as_long_as_its_directory() {
+        let (dir, ev) = open();
+        let id = ev.log_id().to_owned();
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+        ev.emit(Ev::normal(reason::CREATED, "a"));
+        drop(ev);
+        // The same log read back is the same log.
+        let ev = Events::open(dir.path()).unwrap();
+        assert_eq!(ev.log_id(), id);
+        assert_eq!(all(&ev, 0), [1]);
+        // Another directory is another log, whatever its seq has reached.
+        let (_other, fresh) = open();
+        assert_ne!(fresh.log_id(), id);
+        // A directory with events and no identity (a host from before it) gets one and keeps it.
+        drop(ev);
+        std::fs::remove_file(dir.path().join("log_id")).unwrap();
+        let ev = Events::open(dir.path()).unwrap();
+        let made = ev.log_id().to_owned();
+        assert_ne!(made, id);
+        drop(ev);
+        assert_eq!(Events::open(dir.path()).unwrap().log_id(), made);
+        // A file that is not an identity is made again, never trusted.
+        std::fs::write(dir.path().join("log_id"), "not an id").unwrap();
+        let ev = Events::open(dir.path()).unwrap();
+        assert_eq!(ev.log_id().len(), 32);
+        assert_eq!(
+            all(&ev, 0),
+            [1],
+            "its events are not read as the identity's"
+        );
+    }
+
+    #[test]
     fn a_clock_that_steps_back_stays_in_the_newest_file() {
         let (dir, ev) = open();
         logged_at(&ev, "2026-10-20T15:00:00Z", 1);
         logged_at(&ev, "2026-10-20T14:00:00Z", 1);
-        let names: Vec<String> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        let names: Vec<String> = ndjson_files(dir.path())
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["2026-10-20T15.ndjson"]);
         assert_eq!(all(&ev, 0), [1, 2]);

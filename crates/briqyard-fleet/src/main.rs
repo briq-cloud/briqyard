@@ -206,6 +206,17 @@ impl AppState {
         Ok(c)
     }
 
+    /// A client for a host that follows no redirect, for a write that must go where it was sent.
+    fn client_without_redirects(&self, h: &HostRec) -> reqwest::Result<reqwest::Client> {
+        let b = client_builder().redirect(reqwest::redirect::Policy::none());
+        if h.tls_fingerprint.is_empty() {
+            return b.build();
+        }
+        b.use_preconfigured_tls(api::tls::pinned_client(&h.tls_fingerprint))
+            .https_only(true)
+            .build()
+    }
+
     /// Writes the registry (ADR 0043, 0119). Writes take turns, and each encodes the registry
     /// when its turn comes: what it writes holds every change made before it was called, so a
     /// later write never lands an older registry. A caller returns `Ok` only with its change
@@ -684,6 +695,10 @@ fn namespace_routes(prefix: &str) -> Router<Arc<AppState>> {
             &format!("{prefix}/:id/quota"),
             get(get_quota).put(set_quota),
         )
+        .route(
+            &format!("{prefix}/:id/quota/at/:version"),
+            put(set_quota_at),
+        )
         .route(&format!("{prefix}/:id/warm-pools"), get(warm_pools))
         .route(&format!("{prefix}/:id/warm-catalog"), get(warm_catalog))
         .route(
@@ -801,6 +816,7 @@ impl IntoResponse for Refusal {
             request_id: String::new(),
             machine: None,
             oldest: None,
+            quota: None,
         })
         .expect("ApiError serializes");
         if let (Some(fields), Some(map)) = (self.extra, body.as_object_mut()) {

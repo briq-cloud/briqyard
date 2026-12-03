@@ -109,6 +109,11 @@ pub mod reason {
     ];
 }
 
+/// The header of every events answer: the identity of the log the seqs belong to (ADR 0161).
+/// A seq goes up within one identity and means nothing under another. A fleet-wide read names
+/// each host's, `<host>:<log>,…`.
+pub const LOG_HEADER: &str = "x-briqyard-log";
+
 /// Something that happened on a host (ADR 0019). `GET /v1/events`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {

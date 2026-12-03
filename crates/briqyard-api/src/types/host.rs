@@ -350,6 +350,10 @@ pub struct Status {
     /// is false, never inferred from a version.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub gateway_policy_v1: bool,
+    /// Serves `PUT /v1/namespaces/{id}/quota/at/{version}` and returns a version with the quota
+    /// (ADR 0161). Absent means unsupported; never infer support from the host version.
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub quota_version_v1: bool,
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub named_memory_fork_v1: bool,
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
@@ -457,6 +461,9 @@ pub struct ApiError {
     /// With `gone`: the oldest event seq the host still keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest: Option<u64>,
+    /// With `conflict` when the version in a quota `PUT` path is stale: the quota as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<Box<NamespaceQuota>>,
 }
 
 /// Durable upgrade observations. A phase without a terminal observation is ambiguous.

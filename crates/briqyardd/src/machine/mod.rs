@@ -140,6 +140,13 @@ pub enum MError {
     /// Past a limit of the namespace's quota (ADR 0025).
     #[error("{0}")]
     Quota(String),
+    /// A quota `PUT` whose `If-Match` is not the quota's version: the quota as it is.
+    #[error("the quota is at version {}, not the one asked", .0.version)]
+    QuotaMoved(Box<api::NamespaceQuota>),
+    /// A quota revision whose directory sync did not succeed (yet): it is not certified, to a
+    /// reader or a writer, until a later sync does. Retry.
+    #[error("the quota's last revision is not durable yet: {0}")]
+    QuotaUnsynced(String),
     #[error("the namespace still has machines")]
     NamespaceInUse,
     #[error("a machine of the namespace runs through its gateway")]
@@ -181,8 +188,23 @@ pub enum MError {
     Other(anyhow::Error),
 }
 
+/// A name a failed rename left unresolved, refused until a restart: 503 `quota_unsynced`.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct UnresolvedRename(String);
+
+impl From<UnresolvedRename> for MError {
+    fn from(fenced: UnresolvedRename) -> Self {
+        MError::QuotaUnsynced(fenced.0)
+    }
+}
+
 impl From<anyhow::Error> for MError {
     fn from(e: anyhow::Error) -> Self {
+        let e = match e.downcast::<UnresolvedRename>() {
+            Ok(fenced) => return fenced.into(),
+            Err(e) => e,
+        };
         match e.downcast::<NamespaceProtected>() {
             Ok(p) => MError::NamespaceProtected(p),
             Err(e) => MError::Other(e),
@@ -574,6 +596,11 @@ pub struct NamespaceRec {
     /// What the namespace may hold (ADR 0025); none set: no limit.
     #[serde(default)]
     pub quota: api::Quota,
+    /// What a quota `PUT`'s `If-Match` compares: it starts at a random number when the
+    /// namespace is made, so a version read before a delete never matches the namespace made
+    /// again, and goes one up with every write. 0 on a record that had none.
+    #[serde(default)]
+    pub quota_version: u64,
 }
 
 /// A namespace as the manager holds it: its record and the subnet its index names, checked
@@ -980,6 +1007,16 @@ struct Inner {
     namespace_turns: templates::sandbox::Turns,
     /// Readers admit machines or change namespaces; deletion owns the write guard through teardown.
     namespace_lifecycle: tokio::sync::RwLock<()>,
+    /// One quota write at a time: its version is compared, the record written and the version
+    /// returned under it, so two writers of one version never both succeed.
+    quota_writes: tokio::sync::Mutex<()>,
+    /// The namespaces whose last quota revision was published before its directory sync
+    /// succeeded: they answer QuotaUnsynced until one does.
+    quota_unsynced: Mutex<std::collections::HashSet<String>>,
+    /// The two names of a rename whose records could not all be written: they answer
+    /// QuotaUnsynced until the daemon restarts, which resolves which one holds the quota.
+    /// Never cleared by a sync.
+    rename_unresolved: Mutex<std::collections::HashSet<String>>,
     /// The backup store, the gate of scheduled backups, the holders (ADR 0023).
     backups: Backups,
     /// Boots run at once; see `boots_at_once`.

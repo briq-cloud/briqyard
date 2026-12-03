@@ -33,6 +33,28 @@ impl Harness {
 }
 
 #[tokio::test]
+async fn a_state_change_whose_line_could_not_be_written_still_moves_the_version() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let m = h.m.create_made(h.request("web")).await.unwrap();
+    h.m.inner.events.refuse_lines();
+    let stopped =
+        h.m.stop(&m.id, Duration::from_secs(1), false, None)
+            .await
+            .unwrap();
+    assert!(
+        stopped.version > m.version,
+        "the version moved with the state"
+    );
+    assert!(
+        h.reasons(&m.id).iter().all(|r| r != "stopped"),
+        "and no line says so"
+    );
+    let stale = h.m.start(&m.id, Some(m.version)).await;
+    assert!(matches!(stale, Err(MError::Moved(_))), "{stale:?}");
+}
+
+#[tokio::test]
 async fn each_transition_is_an_event_and_moves_the_version() {
     let h = harness("10.64.0.0/22", 4096).await;
     h.ready().await;

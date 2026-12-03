@@ -165,6 +165,75 @@ impl Client {
         body: Option<&impl serde::Serialize>,
         timeout: Option<Duration>,
     ) -> Result<reqwest::Response> {
+        let resp = self.send_unchecked(method, path, body, timeout).await?;
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        Err(refusal(resp).await)
+    }
+
+    /// A quota written only at a version (ADR 0161), by the route that has the version in its
+    /// path: a server that lacks the route, or lost the capability after it was read, answers
+    /// an unknown route and writes nothing, where an `If-Match` it did not know would be
+    /// ignored. No fallback to the plain route.
+    pub(super) async fn put_quota_at(
+        &self,
+        path: &str,
+        quota: &api::Quota,
+    ) -> Result<reqwest::Response> {
+        let mut check = self
+            .http
+            .get(format!("{}/v1/status", self.base))
+            .timeout(Duration::from_secs(10));
+        if let Some(token) = &self.token {
+            check = check.bearer_auth(token);
+        }
+        let response = check.send().await?;
+        if !response.status().is_success() {
+            return Err(refusal(response).await);
+        }
+        let status: serde_json::Value = response.json().await?;
+        if status["quota_version_v1"] != true {
+            return Err(unsupported_quota_version());
+        }
+        let resp = self
+            .send_unchecked(reqwest::Method::PUT, path, Some(quota), Some(CALL_TIMEOUT))
+            .await?;
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(anyhow!(
+                "{status}: the server redirected the conditional quota write, which is not followed, so it is not known whether it was written; read the quota and retry"
+            ));
+        }
+        let json = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("json"));
+        let text = resp.text().await?;
+        match serde_json::from_str::<api::ApiError>(&text) {
+            Ok(e) => Err(Refused(e).into()),
+            Err(_) if matches!(status.as_u16(), 404 | 405) && (text.trim().is_empty() || !json) => {
+                Err(unsupported_quota_version())
+            }
+            Err(_) if matches!(status.as_u16(), 404 | 405) => Err(anyhow!(
+                "{status}: an answer to the quota write that is no answer of the API, so it is not known whether the route is there; read the quota and retry: {}",
+                text.trim()
+            )),
+            Err(_) => Err(anyhow!("{status}: {}", text.trim())),
+        }
+    }
+
+    async fn send_unchecked(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&impl serde::Serialize>,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response> {
         let machine_mutation = (method == reqwest::Method::POST && path == "/v1/machines")
             || (method == reqwest::Method::PATCH && path.starts_with("/v1/machines/"));
         let gateway_update = method == reqwest::Method::PUT
@@ -218,10 +287,7 @@ impl Client {
             .send()
             .await
             .with_context(|| format!("request {}", self.base))?;
-        if resp.status().is_success() {
-            return Ok(resp);
-        }
-        Err(refusal(resp).await)
+        Ok(resp)
     }
 
     /// A machine a create answered `creating` (ADR 0048), once it runs: `/wait` again while
@@ -332,6 +398,19 @@ pub(super) async fn refusal(resp: reqwest::Response) -> anyhow::Error {
     }
 }
 
+/// The server cannot write a quota at a version: the API's own code for it.
+fn unsupported_quota_version() -> anyhow::Error {
+    Refused(api::ApiError {
+        error: "server does not support conditional quota writes".into(),
+        code: "capability_unsupported".into(),
+        request_id: String::new(),
+        machine: None,
+        oldest: None,
+        quota: None,
+    })
+    .into()
+}
+
 /// A refusal the API explained: what the caller may read its code from.
 #[derive(Debug)]
 pub(super) struct Refused(api::ApiError);
@@ -415,7 +494,11 @@ pub(super) fn fingerprint_arg(s: &str) -> Result<String, String> {
 /// The HTTP client: pinned to a daemon's certificate (https only), or the web PKI's.
 pub(super) fn http_client(tls_fingerprint: Option<&str>) -> Result<reqwest::Client> {
     // Each call has its own deadline (`CALL_TIMEOUT`); a watch has none.
-    let b = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    // A redirect is never followed: a write sent on to another route would not be the one asked
+    // for (a conditional quota write that lands on the plain route is not conditional).
+    let b = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
     let b = match tls_fingerprint {
         Some(fp) => b
             .use_preconfigured_tls(api::tls::pinned_client(fp))

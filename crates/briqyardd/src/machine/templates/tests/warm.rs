@@ -241,7 +241,7 @@ async fn slot_is_identity_configured_paused_and_fully_reserved_before_claim() {
         1024,
         "claim transfers ownership without releasing physical memory"
     );
-    assert_eq!(h.m.quota("t1").unwrap().used.memory_mb, 512);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.memory_mb, 512);
     h.host_calls();
     let retry =
         h.m.claim_warm_pool("t1", "tools", claim("worker", "request1"))
@@ -251,6 +251,87 @@ async fn slot_is_identity_configured_paused_and_fully_reserved_before_claim() {
     assert!(!h.host_calls().iter().any(|c| c.starts_with("boot ")
         || c.starts_with("resume")
         || c.starts_with("clone-activate")));
+}
+
+#[tokio::test]
+async fn a_hold_refuses_a_claim_before_anything_is_written_and_a_normal_quota_does_not() {
+    let (h, builder) = pool(1).await;
+    let e = fill(&h).await;
+    let builder_state = h.m.get(&builder.id).unwrap().state;
+    let slot_name = e.snapshot().name;
+    h.host_calls();
+    let hold = api::Quota {
+        memory_mb: Some(0),
+        ..Default::default()
+    };
+    h.m.set_quota("t1", hold, None).await.unwrap();
+    let refused =
+        h.m.claim_warm_pool("t1", "tools", claim("worker", "request1"))
+            .await;
+    assert!(matches!(refused, Err(MError::Quota(_))), "{refused:?}");
+    let slot = e.snapshot();
+    assert!(slot.warm_slot.unwrap().claimed.is_none(), "nothing claimed");
+    assert_eq!(slot.name, slot_name, "nothing renamed");
+    assert_eq!(h.m.warm_pools("t1").unwrap()[0].claimed, 0);
+    assert!(!h
+        .host_calls()
+        .iter()
+        .any(|c| c.starts_with("clone-activate")
+            || c.starts_with("boot ")
+            || c.starts_with("resume")));
+    assert_eq!(
+        h.m.get(&builder.id).unwrap().state,
+        builder_state,
+        "what runs is left"
+    );
+    // Under a quota with room, the same claim is as it ever was.
+    let room = api::Quota {
+        memory_mb: Some(1024),
+        ..Default::default()
+    };
+    h.m.set_quota("t1", room, None).await.unwrap();
+    let made =
+        h.m.claim_warm_pool("t1", "tools", claim("worker", "request1"))
+            .await
+            .unwrap();
+    assert!(made.ready);
+}
+
+#[tokio::test]
+async fn a_hold_acknowledged_before_the_receipt_is_written_refuses_the_claim() {
+    let (h, builder) = pool(1).await;
+    let e = fill(&h).await;
+    let builder_state = h.m.get(&builder.id).unwrap().state;
+    let slot_name = e.snapshot().name;
+    h.host_calls();
+    h.pause_warm_barrier("warm_claim_receipt");
+    let manager = h.m.clone();
+    let claiming = tokio::spawn(async move {
+        manager
+            .claim_warm_pool("t1", "tools", claim("worker", "request1"))
+            .await
+    });
+    h.wait_warm_barrier().await;
+    // The claim is past everything but its receipt: a hold acknowledged now is seen by it.
+    let hold = api::Quota {
+        memory_mb: Some(0),
+        ..Default::default()
+    };
+    h.m.set_quota("t1", hold, None).await.unwrap();
+    h.end_warm_barrier();
+    let refused = claiming.await.unwrap();
+    assert!(matches!(refused, Err(MError::Quota(_))), "{refused:?}");
+    let slot = e.snapshot();
+    assert!(slot.warm_slot.unwrap().claimed.is_none(), "nothing claimed");
+    assert_eq!(slot.name, slot_name, "nothing renamed");
+    assert_eq!(h.m.warm_pools("t1").unwrap()[0].claimed, 0, "no receipt");
+    assert!(!h
+        .host_calls()
+        .iter()
+        .any(|c| c.starts_with("clone-activate")
+            || c.starts_with("boot ")
+            || c.starts_with("resume")));
+    assert_eq!(h.m.get(&builder.id).unwrap().state, builder_state);
 }
 
 #[tokio::test]
@@ -359,6 +440,7 @@ async fn quota_refusal_and_drain_keep_full_reservations_without_cold_fallback() 
             machines: Some(2),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();
@@ -413,7 +495,7 @@ async fn unconfirmed_paused_ownership_retains_quota_and_blocks_refill() {
     assert!(commits_memory(&e.snapshot()));
     h.m.warm_step().await;
     assert_eq!(h.m.inner.machines.lock().unwrap().len(), 2);
-    assert_eq!(h.m.quota("t1").unwrap().used.memory_mb, 512);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.memory_mb, 512);
     assert!(matches!(
         h.m.claim_warm_pool("t1", "tools", claim("worker", "key"))
             .await,
@@ -430,7 +512,7 @@ async fn draining_unused_slots_releases_capacity_and_readers() {
     h.m.warm_step().await;
     assert!(h.m.entry(&id).is_err());
     assert!(h.m.clone_readers().unwrap().is_empty());
-    assert_eq!(h.m.quota("t1").unwrap().used.memory_mb, 256);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.memory_mb, 256);
 }
 
 #[tokio::test]
@@ -494,6 +576,7 @@ async fn warm_root_disk_charge_is_admitted_before_record_and_survives_claim_and_
             disk_gb: Some(root),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();
@@ -518,7 +601,7 @@ async fn warm_root_disk_charge_is_admitted_before_record_and_survives_claim_and_
     assert_eq!(quota_need(&e.snapshot(), false), before);
     h.refuse_clone_exit(false);
     h.m.destroy(&made.id, None).await.unwrap();
-    assert_eq!(h.m.quota("t1").unwrap().used.disk_gb, 0);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.disk_gb, 0);
 }
 
 #[tokio::test]
@@ -645,7 +728,7 @@ async fn paused_resident_stats_report_physical_use_and_warm_state_without_resumi
     let e = fill(&h).await;
     let r = e.snapshot();
     let reserved = h.m.usage().0.memory_mb;
-    let quota = h.m.quota("t1").unwrap().used.memory_mb;
+    let quota = h.m.quota("t1").await.unwrap().used.memory_mb;
     h.set_cgroup(
         &r.id,
         Some(fc::CgroupUse {
@@ -685,7 +768,7 @@ async fn paused_resident_stats_report_physical_use_and_warm_state_without_resumi
         && line.ends_with("state=\"warm\"} 1")));
     assert!(metrics.contains("briqyard_machines{state=\"warm\"} 1"));
     assert_eq!(h.m.usage().0.memory_mb, reserved);
-    assert_eq!(h.m.quota("t1").unwrap().used.memory_mb, quota);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.memory_mb, quota);
     assert_eq!(e.snapshot().pid, r.pid);
     assert_eq!(e.snapshot().clone_origin.unwrap().stage, CloneStage::Paused);
     assert!(!h

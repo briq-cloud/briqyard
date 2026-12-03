@@ -92,7 +92,7 @@ async fn assigned_stage_adoption_proves_continuity_before_trust_or_active_public
             committed(&h.m.inner.machines.lock().unwrap()).0.memory_mb,
             host.memory_mb
         );
-        assert_eq!(h.m.quota("destination").unwrap().used.machines, 1);
+        assert_eq!(h.m.quota("destination").await.unwrap().used.machines, 1);
         let calls = h.host_calls();
         no_cleanup_or_cold_launch(&calls);
         let quarantine = calls
@@ -314,7 +314,7 @@ async fn assigned_adoption_requires_durable_receipt_and_post_resume_credentials(
         }
         assert!(h.pool.zfs.exists(&record.root_dataset()).await.unwrap());
         assert_eq!(
-            h.m.quota("destination").unwrap().used.memory_mb,
+            h.m.quota("destination").await.unwrap().used.memory_mb,
             record.size.memory_mb
         );
     }

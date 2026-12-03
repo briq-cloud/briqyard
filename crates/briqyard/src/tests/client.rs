@@ -57,6 +57,213 @@ async fn the_client_sends_the_token_and_the_body() {
 }
 
 #[tokio::test]
+async fn a_write_on_a_version_goes_to_the_route_of_that_version_and_another_to_the_plain_one() {
+    let (url, stub) = stub(vec![
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"quota_version_v1":true}"#,
+        ),
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"namespace":"t1","version":42}"#,
+        ),
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"namespace":"t1","version":43}"#,
+        ),
+    ])
+    .await;
+    let c = client(&url, None);
+    let q = api::Quota {
+        machines: Some(1),
+        ..Default::default()
+    };
+    c.put_quota_at("/v1/namespaces/t1/quota/at/41?region=gra", &q)
+        .await
+        .unwrap();
+    c.send(
+        reqwest::Method::PUT,
+        "/v1/namespaces/t1/quota",
+        Some(&q),
+        None,
+    )
+    .await
+    .unwrap();
+    let seen = stub.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        3,
+        "a status read before the conditional write only"
+    );
+    assert_eq!(seen[0].path, "/v1/status");
+    assert_eq!(seen[1].path, "/v1/namespaces/t1/quota/at/41?region=gra");
+    assert_eq!(
+        seen[1].if_match, None,
+        "the version is in the path, not a header"
+    );
+    assert_eq!(seen[2].path, "/v1/namespaces/t1/quota");
+}
+
+#[tokio::test]
+async fn a_write_on_a_version_is_refused_by_a_server_that_would_ignore_it() {
+    let (url, stub) = stub(vec![(
+        StatusCode::OK,
+        JSON.to_vec(),
+        r#"{"version":"0.2.21"}"#,
+    )])
+    .await;
+    let c = client(&url, None);
+    let q = api::Quota {
+        machines: Some(1),
+        ..Default::default()
+    };
+    let e = c
+        .put_quota_at("/v1/namespaces/t1/quota/at/41", &q)
+        .await
+        .unwrap_err();
+    assert!(refused_with(&e, "capability_unsupported"), "{e}");
+    let seen = stub.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "no write was sent");
+    assert_eq!(seen[0].method, "GET");
+}
+
+#[tokio::test]
+async fn a_404_that_says_json_and_is_no_api_error_is_not_a_missing_route() {
+    let q = api::Quota {
+        machines: Some(1),
+        ..Default::default()
+    };
+    let (url, seen) = stub(vec![
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"quota_version_v1":true}"#,
+        ),
+        (
+            StatusCode::NOT_FOUND,
+            JSON.to_vec(),
+            r#"{"message":"not here"}"#,
+        ),
+    ])
+    .await;
+    let e = client(&url, None)
+        .put_quota_at("/v1/namespaces/t1/quota/at/41", &q)
+        .await
+        .unwrap_err();
+    assert!(!refused_with(&e, "capability_unsupported"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("not known whether the route is there"),
+        "{e}"
+    );
+    assert_eq!(seen.seen.lock().unwrap().len(), 2);
+    // A page that is no JSON is a route that is not there.
+    let (url, _) = stub(vec![
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"quota_version_v1":true}"#,
+        ),
+        (StatusCode::NOT_FOUND, vec![], "<html>nope</html>"),
+    ])
+    .await;
+    let e = client(&url, None)
+        .put_quota_at("/v1/namespaces/t1/quota/at/41", &q)
+        .await
+        .unwrap_err();
+    assert!(refused_with(&e, "capability_unsupported"), "{e}");
+}
+
+#[tokio::test]
+async fn a_redirected_conditional_write_is_not_followed() {
+    let q = api::Quota {
+        machines: Some(1),
+        ..Default::default()
+    };
+    let (url, seen) = stub(vec![
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"quota_version_v1":true}"#,
+        ),
+        (
+            StatusCode::TEMPORARY_REDIRECT,
+            vec![("location", "/v1/namespaces/t1/quota")],
+            "",
+        ),
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"namespace":"t1","version":43}"#,
+        ),
+    ])
+    .await;
+    let c = Client {
+        base: url.trim_end_matches('/').to_string(),
+        token: None,
+        http: crate::client::http_client(None).unwrap(),
+    };
+    let e = c
+        .put_quota_at("/v1/namespaces/t1/quota/at/41", &q)
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("not known whether it was written"),
+        "{e}"
+    );
+    assert!(!refused_with(&e, "capability_unsupported"), "{e}");
+    let seen = seen.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "the plain route was never asked");
+}
+
+#[tokio::test]
+async fn an_ingress_rolled_back_after_its_status_was_read_writes_nothing() {
+    let q = api::Quota {
+        machines: Some(1),
+        ..Default::default()
+    };
+    for bare in [StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED] {
+        let (url, stub) = stub(vec![
+            (
+                StatusCode::OK,
+                JSON.to_vec(),
+                r#"{"quota_version_v1":true}"#,
+            ),
+            (bare, vec![], ""),
+        ])
+        .await;
+        let e = client(&url, None)
+            .put_quota_at("/v1/namespaces/t1/quota/at/41", &q)
+            .await
+            .unwrap_err();
+        assert!(refused_with(&e, "capability_unsupported"), "{bare}: {e}");
+        assert_eq!(stub.seen.lock().unwrap().len(), 2);
+    }
+    // A 404 the API explained is its own: the namespace is not there.
+    let (url, _) = stub(vec![
+        (
+            StatusCode::OK,
+            JSON.to_vec(),
+            r#"{"quota_version_v1":true}"#,
+        ),
+        (
+            StatusCode::NOT_FOUND,
+            JSON.to_vec(),
+            r#"{"error":"namespace not found","code":"not_found"}"#,
+        ),
+    ])
+    .await;
+    let e = client(&url, None)
+        .put_quota_at("/v1/namespaces/t1/quota/at/41", &q)
+        .await
+        .unwrap_err();
+    assert!(refused_with(&e, "not_found"), "{e}");
+}
+
+#[tokio::test]
 async fn a_run_waits_for_its_create_again_and_again_and_keeps_its_host() {
     let m = |state: &str, host: &str| {
         serde_json::to_string(&api::Machine {

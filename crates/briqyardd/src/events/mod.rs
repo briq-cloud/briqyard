@@ -1,7 +1,8 @@
 //! Events (ADR 0019): what happened on this host, in one append-only log. An event is a line
 //! of `state/events/<hour>.ndjson`, appended and synced under the log's lock, then sent to the
 //! watchers; `seq` is one more per event and never reused. Repeats of a use, a refusal or a
-//! readiness flip within `FOLD_MINUTES` of its line are folded into one later line.
+//! readiness flip within `FOLD_MINUTES` of its line are folded into one later line. The log has an
+//! identity (ADR 0161), made with it and kept beside it.
 
 use anyhow::{Context, Result};
 use briqyard_api::{self as api, event, reason};
@@ -87,6 +88,8 @@ pub struct Filter {
     pub namespace: Option<String>,
     pub machine: Option<String>,
     pub kind: Option<String>,
+    /// Any of these reasons; none given keeps every reason.
+    pub reasons: Vec<String>,
 }
 
 impl Filter {
@@ -95,11 +98,13 @@ impl Filter {
         is(&self.namespace, &e.namespace)
             && is(&self.machine, &e.machine_id)
             && is(&self.kind, &e.kind)
+            && (self.reasons.is_empty() || self.reasons.contains(&e.reason))
     }
 }
 
 /// Events after a cursor, oldest first, and the cursor to read on from: the last one returned
-/// when the page is full, else the log's last seq.
+/// when the page is full, else the log's last seq or the last line written, whichever is lower:
+/// a cursor is never past a line on disk.
 #[derive(Debug, Default, PartialEq)]
 pub struct Page {
     pub events: Vec<api::Event>,
@@ -121,6 +126,9 @@ pub struct Events {
 }
 
 struct Shared {
+    /// Random, made when the log was: a reader that sees another one knows its seqs mean
+    /// nothing here.
+    log_id: String,
     log: Mutex<Log>,
     tx: broadcast::Sender<api::Event>,
     /// Set when the daemon goes down: every watch ends.
@@ -153,6 +161,7 @@ pub fn last_line(code: &str, why: &str) -> String {
         request_id: String::new(),
         machine: None,
         oldest: None,
+        quota: None,
     };
     serde_json::to_string(&e).unwrap_or_default() + "\n"
 }

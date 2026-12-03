@@ -134,7 +134,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
             MachineCmd::Describe { id } => {
                 let m: api::Machine = c.call(GET, &format!("/v1/machines/{id}"), NONE).await?;
                 // By its namespace: through a fleet, that is the machine's host.
-                let path = events_path(Some(&m.namespace), Some(&m.id), false);
+                let path = events_path(Some(&m.namespace), Some(&m.id), None, None, false);
                 let (mut evs, _) = c.events(&path, None).await?;
                 let keep = evs.len().saturating_sub(20);
                 print!("{}", describe(&m, &evs.split_off(keep)));
@@ -657,6 +657,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                 disk_gb,
                 region,
                 cpu_millis,
+                if_match,
             } => {
                 let q = api::Quota {
                     machines,
@@ -665,12 +666,25 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                     disk_gb,
                     cpu_millis,
                 };
+                if q == api::Quota::default() && if_match.is_some() {
+                    bail!("--if-match is for a write: give a limit");
+                }
                 let shown: api::NamespaceQuota = if q == api::Quota::default() {
                     c.call(GET, &format!("/v1/namespaces/{id}/quota"), NONE)
                         .await?
                 } else {
-                    let path = namespace_put_path(&id, "quota", region.as_deref());
-                    c.call(PUT, &path, Some(&q)).await?
+                    let sent = match if_match {
+                        Some(at) => {
+                            let what = format!("quota/at/{at}");
+                            let path = namespace_put_path(&id, &what, region.as_deref());
+                            c.put_quota_at(&path, &q).await?
+                        }
+                        None => {
+                            let path = namespace_put_path(&id, "quota", region.as_deref());
+                            c.send(PUT, &path, Some(&q), Some(CALL_TIMEOUT)).await?
+                        }
+                    };
+                    serde_json::from_str(&sent.text().await?)?
                 };
                 print_json(&shown)
             }
@@ -696,10 +710,18 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
         Cmd::Events {
             namespace,
             machine,
+            reason,
+            host,
             since,
             watch,
         } => {
-            let path = events_path(namespace.as_deref(), machine.as_deref(), watch);
+            let path = events_path(
+                namespace.as_deref(),
+                machine.as_deref(),
+                reason.as_deref(),
+                host.as_deref(),
+                watch,
+            );
             print!("{}", events_table(&[]));
             if watch {
                 let path = with_since(&path, since.as_deref().unwrap_or(""));

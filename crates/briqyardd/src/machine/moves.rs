@@ -303,8 +303,13 @@ impl Manager {
             }
             used.push(o.host_num as u32);
         }
-        let held = self.namespace_use(machines, &t.rec.id);
-        if let Some(x) = over_quota(&t.rec.id, &t.rec.quota, &held, &quota_need(r, starting)) {
+        if let Some(x) = self.quota_over(
+            machines,
+            &t.rec.id,
+            &api::Size::default(),
+            &quota_need(r, starting),
+            t.rec.quota,
+        ) {
             let ev = x.event(format!("move of {} refused: {x}", r.name));
             self.inner.events.emit(ev.namespace(&t.rec.id));
             return Err(MError::Quota(x.to_string()));
@@ -323,6 +328,11 @@ impl Manager {
         namespace: &str,
         at: Option<u64>,
     ) -> Result<(Record, bool), MError> {
+        // Before the namespace and machine locks, as a quota write takes it: a conditional
+        // write racing the move is judged before it or after it, never in between.
+        let _quota = self.inner.quota_writes.lock().await;
+        self.refuse_unresolved_rename(source)?;
+        self.refuse_unresolved_rename(namespace)?;
         let _creating = self.inner.namespace_create.lock().await;
         let _turns = e.lock_once_stopped(true).await;
         self.settle_stopped_update(e)?;
@@ -400,13 +410,25 @@ impl Manager {
         };
         // The new record first, the old one last: a crash between leaves both, and the next
         // start keeps the one a machine names (`drop_renamed_leftovers`).
-        self.inner
+        let durable = self
+            .inner
             .store
-            .put_durable(crate::store::NAMESPACES, namespace, &t.rec)?;
-        self.rehome_records(e)?;
-        self.inner
-            .store
-            .delete_durable(crate::store::NAMESPACES, &from)?;
+            .put_durable(crate::store::NAMESPACES, namespace, &t.rec)
+            .and_then(|()| self.rehome_records(e))
+            .and_then(|()| {
+                self.inner
+                    .store
+                    .delete_durable(crate::store::NAMESPACES, &from)
+            });
+        if let Err(error) = durable {
+            // Which of the two names a restart keeps depends on what reached the disk, and no
+            // sync of this process says: neither answers about its quota until a restart
+            // resolves it (`drop_renamed_leftovers`).
+            let mut unresolved = self.inner.rename_unresolved.lock().unwrap();
+            unresolved.insert(namespace.to_owned());
+            unresolved.insert(from);
+            return Err(error.into());
+        }
         self.after_move(e, &from, &r.ip, false);
         self.refresh_dns(&t);
         self.save_execution_publication(e)?;

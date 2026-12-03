@@ -71,6 +71,12 @@ fn quota() {
         "used": {"machines": 1, "memory_mb": 512, "vcpus": 1, "disk_gb": 0}
     }));
     assert_eq!(t.used.memory_mb, 512);
+    assert_eq!(t.version, 0, "a host with no versions answers none");
+    let t: NamespaceQuota = same(json!({
+        "namespace": "t1", "quota": {}, "version": 4503599627370497u64,
+        "used": {"machines": 0, "memory_mb": 0, "vcpus": 0, "disk_gb": 0}
+    }));
+    assert_eq!(t.version, 4503599627370497);
     assert!(serde_json::from_value::<Quota>(json!({"machines": -1})).is_err());
 }
 

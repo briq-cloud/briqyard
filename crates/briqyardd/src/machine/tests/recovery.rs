@@ -70,6 +70,7 @@ async fn a_namespace_outside_the_range_is_refused_at_load() {
         subnet_index: 4,
         created_at: Utc::now(),
         quota: api::Quota::default(),
+        quota_version: 1,
     };
     h.m.inner
         .store

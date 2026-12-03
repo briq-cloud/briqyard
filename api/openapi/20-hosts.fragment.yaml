@@ -46,6 +46,7 @@
       properties:
         namespace: { type: string }
         quota: { $ref: "#/components/schemas/Quota" }
+        version: { type: integer, minimum: 0, description: "the version compared by `PUT /v1/namespaces/{id}/quota/at/{version}` (ADR 0161): moved by every write of the quota, and never the same for a namespace deleted and made again; 0 from a host that predates it" }
         used:
           type: object
           required: [machines, memory_mb, vcpus, disk_gb]
@@ -267,6 +268,7 @@
           description: "Serving daemon or central-fleet identity; loaded input hash is captured at startup, not reread from disk. Absent on older runtimes or unresolved daemon recovery. Not a maintenance permit."
         egress_siblings_v1: { type: boolean, default: false, description: "explicit support for via-mode sibling access; absent means unsupported, never inferred from version" }
         gateway_policy_v1: { type: boolean, default: false, description: "explicit support for gateway loaded-policy readback and the bound-machine fence (ADR 0143); absent means unsupported, never inferred from version. A daemon without it ignores the new fields, so a caller MUST require true before sending `policy` or `egress.gateway_policy`" }
+        quota_version_v1: { type: boolean, default: false, description: "the host serves `PUT /v1/namespaces/{id}/quota/at/{version}` and returns a `version` with the quota (ADR 0161); absent means unsupported, never inferred from version. The fleet refuses a conditional write to a host that does not say it, 409 `capability_unsupported`, without forwarding the write" }
         prepared_upgrade_v1: { type: boolean, default: false, description: "fleet with embedded bootstrap only: upgrade prepares with unchanged admission, withdraws only at activation, honors stay_draining on success and checks require_ready at ownership (ADR 0136). Callers MUST require true before sending stay_draining; older fleets ignore unknown request fields" }
         placement_admission_v1: { type: boolean, default: false, description: "fleet: it serves `/v1/namespaces/{namespace}/admissions/{request_id}` (ADR 0128); absent means the route is not there (404), never capacity" }
         placement_spill_v1: { type: boolean, default: false, description: "fleet: the admission body accepts `spill_when_busy` (ADR 0130); absent means it does not, and the body is refused" }
@@ -487,12 +489,15 @@
       type: object
       properties:
         error: { type: string }
-        code: { type: string, enum: [invalid, path_refused, pool_empty, not_found, conflict, not_running, not_ready, bad_state, boot_failed, capacity, quota, namespace_in_use, namespace_protected, gateway_in_use, gateway, other_host, gone, unauthorized, unknown_host, tls_mismatch, host_unreachable, host_down, registry, pool_key, backup, internal, timeout] }
+        code: { type: string, enum: [invalid, path_refused, pool_empty, not_found, conflict, not_running, not_ready, bad_state, boot_failed, capacity, quota, namespace_in_use, namespace_protected, gateway_in_use, gateway, other_host, gone, unauthorized, unknown_host, tls_mismatch, host_unreachable, host_down, registry, pool_key, backup, internal, timeout, capability_unsupported, quota_unsynced] }
         request_id: { type: string }
         machine:
           allOf: [{ $ref: "#/components/schemas/Machine" }]
           description: "with `boot_failed`, the machine left in state `error`; with `conflict` on a stale `If-Match`, the machine as it is"
         oldest: { type: integer, description: "with `gone`: the oldest event seq kept" }
+        quota:
+          allOf: [{ $ref: "#/components/schemas/NamespaceQuota" }]
+          description: "with `conflict` when the version in a quota `PUT` path is stale: the quota as it is"
     LoadedConfigIdentity:
       oneOf:
         - type: object

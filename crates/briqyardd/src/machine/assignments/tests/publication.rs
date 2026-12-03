@@ -205,5 +205,5 @@ async fn live_completed_assignment_publication_still_requires_exact_receipt_and_
         .is_err());
     assert!(h.host_calls().is_empty());
     assert!(h.m.destination_assignment_owns(&assigned.id).unwrap());
-    assert_eq!(h.m.quota("destination").unwrap().used.machines, 1);
+    assert_eq!(h.m.quota("destination").await.unwrap().used.machines, 1);
 }

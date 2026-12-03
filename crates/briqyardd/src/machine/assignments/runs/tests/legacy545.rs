@@ -284,7 +284,7 @@ async fn independent_545_reader_and_interrupted_observation_recover_then_upgrade
             let entry = h.m.entry(&id).unwrap();
             assert!(!entry.identity_trusted.load(Relaxed));
             assert_eq!(
-                h.m.quota("destination").unwrap().used.memory_mb,
+                h.m.quota("destination").await.unwrap().used.memory_mb,
                 recovered.target.size.memory_mb
             );
             *entry.live.lock().unwrap() = Some(live.clone());
@@ -301,7 +301,7 @@ async fn independent_545_reader_and_interrupted_observation_recover_then_upgrade
                 terminal.target.launch_identity,
                 recovered.target.launch_identity
             );
-            assert_eq!(h.m.quota("destination").unwrap().used.memory_mb, 0);
+            assert_eq!(h.m.quota("destination").await.unwrap().used.memory_mb, 0);
             h.m.plan_assigned_run(&entry, false).await.unwrap();
         }
     }

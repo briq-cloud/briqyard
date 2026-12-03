@@ -155,6 +155,9 @@ impl Manager {
             namespace_reserved: Mutex::new(HashMap::new()),
             namespace_turns: Default::default(),
             namespace_lifecycle: tokio::sync::RwLock::new(()),
+            quota_writes: tokio::sync::Mutex::new(()),
+            quota_unsynced: Mutex::new(Default::default()),
+            rename_unresolved: Mutex::new(Default::default()),
             backups,
             boot_gate: tokio::sync::Semaphore::new(boots_at_once as usize),
             boots_at_once,
@@ -375,7 +378,13 @@ impl Manager {
 
     pub(super) fn load_records(&self, read_only: bool) -> Result<()> {
         let st = &self.inner.store;
-        for rec in st.list::<NamespaceRec>(crate::store::NAMESPACES)? {
+        for mut rec in st.list::<NamespaceRec>(crate::store::NAMESPACES)? {
+            if rec.quota_version == 0 && !read_only {
+                // A record from before quota versions: a reader can only hold a version
+                // above 0, so it gets one, written as any quota write is.
+                rec.quota_version = quotas::fresh_quota_version();
+                st.put_durable(crate::store::NAMESPACES, &rec.id, &rec)?;
+            }
             let subnet = self.inner.range.subnet(rec.subnet_index).with_context(|| {
                 format!(
                     "namespace {}: widen network.range back, or remove the namespace",
@@ -389,6 +398,20 @@ impl Manager {
                 .insert(rec.id.clone(), Namespace::new(rec, subnet));
         }
         if !read_only {
+            // A record read here may be one a crash left renamed and not synced: every
+            // namespace answers about its quota only once a sync of the directory has worked.
+            if let Err(e) = st.sync_dir(crate::store::NAMESPACES) {
+                tracing::warn!(error = %format!("{e:#}"), "namespaces directory sync failed at startup");
+                let ids: Vec<_> = self
+                    .inner
+                    .namespaces
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect();
+                self.inner.quota_unsynced.lock().unwrap().extend(ids);
+            }
             self.recover_assigned_runs()?;
             self.recover_destination_assignments()?;
             self.recover_launch_transitions()?;

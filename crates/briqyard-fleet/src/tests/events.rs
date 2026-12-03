@@ -50,10 +50,16 @@ async fn a_scoped_read_goes_to_one_host_with_its_own_cursor() {
         "{body}"
     );
     // The host's refusal passes through: a cursor past its log.
-    let (s, _, body) = call(&f.st, "GET", "/v1/events?namespace=t1&since=9", "api", None).await;
+    let (s, headers, body) =
+        call(&f.st, "GET", "/v1/events?namespace=t1&since=9", "api", None).await;
     assert_eq!(
         (s, json(&body)["code"].as_str()),
         (StatusCode::GONE, Some("gone"))
+    );
+    assert_eq!(
+        headers[api::LOG_HEADER],
+        "log-d1",
+        "a refusal names the log too"
     );
 }
 
@@ -175,4 +181,124 @@ async fn if_match_is_passed_to_the_host() {
     assert_eq!(resp.status(), StatusCode::OK);
     // To the call it was sent with, not to the search for the machine's host before it.
     assert_eq!(*ds[0].stub.if_match.lock().unwrap(), ["7"]);
+}
+
+#[tokio::test]
+async fn every_events_answer_carries_the_identity_of_the_log_it_came_from() {
+    let (f, ds) = fleet_with_daemons(2).await;
+    ds[0].stub.add("t1", "web", 512);
+    poll_static_hosts_once(&f.st).await;
+    ds[0].stub.log(1, "t1", "created");
+    ds[1].stub.log(2, "t2", "created");
+    // A scoped read: the host's, as it gave it.
+    let (_, headers, _) = call(&f.st, "GET", "/v1/events?namespace=t1", "api", None).await;
+    assert_eq!(headers[api::LOG_HEADER], "log-d1");
+    let (_, headers, _) = call(&f.st, "GET", "/v1/events?host=d2", "api", None).await;
+    assert_eq!(headers[api::LOG_HEADER], "log-d2");
+    // Every host: each one's, named, in the cursor's form.
+    let (s, headers, _) = call(&f.st, "GET", "/v1/events", "api", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(headers[api::LOG_HEADER], "d1:log-d1,d2:log-d2");
+}
+
+#[tokio::test]
+async fn a_reason_filter_goes_to_the_hosts_as_it_came() {
+    let (f, ds) = fleet_with_daemons(2).await;
+    ds[0].stub.add("t1", "web", 512);
+    poll_static_hosts_once(&f.st).await;
+    for (at, reason) in [(1, "created"), (2, "started"), (3, "stopped")] {
+        ds[0].stub.log(at, "t1", reason);
+        ds[1].stub.log(at + 10, "t2", reason);
+    }
+    let seen = |body: &str| -> Vec<(String, String)> {
+        let page: api::EventsPage = serde_json::from_str(body).unwrap();
+        page.events
+            .into_iter()
+            .map(|e| (e.host, e.reason))
+            .collect()
+    };
+    // Every host: the list on each host's query, the cursor each host's own.
+    let (s, _, body) = call(
+        &f.st,
+        "GET",
+        "/v1/events?reason=started,stopped",
+        "api",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let got = seen(&body);
+    assert_eq!(got.len(), 4);
+    assert!(
+        got.iter().all(|(_, r)| r == "started" || r == "stopped"),
+        "{got:?}"
+    );
+    assert_eq!(
+        ds[1].stub.calls().last().unwrap(),
+        "GET /v1/events?since=0&reason=started,stopped"
+    );
+    assert_eq!(
+        serde_json::from_str::<api::EventsPage>(&body).unwrap().next,
+        "d1:3,d2:3"
+    );
+    // One namespace's host.
+    let (_, _, body) = call(
+        &f.st,
+        "GET",
+        "/v1/events?namespace=t1&reason=created",
+        "api",
+        None,
+    )
+    .await;
+    assert_eq!(seen(&body), [(String::new(), "created".to_string())]);
+    assert_eq!(
+        ds[0].stub.calls().last().unwrap(),
+        "GET /v1/events?namespace=t1&reason=created"
+    );
+}
+
+#[tokio::test]
+async fn a_host_read_is_that_hosts_events_on_its_own_cursor() {
+    let (f, ds) = fleet_with_daemons(2).await;
+    ds[0].stub.log(1, "t1", "created");
+    ds[1].stub.log(2, "t2", "created");
+    ds[1].stub.log(3, "t2", "started");
+    ds[1].stub.log(4, "t2", "stopped");
+    let (s, headers, body) = call(
+        &f.st,
+        "GET",
+        "/v1/events?host=d2&since=1&reason=started,stopped",
+        "api",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(headers["x-briqyard-host"], "d2");
+    let page: api::EventsPage = serde_json::from_str(&body).unwrap();
+    let got: Vec<(&str, u64)> = page
+        .events
+        .iter()
+        .map(|e| (e.host.as_str(), e.seq))
+        .collect();
+    assert_eq!(
+        got,
+        [("", 2), ("", 3)],
+        "the host's own seqs, no host on each"
+    );
+    assert_eq!(page.next, "3", "the host's cursor, not the fleet's");
+    assert_eq!(
+        ds[1].stub.calls().last().unwrap(),
+        "GET /v1/events?since=1&reason=started,stopped",
+        "the host is the fleet's: it goes no further"
+    );
+    assert!(!ds[0]
+        .stub
+        .calls()
+        .iter()
+        .any(|c| c.starts_with("GET /v1/events")));
+    // A host that is not one, and a cursor past its log, as for any scoped read.
+    let (s, _, body) = call(&f.st, "GET", "/v1/events?host=d9", "api", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    let (s, _, _) = call(&f.st, "GET", "/v1/events?host=d1&since=9", "api", None).await;
+    assert_eq!(s, StatusCode::GONE);
 }

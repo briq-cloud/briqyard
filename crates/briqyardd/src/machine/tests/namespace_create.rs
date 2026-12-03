@@ -4,7 +4,7 @@
 use super::*;
 
 /// The bridge step of a create is held; the DNS socket is not needed.
-fn serve_all(h: &Harness) {
+pub(super) fn serve_all(h: &Harness) {
     let range = &h.m.inner.range;
     for i in 0..range.count() {
         h.m.inner
@@ -47,6 +47,34 @@ fn bridges_made(h: &Harness) -> usize {
         .iter()
         .filter(|c| c.starts_with("ensure_bridge"))
         .count()
+}
+
+#[tokio::test]
+async fn a_queued_namespace_lookup_checks_the_rename_fence_before_returning_or_reserving() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("existing");
+    serve_all(&h);
+    for name in ["missing", "existing"] {
+        let picking = h.m.inner.namespace_create.lock().await;
+        let ensure = h.m.ensure_namespace(name);
+        tokio::pin!(ensure);
+        assert!(futures::poll!(&mut ensure).is_pending(), "{name}");
+        h.m.inner
+            .rename_unresolved
+            .lock()
+            .unwrap()
+            .insert(name.into());
+        drop(picking);
+        assert!(
+            matches!(
+                ensure.await.map_err(MError::from),
+                Err(MError::QuotaUnsynced(_))
+            ),
+            "{name}"
+        );
+    }
+    assert!(h.m.namespace("missing").is_err());
+    assert_eq!(bridges_made(&h), 0);
 }
 
 #[tokio::test]

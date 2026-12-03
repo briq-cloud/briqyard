@@ -869,7 +869,7 @@ impl Manager {
     /// Gives the machine an address and registers it, within its namespace's quota (ADR 0025):
     /// a machine and its volume, and when its create starts it its size, which the host's
     /// memory must hold too (ADR 0048). Nothing on disk yet.
-    fn add_machine(
+    pub(super) fn add_machine(
         &self,
         mut rec: Record,
         t: &Namespace,
@@ -925,12 +925,12 @@ impl Manager {
                 used.push(r.host_num as u32);
             }
         }
-        let held = self.namespace_use(&machines, &rec.namespace);
-        if let Some(x) = over_quota(
+        if let Some(x) = self.quota_over(
+            &machines,
             &rec.namespace,
-            &t.rec.quota,
-            &held,
+            &api::Size::default(),
             &quota_need(&rec, false),
+            t.rec.quota,
         ) {
             drop(machines);
             let ev = x.event(format!("create of {} refused: {x}", rec.name));

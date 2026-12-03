@@ -315,6 +315,9 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             namespace_reserved: Mutex::new(HashMap::new()),
             namespace_turns: Default::default(),
             namespace_lifecycle: tokio::sync::RwLock::new(()),
+            quota_writes: tokio::sync::Mutex::new(()),
+            quota_unsynced: Default::default(),
+            rename_unresolved: Default::default(),
             backups,
             boot_gate: tokio::sync::Semaphore::new(2),
             boots_at_once: 2,
@@ -458,6 +461,7 @@ impl Harness {
                 subnet_index: idx,
                 created_at: Utc::now(),
                 quota: api::Quota::default(),
+                quota_version: 1,
             },
             self.m.inner.range.subnet(idx).unwrap(),
         );
@@ -626,4 +630,11 @@ pub(in crate::machine) async fn after_collected_frame() {
 #[cfg(test)]
 pub(crate) async fn channel_manager() -> Manager {
     harness("10.64.0.0/22", 4096).await.m
+}
+
+/// A manager and what keeps its directories alive: the harness, dropped at the test's end.
+#[cfg(test)]
+pub(crate) async fn kept_manager() -> (Manager, Box<dyn std::any::Any>) {
+    let h = harness("10.64.0.0/22", 4096).await;
+    (h.m.clone(), Box::new(h))
 }

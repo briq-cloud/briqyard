@@ -46,9 +46,13 @@ impl Events {
         let (tx, _) = broadcast::channel(WATCH_BUFFER);
         Ok(Self {
             inner: Arc::new(Shared {
+                log_id: log_id(dir, !files.is_empty())?,
                 log: Mutex::new(Log {
                     dir: dir.to_path_buf(),
                     seq,
+                    written: seq,
+                    #[cfg(test)]
+                    dir_sync_fails: false,
                     files,
                     pruned,
                     open: None,
@@ -59,6 +63,25 @@ impl Events {
                 closing: watch::channel(false).0,
             }),
         })
+    }
+
+    /// The identity of this log (ADR 0161), the same for as long as its directory lives.
+    pub fn log_id(&self) -> &str {
+        &self.inner.log_id
+    }
+
+    /// The disk refuses the lines that follow: the newest file can no longer be written.
+    #[cfg(test)]
+    pub(crate) fn refuse_lines(&self) {
+        let mut log = self.inner.log.lock().unwrap();
+        let key = log
+            .files
+            .keys()
+            .next_back()
+            .cloned()
+            .expect("a line was written");
+        let readonly = std::fs::File::open(path(&log.dir, &key)).unwrap();
+        log.open = Some((key, readonly));
     }
 
     /// The seq goes on from at least `seq`: a machine's record carries the seq of its last
@@ -116,6 +139,8 @@ impl Events {
             if !flip {
                 return None;
             }
+            // No line by design: the machine's record carries this seq, and a cursor never
+            // goes past a line, so a seq with none leaves `written` where it is.
             log.seq += 1;
             return Some(log.seq);
         }
@@ -178,9 +203,15 @@ impl Events {
 
     /// Up to `limit` events after `since` that the filter keeps (blocking: it reads files).
     pub fn read(&self, since: u64, f: &Filter, limit: usize) -> Result<Page> {
-        let (dir, files, last, pruned) = {
+        let (dir, files, last, durable, pruned) = {
             let log = self.inner.log.lock().unwrap();
-            (log.dir.clone(), log.files.clone(), log.seq, log.pruned)
+            (
+                log.dir.clone(),
+                log.files.clone(),
+                log.seq,
+                log.written,
+                log.pruned,
+            )
         };
         let oldest = files.values().next().map_or(last + 1, |f| f.first);
         check_since(since, pruned, oldest, last)?;
@@ -221,7 +252,11 @@ impl Events {
                 }
             }
         }
-        Ok(Page { events, next: last })
+        // Never past the last line on disk: a seq spent without one can be given out again.
+        Ok(Page {
+            events,
+            next: last.min(durable),
+        })
     }
 
     /// Removes whole hours older than `keep_days`, then the oldest hours while more than `max`
@@ -427,12 +462,12 @@ mod tests {
         assert_eq!(ev.emit(Ev::normal(reason::CREATED, "")), Some(41));
         // The files are the daemon's alone.
         use std::os::unix::fs::PermissionsExt;
-        let f = std::fs::read_dir(dir.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        for f in ndjson_files(dir.path())
+            .into_iter()
+            .chain([dir.path().join("log_id")])
+        {
+            assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]
@@ -500,8 +535,7 @@ mod tests {
         assert_eq!(all(&ev, 0), [7, 8, 9]);
         // The newest file stays, however old and however many: the last seq is in it.
         assert_eq!(ev.prune(t("2027-01-01T00:00:00Z"), 7, 1).unwrap(), 0);
-        let files = std::fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(files, 1);
+        assert_eq!(ndjson_files(dir.path()).len(), 1);
         drop(ev);
         let ev = Events::open(dir.path()).unwrap();
         assert_eq!(ev.emit(Ev::normal(reason::CREATED, "")), Some(10));
@@ -569,6 +603,28 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("watch again from since="));
+    }
+
+    #[tokio::test]
+    async fn a_watch_keeps_only_the_reasons_asked_in_its_backlog_and_after() {
+        let (_dir, ev) = open();
+        ev.emit(Ev::normal(reason::CREATED, "a"));
+        ev.emit(Ev::normal(reason::STOPPED, "b"));
+        let (tx, mut rx) = mpsc::channel(16);
+        let f = Filter {
+            reasons: vec!["stopped".into(), "destroyed".into()],
+            ..Default::default()
+        };
+        ev.watch(0, f, tx).await.unwrap();
+        ev.emit(Ev::normal(reason::STARTED, "c"));
+        ev.emit(Ev::normal(reason::DESTROYED, "d"));
+        for (seq, reason) in [(2, "stopped"), (4, "destroyed")] {
+            let e = next(&mut rx).await;
+            assert_eq!(
+                (e["seq"].as_u64(), e["reason"].as_str()),
+                (Some(seq), Some(reason))
+            );
+        }
     }
 
     #[tokio::test]

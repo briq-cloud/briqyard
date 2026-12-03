@@ -496,22 +496,26 @@ paths:
         "200": { description: "machines, by namespace then name", content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/TopMachine" } } } } }
   /v1/events:
     get:
-      summary: "What happened on the host, oldest first (ADR 0019): the events after `since`. With `watch=true`, those and then each new event as it is logged, kept open as NDJSON, one event per line, `{\"bookmark\": <seq>}` after 30 s of quiet (`WatchBookmark`: the last seq the watch looked at, matching or not; not an event), and a last line `{code, error}` when the watch ends (`lagged`: it fell more than 1,024 events behind; `shutdown`: the daemon goes down); watch again from the later of the last `seq` and the last `bookmark` received. Repeats of `session_opened`, `quota_exceeded`, `ready` and `not_ready` within 10 minutes of their line are folded into one later line with `count` and `first_at` (ADR 0047). Through the fleet: with `namespace`, from the namespace's host, else with `machine`, from the machine's host (`x-briqyard-host` names it, the cursor is its seq, a watch is streamed through); with neither, every host, never partial, merged by time with `host` on each event and a cursor `<host>:<seq>,…`; a watch of every host is refused (400)"
+      summary: "What happened on the host, oldest first (ADR 0019): the events after `since`. With `watch=true`, those and then each new event as it is logged, kept open as NDJSON, one event per line, `{\"bookmark\": <seq>}` after 30 s of quiet (`WatchBookmark`: the last seq the watch looked at, matching or not; not an event), and a last line `{code, error}` when the watch ends (`lagged`: it fell more than 1,024 events behind; `shutdown`: the daemon goes down); watch again from the later of the last `seq` and the last `bookmark` received. Repeats of `session_opened`, `quota_exceeded`, `ready` and `not_ready` within 10 minutes of their line are folded into one later line with `count` and `first_at` (ADR 0047). Through the fleet: with `namespace`, from the namespace's host, else with `machine`, from the machine's host (`x-briqyard-host` names it, the cursor is its seq, a watch is streamed through); with neither, every host, never partial, merged by time with `host` on each event and a cursor `<host>:<seq>,…`; a watch of every host is refused (400). `host` (fleet): that host's events alone, on its own cursor, as a read with `namespace` has it. Every answer, a watch included, names the identity of the event log in `x-briqyard-log` (ADR 0161): a seq goes up within one identity and means nothing under another, so a reader that sees a new one starts again; a fleet-wide read names each host's, `<host>:<log>,…`, and a host that predates it is left out"
       parameters:
         - { name: since, in: query, description: "a previous read's `next`; absent or 0, the oldest kept", schema: { type: string } }
         - { name: namespace, in: query, schema: { type: string } }
         - { name: machine, in: query, schema: { type: string } }
+        - { name: host, in: query, schema: { type: string }, description: "fleet: read this host alone; its own cursor, no `host` on each event. A daemon is one host and answers 400 `invalid`" }
+        - { name: reason, in: query, schema: { type: string }, description: "a comma-separated list of reasons: the events of any of them. A reason this daemon does not have is 400 `invalid`; a daemon that predates the filter ignores it, which its missing `x-briqyard-log` shows" }
         - { name: type, in: query, schema: { type: string, enum: [normal, warning] } }
         - { name: limit, in: query, schema: { type: integer, default: 500, maximum: 5000 } }
         - { name: watch, in: query, schema: { type: boolean, default: false } }
       responses:
         "200":
           description: a page, or with `watch` a stream
+          headers:
+            x-briqyard-log: { schema: { type: string }, description: "the identity of the event log the seqs belong to; fleet-wide, `<host>:<log>,…`" }
           content:
             application/json: { schema: { $ref: "#/components/schemas/EventsPage" } }
             application/x-ndjson: { schema: { oneOf: [{ $ref: "#/components/schemas/Event" }, { $ref: "#/components/schemas/WatchBookmark" }, { $ref: "#/components/schemas/ApiError" }] } }
         "400": { description: "`invalid`: a `since` that is not a cursor, a bad id or type; a fleet-wide watch" }
-        "404": { description: "`not_found` (fleet): the namespace or the machine is on no host; a destroyed machine's events are read with its namespace" }
+        "404": { description: "`not_found` (fleet): the namespace, the machine or the `host` is on no host; a destroyed machine's events are read with its namespace" }
         "410": { description: "`gone`: the events after `since` were removed, or `since` is past the host's last seq (its log began again); `oldest` is the oldest seq kept" }
   /v1/namespaces:
     get:
@@ -648,8 +652,9 @@ paths:
       responses:
         "200": { description: quota, content: { application/json: { schema: { $ref: "#/components/schemas/NamespaceQuota" } } } }
         "404": { description: "`not_found`: the host (through the fleet, any host) has no such namespace" }
+        "503": { description: "`quota_unsynced`: the last revision is not durable yet (its directory sync failed); retry" }
     put:
-      summary: "Put the namespace's quota, whole (the namespace too, when it has nothing yet). Checked at create, fork, restore and gateway put (machines, disk) and at each start's reservation (memory, vCPUs); a refusal is 403 `quota` and a `quota_exceeded` event. One under the use stops nothing. Through the fleet, to the namespace's host; a namespace with none is placed, in `region`"
+      summary: "Put the namespace's quota, whole (the namespace too, when it has nothing yet). Checked at create, fork, restore and gateway put (machines, disk) and at each start's reservation (memory, vCPUs); a refusal is 403 `quota` and a `quota_exceeded` event. One under the use stops nothing. Through the fleet, to the namespace's host; a namespace with none is placed, in `region`. It reads no condition: an `If-Match` on it is 400 `invalid`, and the conditional write is `PUT /v1/namespaces/{id}/quota/at/{version}` (ADR 0161). It is the only way to hold a namespace that does not exist yet"
       parameters:
         - { name: region, in: query, schema: { type: string }, description: "fleet: where to place a namespace that has no host yet" }
         - { name: placement_request_id, in: query, schema: { type: string }, description: "fleet: the id of a placement admission (ADR 0128); the request is checked against it, and ends its cancellation. A gateway `PUT` is the admission's `gateway`; a quota `PUT` consumes no requirement" }
@@ -660,7 +665,29 @@ paths:
             schema: { $ref: "#/components/schemas/Quota" }
       responses:
         "200": { description: quota, content: { application/json: { schema: { $ref: "#/components/schemas/NamespaceQuota" } } } }
-        "503": { description: "`capacity` (fleet): no host (of `region`) takes a new namespace" }
+        "400": { description: "`invalid`: an `If-Match` (the version is in the path of the conditional route); through the fleet, a body that is not a quota is the host's to refuse" }
+        "503": { description: "`capacity` (fleet): no host (of `region`) takes a new namespace; `quota_unsynced`: the write, or an earlier one, is not durable yet (its directory sync failed): nothing is certified, read or write again" }
+  /v1/namespaces/{id}/quota/at/{version}:
+    parameters:
+      - { $ref: "#/components/parameters/id" }
+      - { name: version, in: path, required: true, schema: { type: integer, minimum: 1 }, description: "the quota's `version`" }
+    put:
+      parameters:
+        - { name: region, in: query, schema: { type: string }, description: "fleet: the region of the namespace (a namespace with no host is 404, never placed)" }
+        - { name: placement_request_id, in: query, schema: { type: string }, description: "fleet: the id of a placement admission (ADR 0128); a quota `PUT` consumes no requirement" }
+      summary: "Put the namespace's quota only if it is at that version, the conditional write (ADR 0161): the comparison, the write and the version answered are one step, a write that waited its turn is judged when it runs, a version that moved is 409 `conflict` with the quota as it is in `quota`, and a namespace that does not exist is 404 and is not made, nor placed through the fleet. Served by a host and by the fleet's own ingress alike, and the form a client sends once the capability (`quota_version_v1`) is read: a server that does not have the route (older, or rolled back after its status was read) answers an unknown route (a 404 or 405 whose body is empty or not declared as JSON) and writes nothing, where a header form would be ignored and write (ADR 0027). The fleet writes a conditional quota to a host by this same route. An `If-Match` on it is not read"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Quota" }
+      responses:
+        "200": { description: quota, content: { application/json: { schema: { $ref: "#/components/schemas/NamespaceQuota" } } } }
+        "400": { description: "`invalid`: a version that is not a number above 0" }
+        "404": { description: "`not_found`: a namespace that does not exist; nothing was made" }
+        "409": { description: "`conflict`: the quota is at another version; `quota` is the quota as it is, nothing was written. Through the fleet, `capability_unsupported`: the write is not forwarded if the fleet cannot read `quota_version_v1: true` from the host's status. If the host advertised it but then answers the versioned route as unknown, the fleet returns the same code without retrying the plain route", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
+        "502": { description: "`host_unreachable` (fleet): the host answered the route 404 or 405 with a body declared as JSON that is no API error, or with a redirect (never followed), so it is not known whether the write happened; read the quota and retry. The fleet does not read the body of this route, it sends it to the host as JSON: a body that is not a quota is the host's to refuse (400, 415 or 422)" }
+        "503": { description: "`quota_unsynced`: the last revision is not durable yet; retry" }
   /v1/namespaces/{id}/unpin:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:

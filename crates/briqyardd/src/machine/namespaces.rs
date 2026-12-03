@@ -69,6 +69,7 @@ impl Manager {
         check_namespace_id(id)?;
         // Admission cannot pass the empty check while asynchronous bridge teardown is in flight.
         let _deleting = self.inner.namespace_lifecycle.write().await;
+        self.refuse_unresolved_rename(id)?;
         let t = match self.namespace_of(id) {
             Some(t) => t,
             None => return Ok(()),
@@ -109,6 +110,7 @@ impl Manager {
             .store
             .delete_durable(crate::store::NAMESPACES, id)?;
         self.inner.namespaces.lock().unwrap().remove(id);
+        self.inner.quota_unsynced.lock().unwrap().remove(id);
         self.finish_execution_mutation(&ticket)?;
         Ok(())
     }

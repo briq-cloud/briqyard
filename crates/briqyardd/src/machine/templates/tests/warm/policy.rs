@@ -110,14 +110,14 @@ async fn durable_paused_claim_can_finish_after_catalog_removal_and_pool_drain() 
     h.m.delete_warm_pool("t1", "tools").await.unwrap();
     h.m.warm_step().await;
     assert!(h.m.entry(&e.snapshot().id).is_ok());
-    let before = h.m.quota("t1").unwrap().used;
+    let before = h.m.quota("t1").await.unwrap().used;
     let made =
         h.m.claim_warm_pool("t1", "tools", claim("owned", "pending"))
             .await
             .unwrap();
     assert!(made.ready);
     assert_eq!(made.id, e.snapshot().id);
-    assert_eq!(h.m.quota("t1").unwrap().used, before);
+    assert_eq!(h.m.quota("t1").await.unwrap().used, before);
 }
 
 #[tokio::test]
@@ -343,7 +343,7 @@ async fn lowered_budget_and_catalog_removal_never_drain_claimed_slots() {
         }
         h.m.warm_step().await;
         assert!(h.m.get(&e.snapshot().id).unwrap().ready);
-        assert_eq!(h.m.quota("t1").unwrap().used.memory_mb, 512);
+        assert_eq!(h.m.quota("t1").await.unwrap().used.memory_mb, 512);
     }
 }
 
@@ -357,7 +357,7 @@ async fn pending_durable_receipt_reconstructs_ordinary_classification_without_re
     h.m.claim_warm_pool("t1", "tools", claim("worker", "intent"))
         .await
         .unwrap();
-    let full = h.m.quota("t1").unwrap().used;
+    let full = h.m.quota("t1").await.unwrap().used;
     {
         let mut r = e.rec.lock().unwrap();
         r.warm_slot.as_mut().unwrap().claimed = None;
@@ -370,7 +370,7 @@ async fn pending_durable_receipt_reconstructs_ordinary_classification_without_re
     let status = h.m.warm_catalog("t1").await.unwrap();
     assert_eq!(status.charged, api::WarmResources::default());
     assert_eq!(status.pools[0].claimed, 1);
-    assert_eq!(h.m.quota("t1").unwrap().used, full);
+    assert_eq!(h.m.quota("t1").await.unwrap().used, full);
     h.m.delete_warm_pool("t1", "tools").await.unwrap();
     h.m.warm_step().await;
     assert!(h.m.entry(&e.snapshot().id).is_ok());
@@ -564,7 +564,7 @@ async fn data_volume_budget_is_independent_and_retained_through_uncertain_cleanu
         mount: "/work".into(),
         from: None,
     });
-    let before = h.m.quota("t1").unwrap().used;
+    let before = h.m.quota("t1").await.unwrap().used;
     let status = h.m.warm_catalog("t1").await.unwrap();
     assert_eq!(status.budget.data_disk_gb, 0);
     assert_eq!(status.charged.data_disk_gb, 12);
@@ -585,7 +585,7 @@ async fn data_volume_budget_is_independent_and_retained_through_uncertain_cleanu
             Err(MError::Capacity(message)) if message.starts_with("budget:")
         ));
     }
-    assert_eq!(h.m.quota("t1").unwrap().used, before);
+    assert_eq!(h.m.quota("t1").await.unwrap().used, before);
 
     // Lowering the budget or demand cannot release a data liability before exit proof.
     h.m.inner.warm_policy.lock().unwrap().budget.data_disk_gb = 11;
@@ -596,7 +596,7 @@ async fn data_volume_budget_is_independent_and_retained_through_uncertain_cleanu
     let status = h.m.warm_catalog("t1").await.unwrap();
     assert_eq!(status.draining, 1);
     assert_eq!(status.charged.data_disk_gb, 12);
-    assert_eq!(h.m.quota("t1").unwrap().used, before);
+    assert_eq!(h.m.quota("t1").await.unwrap().used, before);
     assert!(h
         .m
         .metrics()
@@ -661,7 +661,7 @@ async fn durable_claim_transfers_data_charge_to_ordinary_without_releasing_names
         mount: "/work".into(),
         from: None,
     });
-    let before = h.m.quota("t1").unwrap().used;
+    let before = h.m.quota("t1").await.unwrap().used;
     // Existing durable claim receipt boundary, before the in-memory claimed marker.
     // This exercises accounting transfer only; no volume-bearing guest is resumed.
     let key = hex::encode(sha2::Sha256::digest(b"t1\0tools"));
@@ -681,7 +681,7 @@ async fn durable_claim_transfers_data_charge_to_ordinary_without_releasing_names
         h.m.warm_catalog("t1").await.unwrap().charged.data_disk_gb,
         0
     );
-    assert_eq!(h.m.quota("t1").unwrap().used, before);
+    assert_eq!(h.m.quota("t1").await.unwrap().used, before);
     assert!(h
         .m
         .metrics()
@@ -689,5 +689,5 @@ async fn durable_claim_transfers_data_charge_to_ordinary_without_releasing_names
     h.m.delete_warm_pool("t1", "tools").await.unwrap();
     h.m.warm_step().await;
     assert!(h.m.entry(&entry.snapshot().id).is_ok());
-    assert_eq!(h.m.quota("t1").unwrap().used, before);
+    assert_eq!(h.m.quota("t1").await.unwrap().used, before);
 }

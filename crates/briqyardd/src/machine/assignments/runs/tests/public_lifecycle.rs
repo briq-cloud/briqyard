@@ -306,13 +306,14 @@ async fn assigned_stopped_volume_growth_is_refused_by_namespace_disk_quota() {
         .await
         .unwrap();
     let volume_gb = before.volume.as_ref().unwrap().size_gb;
-    let held = h.m.quota("destination").unwrap().used.disk_gb;
+    let held = h.m.quota("destination").await.unwrap().used.disk_gb;
     h.m.set_quota(
         "destination",
         api::Quota {
             disk_gb: Some(held),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();
@@ -349,13 +350,14 @@ async fn assigned_running_volume_growth_is_refused_by_namespace_disk_quota() {
     bounded(h.m.start(&id, None)).await.unwrap();
     let current = entry.snapshot();
     let volume_gb = current.volume.as_ref().unwrap().size_gb;
-    let held = h.m.quota("destination").unwrap().used.disk_gb;
+    let held = h.m.quota("destination").await.unwrap().used.disk_gb;
     h.m.set_quota(
         "destination",
         api::Quota {
             disk_gb: Some(held),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();
@@ -413,6 +415,7 @@ async fn concurrent_assigned_volume_growths_reserve_namespace_quota_atomically()
             disk_gb: Some(3),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();
@@ -455,7 +458,7 @@ async fn concurrent_assigned_volume_growths_reserve_namespace_quota_atomically()
         .filter(Result::is_ok)
         .count();
     assert_eq!(successes, 1, "only one growth fits the remaining quota");
-    assert_eq!(h.m.quota(namespace).unwrap().used.disk_gb, 3);
+    assert_eq!(h.m.quota(namespace).await.unwrap().used.disk_gb, 3);
 }
 
 #[tokio::test]

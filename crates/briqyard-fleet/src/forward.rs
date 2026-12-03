@@ -26,8 +26,18 @@ pub(super) fn to_host(
     path: &str,
     headers: &HeaderMap,
 ) -> Result<reqwest::RequestBuilder, Refusal> {
+    request_on(st.client(host), host, method, path, headers)
+}
+
+fn request_on(
+    client: reqwest::Result<reqwest::Client>,
+    host: &HostRec,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<reqwest::RequestBuilder, Refusal> {
     let url = format!("{}{}", host.url.trim_end_matches('/'), path);
-    let client = st.client(host).map_err(|e| {
+    let client = client.map_err(|e| {
         err(
             StatusCode::BAD_GATEWAY,
             "host_unreachable",
@@ -82,6 +92,44 @@ pub(super) async fn forward(
     }
 }
 
+/// What a namespace PUT sends the host: the caller's bytes as they came (a gateway's, read by
+/// `forward` for the fields that need a capability), or the body of a conditional quota write,
+/// which the host validates and which meets none of that sniffing.
+pub(super) enum Outgoing {
+    Raw(Bytes),
+    QuotaAt(u64, Bytes),
+}
+
+/// A conditional quota `PUT` to a host (ADR 0161): the caller's body as it came, as JSON, to the
+/// route of its version, after the host's own word that it takes versions.
+pub(super) async fn forward_quota_at(
+    st: &AppState,
+    host: &HostRec,
+    path: &str,
+    body: Bytes,
+) -> Response {
+    if let Some(refused) = down(host) {
+        return refused;
+    }
+    if let Err(refusal) = require_quota_version(st, host).await {
+        return refusal.into_response();
+    }
+    let client = st.client_without_redirects(host);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    let req = match request_on(client, host, Method::PUT, path, &headers) {
+        Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
+        Err(refused) => return refused.into_response(),
+    };
+    match req.send().await {
+        Ok(resp) => relay(resp, host).await,
+        Err(e) => unreachable_host(host, e),
+    }
+}
+
 /// A request a host without gateway loaded-policy support would answer by silently dropping the
 /// fields that make it one (ADR 0143): a gateway put with a `policy`, a machine create or
 /// change naming `egress.gateway_policy`, a restore that leaves `egress` to the backup, which
@@ -109,15 +157,66 @@ pub(super) fn needs_gateway_policy(method: &Method, path: &str, body: &[u8]) -> 
             && doc["egress"].is_null())
 }
 
-/// The host's own word, asked now: a status that says `gateway_policy_v1: true`. Missing,
-/// false, unreadable or unanswered is unsupported, never inferred from a version or a stale
-/// heartbeat, and only the namespace's pinned host is asked.
+/// What a host's answer to the conditional route says about the route.
+#[derive(Debug, PartialEq)]
+pub(super) enum QuotaRoute {
+    /// An answer of the API: the route is there, whatever it refused.
+    Known,
+    /// An unknown route: a 404 or 405 that is empty or is no JSON (a router's own answer, a
+    /// proxy's page). Nothing was written.
+    Missing,
+    /// A 404 or 405 that says JSON and is not an API error: no telling what answered, so no
+    /// telling whether the route is there.
+    Unclear,
+}
+
+pub(super) fn quota_route(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> QuotaRoute {
+    if !matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    ) || serde_json::from_slice::<api::ApiError>(body).is_ok()
+    {
+        return QuotaRoute::Known;
+    }
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("json"));
+    if body.trim_ascii().is_empty() || !json {
+        return QuotaRoute::Missing;
+    }
+    QuotaRoute::Unclear
+}
+
+pub(super) async fn require_quota_version(st: &AppState, host: &HostRec) -> Result<(), Refusal> {
+    require_status_flag(
+        st,
+        host,
+        "quota_version_v1",
+        "conditional quota writes (If-Match)",
+    )
+    .await
+}
+
+/// The host's own word, asked now: a status that says `gateway_policy_v1: true`.
 pub(super) async fn require_gateway_policy(st: &AppState, host: &HostRec) -> Result<(), Refusal> {
+    require_status_flag(st, host, "gateway_policy_v1", "gateway loaded policies").await
+}
+
+/// The host's own word, asked now: a status that says `<flag>: true`. Missing, false,
+/// unreadable or unanswered is unsupported, never inferred from a version or a stale
+/// heartbeat, and only the namespace's pinned host is asked.
+async fn require_status_flag(
+    st: &AppState,
+    host: &HostRec,
+    flag: &str,
+    what: &str,
+) -> Result<(), Refusal> {
     let unsupported = || {
         err(
             StatusCode::CONFLICT,
             "capability_unsupported",
-            format!("host {} does not support gateway loaded policies", host.id),
+            format!("host {} does not support {what}", host.id),
         )
     };
     let asked = to_host(st, host, Method::GET, "/v1/status", &HeaderMap::new())?
@@ -135,7 +234,7 @@ pub(super) async fn require_gateway_policy(st: &AppState, host: &HostRec) -> Res
         .await
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    match status.is_some_and(|doc| doc["gateway_policy_v1"] == true) {
+    match status.is_some_and(|doc| doc[flag] == true) {
         true => Ok(()),
         false => Err(unsupported()),
     }
@@ -147,6 +246,7 @@ pub(super) async fn relay(resp: reqwest::Response, host: &HostRec) -> Response {
     let status = resp.status();
     let ct = resp.headers().get(header::CONTENT_TYPE).cloned();
     let rid = resp.headers().get("x-request-id").cloned();
+    let log = resp.headers().get(api::LOG_HEADER).cloned();
     // A body cut short is a host that did not answer, never its status with half a body.
     let data = match resp.bytes().await {
         Ok(data) => data,
@@ -159,6 +259,9 @@ pub(super) async fn relay(resp: reqwest::Response, host: &HostRec) -> Response {
     }
     if let Some(rid) = rid {
         out.headers_mut().insert("x-request-id", rid);
+    }
+    if let Some(log) = log {
+        out.headers_mut().insert(api::LOG_HEADER, log);
     }
     out.headers_mut()
         .insert("x-briqyard-host", host_header(host));
@@ -280,10 +383,14 @@ pub(super) async fn forward_watch(
         Ok(resp) => {
             let status = resp.status();
             let ct = resp.headers().get(header::CONTENT_TYPE).cloned();
+            let log = resp.headers().get(api::LOG_HEADER).cloned();
             let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
             *out.status_mut() = status;
             if let Some(ct) = ct {
                 out.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            if let Some(log) = log {
+                out.headers_mut().insert(api::LOG_HEADER, log);
             }
             out.headers_mut()
                 .insert("x-briqyard-host", host_header(host));

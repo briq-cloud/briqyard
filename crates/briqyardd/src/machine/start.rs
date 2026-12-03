@@ -28,21 +28,12 @@ impl Manager {
         if r.start {
             return Ok(self.view(e));
         }
-        let quota = self
-            .namespace_of(&r.namespace)
-            .map(|t| t.rec.quota)
-            .unwrap_or_default();
-        // The machine and its volume are counted already: its size is what it adds.
-        let need = api::QuotaUse {
-            memory_mb: r.size.memory_mb,
-            vcpus: r.size.vcpus,
-            cpu_millis: Some(r.size.cpu_millis()),
-            ..Default::default()
-        };
         {
             let machines = self.inner.machines.lock().unwrap();
-            let held = self.namespace_use(&machines, &r.namespace);
-            if let Some(x) = over_quota(&r.namespace, &quota, &held, &need) {
+            // The machine and its volume are counted already: its size is what it adds.
+            if let Some(x) =
+                self.quota_refusal(&machines, &r.namespace, &api::Size::default(), &r.size)
+            {
                 drop(machines);
                 e.note(x.event(format!("start refused: {x}")));
                 return Err(MError::Quota(x.to_string()));

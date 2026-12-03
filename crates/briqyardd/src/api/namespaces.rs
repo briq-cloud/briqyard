@@ -57,16 +57,43 @@ pub(super) async fn get_quota(
     State(st): S,
     Path(id): Path<String>,
 ) -> Result<Json<api::NamespaceQuota>, AppError> {
-    Ok(Json(st.mgr.quota(&id)?))
+    Ok(Json(st.mgr.quota(&id).await?))
 }
 
 pub(super) async fn set_quota(
     State(st): S,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(q): Json<api::Quota>,
 ) -> Result<Json<api::NamespaceQuota>, AppError> {
+    if headers.contains_key(axum::http::header::IF_MATCH) {
+        return Err(MError::Invalid(format!(
+            "If-Match is not read on this route: use PUT /v1/namespaces/{id}/quota/at/{{version}}"
+        ))
+        .into());
+    }
     let m = st.mgr.clone();
     Ok(Json(
-        detached(async move { m.set_quota(&id, q).await }).await?,
+        detached(async move { m.set_quota(&id, q, None).await }).await?,
+    ))
+}
+
+/// The quota put only at a version, as a route of its own: the fleet writes a conditional
+/// quota through it, so a host that does not have it (an older one, or one rolled back after
+/// the capability was read) refuses with an unknown route and writes nothing, where it would
+/// ignore an `If-Match` and write (ADR 0027).
+pub(super) async fn set_quota_at(
+    State(st): S,
+    Path((id, version)): Path<(String, String)>,
+    Json(q): Json<api::Quota>,
+) -> Result<Json<api::NamespaceQuota>, AppError> {
+    let at: u64 = version.parse().map_err(|_| {
+        MError::Invalid(format!(
+            "version {version:?}: want a quota's version, a number"
+        ))
+    })?;
+    let m = st.mgr.clone();
+    Ok(Json(
+        detached(async move { m.set_quota(&id, q, Some(at)).await }).await?,
     ))
 }
