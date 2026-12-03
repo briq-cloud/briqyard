@@ -264,7 +264,7 @@ grep "mirror failed"`); `image_pulled` events say `through <mirror>` when it ser
 
 ## Egress flow signals (ADR 0161)
 
-The daemon measures NAT'd IPv4 internet traffic per start. `via` and `none` machines do not cross that NAT. Every start gets a durable, never-recycled conntrack tag if the 31-bit range is not exhausted; exhaustion leaves starts unmeasured. New flows and original-direction packets are exact nftables counters. Distinct destinations come from conntrack `NEW` events, attributed by that tag.
+The daemon measures NAT'd IPv4 internet traffic per start. `via` and `none` machines do not cross that NAT. Every start gets a durable, never-recycled conntrack tag if the 31-bit range is not exhausted; exhaustion leaves starts unmeasured. New flows and original-direction packets use nftables counters keyed by the full run mark. Known counts contribute to the per-machine totals even before a rate baseline exists; stopping retains the last observed totals. Distinct destinations come from conntrack `NEW` events, attributed by that tag.
 
 A window is `exact`, `lower_bound`, or `none`. Kernel overruns, a drain that takes over a second, or a tracking-cap hit make distinct evidence a lower bound: it can raise but cannot clear. Socket loss or backlog discard gives `none`, which breaks both sustain runs without raising or clearing. Nft counter windows continue independently. A stop clears all of the machine's signals; daemon start also begins with none raised.
 
