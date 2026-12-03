@@ -53,7 +53,7 @@ class QualificationTests(unittest.TestCase):
         before = {"idle-2": "old", **{f"legacy-{index}": "old" for index in range(1, 4096)}}
         after = {"idle-1": "fresh", "legacy-4094": "old", "legacy-4095": "old"}
         self.assertEqual(confirm_retirement(before, after)["remaining_count"], 3)
-        for bad in ({**after, "legacy-4094": "changed"}, {**after, "legacy-1": "still here"}):
+        for bad in ({**after, "legacy-4094": "changed"}, {**after, "legacy-2": "still here"}):
             with self.assertRaises(ValueError):
                 confirm_retirement(before, bad)
         del before["legacy-2"]

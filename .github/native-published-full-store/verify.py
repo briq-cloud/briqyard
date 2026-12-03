@@ -77,7 +77,7 @@ def confirm_full(before):
 
 def confirm_retirement(before, after):
     confirm_full(before)
-    require(0 < len(after) < 4096 and "idle-1" in after and "legacy-1" not in after, "no demonstrated retirement")
+    require(after.keys() == {"idle-1", "legacy-4094", "legacy-4095"}, "unexpected survivors after retirement")
     for retained in ("legacy-4094", "legacy-4095"):
         require(retained in before and before[retained] == after.get(retained), "retained protection changed")
     return {"initial_count": len(before), "remaining_count": len(after), "retained_deadline_and_envelope": True}
