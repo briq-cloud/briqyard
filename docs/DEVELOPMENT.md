@@ -30,8 +30,10 @@ On a qualification failure, the `native-qualification-case` artifact contains on
 the first recorded failed assertion, not necessarily the root cause. Isolation, traffic and
 protection checks share the single ID `security_checks`. When no assertion recorded a
 failure, `setup` and `teardown` name a known stage; otherwise the ID is `unknown`.
-The publisher reads fixed markers under a private runner temporary directory, never suite
-output. A cancelled or lost runner may leave no receipt; absence is not a pass.
+After the existing log steps, the workflow publishes a value from its own fixed table.
+It reads bounded markers under a private runner temporary directory, never suite or
+helper output. A failed log capture yields `unknown` even if an assertion failed.
+A cancelled or lost runner may leave no receipt; absence is not a pass.
 
 The `scale` job of the `more-suites` matrix runs `hack/native-ci-scale.sh` on its own runner (9 checks, [ADR 0099](adr/0099-leaf-goes-with-its-vmm.md), [ADR 0109](adr/0109-scale-on-its-own-runner.md)): 6500 idle machine cgroups with no record and 60 of stopped machines, a daemon restart; the daemon must open its barrier, report memory protection healthy, accept a create and retire the leaves in background after serving within 480 s. It runs from the workflow revision, so a manual dispatch with an older `ref` runs it against that source.
 
