@@ -579,14 +579,8 @@ fn an_attachment_has_one_batch_for_membership_pins_and_policy() {
 #[test]
 fn revocation_is_idempotent_without_swallowing_a_partial_batch_error() {
     let policy = open();
-    let batch = siblings::revocation_elements(
-        "btabcdef123456",
-        "by0",
-        policy.ip(),
-        Some(&policy),
-        None,
-        false,
-    );
+    let batch =
+        siblings::revocation_elements("btabcdef123456", "by0", policy.ip(), Some(&policy), None);
     let first_delete = batch.find("delete ").unwrap();
     assert!(batch[..first_delete].contains("add element bridge briqyard pins"));
     assert!(batch[..first_delete].contains("add element bridge briqyard members"));
@@ -598,21 +592,41 @@ fn revocation_is_idempotent_without_swallowing_a_partial_batch_error() {
 #[test]
 fn revocation_removes_a_stale_key_without_rewriting_it_or_removing_an_unowned_mark() {
     let key = "10.64.1.3";
-    for tag in [None, Some(42)] {
-        let batch = siblings::revocation_elements("btclient", "by1", key, None, tag, true);
+    for mark in [None, Some(EGRESS_MARK | 42)] {
+        let batch = siblings::revocation_elements("btclient", "by1", key, None, mark);
         assert!(batch.contains("delete element inet briqyard egress_tags { 10.64.1.3 }"));
         assert!(!batch.contains("add element inet briqyard egress_tags"));
         assert!(!batch.contains("2147483689"));
         for set in EGRESS_COUNTERS {
             for verb in ["add", "delete"] {
                 let element = format!("{verb} element inet briqyard {set} {{ 2147483690 }}");
-                assert_eq!(batch.contains(&element), tag.is_some());
+                assert_eq!(batch.contains(&element), mark.is_some());
             }
         }
     }
-    let missing = siblings::revocation_elements("btclient", "by1", key, None, None, false);
-    assert!(!missing.contains("egress_tags"));
-    assert!(missing.contains("delete element bridge briqyard pins"));
+}
+
+#[test]
+fn only_a_single_eexist_at_the_map_guard_allows_the_bare_revoke() {
+    let guard = "add element inet briqyard egress_tags { 10.64.1.3 : 2147483690 }";
+    let conflict = format!(
+        "/dev/stdin:1:41-49: Error: Could not process rule: File exists\n{guard}\n                                        ^^^^^^^^^"
+    );
+    let matches = |code, stderr| NftFailure { code, stderr }.conflicting_guard(guard);
+    assert!(matches(Some(1), conflict.clone()));
+    assert!(!matches(Some(2), conflict.clone()));
+    assert!(!matches(None, conflict.clone()));
+    for unexpected in [
+        conflict.replace(":1:", ":2:"),
+        conflict.replace("File exists", "Permission denied"),
+        conflict.replace(
+            guard,
+            "add element bridge briqyard pins { \"bt1\" . 10.64.1.3 }",
+        ),
+        format!("{conflict}\n/dev/stdin:2:1-3: Error: another error"),
+    ] {
+        assert!(!matches(Some(1), unexpected));
+    }
 }
 
 #[test]

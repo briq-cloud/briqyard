@@ -112,18 +112,14 @@ pub(super) fn revocation_elements(
     bridge: &str,
     ip: &str,
     policy: Option<&Policy>,
-    egress_tag: Option<u32>,
-    mapped: bool,
+    owned_mark: Option<u32>,
 ) -> String {
     let mut script = String::new();
-    let owned_mark = egress_tag.map(|tag| tag | EGRESS_MARK);
     if let Some(mark) = owned_mark {
         script += &egress_counter_elements("add", mark);
     }
     script += &attachment_elements("delete", tap, bridge, ip, policy, None);
-    if mapped {
-        script += &format!("delete element inet briqyard egress_tags {{ {ip} }}\n");
-    }
+    script += &format!("delete element inet briqyard egress_tags {{ {ip} }}\n");
     if let Some(mark) = owned_mark {
         script += &egress_counter_elements("delete", mark);
     }

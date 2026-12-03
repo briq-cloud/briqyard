@@ -20,7 +20,6 @@ use tokio::time::Instant;
 
 pub(crate) const GATE_TIMEOUT: Duration = Duration::from_secs(3);
 
-mod egress_tag;
 mod siblings;
 pub use siblings::attachment_elements;
 
@@ -644,7 +643,9 @@ fn set_counts(json: &[u8]) -> Result<HashMap<String, (u64, u64)>> {
 }
 
 /// Admit or revoke a complete attachment. A missing revoked attachment is already fenced.
-/// The caller holds the host network update lock across the lookup and the batch.
+/// The caller holds the host network update lock across the revoke attempts.
+/// A conflicting value rejects the guarded batch before anything changes. In that
+/// case the bare delete revokes the stale key without touching its unknown owner.
 pub async fn attachment(
     verb: &str,
     tap: &str,
@@ -653,13 +654,28 @@ pub async fn attachment(
     policy: Option<&Policy>,
     egress_tag: Option<u32>,
 ) -> Result<()> {
-    let script = if verb == "delete" {
-        let mapped = egress_tag::contains(ip).await?;
-        siblings::revocation_elements(tap, bridge, ip, policy, egress_tag, mapped)
-    } else {
-        attachment_elements(verb, tap, bridge, ip, policy, egress_tag)
-    };
-    nft(&script).await
+    if verb != "delete" {
+        return nft(&attachment_elements(
+            verb, tap, bridge, ip, policy, egress_tag,
+        ))
+        .await;
+    }
+    let owned_mark = egress_tag.map(|tag| tag | EGRESS_MARK);
+    let guard = format!(
+        "add element inet briqyard egress_tags {{ {ip} : {} }}",
+        owned_mark.unwrap_or(0)
+    );
+    let revoke = siblings::revocation_elements(tap, bridge, ip, policy, owned_mark);
+    match nft(&format!("{guard}\n{revoke}")).await {
+        Err(error)
+            if error
+                .downcast_ref::<NftFailure>()
+                .is_some_and(|failure| failure.conflicting_guard(&guard)) =>
+        {
+            nft(&revoke).await
+        }
+        result => result,
+    }
 }
 
 /// What `gateway_gate` sends: the gateway's address in the gate set; with `delete`, out of it.
@@ -745,10 +761,35 @@ fn missing_is_fine(r: Result<()>) -> Result<()> {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("nft: {stderr}")]
+struct NftFailure {
+    code: Option<i32>,
+    stderr: String,
+}
+
+impl NftFailure {
+    fn conflicting_guard(&self, guard: &str) -> bool {
+        let mut lines = self.stderr.lines();
+        self.code == Some(1)
+            && lines.next().is_some_and(|line| {
+                line.starts_with("/dev/stdin:1:")
+                    && line.ends_with(": Error: Could not process rule: File exists")
+            })
+            && lines.next() == Some(guard)
+            && lines.next().is_some_and(|line| {
+                let caret = line.trim();
+                !caret.is_empty() && caret.bytes().all(|b| b == b'^')
+            })
+            && lines.next().is_none()
+    }
+}
+
 /// Runs a script through `nft -f -`: one transaction, applied whole or not at all.
 async fn nft(script: &str) -> Result<()> {
     let mut child = crate::host_process::command("nft")
         .args(["-f", "-"])
+        .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
@@ -762,10 +803,11 @@ async fn nft(script: &str) -> Result<()> {
         .await?;
     let out = child.wait_with_output().await?;
     if !out.status.success() {
-        return Err(anyhow!(
-            "nft: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(NftFailure {
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        }
+        .into());
     }
     Ok(())
 }
