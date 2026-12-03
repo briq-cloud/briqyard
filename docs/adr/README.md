@@ -170,3 +170,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0158: Alert when a region's committed memory passes 35 % and 60 % of its capacity](0158-region-memory-alert.md)
 - [0160: Reclaim VMM page cache before its hard ceiling](0160-vmm-page-cache-reclaim-before-ceiling.md)
 - [0161: Egress flow signals per machine](0161-egress-flow-signals.md)
+- [0162: Retire idle-protection receipts after their effects end](0162-retire-idle-protection-receipts.md)

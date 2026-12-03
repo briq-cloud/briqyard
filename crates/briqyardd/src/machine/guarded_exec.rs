@@ -41,6 +41,8 @@ pub struct ExecutionProtectionRequest<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionProtectionReceipt {
+    _journal_pin: Arc<()>,
+    pub(crate) retired_journal_expiry_ms: Option<u64>,
     pub admission: String,
     pub expires_at_ms: u64,
     pub targets: Vec<Target>,
@@ -300,26 +302,12 @@ impl GuardedManager {
             request.resource_revision,
             ledger.instance(),
         )?;
-        let ends = self
-            .inner
-            .execution_fence
-            .lock()
-            .unwrap()
-            .protect(
-                &self.inner.store,
-                &snapshot,
-                expires_at_ms,
-                execution_mutations::execution_now_ms()?,
-            )
-            .map_err(|_| MError::Conflict("execution namespace protection unresolved".into()))?;
-        {
-            let mut idle = self.inner.idle_protection.lock().unwrap();
-            idle.accept(&self.inner.store, request.admission, targets, expires_at_ms)
-                .map_err(|_| {
-                    MError::Conflict("execution protection persistence unresolved".into())
-                })?;
-            idle.note_end(request.admission, ends);
-        }
+        let journal_pin = self.persist_execution_protection(
+            &snapshot,
+            request.admission,
+            targets,
+            expires_at_ms,
+        )?;
         // A successful fsync is followed by a final live identity check while every
         // lifecycle turn remains held. No ACK can refer to a replaced run.
         for (target, entry) in ordered.iter().zip(&entries) {
@@ -341,6 +329,12 @@ impl GuardedManager {
             ledger.instance(),
         )?;
         Ok(ExecutionProtectionReceipt {
+            _journal_pin: journal_pin,
+            retired_journal_expiry_ms: ledger
+                .protection(request.admission)
+                .map_err(|_| invalid("execution protection journal unavailable"))?
+                .filter(|old| old.expires_at_ms < expires_at_ms)
+                .map(|old| old.expires_at_ms),
             admission: request.admission.into(),
             expires_at_ms,
             targets: targets.to_vec(),
@@ -783,6 +777,8 @@ impl GuardedManager {
             })
             .transpose()
             .map_err(not_running_if_unreachable)?;
+        let _operation_pins =
+            self.pin_execution_receipt(&bundle.permit().admission, &bundle.grant().idle.admission)?;
         ledger
             .consume(&bundle, execution_clock(clock_uncertainty_seconds)?)
             .map_err(|_| MError::Conflict("execution admission refused; query status".into()))?;

@@ -385,7 +385,7 @@ async fn protect(
     st.journal
         .lock()
         .await
-        .record_protection(
+        .record_protection_after_retirement(
             InstalledProtection {
                 installation: req.installation,
                 generation: req.generation,
@@ -395,6 +395,7 @@ async fn protect(
                 resource_revision: receipt.resource_revision.clone(),
             },
             st.clock()?,
+            receipt.retired_journal_expiry_ms,
         )
         .map_err(|_| StatusCode::CONFLICT)?;
     Ok(Json(ProtectionAck {

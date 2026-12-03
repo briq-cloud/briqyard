@@ -326,8 +326,14 @@ mod tests {
         let mut idle = Protection::load(&store).unwrap();
         let snapshot = fence.snapshot(&store, &names(&["a"]), 10_000).unwrap();
         let end = fence.protect(&store, &snapshot, 40_000, 10_000).unwrap();
-        idle.accept(&store, "adm_one", &[target("m_one")], 40_000)
-            .unwrap();
+        idle.accept(
+            &store,
+            "adm_one",
+            &[target("m_one")],
+            40_000,
+            crate::machine::idle_protection::EARLY_TEST_CLOCK,
+        )
+        .unwrap();
         idle.note_end("adm_one", end);
         Fixture {
             _dir: dir,
@@ -485,7 +491,13 @@ mod tests {
         let mut f = fixture();
         f.write(Duration::ZERO).unwrap();
         f.idle
-            .accept(&f.store, "adm_two", &[target("m_two")], 41_000)
+            .accept(
+                &f.store,
+                "adm_two",
+                &[target("m_two")],
+                41_000,
+                crate::machine::idle_protection::EARLY_TEST_CLOCK,
+            )
             .unwrap();
         f.reload();
         let env = f.env(secs(1));
