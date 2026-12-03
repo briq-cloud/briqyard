@@ -149,7 +149,12 @@ impl Manager {
             .collect();
         gated.sort();
         let running = all.iter().filter(|r| r.state == state::RUNNING);
-        let egress_tags = startup_egress_tags(&all);
+        let mut egress_tags = Vec::new();
+        for binding in startup_egress_bindings(&all) {
+            self.entry(&binding.id)?
+                .claim_egress_attachment(Some(binding.tag))?;
+            egress_tags.push((binding.ip, binding.tag));
+        }
         let unsupported = self.unsupported_policy_records();
         let mut pins = Vec::new();
         let mut members = Vec::new();
@@ -407,8 +412,7 @@ impl Manager {
     }
 
     pub(super) async fn activate_clone_network(&self, r: &Record) -> Result<()> {
-        let entry = self.entry(&r.id).map_err(anyhow::Error::from)?;
-        let tag = self.ensure_egress_tag(&entry)?;
+        let tag = self.prepare_egress_attachment(&r.id)?;
         self.execution_mutation(
             &r.namespace,
             execution_fence::MutationMode::Broaden,
@@ -423,9 +427,7 @@ impl Manager {
         namespace: &Namespace,
         new: Option<(Ipv4Addr, nft::Policy)>,
     ) -> Result<String> {
-        let entry = self.entry(&r.id).map_err(anyhow::Error::from)?;
-        let tag = self.ensure_egress_tag(&entry)?;
-        *entry.egress_attachment_tag.lock().unwrap() = tag;
+        let tag = self.prepare_egress_attachment(&r.id)?;
         self.execution_mutation(
             &r.namespace,
             execution_fence::MutationMode::Broaden,
@@ -553,11 +555,7 @@ impl Manager {
     async fn unplug_unfenced(&self, id: &str, ip: &str) -> Result<()> {
         let entry = self.entry(id).map_err(anyhow::Error::from)?;
         let rec = entry.snapshot();
-        let tag = entry
-            .egress_attachment_tag
-            .lock()
-            .unwrap()
-            .or(rec.egress_tag);
+        let tag = *entry.egress_attachment_tag.lock().unwrap();
         let held = self.inner.policies.lock().unwrap().get(id).cloned();
         if let Err(error) = self
             .inner
@@ -619,15 +617,12 @@ impl Manager {
     }
 }
 
-pub(super) fn startup_egress_tags(records: &[Record]) -> Vec<(String, u32)> {
+pub(super) fn startup_egress_bindings(records: &[Record]) -> Vec<egress::Binding> {
     egress::unique_bindings(
         records
             .iter()
             .filter(|record| record.state == state::RUNNING),
     )
-    .into_iter()
-    .map(|binding| (binding.ip, binding.tag))
-    .collect()
 }
 
 fn checked_via_target(

@@ -107,7 +107,7 @@ impl Manager {
 
     /// Persist the floor first: a crash may burn a tag, never issue it twice. Exhaustion is
     /// deliberately not a start failure; this run simply has no flow measurements.
-    pub(super) fn ensure_egress_tag(&self, entry: &Arc<Entry>) -> Result<Option<u32>> {
+    fn ensure_egress_tag(&self, entry: &Arc<Entry>) -> Result<Option<u32>> {
         let mut tags = self.inner.egress_tags.lock().unwrap();
         let record = entry.snapshot();
         if record.ip.parse::<Ipv4Addr>().is_err() {
@@ -122,14 +122,37 @@ impl Manager {
                 true
             })?;
         }
-        let record = entry.rec.lock().unwrap();
-        if record.state != state::DESTROYING {
-            if let Some(tag) = record.egress_tag {
-                self.inner.events.activate_egress(&record.id, tag);
-                return Ok(Some(tag));
-            }
+        Ok(entry.rec.lock().unwrap().egress_tag)
+    }
+
+    pub(super) fn prepare_egress_attachment(&self, id: &str) -> Result<Option<u32>> {
+        let entry = self.entry(id)?;
+        let tag = self.ensure_egress_tag(&entry)?;
+        entry.claim_egress_attachment(tag)?;
+        Ok(tag)
+    }
+}
+
+impl Entry {
+    pub(super) fn claim_egress_attachment(&self, tag: Option<u32>) -> Result<()> {
+        let record = self.rec.lock().unwrap();
+        anyhow::ensure!(
+            record.state != state::DESTROYING
+                && record.egress_tag.filter(|tag| valid_tag(*tag)) == tag,
+            "egress attachment no longer matches machine {}",
+            record.id
+        );
+        let mut owner = self.egress_attachment_tag.lock().unwrap();
+        anyhow::ensure!(
+            owner.is_none() || *owner == tag,
+            "previous egress attachment of machine {} is not revoked",
+            record.id
+        );
+        *owner = tag;
+        if let Some(tag) = tag {
+            self.events.activate_egress(&record.id, tag);
         }
-        Ok(None)
+        Ok(())
     }
 }
 

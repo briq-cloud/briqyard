@@ -1019,9 +1019,12 @@ impl host::Net for Mock {
         bridge: &str,
         ip: &str,
         _policy: Option<&nft::Policy>,
-        _egress_tag: Option<u32>,
+        egress_tag: Option<u32>,
     ) -> Result<()> {
         self.record(format!("activate_quarantined {machine} {bridge} {ip}"));
+        if let Some(tag) = egress_tag {
+            self.egress_counters.lock().unwrap().insert(tag);
+        }
         Ok(())
     }
     async fn ensure_bridge(&self, s: &Subnet) -> Result<String> {

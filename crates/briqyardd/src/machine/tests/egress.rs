@@ -195,7 +195,10 @@ fn only_unambiguous_running_bindings_are_restored() {
         records.push(record);
     }
     assert_eq!(
-        (crate::machine::network::startup_egress_tags(&records)),
+        crate::machine::network::startup_egress_bindings(&records)
+            .into_iter()
+            .map(|binding| (binding.ip, binding.tag))
+            .collect::<Vec<_>>(),
         [("10.64.1.7".into(), 7)]
     );
     let live = crate::machine::egress::unique_bindings(
@@ -210,7 +213,57 @@ fn only_unambiguous_running_bindings_are_restored() {
         ["m_g"]
     );
     records[6].state = state::STOPPED.into();
-    assert!(crate::machine::network::startup_egress_tags(&records).is_empty());
+    assert!(crate::machine::network::startup_egress_bindings(&records).is_empty());
+}
+
+#[tokio::test]
+async fn restored_egress_binding_survives_failed_revoke_until_destroy() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let other = h.m.create_made(h.request("other")).await.unwrap();
+    let other_tag = h.stored(&other.id).unwrap().egress_tag.unwrap();
+    let restored = h.add("m_restored", state::RUNNING, 256);
+    {
+        let mut r = restored.rec.lock().unwrap();
+        r.ip = "10.64.1.99".into();
+        r.egress_tag = Some(311);
+    }
+    h.m.restore_egress_tags().unwrap();
+    let restored_tags = h.m.rules().unwrap().egress_tags;
+    assert!(restored_tags.contains(&("10.64.1.99".to_owned(), 311)));
+    *h.host.egress_counters.lock().unwrap() =
+        restored_tags.into_iter().map(|(_, tag)| tag).collect();
+    h.host.refuse_detach.store(true, Relaxed);
+    assert!(h.m.unplug("m_restored", "10.64.1.99").await.is_err());
+    restored.set_state(state::ERROR, |_| None);
+    assert_eq!(restored.snapshot().egress_tag, None);
+    assert!(h.host.egress_counters.lock().unwrap().contains(&311));
+    h.host.refuse_detach.store(false, Relaxed);
+    h.m.destroy("m_restored", None).await.unwrap();
+    assert_eq!(*h.host.egress_counters.lock().unwrap(), [other_tag].into());
+}
+
+#[tokio::test]
+async fn unadmitted_egress_tag_is_not_authority_to_revoke_another_run() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let other = h.m.create_made(h.request("other")).await.unwrap();
+    let other_tag = h.stored(&other.id).unwrap().egress_tag.unwrap();
+    let unadmitted = h.add("m_unadmitted", state::ERROR, 256);
+    {
+        let mut r = unadmitted.rec.lock().unwrap();
+        r.ip = "10.64.1.99".into();
+        r.egress_tag = Some(other_tag);
+    }
+    assert!(!h
+        .m
+        .rules()
+        .unwrap()
+        .egress_tags
+        .iter()
+        .any(|(ip, _)| ip == "10.64.1.99"));
+    h.m.destroy("m_unadmitted", None).await.unwrap();
+    assert_eq!(h.egress_counter_tags(), [other_tag].into());
 }
 
 #[tokio::test]

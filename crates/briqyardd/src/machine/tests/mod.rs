@@ -437,6 +437,14 @@ impl Harness {
         self.host.refuse_clone_exit.store(refused, Relaxed);
     }
 
+    pub(super) fn refuse_detach(&self, refused: bool) {
+        self.host.refuse_detach.store(refused, Relaxed);
+    }
+
+    pub(super) fn egress_counter_tags(&self) -> std::collections::BTreeSet<u32> {
+        self.host.egress_counters.lock().unwrap().clone()
+    }
+
     /// Registers a machine in `state`, as if loaded, and returns its entry.
     pub(super) fn add(&self, id: &str, state: &str, memory_mb: u32) -> Arc<Entry> {
         let mut r = record();
