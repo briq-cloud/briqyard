@@ -42,6 +42,12 @@ a grant that uses a freed slot. No replacement record or extra slot is needed to
 recover a full directory. Sweep under normal grant traffic as well as under count
 or byte pressure; a store full of indispensable evidence still refuses.
 
+At startup, a crash during a renewable stamp can leave 4,096 committed files
+and the writer's unpublished temporary file. A bounded pass checks names and
+types before removing regular writer temporaries and syncing the directory.
+Temporary bytes are never interpreted as a receipt. The strict inspection of
+committed records keeps its original count, byte and time bounds.
+
 **The ID binding lasts through retirement, not forever.** While the receipt is
 retained, the same admission ID must match its original targets and expiry. After
 retirement the original expired request still fails. A fresh binding of that ID
@@ -49,6 +55,12 @@ needs the normal authenticated installation, current ownership, valid targets an
 deadline, and a journal acknowledgement. Removing a receipt doesn't forget a
 prepared or consumed dispatch, restore an allocation, or issue a permit. Retaining
 every arbitrary ID forever would reintroduce unbounded history.
+
+When the native receipt is gone but its old journal row remains, the installer
+returns the old deadline it saw under the journal lock alongside the pinned new
+receipt. The journal replaces only that deadline, strictly past its own lower
+clock bound, after checking current ownership and the new binding. A delayed
+acknowledgement cannot replace a newer row.
 
 ## Consequences
 

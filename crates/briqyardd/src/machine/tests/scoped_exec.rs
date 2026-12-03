@@ -9,6 +9,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::future::Future;
 
+#[cfg(target_os = "linux")]
+mod protection_reuse;
+
 #[tokio::test]
 async fn internal_execution_route_requires_its_installer_credential_on_loopback() {
     use axum::{

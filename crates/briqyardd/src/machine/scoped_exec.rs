@@ -23,6 +23,7 @@ pub struct ExecutionProtectionRequest<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionProtectionReceipt {
     _journal_pin: Arc<()>,
+    pub(crate) retired_journal_expiry_ms: Option<u64>,
     pub admission: String,
     pub expires_at_ms: u64,
     pub targets: Vec<Target>,
@@ -293,6 +294,11 @@ impl Manager {
         )?;
         Ok(ExecutionProtectionReceipt {
             _journal_pin: journal_pin,
+            retired_journal_expiry_ms: ledger
+                .protection(request.admission)
+                .map_err(|_| invalid("execution protection journal unavailable"))?
+                .filter(|old| old.expires_at_ms < expires_at_ms)
+                .map(|old| old.expires_at_ms),
             admission: request.admission.into(),
             expires_at_ms,
             targets: targets.to_vec(),

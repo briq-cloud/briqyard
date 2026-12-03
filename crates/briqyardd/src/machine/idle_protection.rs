@@ -13,6 +13,7 @@ mod retirement;
 const KIND: &str = "execution-idle-protection";
 // Store::inspect admits at most 4096 directory entries, including stray files.
 const MAX_RECEIPTS: usize = 4_096;
+const MAX_PREFLIGHT_ENTRIES: usize = MAX_RECEIPTS + 1;
 const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const CLOCK_SKEW_MS: u64 = 5_000;
 
@@ -63,8 +64,9 @@ pub(super) const EARLY_TEST_CLOCK: Retirement<'static> = Retirement::new(1, &|| 
 
 impl Protection {
     pub(super) fn load(store: &Store) -> Result<Self> {
-        let mut budget =
-            InspectionBudget::new(tokio::time::Instant::now() + Duration::from_secs(10));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        discard_unpublished_receipts(store, deadline)?;
+        let mut budget = InspectionBudget::new(deadline);
         let receipts = store.inspect::<Receipt>(KIND, &mut budget)?;
         anyhow::ensure!(
             receipts.len() <= MAX_RECEIPTS,
@@ -309,6 +311,58 @@ fn safe_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+fn discard_unpublished_receipts(store: &Store, deadline: tokio::time::Instant) -> Result<()> {
+    let dir = store.dir(KIND);
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&dir)?.file_type().is_dir(),
+        "execution idle protection requires a directory"
+    );
+    let mut committed = 0;
+    let mut unpublished = Vec::new();
+    for (index, entry) in std::fs::read_dir(&dir)
+        .with_context(|| format!("inspect {}", dir.display()))?
+        .enumerate()
+    {
+        anyhow::ensure!(
+            index < MAX_PREFLIGHT_ENTRIES && tokio::time::Instant::now() < deadline,
+            "execution idle protection preflight inspection budget"
+        );
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .context("invalid execution idle protection filename")?;
+        anyhow::ensure!(
+            entry.file_type()?.is_file(),
+            "execution idle protection requires regular files"
+        );
+        if name.strip_suffix(".json.tmp").is_some_and(safe_id) {
+            unpublished.push(entry.path());
+        } else {
+            anyhow::ensure!(
+                name.strip_suffix(".json").is_some_and(safe_id),
+                "invalid execution idle protection filename"
+            );
+            committed += 1;
+            anyhow::ensure!(
+                committed <= MAX_RECEIPTS,
+                "execution idle protection capacity"
+            );
+        }
+    }
+    if !unpublished.is_empty() {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "execution idle protection preflight inspection deadline"
+        );
+        for path in unpublished {
+            std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+        }
+        store.sync_dir(KIND)?;
+    }
+    Ok(())
+}
+
 fn commit_namespace_protection(
     fence: &mut ExecutionFence,
     store: &Store,
@@ -460,6 +514,144 @@ mod tests {
             run: "r_test".into(),
             placement: "p_test".into(),
         }
+    }
+
+    fn seed_legacy_receipts(store: &Store, count: usize) {
+        for n in 0..count {
+            let admission = format!("legacy_{n}");
+            let path = store.dir(KIND).join(format!("{admission}.json"));
+            let receipt = Receipt {
+                admission,
+                targets: vec![target()],
+                expires_at_ms: 50_000,
+                operation_envelope_ms: None,
+            };
+            std::fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn startup_discards_unpublished_stamp_at_the_committed_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        seed_legacy_receipts(&store, MAX_RECEIPTS);
+        let original = store.dir(KIND).join("legacy_0.json");
+        let stamp = store.dir(KIND).join("legacy_0.json.tmp");
+        let original_bytes = std::fs::read(&original).unwrap();
+        let mut receipt: Receipt = serde_json::from_slice(&original_bytes).unwrap();
+        receipt.operation_envelope_ms = Some(execution::MAX_OPERATION_MILLIS);
+        crate::assignment_compatibility::ensure_floor_at(
+            dir.path(),
+            crate::assignment_compatibility::Requirement::RenewableExecution,
+        )
+        .unwrap();
+        std::fs::write(&stamp, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        drop(store);
+
+        let store = Store::open(dir.path()).unwrap();
+        let protection = Protection::load(&store).unwrap();
+        assert_eq!(protection.receipts.len(), MAX_RECEIPTS);
+        assert_eq!(protection.recovery_millis(), 60_000);
+        assert_eq!(std::fs::read(original).unwrap(), original_bytes);
+        assert!(!stamp.exists());
+
+        let excess = store.dir(KIND).join("legacy_extra.json");
+        std::fs::write(&excess, original_bytes).unwrap();
+        assert_eq!(
+            Protection::load(&store).err().unwrap().to_string(),
+            "execution idle protection capacity"
+        );
+        std::fs::remove_file(excess).unwrap();
+
+        let other = store.dir(KIND).join("legacy_1.json.tmp");
+        for temp in [&stamp, &other] {
+            std::fs::write(temp, b"").unwrap();
+        }
+        assert_eq!(
+            Protection::load(&store).err().unwrap().to_string(),
+            "execution idle protection preflight inspection budget"
+        );
+        assert!(stamp.exists());
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn startup_discards_unpublished_new_receipt_before_the_next_durable_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        seed_legacy_receipts(&store, MAX_RECEIPTS - 1);
+        let temp = store.dir(KIND).join("unpublished.json.tmp");
+        std::fs::write(&temp, b"{").unwrap();
+
+        let mut protection = Protection::load(&store).unwrap();
+        assert_eq!(protection.receipts.len(), MAX_RECEIPTS - 1);
+        assert!(!temp.exists());
+        protection
+            .accept(&store, "next", &[target()], 70_000, EARLY_TEST_CLOCK)
+            .unwrap();
+        drop(store);
+
+        let reopened = Protection::load(&Store::open(dir.path()).unwrap()).unwrap();
+        assert_eq!(reopened.receipts.len(), MAX_RECEIPTS);
+        assert!(reopened.receipts.contains_key("next"));
+        assert!(!reopened.receipts.contains_key("unpublished"));
+    }
+
+    #[test]
+    fn startup_validates_the_whole_directory_before_removing_temps() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let receipts = store.dir(KIND);
+        let good_temp = receipts.join("unpublished.json.tmp");
+        std::fs::write(&good_temp, b"").unwrap();
+        for filename in ["stray", "bad.id.json.tmp", ".json", "x.json.tmp.tmp"] {
+            let bad = receipts.join(filename);
+            std::fs::write(&bad, b"").unwrap();
+            assert!(Protection::load(&store).is_err(), "{filename}");
+            assert!(good_temp.exists());
+            assert!(bad.exists());
+            std::fs::remove_file(bad).unwrap();
+        }
+        let bad = receipts.join(std::ffi::OsStr::from_bytes(b"\xff.json.tmp"));
+        std::fs::write(&bad, b"").unwrap();
+        assert!(Protection::load(&store).is_err());
+        assert!(good_temp.exists());
+        std::fs::remove_file(bad).unwrap();
+
+        let bad = receipts.join("directory.json.tmp");
+        std::fs::create_dir(&bad).unwrap();
+        assert!(Protection::load(&store).is_err());
+        assert!(good_temp.exists());
+        assert!(bad.is_dir());
+        std::fs::remove_dir(bad).unwrap();
+
+        let external = dir.path().join("external");
+        std::fs::write(&external, b"outside").unwrap();
+        for filename in ["link.json.tmp", "link.json"] {
+            let link = receipts.join(filename);
+            std::os::unix::fs::symlink(&external, &link).unwrap();
+            assert!(Protection::load(&store).is_err(), "{filename}");
+            assert!(good_temp.exists());
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(std::fs::read(&external).unwrap(), b"outside");
+            std::fs::remove_file(link).unwrap();
+        }
+        let bad = receipts.join("broken.json");
+        std::fs::write(&bad, b"{").unwrap();
+        assert!(Protection::load(&store).is_err());
+        assert!(bad.exists());
+    }
+
+    #[test]
+    fn startup_rejects_temp_cleanup_with_uncertain_directory_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        std::fs::write(store.dir(KIND).join("unpublished.json.tmp"), b"").unwrap();
+        store.fail_next_sync.store(true, Relaxed);
+        let error = Protection::load(&store).err().unwrap();
+        assert!(format!("{error:#}").contains("injected directory sync failure"));
     }
 
     #[test]

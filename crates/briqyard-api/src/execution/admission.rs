@@ -548,6 +548,17 @@ impl Journal {
         record: InstalledProtection,
         clock: Clock,
     ) -> Result<(), Error> {
+        self.record_protection_after_retirement(record, clock, None)
+    }
+
+    /// The native installer may replace the exact expired journal deadline it
+    /// observed after durably accepting and pinning a different receipt for this ID.
+    pub fn record_protection_after_retirement(
+        &mut self,
+        record: InstalledProtection,
+        clock: Clock,
+        retired_expiry_ms: Option<u64>,
+    ) -> Result<(), Error> {
         self.check(clock)?;
         let Some(owner) = self.state.ownership.get(&record.installation) else {
             return Err(Error::Binding);
@@ -564,11 +575,19 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        if self.state.protections.get(&record.admission) == Some(&record) {
-            return Ok(());
-        }
-        if self.state.protections.contains_key(&record.admission) {
-            return Err(Error::Binding);
+        if let Some(old) = self.state.protections.get(&record.admission) {
+            if old == &record {
+                return Ok(());
+            }
+            if Some(old.expires_at_ms) != retired_expiry_ms
+                || old.expires_at_ms
+                    >= clock
+                        .now
+                        .saturating_sub(clock.uncertainty)
+                        .saturating_mul(1000)
+            {
+                return Err(Error::Binding);
+            }
         }
         let mut next = State::clone(&self.state);
         next.protections.insert(record.admission.clone(), record);
