@@ -400,8 +400,9 @@ fn counters_are_read_from_nft_json() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn egress_counter_dumps_keep_old_and_new_marks_separate() {
+    let at = Instant::now();
     let old = EGRESS_MARK | 7;
     let new = EGRESS_MARK | 8;
     let stable = EGRESS_MARK | 9;
@@ -433,15 +434,15 @@ async fn egress_counter_dumps_keep_old_and_new_marks_separate() {
             (
                 old,
                 FlowCounters {
-                    new_flows: Some(100),
+                    new_flows: Some((100, at)),
                     packets: None,
                 },
             ),
             (
                 stable,
                 FlowCounters {
-                    new_flows: Some(10),
-                    packets: packets_are_readable.then_some(30),
+                    new_flows: Some((10, at)),
+                    packets: packets_are_readable.then_some((30, at)),
                 },
             ),
         ]);
@@ -450,7 +451,7 @@ async fn egress_counter_dumps_keep_old_and_new_marks_separate() {
                 new,
                 FlowCounters {
                     new_flows: None,
-                    packets: Some(900),
+                    packets: Some((900, at)),
                 },
             );
         }

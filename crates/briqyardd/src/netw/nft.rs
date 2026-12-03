@@ -503,8 +503,8 @@ pub async fn counters() -> Result<HashMap<String, Counters>> {
 /// The exact counter observations for one marked run (ADR 0161).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowCounters {
-    pub new_flows: Option<u64>,
-    pub packets: Option<u64>,
+    pub new_flows: Option<(u64, Instant)>,
+    pub packets: Option<(u64, Instant)>,
 }
 
 pub async fn flow_counters() -> HashMap<u32, FlowCounters> {
@@ -535,7 +535,9 @@ where
     let mut counters = HashMap::<u32, FlowCounters>::new();
     let [flows, packets] = EGRESS_COUNTERS;
     for name in [flows, packets] {
-        let counts = match read(name).await.and_then(|json| mark_counts(&json, name)) {
+        let bytes = read(name).await;
+        let at = Instant::now();
+        let counts = match bytes.and_then(|json| mark_counts(&json, name)) {
             Ok(counts) => counts,
             Err(error) => {
                 tracing::warn!(set = name, err = %error, "egress flow counter set read failed");
@@ -545,9 +547,9 @@ where
         for (mark, count) in counts {
             let counters = counters.entry(mark).or_default();
             if name == flows {
-                counters.new_flows = Some(count);
+                counters.new_flows = Some((count, at));
             } else {
-                counters.packets = Some(count);
+                counters.packets = Some((count, at));
             }
         }
     }

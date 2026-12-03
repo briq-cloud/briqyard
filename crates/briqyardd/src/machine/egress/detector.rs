@@ -234,8 +234,8 @@ struct Counter {
 }
 
 impl Counter {
-    fn observe(&mut self, tag: u32, raw: Option<u64>, now: Instant, total: &mut u64) -> Reading {
-        let Some(raw) = raw else {
+    fn observe(&mut self, tag: u32, sample: Option<(u64, Instant)>, total: &mut u64) -> Reading {
+        let Some((raw, at)) = sample else {
             self.at = None;
             return Reading::None;
         };
@@ -245,7 +245,10 @@ impl Counter {
             .filter(|(previous_tag, _)| *previous_tag == tag)
             .and_then(|(_, previous)| raw.checked_sub(previous));
         *total = total.saturating_add(delta.unwrap_or(raw));
-        let elapsed = self.at.replace(now).map(|at| now.duration_since(at));
+        let elapsed = self
+            .at
+            .replace(at)
+            .map(|previous| at.duration_since(previous));
         match (delta, elapsed) {
             (Some(delta), Some(elapsed)) if !elapsed.is_zero() => {
                 Reading::Exact(delta as f64 / elapsed.as_secs_f64())
@@ -309,7 +312,6 @@ pub(in crate::machine) async fn run(manager: Manager) {
             .close_window(&mut |flow| distinct.insert(flow, &config))
             .await;
         let counters = nft::flow_counters().await;
-        let now = Instant::now();
         let records = records(&manager);
         let actions = close_observation(
             &mut health(&manager),
@@ -318,7 +320,6 @@ pub(in crate::machine) async fn run(manager: Manager) {
             &distinct,
             boundary,
             &counters,
-            now,
         );
         apply_actions(&manager, actions);
         let overruns = connection.reconnect(Instant::now()).await;
@@ -340,7 +341,6 @@ fn close_observation(
     distinct: &DistinctWindow,
     boundary: super::drain::Boundary,
     counters: &HashMap<u32, FlowCounters>,
-    now: Instant,
 ) -> Vec<Action> {
     observation.health.overruns += boundary.overruns;
     observation.health.tracked = distinct.tracked();
@@ -375,13 +375,11 @@ fn close_observation(
         let flows = machine.flows.observe(
             binding.tag,
             counters.new_flows,
-            now,
             &mut machine.telemetry.new_flows_total,
         );
         let packets = machine.packets.observe(
             binding.tag,
             counters.packets,
-            now,
             &mut machine.telemetry.out_packets_total,
         );
         let evidence = distinct.machines.get(&binding.tag);
@@ -695,7 +693,6 @@ mod tests {
                 overruns: 0,
             },
             &HashMap::new(),
-            Instant::now(),
         );
         let [Action::Raise {
             kind: Kind::Addresses,
@@ -718,7 +715,6 @@ mod tests {
                 overruns: 0,
             },
             &HashMap::new(),
-            Instant::now(),
         )
         .is_empty());
     }
@@ -759,28 +755,25 @@ mod tests {
         let mut counter = Counter::default();
         let mut total = 0;
         assert_eq!(
-            counter.observe(7, Some(100), now, &mut total),
+            counter.observe(7, Some((100, now)), &mut total),
             Reading::None
         );
         assert_eq!(total, 100);
         let later = now + Duration::from_secs(20);
         assert_eq!(
-            counter.observe(7, Some(300), later, &mut total),
+            counter.observe(7, Some((300, later)), &mut total),
             Reading::Exact(10.0)
         );
         assert_eq!(total, 300);
-        assert_eq!(
-            counter.observe(7, None, later + Duration::from_secs(10), &mut total),
-            Reading::None
-        );
+        assert_eq!(counter.observe(7, None, &mut total), Reading::None);
         assert_eq!(total, 300);
         assert_eq!(
-            counter.observe(7, Some(360), later + Duration::from_secs(20), &mut total),
+            counter.observe(7, Some((360, later + Duration::from_secs(20))), &mut total),
             Reading::None
         );
         assert_eq!(total, 360);
         assert_eq!(
-            counter.observe(8, Some(450), later + Duration::from_secs(30), &mut total),
+            counter.observe(8, Some((450, later + Duration::from_secs(30))), &mut total),
             Reading::None
         );
         assert_eq!(total, 810);
@@ -792,10 +785,20 @@ mod tests {
         let a = h.add("m_a", state::RUNNING, 256);
         a.rec.lock().unwrap().egress_tag = Some(7);
         let mut now = Instant::now();
-        let count =
-            |tag, new_flows, packets| (tag | nft::EGRESS_MARK, FlowCounters { new_flows, packets });
-        let mut close = |counters: &[(u32, FlowCounters)]| {
+        let mut close = |values: &[(u32, Option<u64>, Option<u64>)]| {
             now += Duration::from_secs(10);
+            let counters = values
+                .iter()
+                .map(|&(tag, flows, packets)| {
+                    (
+                        tag | nft::EGRESS_MARK,
+                        FlowCounters {
+                            new_flows: flows.map(|n| (n, now)),
+                            packets: packets.map(|n| (n, now)),
+                        },
+                    )
+                })
+                .collect();
             let records = records(&h.m);
             let actions = close_observation(
                 &mut health(&h.m),
@@ -806,8 +809,7 @@ mod tests {
                     reading: SocketReading::None,
                     overruns: 0,
                 },
-                &counters.iter().copied().collect(),
-                now,
+                &counters,
             );
             assert!(actions.is_empty());
         };
@@ -819,7 +821,7 @@ mod tests {
                 assert!(text.lines().any(|actual| actual == line), "missing {line}");
             }
         };
-        close(&[count(7, Some(100), Some(500))]);
+        close(&[(7, Some(100), Some(500))]);
         assert_metrics("m_a", 100, 500);
 
         {
@@ -830,10 +832,10 @@ mod tests {
         let b = h.add("m_b", state::RUNNING, 256);
         b.rec.lock().unwrap().egress_tag = Some(8);
         assert_eq!(a.snapshot().ip, b.snapshot().ip);
-        close(&[count(7, Some(1000), Some(5000))]);
+        close(&[(7, Some(1000), Some(5000))]);
         assert_metrics("m_a", 100, 500);
         assert_metrics("m_b", 0, 0);
-        close(&[count(7, Some(1000), Some(5000)), count(8, Some(20), None)]);
+        close(&[(7, Some(1000), Some(5000)), (8, Some(20), None)]);
         assert_metrics("m_b", 20, 0);
 
         {
@@ -846,11 +848,11 @@ mod tests {
             record.state = state::RUNNING.into();
             record.egress_tag = Some(9);
         }
-        close(&[count(9, Some(5), Some(10))]);
+        close(&[(9, Some(5), Some(10))]);
         assert_metrics("m_a", 105, 510);
-        close(&[count(9, None, Some(40))]);
+        close(&[(9, None, Some(40))]);
         assert_metrics("m_a", 105, 540);
-        close(&[count(9, Some(15), None)]);
+        close(&[(9, Some(15), None)]);
         assert_metrics("m_a", 115, 540);
         assert_metrics("m_b", 20, 0);
 
@@ -864,11 +866,12 @@ mod tests {
         let mut record = crate::machine::tests::record();
         record.state = state::RUNNING.into();
         record.egress_tag = Some(7);
+        let at = Instant::now();
         let mut counter_values = HashMap::from([(
             nft::EGRESS_MARK | 7,
             FlowCounters {
-                new_flows: Some(100),
-                packets: Some(300),
+                new_flows: Some((100, at)),
+                packets: Some((300, at)),
             },
         )]);
         let cfg = EgressSignals {
@@ -890,7 +893,6 @@ mod tests {
                     overruns: 0,
                 },
                 counters,
-                Instant::now(),
             )
         };
         let mut adopted = Observation::default();
@@ -911,8 +913,8 @@ mod tests {
         counter_values.insert(
             nft::EGRESS_MARK | 8,
             FlowCounters {
-                new_flows: Some(7),
-                packets: Some(12),
+                new_flows: Some((7, at)),
+                packets: Some((12, at)),
             },
         );
         assert!(close(&mut restarted, &record, &counter_values).is_empty());
@@ -920,6 +922,53 @@ mod tests {
         assert_eq!(
             restarted.machines[&record.id].telemetry.out_packets_total,
             12
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_counter_rate_uses_its_own_completed_read() {
+        let mut record = crate::machine::tests::record();
+        record.state = state::RUNNING.into();
+        record.egress_tag = Some(7);
+        let mut observation = Observation::default();
+        let config = EgressSignals {
+            new_flows_per_sec: 10,
+            packets_per_sec: 10,
+            sustain: 1,
+            ..Default::default()
+        };
+        let mut windows = Vec::new();
+        for (flow_delay, packet_delay, flows, packets) in [(0, 8, 0, 0), (12, 2, 180, 168)] {
+            let counters = nft::flow_counters_with(|name| async move {
+                let (delay, count) = if name == "egress_new_flows" {
+                    (flow_delay, flows)
+                } else {
+                    (packet_delay, packets)
+                };
+                tokio::time::advance(Duration::from_secs(delay)).await;
+                Ok(serde_json::to_vec(&json!({"nftables": [{"set": {
+                    "name": name, "family": "inet", "table": "briqyard", "type": "mark",
+                    "elem": [{"elem": {"val": nft::EGRESS_MARK | 7, "counter": {"packets": count}}}]
+                }}]}))?)
+            })
+            .await;
+            windows.push(close_observation(
+                &mut observation,
+                &config,
+                std::slice::from_ref(&record),
+                &DistinctWindow::default(),
+                super::super::drain::Boundary {
+                    reading: SocketReading::None,
+                    overruns: 0,
+                },
+                &counters,
+            ));
+        }
+        assert!(windows[0].is_empty());
+        assert!(
+            matches!(windows[1].as_slice(), [Action::Raise { kind: Kind::Packets, data, .. }] if data["value"] == 12.0),
+            "{:?}",
+            windows[1]
         );
     }
 
