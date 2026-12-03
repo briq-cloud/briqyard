@@ -292,41 +292,39 @@ fn bindings(records: &[Record]) -> Vec<Binding> {
     )
 }
 
+fn open_window(manager: &Manager, period: Duration) -> (Instant, DistinctWindow) {
+    let deadline = Instant::now() + period;
+    let mut distinct = DistinctWindow::default();
+    distinct.prepare(&bindings(&records(manager)));
+    (deadline, distinct)
+}
+
 pub(in crate::machine) async fn run(manager: Manager) {
     let config = manager.inner.cfg.egress_signals.clone();
     let period = Duration::from_secs(config.window_sec);
     let mut connection = Connection::host(Instant::now());
-    let overruns = connection.reconnect(Instant::now()).await;
-    {
-        let mut health = health(&manager);
-        health.health.overruns += overruns;
-        health.health.up = connection.up();
-    }
-    let mut next = Instant::now() + period;
+    let on_up = |up| health(&manager).health.up = up;
+    let overruns = connection.initialize(on_up).await;
+    health(&manager).health.overruns += overruns;
+    let (mut deadline, mut distinct) = open_window(&manager, period);
     loop {
-        tokio::time::sleep_until(next).await;
-        manager.inner.events.retry_egress_events();
-        let mut distinct = DistinctWindow::default();
-        distinct.prepare(&bindings(&records(&manager)));
         let boundary = connection
-            .close_window(&mut |flow| distinct.insert(flow, &config))
+            .collect_window(deadline, |flow| distinct.insert(flow, &config), on_up)
             .await;
+        let closed = distinct;
+        (deadline, distinct) = open_window(&manager, period);
+        manager.inner.events.retry_egress_events();
         let counters = nft::flow_counters().await;
         let records = records(&manager);
         let actions = close_observation(
             &mut health(&manager),
             &config,
             &records,
-            &distinct,
+            &closed,
             boundary,
             &counters,
         );
         apply_actions(&manager, actions);
-        let overruns = connection.reconnect(Instant::now()).await;
-        let mut health = health(&manager);
-        health.health.overruns += overruns;
-        health.health.up = connection.up();
-        next = Instant::now() + period;
     }
 }
 
@@ -506,6 +504,9 @@ fn refresh_signal_metrics(observation: &mut Observation, cut: &briqyard_api::Egr
         }
     }
 }
+
+#[cfg(test)]
+mod collection_tests;
 
 #[cfg(test)]
 mod tests {

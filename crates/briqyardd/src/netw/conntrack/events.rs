@@ -3,7 +3,8 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::io;
 use std::net::Ipv4Addr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use tokio::io::{unix::AsyncFd, Interest};
 
 const NETLINK_NETFILTER: libc::c_int = 12;
 const NFNLGRP_CONNTRACK_NEW: u32 = 1;
@@ -17,6 +18,7 @@ const CTA_IP_V4_DST: u16 = 2;
 const CTA_PROTO_NUM: u16 = 1;
 const CTA_PROTO_DST_PORT: u16 = 3;
 const EGRESS_MARK: u32 = 0x8000_0000;
+const RECV_INTEREST: Interest = Interest::READABLE.add(Interest::ERROR);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewFlow {
@@ -165,13 +167,13 @@ pub fn parse_datagram(bytes: &[u8]) -> Result<Vec<NewFlow>> {
 
 /// A non-blocking subscription to `NFNLGRP_CONNTRACK_NEW` on this network namespace.
 pub struct Socket {
-    fd: OwnedFd,
+    fd: AsyncFd<OwnedFd>,
 }
 
 impl Socket {
     pub fn join() -> io::Result<Self> {
-        // SAFETY: the socket and bind calls have no borrowed pointers beyond `address`; a
-        // successful descriptor is owned once and closed by `OwnedFd`.
+        // SAFETY: bind borrows `address` only for the call. The successful descriptor is
+        // owned only by `OwnedFd`, which is transferred intact to `AsyncFd`.
         unsafe {
             let raw = libc::socket(
                 libc::AF_NETLINK,
@@ -193,37 +195,100 @@ impl Socket {
             if result < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { fd })
+            Ok(Self {
+                fd: AsyncFd::register_with_interest(fd, RECV_INTEREST)?,
+            })
         }
     }
 
     pub fn recv(&self, bytes: &mut [u8]) -> io::Result<usize> {
+        Self::recv_fd(self.fd.get_ref(), bytes)
+    }
+
+    pub async fn recv_ready(&self, bytes: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let mut ready = self.fd.ready(RECV_INTEREST).await?;
+            if let Ok(result) = ready.try_io(|fd| Self::recv_fd(fd.get_ref(), bytes)) {
+                return result;
+            }
+            tokio::task::consume_budget().await;
+        }
+    }
+
+    fn recv_fd(fd: &OwnedFd, bytes: &mut [u8]) -> io::Result<usize> {
         // SAFETY: `bytes` is writable for its full length and the descriptor stays owned.
         let read = unsafe {
             libc::recv(
-                self.fd.as_raw_fd(),
+                fd.as_raw_fd(),
                 bytes.as_mut_ptr().cast(),
                 bytes.len(),
-                0,
+                libc::MSG_TRUNC,
             )
         };
         if read < 0 {
             Err(io::Error::last_os_error())
+        } else if read as usize > bytes.len() {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated conntrack netlink datagram",
+            ))
         } else {
             Ok(read as usize)
         }
     }
 }
 
-impl AsRawFd for Socket {
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn readiness_parks_on_an_empty_datagram_queue_and_wakes_for_data() {
+        use std::future::{poll_fn, Future};
+        use std::os::unix::net::UnixDatagram;
+        use std::pin::pin;
+        use std::task::Poll;
+        use std::time::Duration;
+
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let reader = OwnedFd::from(reader);
+        // SAFETY: the registered OwnedFd exclusively owns the descriptor until deregistration.
+        let fd = unsafe { AsyncFd::register_with_interest(reader, RECV_INTEREST) }.unwrap();
+        let socket = Socket { fd };
+        let mut bytes = [0; 4];
+        let read = {
+            let mut ready = pin!(socket.recv_ready(&mut bytes));
+            poll_fn(|cx| {
+                assert!(ready.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            writer.send(b"data").unwrap();
+            tokio::time::timeout(Duration::from_secs(1), ready)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(&bytes[..read], b"data");
+        {
+            let mut ready = pin!(socket.recv_ready(&mut bytes));
+            poll_fn(|cx| {
+                assert!(ready.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        assert_eq!(
+            socket.recv(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        writer.send(b"oversize").unwrap();
+        assert_eq!(
+            socket.recv(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     fn attr(bytes: &mut Vec<u8>, kind: u16, value: &[u8]) {
         let len = 4 + value.len();
