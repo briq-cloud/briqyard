@@ -38,6 +38,7 @@ qualify_enrollment() {
   enrollment_run=$(openssl rand -hex 16) || return 1
   [[ $enrollment_run =~ ^[0-9a-f]{32}$ ]] || return 1
   local run=$enrollment_run
+  enrollment_case permanent_retirement_of_an_emptied_real_guest_host || return $?
   enrollment_case withdrawn_host_enrollment_with_real_guests || return $?
   cleanup_enrollment || return 1
   enrollment_qualified="owned-v1:$run"

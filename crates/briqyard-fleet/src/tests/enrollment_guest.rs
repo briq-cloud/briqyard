@@ -1,7 +1,10 @@
 //! Run in the disposable native two-host lane, after both real daemons are ready.
-//! The fleet is private to the test. Its add handler creates W's enrollment record;
-//! the fixture substitutes bootstrap completion and relays the installed daemon's
-//! status as a heartbeat. It does not exercise SSH, installation, or TLS enrollment.
+//! Each case's fleet is private to the test; the lane's own fleet is not touched.
+//! Enrollment: the add handler creates W's enrollment record; the fixture substitutes
+//! bootstrap completion and relays the installed daemon's status as a heartbeat. It does
+//! not exercise SSH, installation, or TLS enrollment.
+//! Retirement: both daemons are static hosts. The target is retired once its real guest
+//! is gone, then the fleet restarts from its saved registry and a file-loaded floor.
 
 use super::*;
 use anyhow::{ensure, Context, Result};
@@ -13,6 +16,17 @@ const PEER: &str = "enrollment-peer";
 const TARGET_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 27420);
 const TARGET_TOKEN: &str = "fc2-token";
 const PEER_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7420);
+const RETIRING: &str = "retirement-target";
+const CONTINUING: &str = "retirement-peer";
+/// The namespace suffixes and machine names a run owns, on either daemon.
+const OWNED: [(&str, &str); 6] = [
+    ("exact", "qualification"),
+    ("peer", "ordinary"),
+    ("auto", "readmitted"),
+    ("retire-target", "retiring"),
+    ("retire-peer", "preserved"),
+    ("retire-continuity", "continuity"),
+];
 
 fn fixture() -> (String, Daemon, Daemon) {
     assert_eq!(
@@ -79,6 +93,157 @@ async fn withdrawn_host_enrollment_with_real_guests() {
     Arc::get_mut(&mut f.st).unwrap().http = client_builder().no_proxy().build().unwrap();
 
     exercise(f.st, target, peer, enrollment, prefix).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable two-host native KVM fixture"]
+async fn permanent_retirement_of_an_emptied_real_guest_host() {
+    let (run, target, peer) = fixture();
+    let target = Daemon {
+        id: RETIRING,
+        ..target
+    };
+    let peer = Daemon {
+        id: CONTINUING,
+        ..peer
+    };
+    let prefix = format!("native-enroll-{run}-retire");
+    let token = bootstrap::new_token();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fleet.yaml");
+    let config = |floor: Value| {
+        let hosts: Vec<Value> = [&target, &peer]
+            .into_iter()
+            .map(|d| json!({"id": d.id, "url": d.url(), "token": d.token, "region": d.id}))
+            .collect();
+        let cfg = json!({"token": token, "retirement_floor": floor, "hosts": hosts,
+            "placement": {"down_after_sec": 600}});
+        std::fs::write(&file, cfg.to_string()).unwrap();
+        config::Config::load(Some(&file)).expect("fleet config from file")
+    };
+    let f = private_fleet(config(json!({})));
+    let st = &f.st;
+    target.register(st).await;
+    assert!(!poll_static_hosts_once(st).await, "poll both real daemons");
+
+    let retiring_ns = format!("{prefix}-target");
+    let retiring = place(st, &target, &retiring_ns, "retiring", RETIRING).await;
+    let preserved = format!("{prefix}-peer");
+    let preserved = place(st, &peer, &preserved, "preserved", CONTINUING).await;
+    assert!(!poll_static_hosts_once(st).await);
+    let path = format!("/v1/hosts/{RETIRING}/retirement");
+    let (status, _, body) = call(st, "POST", &path, &st.cfg.token, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "retire under a real guest");
+    assert_eq!(json(&body)["code"], "host_not_empty");
+
+    for path in [
+        format!("/v1/machines/{retiring}"),
+        format!("/v1/namespaces/{retiring_ns}"),
+    ] {
+        let (status, _, _) = call(st, "DELETE", &path, &st.cfg.token, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "empty the target");
+    }
+    target.assert_empty().await;
+    assert!(!poll_static_hosts_once(st).await);
+    let (status, headers, receipt) = call(st, "POST", &path, &st.cfg.token, None).await;
+    assert_eq!(status, StatusCode::OK, "retire the emptied host: {receipt}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let retired: api::HostRetirement = serde_json::from_str(&receipt).expect("receipt");
+    assert_eq!(retired.host_id, RETIRING);
+    let id = &retired.retirement_id;
+    assert!(api::HostRetirement::valid_retirement_id(id));
+    assert!(!retired.member);
+    assert!(json(&receipt).get("retirement_floor_version").is_none());
+    for method in ["POST", "GET"] {
+        let (status, _, again) = call(st, method, &path, &st.cfg.token, None).await;
+        assert_eq!(status, StatusCode::OK, "{method} the receipt again");
+        assert_eq!(json(&again), json(&receipt));
+    }
+    let (status, _, _) = call(st, "GET", &path, target.token, None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the host token reads no receipt"
+    );
+    let floor = format!("{path}/floor");
+    let (status, _, body) = call(st, "GET", &floor, &st.cfg.token, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "no floor pair loaded yet");
+    assert_eq!(json(&body)["code"], "retirement_floor_unconfirmed");
+    let member = format!("/v1/hosts/{CONTINUING}/retirement/floor");
+    let (status, _, body) = call(st, "GET", &member, &st.cfg.token, None).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a current member has no floor"
+    );
+    assert_eq!(json(&body)["code"], "host_member");
+    assert_retired(st, &target, &retiring_ns).await;
+    running(st, &peer, &preserved, "preserved").await;
+    let continuity = format!("{prefix}-continuity");
+    let continuity = place(st, &peer, &continuity, "continuity", CONTINUING).await;
+
+    let other = config(json!({ RETIRING: "0".repeat(32) }));
+    assert!(
+        load_registry(&other, &st.state_path).is_err(),
+        "a floor pair that is not the receipt's"
+    );
+    let trusted = config(json!({ RETIRING: retired.retirement_id }));
+    let reg = load_registry(&trusted, &st.state_path).expect("restart on the trusted floor");
+    assert!(
+        !reg.hosts.contains_key(RETIRING),
+        "static startup re-added it"
+    );
+    let mut restarted = private_fleet(trusted);
+    Arc::get_mut(&mut restarted.st).unwrap().reg = RegLock::new(reg);
+    let st = &restarted.st;
+    st.save().await.unwrap();
+    let (status, headers, body) = call(st, "GET", &floor, &st.cfg.token, None).await;
+    assert_eq!(status, StatusCode::OK, "floor-confirmed receipt: {body}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let mut expected = json(&receipt);
+    expected["retirement_floor_version"] = 1.into();
+    assert_eq!(json(&body), expected);
+    assert_retired(st, &target, &retiring_ns).await;
+    running(st, &peer, &preserved, "preserved").await;
+    running(st, &peer, &continuity, "continuity").await;
+    target.assert_empty().await;
+}
+
+fn private_fleet(cfg: config::Config) -> Fleet {
+    let mut f = fleet(cfg);
+    Arc::get_mut(&mut f.st).unwrap().http = client_builder().no_proxy().build().unwrap();
+    f
+}
+
+/// A retired static host stays out across polls, its credential is refused, and its
+/// region has no capacity. A create that leaked would be owned by the run's cleanup.
+async fn assert_retired(st: &Arc<AppState>, target: &Daemon, namespace: &str) {
+    assert!(!poll_static_hosts_once(st).await, "poll after retirement");
+    assert!(
+        hosts(st).iter().all(|h| h.id != target.id),
+        "a static poll re-added the retired host"
+    );
+    let (status, body) = target.heartbeat(st).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the retired host's heartbeat"
+    );
+    assert_eq!(json(&body)["code"], "unknown_host");
+    let (status, _, body) = call(
+        st,
+        "POST",
+        "/v1/machines",
+        &st.cfg.token,
+        Some(create(namespace, "retiring", target.id)),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the retired region"
+    );
+    assert_eq!(json(&body)["code"], "capacity");
 }
 
 async fn exercise(
@@ -222,7 +387,12 @@ async fn assert_guest(
     assert_eq!(created.namespace, namespace);
     assert_eq!(created.name, name);
     assert!(api::valid_id(&created.id));
-    let path = format!("/v1/machines/{}", created.id);
+    running(st, host, &created.id, name).await;
+    created.id
+}
+
+async fn running(st: &Arc<AppState>, host: &Daemon, id: &str, name: &str) {
+    let path = format!("/v1/machines/{id}");
     let (status, headers, body) = call(
         st,
         "POST",
@@ -238,7 +408,7 @@ async fn assert_guest(
         .get(&path)
         .await
         .expect("guest state on expected daemon");
-    assert_eq!(observed.id, created.id);
+    assert_eq!(observed.id, id);
     assert_eq!(observed.state, "running");
     let (status, headers, body) = call(
         st,
@@ -254,7 +424,6 @@ async fn assert_guest(
     assert!(!exec.timed_out);
     assert_eq!(exec.exit_code, 0);
     assert_eq!(exec.stdout.trim(), name);
-    created.id
 }
 
 #[derive(Clone)]
@@ -325,6 +494,23 @@ impl Daemon {
     }
 
     async fn register(&self, st: &Arc<AppState>) {
+        let (status, body) = self.heartbeat(st).await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "register real target: {body}"
+        );
+    }
+
+    async fn assert_empty(&self) {
+        let status = self.status().await.expect("target status");
+        let namespaces: Vec<api::Namespace> =
+            self.get("/v1/namespaces").await.expect("target namespaces");
+        assert_eq!(status.machines, 0, "{} reports machines", self.id);
+        assert!(namespaces.is_empty(), "{} reports namespaces", self.id);
+    }
+
+    async fn heartbeat(&self, st: &Arc<AppState>) -> (StatusCode, String) {
         let status = self.status().await.expect("read real target status");
         let namespaces: Vec<api::Namespace> =
             self.get("/v1/namespaces").await.expect("target namespaces");
@@ -334,7 +520,7 @@ impl Daemon {
         heartbeat["namespaces"] = json!(namespaces.into_iter().map(|ns| ns.id).collect::<Vec<_>>());
         let heartbeat: api::RegisterHostRequest =
             serde_json::from_value(heartbeat).expect("heartbeat from daemon status");
-        let (status, _, _) = call(
+        let (status, _, body) = call(
             st,
             "POST",
             "/v1/hosts/register",
@@ -342,7 +528,7 @@ impl Daemon {
             Some(serde_json::to_value(heartbeat).unwrap()),
         )
         .await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "register real target");
+        (status, body)
     }
 
     async fn cleanup(&self, enrollment: &str) -> Result<()> {
@@ -351,11 +537,7 @@ impl Daemon {
             "invalid fixture owner"
         );
         let mut outcome = Ok(());
-        for (suffix, name) in [
-            ("exact", "qualification"),
-            ("peer", "ordinary"),
-            ("auto", "readmitted"),
-        ] {
+        for (suffix, name) in OWNED {
             let namespace = format!("native-enroll-{enrollment}-{suffix}");
             let result = self.clean_namespace(&namespace, name).await;
             if result.is_err() {
@@ -428,11 +610,7 @@ async fn fixture_cleanup_is_bounded_to_the_exact_run_and_qualifier_names() {
         .unwrap_err()
         .to_string()
         .contains("origin-form"));
-    for (suffix, name) in [
-        ("exact", "qualification"),
-        ("peer", "ordinary"),
-        ("auto", "readmitted"),
-    ] {
+    for (suffix, name) in OWNED {
         running
             .stub
             .add(&format!("native-enroll-{run}-{suffix}"), name, 128);
