@@ -19,6 +19,7 @@ ok()   { pass=$((pass+1)); echo "  ok   $1"; }
 bad()  { fail=$((fail+1)); echo "  FAIL $1"; }
 check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 . "$(dirname "${BASH_SOURCE[0]}")/suite-end.sh"
+require_enrollment_cleanup
 auth=(); [ -n "${BRIQYARD_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $BRIQYARD_TOKEN")
 hosts() { curl -fsS ${auth[@]+"${auth[@]}"} "$BRIQYARD_URL/v1/hosts"; }
 # A machine listing with the status line, the headers and the body (ADR 0114).
@@ -215,12 +216,5 @@ if [ -n "$REGION_A" ] && [ -n "$REGION_B" ] && [ "$REGION_A" != "$REGION_B" ]; t
   briqyard machine destroy "$P1" >/dev/null || true
 else
   skip "placement admission across two regions (the two hosts are not in two distinct regions; set REGION_A and REGION_B)"
-fi
-if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
-  enrollment_run=$(cargo test --locked --release -p briqyard-fleet --bin briqyard-fleet \
-    tests::enrollment_guest::withdrawn_host_enrollment_with_real_guests -- --ignored --exact) \
-    && grep -q '^test result: ok\. 1 passed;' <<<"$enrollment_run" \
-    && ok "withdrawn host real guest, peer placement and readmission" \
-    || bad "withdrawn host real guest, peer placement and readmission"
 fi
 suite_summary

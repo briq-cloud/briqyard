@@ -6,36 +6,58 @@
 use super::*;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 const WITHDRAWN: &str = "enrollment-target";
 const PEER: &str = "enrollment-peer";
-const TARGET_URL: &str = "http://127.0.0.2:27420";
+const TARGET_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 27420);
 const TARGET_TOKEN: &str = "fc2-token";
-const PEER_URL: &str = "http://127.0.0.1:7420";
+const PEER_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7420);
 
-#[tokio::test]
-#[ignore = "requires the disposable two-host native KVM fixture"]
-async fn withdrawn_host_enrollment_with_real_guests() {
+fn fixture() -> (String, Daemon, Daemon) {
     assert_eq!(
         std::env::var("RUNNER_ENVIRONMENT").as_deref(),
         Ok("github-hosted"),
         "requires a disposable GitHub-hosted runner"
     );
     assert!(std::path::Path::new("/dev/kvm").exists(), "requires KVM");
-    let enrollment = bootstrap::new_token();
-    let prefix = format!("native-enroll-{enrollment}");
+    let enrollment = std::env::var("BRIQYARD_FIXTURE_ENROLLMENT").expect("outer harness run ID");
+    assert!(
+        api::valid_host_operation_id(&enrollment),
+        "invalid harness run ID"
+    );
     let target = Daemon {
-        http: client_builder().no_proxy().build().unwrap(),
         id: WITHDRAWN,
-        url: TARGET_URL,
+        address: TARGET_ADDR,
         token: TARGET_TOKEN,
     };
     let peer = Daemon {
-        http: target.http.clone(),
         id: PEER,
-        url: PEER_URL,
+        address: PEER_ADDR,
         token: "",
     };
+    (enrollment, target, peer)
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable two-host native KVM fixture"]
+async fn cleanup_owned_enrollment_guests() {
+    let (enrollment, target, peer) = fixture();
+    let cleanup = async {
+        let (a, b) = tokio::join!(target.cleanup(&enrollment), peer.cleanup(&enrollment));
+        a.and(b)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(90), cleanup)
+        .await
+        .expect("fixture cleanup exceeded its deadline")
+        .expect("fixture cleanup failed");
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable two-host native KVM fixture"]
+async fn withdrawn_host_enrollment_with_real_guests() {
+    let (enrollment, target, peer) = fixture();
+    let prefix = format!("native-enroll-{enrollment}");
     let target_status = target.status().await.expect("target daemon status");
     let peer_status = peer.status().await.expect("peer daemon status");
     assert_ne!(target_status.host_id, peer_status.host_id);
@@ -49,25 +71,14 @@ async fn withdrawn_host_enrollment_with_real_guests() {
             "token": bootstrap::new_token(),
             "initially_withdrawn_hosts": true,
             "bootstrap": {"enabled": true},
-            "hosts": [{"id": PEER, "url": PEER_URL, "region": PEER}],
+            "hosts": [{"id": PEER, "url": peer.url(), "region": PEER}],
             "placement": {"down_after_sec": 600},
         }))
         .expect("test fleet config"),
     );
     Arc::get_mut(&mut f.st).unwrap().http = client_builder().no_proxy().build().unwrap();
 
-    let scenario = tokio::spawn(exercise(
-        f.st.clone(),
-        target.clone(),
-        peer.clone(),
-        enrollment,
-        prefix.clone(),
-    ));
-    let result = scenario.await;
-    let (target_clean, peer_clean) = tokio::join!(target.cleanup(&prefix), peer.cleanup(&prefix));
-    result.expect("enrollment scenario panicked");
-    target_clean.expect("clean target test guests and namespaces");
-    peer_clean.expect("clean peer test guests and namespaces");
+    exercise(f.st, target, peer, enrollment, prefix).await;
 }
 
 async fn exercise(
@@ -95,7 +106,7 @@ async fn exercise(
     {
         let mut reg = st.reg.lock().unwrap();
         let w = reg.hosts.get_mut(WITHDRAWN).unwrap();
-        w.url = target.url.into();
+        w.url = target.url();
         w.token = target.token.into();
         bootstrap::bootstrapped(w, "disposable KVM fixture".into(), String::new());
     }
@@ -224,10 +235,7 @@ async fn assert_guest(
     assert_eq!(headers["x-briqyard-host"], host.id);
     assert_eq!(json(&body)["state"], "running");
     let observed: api::Machine = host
-        .call(reqwest::Method::GET, &path)
-        .await
-        .expect("guest on expected daemon")
-        .json()
+        .get(&path)
         .await
         .expect("guest state on expected daemon");
     assert_eq!(observed.id, created.id);
@@ -251,44 +259,78 @@ async fn assert_guest(
 
 #[derive(Clone)]
 struct Daemon {
-    http: reqwest::Client,
     id: &'static str,
-    url: &'static str,
+    address: SocketAddrV4,
     token: &'static str,
 }
 
 impl Daemon {
-    async fn call(&self, method: reqwest::Method, path: &str) -> Result<reqwest::Response> {
-        let mut request = self
-            .http
-            .request(method, format!("{}{path}", self.url))
-            .timeout(std::time::Duration::from_secs(45));
-        if !self.token.is_empty() {
-            request = request.bearer_auth(self.token);
-        }
-        Ok(request.send().await?.error_for_status()?)
+    fn url(&self) -> String {
+        assert!(self.address.ip().is_loopback());
+        format!("http://{}", self.address)
+    }
+
+    async fn call(&self, method: Method, path: &str) -> Result<Bytes> {
+        use http_body_util::{BodyExt, Empty, Limited};
+        use hyper_util::rt::TokioIo;
+        ensure!(
+            self.address.ip().is_loopback(),
+            "fixture requires a loopback socket"
+        );
+        let uri = path.parse::<http::Uri>()?;
+        ensure!(
+            uri.scheme().is_none() && uri.authority().is_none() && path.starts_with("/v1/"),
+            "fixture requires an origin-form API path"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            let socket = tokio::net::TcpStream::connect(self.address).await?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(socket)).await?;
+            let mut request = http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, self.address.to_string())
+                .header(header::CONNECTION, "close");
+            if !self.token.is_empty() {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {}", self.token));
+            }
+            let exchange = async move {
+                let response = sender
+                    .send_request(request.body(Empty::<Bytes>::new())?)
+                    .await?;
+                ensure!(
+                    response.status().is_success(),
+                    "unexpected fixture response"
+                );
+                let body = Limited::new(response.into_body(), 2 * 1024 * 1024)
+                    .collect()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("invalid or oversized fixture response"))?;
+                Ok(body.to_bytes())
+            };
+            let (_, result) = tokio::join!(connection, exchange);
+            result
+        })
+        .await?
+    }
+
+    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        Ok(serde_json::from_slice(
+            &self.call(Method::GET, path).await?,
+        )?)
     }
 
     async fn status(&self) -> Result<api::Status> {
-        Ok(self
-            .call(reqwest::Method::GET, "/v1/status")
-            .await?
-            .json()
-            .await?)
+        self.get("/v1/status").await
     }
 
     async fn register(&self, st: &Arc<AppState>) {
         let status = self.status().await.expect("read real target status");
-        let namespaces: Vec<api::Namespace> = self
-            .call(reqwest::Method::GET, "/v1/namespaces")
-            .await
-            .expect("read target namespaces")
-            .json()
-            .await
-            .expect("target namespaces");
+        let namespaces: Vec<api::Namespace> =
+            self.get("/v1/namespaces").await.expect("target namespaces");
         let mut heartbeat = serde_json::to_value(&status).unwrap();
         heartbeat["id"] = status.host_id.into();
-        heartbeat["url"] = self.url.into();
+        heartbeat["url"] = self.url().into();
         heartbeat["namespaces"] = json!(namespaces.into_iter().map(|ns| ns.id).collect::<Vec<_>>());
         let heartbeat: api::RegisterHostRequest =
             serde_json::from_value(heartbeat).expect("heartbeat from daemon status");
@@ -303,33 +345,112 @@ impl Daemon {
         assert_eq!(status, StatusCode::NO_CONTENT, "register real target");
     }
 
-    async fn cleanup(&self, prefix: &str) -> Result<()> {
-        for suffix in ["exact", "peer", "auto"] {
-            let namespace = format!("{prefix}-{suffix}");
-            let machines: Vec<api::Machine> = self
-                .call(
-                    reqwest::Method::GET,
-                    &format!("/v1/machines?namespace={namespace}"),
-                )
-                .await?
-                .json()
-                .await?;
-            for machine in machines {
-                ensure!(machine.namespace == namespace && api::valid_id(&machine.id));
-                self.call(
-                    reqwest::Method::DELETE,
-                    &format!("/v1/machines/{}", machine.id),
-                )
+    async fn cleanup(&self, enrollment: &str) -> Result<()> {
+        ensure!(
+            api::valid_host_operation_id(enrollment),
+            "invalid fixture owner"
+        );
+        let mut outcome = Ok(());
+        for (suffix, name) in [
+            ("exact", "qualification"),
+            ("peer", "ordinary"),
+            ("auto", "readmitted"),
+        ] {
+            let namespace = format!("native-enroll-{enrollment}-{suffix}");
+            let result = self.clean_namespace(&namespace, name).await;
+            if result.is_err() {
+                outcome = result;
+            }
+        }
+        outcome
+    }
+
+    async fn clean_namespace(&self, namespace: &str, name: &str) -> Result<()> {
+        let listing = format!("/v1/machines?namespace={namespace}");
+        let machines: Vec<api::Machine> = self.get(&listing).await?;
+        ensure!(machines.len() <= 1, "unexpected fixture machine count");
+        for machine in machines {
+            ensure!(
+                machine.namespace == namespace
+                    && machine.name == name
+                    && api::valid_id(&machine.id),
+                "fixture machine identity does not match"
+            );
+            let path = format!("/v1/machines/{}", machine.id);
+            let current: api::Machine = self.get(&path).await?;
+            ensure!(
+                current.id == machine.id && current.namespace == namespace && current.name == name,
+                "fixture machine identity changed"
+            );
+            self.call(reqwest::Method::DELETE, &path)
                 .await
                 .context("delete test machine")?;
-            }
-            self.call(
-                reqwest::Method::DELETE,
-                &format!("/v1/namespaces/{namespace}"),
-            )
-            .await
-            .context("delete test namespace")?;
         }
+        let remaining: Vec<api::Machine> = self.get(&listing).await?;
+        ensure!(remaining.is_empty(), "fixture machine remains");
+        self.call(
+            reqwest::Method::DELETE,
+            &format!("/v1/namespaces/{namespace}"),
+        )
+        .await
+        .context("delete test namespace")?;
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn fixture_cleanup_is_bounded_to_the_exact_run_and_qualifier_names() {
+    let running = start_daemon("fixture", "").await;
+    let local = Daemon {
+        id: "fixture",
+        address: running
+            .url
+            .strip_prefix("http://")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        token: "",
+    };
+    let run = "0123456789abcdef0123456789abcdef";
+    let nonlocal = Daemon {
+        address: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 7420),
+        ..local.clone()
+    };
+    assert!(nonlocal
+        .call(Method::GET, "/v1/status")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("loopback"));
+    assert!(local
+        .call(Method::GET, "http://localhost/v1/status")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("origin-form"));
+    for (suffix, name) in [
+        ("exact", "qualification"),
+        ("peer", "ordinary"),
+        ("auto", "readmitted"),
+    ] {
+        running
+            .stub
+            .add(&format!("native-enroll-{run}-{suffix}"), name, 128);
+    }
+    let neighbor = running
+        .stub
+        .add("native-enroll-another-exact", "qualification", 128);
+    assert!(local.cleanup("untrusted-prefix").await.is_err());
+    assert!(running.stub.calls().is_empty());
+    local.cleanup(run).await.unwrap();
+    local.cleanup(run).await.unwrap();
+    let exact = format!("native-enroll-{run}-exact");
+    running.stub.add(&exact, "unowned", 128);
+    assert!(local.cleanup(run).await.is_err());
+    let machines = running.stub.machines.lock().unwrap();
+    assert_eq!(machines.len(), 2);
+    assert!(machines.iter().any(|m| m.id == neighbor.id));
+    assert!(machines
+        .iter()
+        .any(|m| m.name == "unowned" && m.namespace == exact));
 }

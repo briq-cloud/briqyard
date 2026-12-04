@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod request;
+
 /// A create's hold on its host (ADR 0044) while the request lasts: `made` once the host made
 /// the machine; dropped otherwise, the hold given back. A refusal, no answer and a caller that
 /// hung up (its handler dropped mid-forward) all end here.
@@ -56,10 +58,7 @@ async fn create(
     mut body: Bytes,
     mut exact: Option<crate::enrollment_dispatch::Exact>,
 ) -> Result<Response, Refusal> {
-    let mut req: api::CreateMachineRequest = serde_json::from_slice(&body)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", format!("body: {e}")))?;
-    req.check_sandbox_seed()
-        .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", e))?;
+    let mut req = request::decode(&body)?;
     if let Some(exact) = &exact {
         exact.check(&st.reg.lock().unwrap(), &req)?;
     }
@@ -114,6 +113,7 @@ async fn create(
         .clone()
         .unwrap_or_else(|| "init-ready-v1".into());
     if req.fork.as_ref().is_some_and(|f| f.snapshot.is_some()) {
+        let document = request::Document::read(&body, "fork")?;
         let (size, snapshot, profile) =
             named_memory_size(&st, req.fork.as_ref().unwrap(), exact.as_ref()).await?;
         named_memory_profile = profile;
@@ -126,11 +126,7 @@ async fn create(
         }
         req.size = size;
         req.fork.as_mut().unwrap().snapshot = Some(snapshot.clone());
-        let mut document: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", e.to_string()))?;
-        document["size"] = serde_json::to_value(size).expect("Size serializes");
-        document["fork"]["snapshot"] = snapshot.into();
-        body = Bytes::from(serde_json::to_vec(&document).expect("JSON serializes"));
+        body = document.resolve("snapshot", snapshot, Some(size))?;
         if let Some(exact) = &mut exact {
             exact.resolved(&body);
         }
@@ -141,21 +137,21 @@ async fn create(
         req.size == api::Size::default() || req.runtime_class.is_empty(),
         req.restore.as_mut(),
     ) {
+        let document = request::Document::read(&body, "restore")?;
         let backup = restore_backup(&st, rs).await?;
-        let mut document: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", format!("body: {e}")))?;
-        if req.size == api::Size::default() {
+        let resolved_size = if req.size == api::Size::default() {
             req.size = backup_size(&backup)?;
-            document["size"] = serde_json::to_value(req.size).expect("Size serializes");
-        }
+            Some(req.size)
+        } else {
+            None
+        };
         if req.runtime_class.is_empty() {
             req.runtime_class = backup.runtime_class.clone();
         }
         // Preserve any fields the forwarding API does not interpret. Pin latest to the exact
         // record whose size and class were read, so a concurrent backup cannot change them.
         rs.backup = backup.id.clone();
-        document["restore"]["backup"] = backup.id.into();
-        body = Bytes::from(serde_json::to_vec(&document).expect("JSON serializes"));
+        body = document.resolve("backup", backup.id, resolved_size)?;
         if let Some(exact) = &mut exact {
             exact.resolved(&body);
         }
@@ -163,13 +159,16 @@ async fn create(
     req.size
         .check()
         .map_err(|why| err(StatusCode::BAD_REQUEST, "invalid", why))?;
-    if let Some(egress) = &req.egress {
-        egress
-            .check()
-            .map_err(|why| err(StatusCode::BAD_REQUEST, "invalid", why))?;
-    }
+    let needs = request_body::Capabilities {
+        siblings: req.egress.as_ref().is_some_and(|e| e.siblings),
+        gateway_policy: req
+            .egress
+            .as_ref()
+            .is_some_and(|e| e.gateway_policy.is_some())
+            || (req.restore.is_some() && req.egress.is_none()),
+    };
     if let Some(exact) = &exact {
-        if needs_gateway_policy(&Method::POST, "/v1/machines", &body) {
+        if needs.gateway_policy {
             let host = st
                 .reg
                 .lock()
@@ -202,8 +201,7 @@ async fn create(
     // Backup listings omit the sealed machine policy. An omitted egress can inherit an
     // opt-in, including explicit-size and latest restores. Only a capable host may read it;
     // callers can provide an explicit strict/open policy to restore on a legacy host.
-    let needs_siblings = req.egress.as_ref().is_some_and(|egress| egress.siblings)
-        || (req.restore.is_some() && req.egress.is_none());
+    let needs_siblings = needs.siblings || (req.restore.is_some() && req.egress.is_none());
     let needs_lineage = req
         .volume
         .as_ref()
@@ -451,7 +449,18 @@ async fn create(
                 .send(&host, Method::POST, "/v1/machines", &headers, body)
                 .await
         }
-        None => forward(&st, &host, Method::POST, "/v1/machines", &headers, body).await,
+        None => {
+            forward_with(
+                &st,
+                &host,
+                Method::POST,
+                "/v1/machines",
+                &headers,
+                body,
+                Some(needs),
+            )
+            .await
+        }
     };
     if let Some(f) = restoring {
         st.restores.close(f);
@@ -507,13 +516,6 @@ async fn create(
 /// The backup a restore names (the newest for `latest`), from a listing: its size and class
 /// without its environment or sealed contents.
 async fn restore_backup(st: &Arc<AppState>, rs: &api::RestoreSpec) -> Result<api::Backup, Refusal> {
-    if !api::valid_id(&rs.machine_id) {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "invalid",
-            "restore.machine_id is not a machine id",
-        ));
-    }
     // The store is shared. A restore must remain possible when its original host is down.
     let hosts = {
         let reg = st.reg.lock().unwrap();
@@ -860,13 +862,6 @@ async fn named_memory_size(
     fork: &api::ForkSpec,
     exact: Option<&crate::enrollment_dispatch::Exact>,
 ) -> Result<(api::Size, String, String), Refusal> {
-    if !api::valid_id(&fork.machine_id) {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "invalid",
-            "invalid fork source",
-        ));
-    }
     let host = st
         .reg
         .lock()

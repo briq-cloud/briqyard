@@ -350,8 +350,7 @@ pub(super) async fn set_gateway(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refusal> {
-    let spec: api::GatewaySpec = serde_json::from_slice(&body)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", format!("body: {e}")))?;
+    let spec = crate::forward::request_body::gateway(&body)?;
     spec.size()
         .check()
         .map_err(|why| err(StatusCode::BAD_REQUEST, "invalid", why))?;
