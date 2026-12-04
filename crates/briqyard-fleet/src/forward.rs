@@ -26,17 +26,86 @@ pub(super) fn to_host(
     path: &str,
     headers: &HeaderMap,
 ) -> Result<reqwest::RequestBuilder, Refusal> {
-    request_on(st.client(host), host, method, path, headers)
+    let client = if host.withdrawn() {
+        st.client_without_redirects(host)
+    } else {
+        st.client(host)
+    };
+    request_on(client, host, method, HostRoute::Forward(path), headers)
 }
 
-fn request_on(
+pub(super) enum HostRoute<'a> {
+    Forward(&'a str),
+    EnrollmentCreate,
+}
+
+fn existing_operation(method: &Method, route: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return true;
+    }
+    let parts: Vec<_> = route.split('/').collect();
+    match parts.as_slice() {
+        ["", "v1", "machines", id, tail @ ..] if api::valid_id(id) => match method.as_str() {
+            "PATCH" => tail.is_empty(),
+            "DELETE" => matches!(tail, [] | ["snapshots" | "backups", _]),
+            "PUT" => matches!(tail, ["files"] | ["files", "content"]),
+            "POST" => matches!(
+                tail,
+                ["start"
+                    | "stop"
+                    | "wake"
+                    | "restart"
+                    | "move"
+                    | "touch"
+                    | "wait"
+                    | "exec"
+                    | "stopped-update"
+                    | "backups"
+                    | "snapshots"
+                    | "endpoints"]
+                    | ["snapshots", _, "restore"]
+            ),
+            _ => false,
+        },
+        ["", "v1", "endpoints", id] => method == Method::DELETE && api::valid_id(id),
+        ["", "v1", "namespaces" | "tenants", id, tail @ ..] if api::valid_id(id) => {
+            (method == Method::DELETE && matches!(tail, [] | ["gateway"] | ["warm-pools", _]))
+                || (method == Method::POST && tail == ["gateway", "policy-status"])
+        }
+        ["", "v1", "sandbox-requests", "lookup"] => method == Method::POST,
+        _ => false,
+    }
+}
+
+pub(super) fn request_on(
     client: reqwest::Result<reqwest::Client>,
     host: &HostRec,
     method: Method,
-    path: &str,
+    route: HostRoute<'_>,
     headers: &HeaderMap,
 ) -> Result<reqwest::RequestBuilder, Refusal> {
+    let path = match route {
+        HostRoute::Forward(path) => path,
+        HostRoute::EnrollmentCreate => "/v1/machines",
+    };
     let url = format!("{}{}", host.url.trim_end_matches('/'), path);
+    if host.withdrawn() {
+        let raw = path.split_once('?').map_or(path, |(route, _)| route);
+        let target = reqwest::Url::parse(&url).ok();
+        if target
+            .as_ref()
+            .is_none_or(|u| u.path() != raw || u.fragment().is_some())
+        {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "noncanonical host route",
+            ));
+        }
+        if matches!(route, HostRoute::Forward(_)) && !existing_operation(&method, raw) {
+            return Err(enrollment::held());
+        }
+    }
     let client = client.map_err(|e| {
         err(
             StatusCode::BAD_GATEWAY,
@@ -120,7 +189,13 @@ pub(super) async fn forward_quota_at(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
-    let req = match request_on(client, host, Method::PUT, path, &headers) {
+    let req = match request_on(
+        client,
+        host,
+        Method::PUT,
+        HostRoute::Forward(path),
+        &headers,
+    ) {
         Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
         Err(refused) => return refused.into_response(),
     };

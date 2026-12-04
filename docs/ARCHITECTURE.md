@@ -465,7 +465,9 @@ free room and largest slot (`signals.rs`); a scaler outside reads them, buys a s
 it. `POST /v1/hosts/{id}/retire` makes a host `retiring` and forgets it once empty; the server
 is the operator's to give back. Permanent retirement uses `POST /v1/hosts/{id}/retirement`
 instead: one registry write removes an already empty host and records a non-reusable ID.
-`GET` on that route reads the committed receipt (ADR 0165).
+`GET` on that route reads the committed receipt (ADR 0165). The separate initially
+withdrawn add commits a placement guard with the first host record. Readmission compares
+the caller's operation ID with the registry; qualification remains external (ADR 0166).
 
 A server becomes a host in three steps: it is added (`POST /v1/hosts`, `briqyard host add`, its
 SSH and API addresses), the fleet runs `hack/bootstrap-host.sh` on it over SSH (the script on

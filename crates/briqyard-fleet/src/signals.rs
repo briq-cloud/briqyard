@@ -118,7 +118,7 @@ pub fn render(reg: &Registry, regions: &[RegionRoom]) -> String {
     let o = &mut out;
     let mut states: BTreeMap<&str, usize> = BTreeMap::from([("ready", 0)]);
     for h in reg.hosts.values() {
-        *states.entry(h.state.as_str()).or_default() += 1;
+        *states.entry(h.placement_state()).or_default() += 1;
     }
     let states = states
         .into_iter()
@@ -142,7 +142,7 @@ pub fn render(reg: &Registry, regions: &[RegionRoom]) -> String {
                 "host=\"{}\",region=\"{}\",state=\"{}\"",
                 label_value(&h.id),
                 label_value(&h.region),
-                label_value(&h.state)
+                label_value(h.placement_state())
             );
             (labels, "1".to_string())
         })

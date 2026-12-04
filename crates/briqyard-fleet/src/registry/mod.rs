@@ -86,6 +86,8 @@ pub struct HostRec {
     /// How the host came: `static` (`hosts:`), `manual` (`host add`) or `join` (a join token).
     #[serde(default)]
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment: Option<crate::enrollment::Enrollment>,
     /// ready, draining, retiring, upgrading, down, provisioning, bootstrapped, joining, failed
     pub state: String,
     #[serde(default)]
@@ -359,7 +361,7 @@ impl HostRec {
             ssh: self.ssh.clone(),
             region: self.region.clone(),
             provider: self.provider.clone(),
-            state: self.state.clone(),
+            state: self.placement_state().to_string(),
             capacity: self.capacity,
             used: self.used,
             // 0 is "reports none", as in `has_disk`.
@@ -422,7 +424,7 @@ impl HostRec {
 
     /// Ready and under the fill ceiling: what `takes_new_namespaces` asks but the conditions.
     pub fn has_memory_for_namespaces(&self, policy: &Policy) -> bool {
-        self.state == "ready" && self.fill() < policy.fill_ceiling
+        self.placement_state() == "ready" && self.fill() < policy.fill_ceiling
     }
 
     /// Whether the host offers what `policy` requires of a placement: the egress sibling
@@ -683,8 +685,11 @@ impl Registry {
         let routes = &self.sandbox_requests;
         let admissions = &self.sandbox_admissions;
         let moves = &self.namespace_moves;
+        let unresolved = entry.enrollment.as_ref().map(|e| &e.dispatches);
         self.namespaces.retain(|t, host| {
             moves.values().any(|m| m.namespace == *t)
+                || unresolved
+                    .is_some_and(|ds| ds.values().any(|d| d.unresolved_namespace() == Some(t)))
                 || admissions
                     .values()
                     .any(|a| a.namespace == *t && a.pending())
@@ -727,6 +732,16 @@ impl Registry {
             .namespace_moves
             .values()
             .map(|m| m.namespace.as_str())
+            .chain(
+                self.hosts
+                    .values()
+                    .filter_map(|h| h.enrollment.as_ref())
+                    .flat_map(|e| {
+                        e.dispatches
+                            .values()
+                            .filter_map(|d| d.unresolved_namespace())
+                    }),
+            )
             .chain(
                 self.sandbox_admissions
                     .values()
@@ -840,7 +855,8 @@ impl Registry {
     ) -> Option<String> {
         let id = match self.namespaces.get(namespace) {
             Some(h) => {
-                if self.hosts.get(h)?.memory_policy_unresolved() {
+                let host = self.hosts.get(h)?;
+                if host.withdrawn() || host.memory_policy_unresolved() {
                     return None;
                 }
                 h.clone()

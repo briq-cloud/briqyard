@@ -390,7 +390,7 @@
         ssh: { type: string, description: "where the fleet reaches the server over SSH, when not at the API's address (its API on the private network); absent otherwise" }
         region: { type: string }
         provider: { type: string, description: "how the host came: `static` (the fleet's `hosts:`), `manual` (`POST /v1/hosts`) or `join` (`POST /v1/hosts/join`)" }
-        state: { type: string, enum: [ready, draining, retiring, upgrading, down, provisioning, bootstrapped, joining, failed, retired], description: "`draining` takes no new namespace; `retiring` neither, and is forgotten once empty (`retired` in the answer to the retire that forgets it); `upgrading` while `host upgrade` runs; `joining` from the join until the host's first heartbeat" }
+        state: { type: string, enum: [ready, withdrawn, draining, retiring, upgrading, down, provisioning, bootstrapped, joining, failed, retired], description: "`withdrawn` is operational but not eligible for ordinary placement; the enrollment withdrawal also remains in force in other lifecycle states. `draining` takes no new namespace; `retiring` neither, and is forgotten once empty (`retired` in the answer to the retire that forgets it); `upgrading` while `host upgrade` runs; `joining` from the join until the host's first heartbeat" }
         memory_policy: { $ref: "#/components/schemas/MemoryPolicy" }
         capacity: { $ref: "#/components/schemas/Capacity" }
         used: { $ref: "#/components/schemas/Capacity" }
@@ -425,6 +425,31 @@
         region: { type: string }
         id: { type: string, description: "default: `h_` and the address, dots as dashes" }
         public_tcp_ports: { type: array, items: { type: integer }, description: "ports its public interface takes besides SSH, and its machines reach on it (an edge's on the host); absent: the fleet's `bootstrap.public_tcp_ports`, empty: none. Kept on the host for every later bootstrap" }
+    EnrollmentId:
+      type: string
+      minLength: 32
+      maxLength: 32
+      pattern: '^[0-9a-f]{32}$'
+      description: "caller-chosen, non-secret enrollment operation ID; not an authorization credential"
+    AddWithdrawnHostRequest:
+      allOf:
+        - { $ref: "#/components/schemas/AddHostRequest" }
+        - type: object
+          required: [enrollment_id]
+          properties:
+            enrollment_id: { $ref: "#/components/schemas/EnrollmentId" }
+    ReadmitHostRequest:
+      type: object
+      required: [enrollment_id]
+      properties:
+        enrollment_id: { $ref: "#/components/schemas/EnrollmentId" }
+    HostEnrollment:
+      type: object
+      required: [host_id, enrollment_id, withdrawn]
+      properties:
+        host_id: { type: string, minLength: 1, maxLength: 64, pattern: '^[a-z0-9_-]+$' }
+        enrollment_id: { $ref: "#/components/schemas/EnrollmentId" }
+        withdrawn: { type: boolean, description: "whether the initial placement withdrawal is active; false does not certify readiness or qualification" }
     CreateJoinTokenRequest:
       type: object
       properties:

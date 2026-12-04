@@ -202,6 +202,10 @@ missing any exact floor entry or containing a live record for a tombstoned ID. I
 backup predates the floor, recover a newer registry; do not lower the floor, invent a
 tombstone, or start an older fleet with a different configuration.
 
+Before restoring or downgrading a fleet that has accepted an initially withdrawn host,
+keep it off the serving path and follow the [external enrollment check](#enroll-a-host-with-placement-withdrawn-adr-0166).
+The retirement floor does not check enrollment state.
+
 Where the fleet terminates the connection (its `tls`, or plain on loopback), a host's
 heartbeat and key request must come from the address in its `url`: a host is listed by its
 address, not a name. A fleet behind a proxy on the same machine (Caddy terminating TLS for
@@ -373,6 +377,59 @@ The host is `bootstrapped` once the script succeeds and `ready` at its first hea
 that cannot be installed after `max_attempts` is `failed`, with the last error in its note.
 Without the bootstrap, run the script yourself with `FLEET_URL`, `ADVERTISE` and the
 `BRIQYARD_TOKEN` the fleet holds for the host (an entry under `hosts:`).
+
+#### Enroll a host with placement withdrawn (ADR 0166)
+
+Set `initially_withdrawn_hosts: true` in the fleet config, with ordinary SSH bootstrap enabled
+and the shared fleet API bearer configured. Use the authoritative fleet endpoint and its trusted
+TLS configuration. Unflagged `host add` still admits the host as soon as it is ready.
+
+1. Choose an explicit stable host ID and a new operation ID of exactly 32 lower-case hex
+   digits. Record the fleet identity, host ID, add parameters and operation ID outside the
+   registry and its backups before sending the add. The operation ID is not secret.
+
+   ```bash
+   briqyard host add 192.0.2.11 --id h_new --region gra --initially-withdrawn "$enrollment_id"
+   briqyard host enrollment h_new
+   ```
+
+2. Read enrollment from the same fleet. Match `host_id` and `enrollment_id` and require
+   `withdrawn: true` before qualifying the host. This is a local registry commit, not a
+   bootstrap, readiness, remote backup or qualification receipt. Bootstrap and heartbeat do
+   not clear withdrawal. Do not use ordinary `host undrain` to release it.
+3. Run your external qualification and clean up its workloads. For exact-host machine
+   creates while withdrawn, the trusted operator uses the private fleet route
+   `POST /v1/hosts/{id}/machines`, with the regular `CreateMachineRequest` body and the configured
+   shared fleet API bearer. Set `x-briqyard-placement-request-id` to the stable ID of that
+   request; the ID is not authority. This is not a public machine-create host pin. Creates on this
+   path are sequential while withdrawal is active. An already-dispatched ID returns a conflict,
+   not another machine. Observe the target and workload rather than resending. If the fleet
+   never validated the daemon's acceptance, finding a name or getting an empty listing cannot
+   settle its intent. The host remains withdrawn and requires operator investigation.
+   There is no command to override an unresolved dispatch or replay it after an error.
+4. Only after the external checks pass, release the matching withdrawal:
+
+   ```bash
+   briqyard host readmit h_new --enrollment-id "$enrollment_id"
+   briqyard host enrollment h_new
+   ```
+
+   Require the matching IDs and `withdrawn: false`. The fleet compares the operation ID
+   with its record; it does not authenticate an enrollment holder or verify a downstream
+   signature. A shared fleet administrator can use the same API. Withdrawal is a placement
+   guard, not blanket isolation, and does not restrict a daemon administrator.
+
+On a lost, failed or unreadable add or readmit reply, read enrollment before doing anything else.
+Do not blindly retry, switch to the ordinary add or undrain route, or change IDs. A matching
+record tells you the current withdrawal state; a missing or conflicting record does not prove
+the earlier attempt never ran. Stop and reconcile from the authoritative fleet and your
+external record. Only replay an add as the identical operation after reconciliation.
+
+Before serving from a restored registry, compare its enrollment records and unresolved
+dispatch state against the external record for every affected host. Do not serve with a
+missing, stale or ambiguous record. Do not downgrade to a fleet that cannot enforce the
+withdrawal or interpret the registry. Do not remove the config setting to get an older fleet
+to start.
 
 #### Permanently retire a host ID (ADR 0165)
 

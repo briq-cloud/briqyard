@@ -2,6 +2,154 @@
 
 use super::*;
 
+const ENROLLMENT_ID: &str = "00112233445566778899aabbccddeeff";
+
+#[tokio::test]
+async fn host_enrollment_uses_only_its_dedicated_routes() {
+    let receipt =
+        r#"{"host_id":"h1","enrollment_id":"00112233445566778899aabbccddeeff","withdrawn":true}"#;
+    let admitted = receipt.replace("true", "false");
+    let stock = r#"{"id":"h_192-0-2-1","url":"https://192.0.2.1:7420","state":"provisioning","capacity":{"memory_mb":0,"vcpus":0},"used":{"memory_mb":0,"vcpus":0},"machines":0,"last_seen":"2026-12-04T00:00:00Z"}"#;
+    let (url, stub) = stub(vec![
+        (StatusCode::ACCEPTED, JSON.to_vec(), receipt),
+        (StatusCode::OK, JSON.to_vec(), receipt),
+        (StatusCode::OK, JSON.to_vec(), receipt),
+        (StatusCode::OK, JSON.to_vec(), &admitted),
+        (StatusCode::ACCEPTED, JSON.to_vec(), stock),
+    ])
+    .await;
+    let c = client(&url, Some("fixture-fleet-bearer"));
+    let add = [
+        "host",
+        "add",
+        "192.0.2.1",
+        "--address",
+        "192.0.2.2",
+        "--region",
+        "test",
+        "--id",
+        "h1",
+        "--public-tcp-ports",
+        "443",
+        "--initially-withdrawn",
+        ENROLLMENT_ID,
+    ];
+    for args in [
+        add.as_slice(),
+        add.as_slice(),
+        &["host", "enrollment", "h1"],
+        &["host", "readmit", "h1", "--enrollment-id", ENROLLMENT_ID],
+    ] {
+        run::run(&c, parse(args).cmd).await.unwrap();
+    }
+    let args = &["host", "add", "192.0.2.1"];
+    run::run(&c, parse(args).cmd).await.unwrap();
+    let seen = stub.seen.lock().unwrap();
+    assert_eq!(seen.len(), 5);
+    let flattened = serde_json::json!({
+        "ssh": "192.0.2.1", "address": "192.0.2.2", "region": "test",
+        "id": "h1", "public_tcp_ports": [443], "enrollment_id": ENROLLMENT_ID,
+    });
+    for request in &seen[..2] {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/v1/hosts/initially-withdrawn");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&request.body).unwrap(),
+            flattened
+        );
+    }
+    assert_eq!(seen[2].method, "GET");
+    assert_eq!(seen[2].path, "/v1/hosts/h1/enrollment");
+    assert_eq!(seen[2].body, "");
+    assert_eq!(seen[3].method, "POST");
+    assert_eq!(seen[3].path, "/v1/hosts/h1/readmit");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&seen[3].body).unwrap(),
+        serde_json::json!({ "enrollment_id": ENROLLMENT_ID })
+    );
+    assert_eq!(seen[4].method, "POST");
+    assert_eq!(seen[4].path, "/v1/hosts");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&seen[4].body).unwrap(),
+        serde_json::json!({ "ssh": "192.0.2.1", "address": "", "region": "", "id": "" })
+    );
+    for request in seen.iter() {
+        assert_eq!(
+            request.authorization.as_deref(),
+            Some("Bearer fixture-fleet-bearer")
+        );
+        assert!(!request.body.contains("fixture-fleet-bearer"));
+    }
+}
+
+#[tokio::test]
+async fn host_enrollment_rejects_bad_paths_without_sending_and_never_falls_back() {
+    let (url, stub) = stub(vec![
+        (StatusCode::NOT_FOUND, JSON.to_vec(), r#"{"error":"fixture-fleet-bearer","code":"not_found"}"#),
+        (
+            StatusCode::TEMPORARY_REDIRECT,
+            vec![("location", "/v1/hosts/h1/undrain")],
+            "",
+        ),
+        (StatusCode::OK, JSON.to_vec(), r#"{"host_id":"other","enrollment_id":"00112233445566778899aabbccddeeff","withdrawn":false}"#),
+    ]).await;
+    let c = Client {
+        http: crate::client::http_client(None).unwrap(),
+        ..client(&url, Some("fixture-fleet-bearer"))
+    };
+    for args in [
+        ["host", "enrollment", "../h1"].as_slice(),
+        &[
+            "host",
+            "readmit",
+            "h1?other",
+            "--enrollment-id",
+            ENROLLMENT_ID,
+        ],
+        &[
+            "host",
+            "add",
+            "192.0.2.1",
+            "--initially-withdrawn",
+            "00112233445566778899AABBCCDDEEFF",
+        ],
+        &["host", "readmit", "h1", "--enrollment-id", "short"],
+    ] {
+        assert_eq!(fails(args), ErrorKind::ValueValidation);
+    }
+    let cmd = parse(&[
+        "host",
+        "add",
+        "192.0.2.1",
+        "--id",
+        "h1%2f",
+        "--initially-withdrawn",
+        ENROLLMENT_ID,
+    ])
+    .cmd;
+    assert!(run::run(&c, cmd).await.is_err());
+    for args in [
+        [
+            "host",
+            "add",
+            "192.0.2.1",
+            "--initially-withdrawn",
+            ENROLLMENT_ID,
+        ]
+        .as_slice(),
+        &["host", "readmit", "h1", "--enrollment-id", ENROLLMENT_ID],
+        &["host", "enrollment", "h1"],
+    ] {
+        let error = run::run(&c, parse(args).cmd).await.unwrap_err();
+        assert!(!format!("{error:#}").contains("fixture-fleet-bearer"));
+    }
+    let seen = stub.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].path, "/v1/hosts/initially-withdrawn");
+    assert_eq!(seen[1].path, "/v1/hosts/h1/readmit");
+    assert_eq!(seen[2].path, "/v1/hosts/h1/enrollment");
+}
+
 #[tokio::test]
 async fn permanent_retirement_never_falls_back_to_the_ordinary_write() {
     for (status, headers) in [

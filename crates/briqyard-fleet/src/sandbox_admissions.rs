@@ -194,6 +194,16 @@ pub(super) async fn admit(
             if host.id != validated_host {
                 return Err(conflict("sandbox source moved during admission"));
             }
+            if crate::enrollment_dispatch::unresolved_namespace(&reg, &namespace, None)
+                || host.withdrawn()
+                || reg
+                    .namespaces
+                    .get(&namespace)
+                    .and_then(|id| reg.hosts.get(id))
+                    .is_some_and(HostRec::withdrawn)
+            {
+                return Err(conflict("host is withdrawn"));
+            }
             crate::create::require_memory_profile(host, st.policy.down_after, "sandbox-ready-v1")?;
             refuse_outside(&reg, Some(&host.id), &namespace, &request.region)?;
             let host = host.id.clone();

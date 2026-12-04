@@ -95,6 +95,22 @@ pub(super) fn sleep_arg(s: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
+pub(super) fn enrollment_id_arg(s: &str) -> Result<String, String> {
+    if api::valid_host_operation_id(s) {
+        Ok(s.into())
+    } else {
+        Err("expected 32 lower-case hex digits".into())
+    }
+}
+
+pub(super) fn enrollment_host_id_arg(s: &str) -> Result<String, String> {
+    if api::valid_id(s) {
+        Ok(s.into())
+    } else {
+        Err("invalid stable host ID".into())
+    }
+}
+
 /// A probe with the API's timings: `http:PORT[/PATH]`, `tcp:PORT` or `exec:CMD ARGS` (the
 /// command split on spaces), checked as the daemon checks it.
 pub(super) fn probe_arg(s: &str) -> Result<api::Probe, String> {

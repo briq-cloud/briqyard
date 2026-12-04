@@ -122,6 +122,9 @@ pub(super) async fn post(State(st): S, Path(id): Path<String>) -> Result<Respons
         let Some(host) = reg.hosts.get(&id) else {
             return receipt(&st, &reg, &id);
         };
+        if host.withdrawn() {
+            return Err(enrollment::held());
+        }
         if st.cfg.execution.as_ref().is_some_and(|e| e.host_id == id) {
             return Err(err(
                 StatusCode::CONFLICT,

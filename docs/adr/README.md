@@ -174,3 +174,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0163: Report one bounded qualification failure ID](0163-qualification-failure-id.md)
 - [0164: Qualify published binaries against a full legacy receipt store](0164-qualify-published-binaries-at-full-store.md)
 - [0165: Permanent fleet host retirement and receipts](0165-permanent-host-retirement.md)
+- [0166: Initially withdrawn host enrollment](0166-initially-withdrawn-host-enrollment.md)

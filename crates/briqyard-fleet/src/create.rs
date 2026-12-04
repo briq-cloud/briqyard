@@ -34,12 +34,35 @@ impl Drop for Held<'_> {
 pub(super) async fn create_machine(
     State(st): S,
     headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Refusal> {
+    create(st, headers, body, None).await
+}
+
+pub(super) async fn create_machine_on_host(
+    State(st): S,
+    Path(host): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Refusal> {
+    crate::enrollment::authenticated(&st)?;
+    let exact = crate::enrollment_dispatch::Exact::new(&st, host, &headers, &body)?;
+    create(st, headers, body, Some(exact)).await
+}
+
+async fn create(
+    st: Arc<AppState>,
+    headers: HeaderMap,
     mut body: Bytes,
+    mut exact: Option<crate::enrollment_dispatch::Exact>,
 ) -> Result<Response, Refusal> {
     let mut req: api::CreateMachineRequest = serde_json::from_slice(&body)
         .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", format!("body: {e}")))?;
     req.check_sandbox_seed()
         .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", e))?;
+    if let Some(exact) = &exact {
+        exact.check(&st.reg.lock().unwrap(), &req)?;
+    }
     let sandbox_profile =
         req.sandbox_seed.is_some() || req.template_build.as_deref() == Some("sandbox-ready-v1");
     if sandbox_profile && st.cfg.token.is_empty() {
@@ -52,11 +75,18 @@ pub(super) async fn create_machine(
     if req.sandbox_seed.is_some() {
         let route = crate::create_replay::existing_route(&st.reg.lock().unwrap(), &req)?;
         if let Some(route) = route {
+            if exact.is_some() {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    "sandbox request already routed",
+                ));
+            }
             return crate::create_replay::sandbox_lookup(&st, &req, &headers, route).await;
         }
     }
     if let Some(seed) = &req.sandbox_seed {
-        check_sandbox_selector(&st, seed, req.size).await?;
+        check_selector(&st, seed, req.size, exact.as_ref()).await?;
     }
     if req.fork.is_some() && req.restore.is_some() {
         return Err(err(
@@ -84,7 +114,8 @@ pub(super) async fn create_machine(
         .clone()
         .unwrap_or_else(|| "init-ready-v1".into());
     if req.fork.as_ref().is_some_and(|f| f.snapshot.is_some()) {
-        let (size, snapshot, profile) = named_memory_size(&st, req.fork.as_ref().unwrap()).await?;
+        let (size, snapshot, profile) =
+            named_memory_size(&st, req.fork.as_ref().unwrap(), exact.as_ref()).await?;
         named_memory_profile = profile;
         if req.size != api::Size::default() && req.size != size {
             return Err(err(
@@ -100,6 +131,9 @@ pub(super) async fn create_machine(
         document["size"] = serde_json::to_value(size).expect("Size serializes");
         document["fork"]["snapshot"] = snapshot.into();
         body = Bytes::from(serde_json::to_vec(&document).expect("JSON serializes"));
+        if let Some(exact) = &mut exact {
+            exact.resolved(&body);
+        }
     }
     // A restore without a size takes the backup's (ADR 0057), one without a class takes the
     // backup's too (ADR 0088): both are read from the listing before the placement.
@@ -122,6 +156,9 @@ pub(super) async fn create_machine(
         rs.backup = backup.id.clone();
         document["restore"]["backup"] = backup.id.into();
         body = Bytes::from(serde_json::to_vec(&document).expect("JSON serializes"));
+        if let Some(exact) = &mut exact {
+            exact.resolved(&body);
+        }
     }
     req.size
         .check()
@@ -130,6 +167,37 @@ pub(super) async fn create_machine(
         egress
             .check()
             .map_err(|why| err(StatusCode::BAD_REQUEST, "invalid", why))?;
+    }
+    if let Some(exact) = &exact {
+        if needs_gateway_policy(&Method::POST, "/v1/machines", &body) {
+            let host = st
+                .reg
+                .lock()
+                .unwrap()
+                .hosts
+                .get(&exact.host)
+                .cloned()
+                .ok_or_else(|| {
+                    err(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        "enrollment host not found",
+                    )
+                })?;
+            let (status, data) =
+                read(source_read(&st, &host, "/v1/status", Some(exact)).await).await;
+            if !status.status.is_success()
+                || !serde_json::from_slice::<serde_json::Value>(&data)
+                    .ok()
+                    .is_some_and(|v| v["gateway_policy_v1"] == true)
+            {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "capability_unsupported",
+                    "enrollment host does not support gateway loaded policies",
+                ));
+            }
+        }
     }
     // Backup listings omit the sealed machine policy. An omitted egress can inherit an
     // opt-in, including explicit-size and latest restores. Only a capable host may read it;
@@ -167,8 +235,12 @@ pub(super) async fn create_machine(
     }
     let placement_result = {
         let mut reg = st.reg.lock().unwrap();
-        let admission_id =
-            crate::sandbox_admissions::effective_id(&reg, &req, admission_id.as_deref());
+        let admission_id = if let Some(exact) = &exact {
+            exact.check(&reg, &req)?;
+            None
+        } else {
+            crate::sandbox_admissions::effective_id(&reg, &req, admission_id.as_deref())
+        };
         if admission_id.is_none()
             && req
                 .volume
@@ -188,6 +260,13 @@ pub(super) async fn create_machine(
             None
         };
         if let Some(route) = concurrent {
+            if exact.is_some() {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    "sandbox request already routed",
+                ));
+            }
             Placement::Replay(route)
         } else {
             if crate::create_replay::relocation_unresolved(
@@ -226,9 +305,19 @@ pub(super) async fn create_machine(
                 }
             }
             // The host the request is bound to: a fork's source's, else the namespace's.
-            let bound = source
-                .clone()
+            let bound = exact
+                .as_ref()
+                .map(|e| e.host.clone())
+                .or_else(|| source.clone())
                 .or_else(|| reg.namespaces.get(&req.namespace).cloned());
+            if exact.is_none()
+                && bound
+                    .as_ref()
+                    .and_then(|id| reg.hosts.get(id))
+                    .is_some_and(HostRec::withdrawn)
+            {
+                return Err(err(StatusCode::CONFLICT, "conflict", "host is withdrawn"));
+            }
             if needs_named_memory {
                 if let Some(host) = bound.as_ref().and_then(|id| reg.hosts.get(id)) {
                     require_memory_profile(
@@ -257,16 +346,20 @@ pub(super) async fn create_machine(
                 &req.region,
             )?;
             refuse_under_pressure(&st, &reg, bound.as_deref(), &ask)?;
-            let chosen = source.or_else(|| {
-                reg.place(
-                    &req.namespace,
-                    &req.region,
-                    ask.memory_mb,
-                    ask.disk_mb,
-                    ask.cpu_millis,
-                    &placement,
-                )
-            });
+            let chosen = exact
+                .as_ref()
+                .map(|e| e.host.clone())
+                .or(source)
+                .or_else(|| {
+                    reg.place(
+                        &req.namespace,
+                        &req.region,
+                        ask.memory_mb,
+                        ask.disk_mb,
+                        ask.cpu_millis,
+                        &placement,
+                    )
+                });
             let Some(host) = chosen.and_then(|id| reg.hosts.get(&id).cloned()) else {
                 return Err(no_room(&st, &reg, &ask));
             };
@@ -290,6 +383,18 @@ pub(super) async fn create_machine(
             let physical = host
                 .reservation_mb(ask.memory_mb)
                 .ok_or_else(|| no_room(&st, &reg, &ask))?;
+            if exact.is_some()
+                && (Utc::now() - host.last_seen >= placement.down_after
+                    || (first && host.fill() >= placement.fill_ceiling)
+                    || !host.has_capabilities(&placement)
+                    || !host.has_room(physical, ask.disk_mb, ask.cpu_millis))
+            {
+                return Err(err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "capacity",
+                    "enrollment host is stale or cannot admit the machine",
+                ));
+            }
             // Under a placement admission the host's room is checked for its requirement before
             // anything is marked or pinned (ADR 0128).
             crate::sandbox_admissions::dispatch_create(
@@ -300,6 +405,9 @@ pub(super) async fn create_machine(
                 &host.id,
                 &ask,
             )?;
+            if let Some(exact) = &exact {
+                exact.record(&mut reg, &req.namespace);
+            }
             // A fork's new namespace lives where its source does, as a placement would pin it.
             reg.pin(&req.namespace, &host.id);
             if req.sandbox_seed.is_some() {
@@ -337,25 +445,51 @@ pub(super) async fn create_machine(
         .restore
         .as_ref()
         .map(|rs| st.restores.open(&host.id, rs, std::time::Instant::now()));
-    let resp = forward(&st, &host, Method::POST, "/v1/machines", &headers, body).await;
+    let resp = match &exact {
+        Some(exact) => {
+            exact
+                .send(&host, Method::POST, "/v1/machines", &headers, body)
+                .await
+        }
+        None => forward(&st, &host, Method::POST, "/v1/machines", &headers, body).await,
+    };
     if let Some(f) = restoring {
         st.restores.close(f);
     }
     let (parts, data) = read(resp).await;
     if parts.status.is_success() {
         hold.made();
-        if let Ok(m) = serde_json::from_slice::<api::Machine>(&data) {
-            if m.namespace == req.namespace && api::valid_id(&m.id) && req.sandbox_seed.is_some() {
-                crate::create_replay::accept_route(
-                    &mut st.reg.lock().unwrap(),
-                    &crate::create_replay::request_route(&req, host.id.clone())?,
-                );
+        let machine = serde_json::from_slice::<api::Machine>(&data);
+        {
+            let mut reg = st.reg.lock().unwrap();
+            if let Some(exact) = &exact {
+                let m = machine
+                    .as_ref()
+                    .ok()
+                    .filter(|m| {
+                        m.namespace == req.namespace && m.name == req.name && api::valid_id(&m.id)
+                    })
+                    .ok_or_else(|| {
+                        err(
+                            StatusCode::BAD_GATEWAY,
+                            "host_unreachable",
+                            "invalid enrollment create response; dispatch remains unresolved",
+                        )
+                    })?;
+                exact.accept(&mut reg, m)?;
             }
-            st.reg
-                .lock()
-                .unwrap()
-                .machines
-                .insert(m.id, host.id.clone());
+            if let Ok(m) = machine {
+                if m.namespace == req.namespace
+                    && api::valid_id(&m.id)
+                    && req.sandbox_seed.is_some()
+                {
+                    crate::create_replay::accept_route(
+                        &mut reg,
+                        &crate::create_replay::request_route(&req, host.id.clone())?,
+                    );
+                }
+                reg.machines.insert(m.id, host.id.clone());
+            }
         }
         // The machine exists: its answer is the caller's, whatever this write does.
         st.save_after_host().await;
@@ -724,6 +858,7 @@ pub(super) fn require_memory_profile(
 async fn named_memory_size(
     st: &Arc<AppState>,
     fork: &api::ForkSpec,
+    exact: Option<&crate::enrollment_dispatch::Exact>,
 ) -> Result<(api::Size, String, String), Refusal> {
     if !api::valid_id(&fork.machine_id) {
         return Err(err(
@@ -746,13 +881,11 @@ async fn named_memory_size(
             )
         })?;
     require_named_memory(&host, st.policy.down_after)?;
-    let response = forward(
+    let response = source_read(
         st,
         &host,
-        Method::GET,
         &format!("/v1/machines/{}/snapshots", fork.machine_id),
-        &HeaderMap::new(),
-        Bytes::new(),
+        exact,
     )
     .await;
     let (parts, bytes) = read(response).await;
@@ -810,6 +943,31 @@ pub(super) async fn check_sandbox_selector(
     seed: &api::SandboxSeed,
     size: api::Size,
 ) -> Result<String, Refusal> {
+    check_selector(st, seed, size, None).await
+}
+
+async fn source_read(
+    st: &AppState,
+    host: &HostRec,
+    path: &str,
+    exact: Option<&crate::enrollment_dispatch::Exact>,
+) -> Response {
+    match exact {
+        Some(exact) => {
+            exact
+                .send(host, Method::GET, path, &HeaderMap::new(), Bytes::new())
+                .await
+        }
+        None => forward(st, host, Method::GET, path, &HeaderMap::new(), Bytes::new()).await,
+    }
+}
+
+async fn check_selector(
+    st: &Arc<AppState>,
+    seed: &api::SandboxSeed,
+    size: api::Size,
+    exact: Option<&crate::enrollment_dispatch::Exact>,
+) -> Result<String, Refusal> {
     let host = st
         .reg
         .lock()
@@ -824,13 +982,11 @@ pub(super) async fn check_sandbox_selector(
             )
         })?;
     require_memory_profile(&host, st.policy.down_after, "sandbox-ready-v1")?;
-    let response = forward(
+    let response = source_read(
         st,
         &host,
-        Method::GET,
         &format!("/v1/machines/{}/snapshots", seed.machine_id),
-        &HeaderMap::new(),
-        Bytes::new(),
+        exact,
     )
     .await;
     let (parts, bytes) = read(response).await;
@@ -850,15 +1006,7 @@ pub(super) async fn check_sandbox_selector(
     })?;
     // Snapshot provenance uses the daemon's intrinsic identity, while routing uses the
     // operator-assigned fleet identity. Read it from the same authenticated, pinned host.
-    let response = forward(
-        st,
-        &host,
-        Method::GET,
-        "/v1/status",
-        &HeaderMap::new(),
-        Bytes::new(),
-    )
-    .await;
+    let response = source_read(st, &host, "/v1/status", exact).await;
     let (parts, bytes) = read(response).await;
     let daemon = parts
         .status

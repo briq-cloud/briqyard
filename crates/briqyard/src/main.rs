@@ -790,6 +790,21 @@ enum HostCmd {
         /// 80,443,5432,...), or none; default: the fleet's public_tcp_ports
         #[arg(long)]
         public_tcp_ports: Option<String>,
+        /// Keep this host out of ordinary placement until readmission with this operation ID
+        #[arg(long, value_name = "ENROLLMENT_ID", value_parser = enrollment_id_arg)]
+        initially_withdrawn: Option<String>,
+    },
+    /// Read the committed placement withdrawal for a host
+    Enrollment {
+        #[arg(value_parser = enrollment_host_id_arg)]
+        id: String,
+    },
+    /// Clear the initial withdrawal after external qualification
+    Readmit {
+        #[arg(value_parser = enrollment_host_id_arg)]
+        id: String,
+        #[arg(long, value_parser = enrollment_id_arg)]
+        enrollment_id: String,
     },
     /// Join tokens: a server joins on its own with one (curl <fleet>/install.sh | sh)
     Token {

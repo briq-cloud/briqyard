@@ -227,7 +227,7 @@ impl Client {
         }
     }
 
-    async fn send_unchecked(
+    pub(super) async fn send_unchecked(
         &self,
         method: reqwest::Method,
         path: &str,

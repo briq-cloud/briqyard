@@ -79,7 +79,7 @@ pub async fn upgrade_host(
             .hosts
             .get(&id)
             .ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "host not found"))?;
-        if req.require_ready && h.state != "ready" {
+        if req.require_ready && h.placement_state() != "ready" {
             return Err(err(
                 StatusCode::CONFLICT,
                 "conflict",

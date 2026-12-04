@@ -247,10 +247,7 @@ pub struct HostRetirement {
 
 impl HostRetirement {
     pub fn valid_retirement_id(id: &str) -> bool {
-        id.len() == 32
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        valid_host_operation_id(id)
     }
 }
 
@@ -272,6 +269,42 @@ pub struct AddHostRequest {
     /// `bootstrap.public_tcp_ports`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_tcp_ports: Option<Vec<u16>>,
+}
+
+impl AddHostRequest {
+    pub fn default_id(ip: std::net::Ipv4Addr) -> String {
+        format!("h_{}", ip.to_string().replace('.', "-"))
+    }
+}
+
+/// The stock manual add with an operator-owned placement withdrawal from the first record.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddWithdrawnHostRequest {
+    #[serde(flatten)]
+    pub host: AddHostRequest,
+    pub enrollment_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadmitHostRequest {
+    pub enrollment_id: String,
+}
+
+/// Durable enrollment state. The operation ID correlates operator intent; it is not a credential.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostEnrollment {
+    pub host_id: String,
+    pub enrollment_id: String,
+    pub withdrawn: bool,
+}
+
+/// The public 128-bit operation identity in a host retirement or enrollment.
+pub fn valid_host_operation_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// What a daemon sends the fleet every 15 s, with its own API token as the bearer: the fleet

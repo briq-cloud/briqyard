@@ -65,6 +65,9 @@ fn host(st: &AppState, namespace: &str, require: bool) -> Result<HostRec, Refusa
             "namespace has no fleet host",
         )
     })?;
+    if require && host.withdrawn() {
+        return Err(enrollment::held());
+    }
     if require
         && (host.warm_pool_profiles.is_empty()
             || Utc::now() - host.last_seen >= st.policy.down_after)
