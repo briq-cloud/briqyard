@@ -416,6 +416,13 @@
         retired_at: { type: string, format: date-time }
         tls_fingerprint: { type: string, pattern: '^[0-9a-f]{64}$', description: "the retired host's pinned API certificate, if recorded" }
         member: { type: boolean, enum: [false], description: "the host ID is not a member of this fleet" }
+    HostRetirementFloor:
+      allOf:
+        - $ref: "#/components/schemas/HostRetirement"
+        - type: object
+          required: [retirement_floor_version]
+          properties:
+            retirement_floor_version: { type: integer, enum: [1] }
     AddHostRequest:
       type: object
       required: [ssh]

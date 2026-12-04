@@ -1,6 +1,69 @@
 use super::*;
 
 const RECEIPT: &str = "/v1/hosts/h_a/retirement";
+const FLOOR: &str = "/v1/hosts/h_a/retirement/floor";
+
+#[tokio::test]
+async fn retirement_floor_read_requires_a_file_loaded_exact_pair_and_a_committed_nonmember() {
+    let f = retirement_fleet();
+    seed(&f.st, "h_a", 4096, 0, 0, &[]);
+    let host = f.st.reg.lock().unwrap().hosts["h_a"].clone();
+    let (s, _, body) = call(&f.st, "POST", RECEIPT, "api", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let local = json(&body);
+    assert!(local.get("retirement_floor_version").is_none());
+    let id = local["retirement_id"].as_str().unwrap();
+    let file = f._dir.path().join("fleet.yaml");
+    let config = |floor: &str| {
+        std::fs::write(&file, format!("token: api\n{floor}\n")).unwrap();
+        config::Config::load(Some(&file)).unwrap()
+    };
+    let entry = format!("retirement_floor: {{h_a: '{id}'}}");
+    let matched = config(&entry);
+    let mut unobserved = matched.clone();
+    unobserved.loaded_identity = api::LoadedConfigIdentity::Unobserved;
+    for cfg in [
+        config(""),
+        config("retirement_floor: {}"),
+        config(&format!("retirement_floor: {{other: '{id}'}}")),
+        config("retirement_floor: {h_a: '00000000000000000000000000000000'}"),
+        unobserved,
+    ] {
+        let mut next = fleet(cfg);
+        Arc::get_mut(&mut next.st).unwrap().reg =
+            RegLock::new(Registry::load(&f.st.state_path).unwrap());
+        next.st.save().await.unwrap();
+        assert_eq!(
+            call(&next.st, "GET", FLOOR, "api", None).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    let reg = load_registry(&matched, &f.st.state_path).unwrap();
+    let mut next = fleet(matched);
+    Arc::get_mut(&mut next.st).unwrap().reg = RegLock::new(reg);
+    assert_eq!(
+        call(&next.st, "GET", FLOOR, "api", None).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    next.st.save().await.unwrap();
+    assert_eq!(
+        call(&next.st, "GET", FLOOR, "host-token", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let before = next.st.reg.lock().unwrap().rev();
+    let (s, headers, body) = call(&next.st, "GET", FLOOR, "api", None).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let mut expected = local;
+    expected["retirement_floor_version"] = 1.into();
+    assert_eq!(json(&body), expected);
+    assert_eq!(next.st.reg.lock().unwrap().rev(), before);
+    next.st.reg.lock().unwrap().hosts.insert("h_a".into(), host);
+    assert_eq!(
+        call(&next.st, "GET", FLOOR, "api", None).await.0,
+        StatusCode::CONFLICT
+    );
+}
 
 #[tokio::test]
 async fn retirement_requires_the_heartbeat_to_include_namespaces() {

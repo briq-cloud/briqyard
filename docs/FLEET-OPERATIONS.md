@@ -390,9 +390,21 @@ Use the authoritative fleet's trusted URL and TLS configuration.
    running upgrades. It does not wait for drain, touch the host's disks, or cancel work
    already delivered.
 3. If the result is uncertain, read `briqyard host retirement <id>`; do not fall back to an
-   ordinary retire. Only a positive receipt proves permanent nonmembership. Keep the
-   `host_id` → `retirement_id` mapping in a trusted record outside the registry and its
-   backups, and use it as the floor before relying on recovery or replacing the fleet.
+   ordinary retire. This local receipt does not confirm the floor.
+4. Retain the exact `host_id` → `retirement_id` in the trusted fleet configuration
+   outside the registry and its backups, preserving every previously accepted pair.
+   Activate that configuration through the usual release procedure. A fresh authenticated
+   `GET /v1/hosts/{id}/retirement/floor` on the pinned fleet must return 200 with
+   `retirement_floor_version: 1`, `member: false` and the expected IDs and host pin
+   (when recorded). Do not accept a cached reply or use the local receipt as a fallback.
+
+The read describes the serving process, not future recovery. Before relying on it,
+the activation and restore procedure must pin the permitted fleet binary and trusted
+configuration independently of the registry, including on rollback. Never admit
+traffic to an older binary/configuration pair or use a registry backup to lower the floor.
+On the trusted config, startup and restore reject a registry missing any accepted pair;
+this is not a freshness check on unrelated registry data. An operator who boots both
+old state and old configuration bypasses the guard.
 
 The old ID cannot be enrolled again, even by stale static configuration. Remove its config
 entry and never assign its credential to a replacement: give the replacement a new ID,

@@ -30,6 +30,11 @@ missing member nor its retained pool key proves permanent retirement.
   compare it before the registry serves requests; both reject conflicting live
   members. Older config readers reject the new field rather than serving on
   the same config. This does not protect an older binary run on an older config.
+- **Distinguish a local receipt from a floor-confirmed one.** An authenticated
+  `GET /v1/hosts/{id}/retirement/floor` returns the same durable nonmembership
+  receipt with `retirement_floor_version: 1` only when the validated configuration
+  loaded from file contains that exact pair. Neither ordinary retirement route
+  makes this claim. An edit on disk does not change the running process.
 
 ## Consequences
 

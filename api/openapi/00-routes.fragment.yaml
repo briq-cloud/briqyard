@@ -854,6 +854,18 @@ paths:
         "409": { description: "host is not recently seen and empty, has invalid identity, is configured for the fleet's execution listener, an upgrade is active, or permanent retirement is disabled" }
         "500": { description: "the registry write failed; reconcile by GET, not ordinary retire" }
         "503": { description: "an earlier retirement has not yet been confirmed on disk" }
+  /v1/hosts/{id}/retirement/floor:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: Read a durable retirement confirmed by the serving fleet's loaded retirement floor
+      description: "Read from the authoritative fleet over its authenticated connection. Compare both IDs with the independently retained pair. A local receipt, an older fleet, and an empty floor cannot satisfy this read."
+      responses:
+        "200": { description: "the confirmed pair; Cache-Control: no-store", content: { application/json: { schema: { $ref: "#/components/schemas/HostRetirementFloor" } } } }
+        "400": { description: "invalid stable host ID" }
+        "401": { description: "fleet API token required" }
+        "404": { description: "no permanent retirement" }
+        "409": { description: "still a member, permanent retirement is disabled, or the loaded configuration does not confirm the pair" }
+        "503": { description: "the retirement has not yet been confirmed on disk" }
   /v1/hosts/{id}/drain:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:
