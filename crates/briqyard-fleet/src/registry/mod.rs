@@ -101,6 +101,8 @@ pub struct HostRec {
     #[serde(alias = "tenants")]
     pub namespaces: Vec<String>,
     pub last_seen: DateTime<Utc>,
+    #[serde(skip)]
+    pub retirement_observation: Option<RetirementObservation>,
     #[serde(default)]
     pub version: String,
     /// Free space for disks, in MB, from the last report, less what its holds took since.
@@ -155,6 +157,12 @@ pub struct HostRec {
     pub holds: Vec<Hold>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RetirementObservation {
+    pub started: std::time::Instant,
+    pub empty: bool,
+}
+
 /// A create (or a gateway) placed on a host, counted in its `used` and `disk_free_mb` until a
 /// report counts it instead (ADR 0044).
 #[derive(Clone, Debug, Default)]
@@ -198,6 +206,15 @@ pub fn url_host(url: &str) -> &str {
 }
 
 impl HostRec {
+    pub fn observe_retirement(&mut self, observation: RetirementObservation) {
+        if self.retirement_observation.is_none_or(|current| {
+            observation.started > current.started
+                || (observation.started == current.started && !observation.empty)
+        }) {
+            self.retirement_observation = Some(observation);
+        }
+    }
+
     /// Heartbeat usage is already physical. Only a new hold adds this host's allowance.
     pub fn reservation_mb(&self, guest_mb: u32) -> Option<u32> {
         if guest_mb == 0 {
@@ -544,6 +561,8 @@ pub struct Registry {
     /// key, so the key outlives the record, for a restore on another host.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_keys: Vec<RetiredKey>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub retirements: HashMap<String, crate::retirement::Tombstone>,
     /// The join tokens (ADR 0059): their hashes, never a secret.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub join_tokens: Vec<JoinTokenRec>,
@@ -603,14 +622,19 @@ impl Registry {
 
     /// The record a heartbeat from `url` belongs to: the one host at that address.
     pub fn expecting(&self, url: &str) -> Option<&HostRec> {
-        self.hosts
-            .values()
-            .find(|h| !h.url.is_empty() && url_host(&h.url) == url_host(url))
+        self.hosts.values().find(|h| {
+            !h.url.is_empty()
+                && url_host(&h.url) == url_host(url)
+                && !self.retirements.contains_key(&h.id)
+        })
     }
 
     /// Applies a heartbeat (or a poll's answer) to the record of its id, added as ready when
     /// the fleet did not have it. What the host reports replaces what placement reserved.
     pub fn heartbeat(&mut self, h: HostRec, now: DateTime<Utc>) {
+        if self.retirements.contains_key(&h.id) {
+            return;
+        }
         let entry = self.hosts.entry(h.id.clone()).or_insert_with(|| HostRec {
             state: "ready".into(),
             ..h.clone()
@@ -641,6 +665,9 @@ impl Registry {
         entry.conditions = h.conditions.clone();
         entry.started = h.started;
         entry.last_seen = now;
+        if let Some(observation) = h.retirement_observation {
+            entry.observe_retirement(observation);
+        }
         // A host that answers is ready, whatever it was (down, added, failed to bootstrap);
         // only what an operator asked is kept: a drain, a retire, an upgrade under way.
         if !serving(&entry.state) {

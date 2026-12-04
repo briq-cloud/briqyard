@@ -29,6 +29,7 @@ mod namespaces;
 mod observation;
 mod registry;
 mod restores;
+mod retirement;
 mod sandbox_admissions;
 mod scrape;
 mod signals;
@@ -137,8 +138,8 @@ struct AppState {
     busy_reads: Mutex<HashMap<String, std::time::Instant>>,
     /// The registry file's writes take turns (ADR 0043); the digest of what the last one wrote.
     written: Arc<tokio::sync::Mutex<Option<[u8; 32]>>>,
-    /// The registry's change count when the last write was encoded (ADR 0119). Read and set only
-    /// while holding the turn in `written`.
+    /// The change count covered by the last durable write (ADR 0119). Advanced only while
+    /// holding the turn in `written`.
     written_rev: Arc<std::sync::atomic::AtomicU64>,
     /// How many times a write encoded the registry (ADR 0119).
     encodes: std::sync::atomic::AtomicU64,
@@ -367,6 +368,7 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         machines: 0,
         namespaces: vec![],
         last_seen: now,
+        retirement_observation: None,
         version: String::new(),
         disk_free_mb: None,
         boots_at_once: None,
@@ -420,14 +422,7 @@ async fn run(args: Args) -> Result<()> {
         std::fs::set_permissions(&cfg.state_dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("mode of {}", cfg.state_dir.display()))?;
     }
-    let mut reg = Registry::load(&state_path)?;
-    let now = Utc::now();
-    for h in &cfg.hosts {
-        reg.heartbeat(static_host(h, now), now);
-    }
-    upgrade::interrupted(&mut reg);
-    // What an earlier fleet kept past its use (ADR 0119) goes before the first request.
-    reg.prune(now);
+    let reg = load_registry(&cfg, &state_path)?;
     let policy = Policy {
         require_egress_siblings: false,
         require_named_memory: false,
@@ -586,6 +581,18 @@ fn provision_execution(
     )
 }
 
+fn load_registry(cfg: &config::Config, path: &std::path::Path) -> Result<Registry> {
+    let mut reg = Registry::load(path)?;
+    retirement::verify_floor(cfg, &reg)?;
+    let now = Utc::now();
+    for h in &cfg.hosts {
+        reg.heartbeat(static_host(h, now), now);
+    }
+    upgrade::interrupted(&mut reg);
+    reg.prune(now);
+    Ok(reg)
+}
+
 /// `briqyard-fleet restore`: the registry from its backup, written where the fleet keeps it,
 /// only when there is none: a restore never replaces what a fleet wrote.
 async fn restore(
@@ -606,6 +613,7 @@ async fn restore(
         ));
     }
     let mut reg = b.fetch(from, &backup::identity(identity)?).await?;
+    retirement::verify_floor(cfg, &reg)?;
     reg.raise_floor_after_restore();
     std::fs::create_dir_all(&cfg.state_dir)?;
     write_registry(state_path, &backup::encode(&reg))
@@ -746,6 +754,10 @@ fn app(state: Arc<AppState>) -> Router {
             }),
         )
         .route("/v1/hosts/:id/retire", post(retire_host))
+        .route(
+            "/v1/hosts/:id/retirement",
+            get(retirement::get).post(retirement::post),
+        )
         .route("/v1/hosts/:id/metrics", get(scrape::host_metrics))
         .route("/v1/hosts/:id", axum::routing::delete(forget_host))
         .route("/v1/machines", get(list_machines).post(create_machine))

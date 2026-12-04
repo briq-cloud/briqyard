@@ -32,6 +32,7 @@ fn host(id: &str, cap: u32, used: u32, machines: usize) -> HostRec {
         machines,
         namespaces: vec![],
         last_seen: Utc::now(),
+        retirement_observation: None,
         version: "0.1".into(),
         disk_free_mb: None,
         boots_at_once: None,

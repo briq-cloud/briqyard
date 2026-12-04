@@ -542,7 +542,9 @@ The wire between versions is additive (ADR 0027): a newer daemon reads every ini
 newer fleet every host one version behind. A caller uses a field new in a release once
 `host ls` shows every host on it: an older host ignores a field it does not know. A
 configuration field new in a release goes into the file after the upgrade (an older binary
-refuses it), and out of it before a rollback. For releases with checked runtime packages,
+refuses it), and out of it before a rollback. The fleet's
+[`retirement_floor`](FLEET-OPERATIONS.md#permanently-retire-a-host-id-adr-0165) is an exception:
+keep it and use a fleet binary that enforces it. For releases with checked runtime packages,
 a rollback uses the current bootstrap and a compatible release. Every managed replacement,
 including automatic rollback, must return the exact successful answers to
 `assignment-capabilities`, `assigned-run-capabilities` and

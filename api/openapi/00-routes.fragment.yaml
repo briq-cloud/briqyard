@@ -720,7 +720,7 @@ paths:
       responses:
         "202": { description: added, bootstrapped within two minutes, content: { application/json: { schema: { $ref: "#/components/schemas/Host" } } } }
         "400": { description: "`invalid`: an SSH address that is not one, an API address that is not an IPv4 address, or apart from the SSH address but outside `bootstrap.private_network`" }
-        "409": { description: "`conflict`: a host has that id or address; `bootstrap_off`: `bootstrap.enabled` is false" }
+        "409": { description: "`conflict`: a host has that id or address; `host_retired`: that id is permanently retired; `bootstrap_off`: `bootstrap.enabled` is false" }
   /v1/hosts/tokens:
     get:
       summary: "Join tokens, newest first (fleet only, ADR 0059): active, expired or revoked, with the number of joins and the last (which host, from which address). The secret is never listed"
@@ -757,7 +757,7 @@ paths:
         "400": { description: "`invalid`: an architecture or id that is not valid, or a caller that is not an IPv4 address" }
         "401": { description: "`invalid_token`: invalid, expired, revoked or bound to another address (one answer for all)" }
         "403": { description: "`unknown_host`: the fleet cannot see where the call came from, or `address` is not it; `wrong_name`: the token is bound to another id" }
-        "409": { description: "`conflict`: a host has that id or address; `bootstrap_off`: `bootstrap.enabled` is false or `bootstrap.release` is empty" }
+        "409": { description: "`conflict`: a host has that id or address; `host_retired`: that id is permanently retired; `bootstrap_off`: `bootstrap.enabled` is false or `bootstrap.release` is empty" }
   /install.sh:
     get:
       summary: "The script a server runs to join (fleet only, ADR 0059): `curl -fsSL <fleet>/install.sh | FLEET_URL=<fleet> JOIN_TOKEN=<token> sh`. No token needed, none inside"
@@ -832,6 +832,28 @@ paths:
       responses:
         "200": { description: "`retiring`, or `retired` (forgotten) when it was already empty", content: { application/json: { schema: { $ref: "#/components/schemas/Host" } } } }
         "409": { description: the host is upgrading (`conflict`) }
+  /v1/hosts/{id}/retirement:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: Read a committed permanent retirement receipt without changing the registry (fleet only, ADR 0165)
+      responses:
+        "200": { description: "the durable receipt; not cacheable", content: { application/json: { schema: { $ref: "#/components/schemas/HostRetirement" } } } }
+        "400": { description: "invalid stable host ID" }
+        "401": { description: "fleet API token required" }
+        "404": { description: "no receipt; absence is not evidence" }
+        "409": { description: "still a member or permanent retirement is disabled" }
+        "503": { description: "the retirement has not yet been confirmed on disk" }
+    post:
+      summary: Permanently retire a recently seen, already empty host ID and revoke its fleet membership (fleet only, ADR 0165)
+      description: Requires a fleet API token and a configured retirement floor. A repeat returns only the same committed receipt, not a second retirement.
+      responses:
+        "200": { description: "the durable receipt; not cacheable", content: { application/json: { schema: { $ref: "#/components/schemas/HostRetirement" } } } }
+        "400": { description: "invalid stable host ID" }
+        "401": { description: "fleet API token required" }
+        "404": { description: "no host or prior permanent retirement" }
+        "409": { description: "host is not recently seen and empty, has invalid identity, is configured for the fleet's execution listener, an upgrade is active, or permanent retirement is disabled" }
+        "500": { description: "the registry write failed; reconcile by GET, not ordinary retire" }
+        "503": { description: "an earlier retirement has not yet been confirmed on disk" }
   /v1/hosts/{id}/drain:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:

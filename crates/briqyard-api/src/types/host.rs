@@ -232,6 +232,28 @@ pub struct UpgradeHostRequest {
     pub require_ready: bool,
 }
 
+/// GET or POST /v1/hosts/{id}/retirement (fleet only, ADR 0165).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRetirement {
+    pub host_id: String,
+    pub retirement_id: String,
+    pub retired_at: DateTime<Utc>,
+    /// The pinned host API certificate, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
+    /// Always false in a positive receipt.
+    pub member: bool,
+}
+
+impl HostRetirement {
+    pub fn valid_retirement_id(id: &str) -> bool {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+}
+
 /// POST /v1/hosts (fleet only): a server bought by hand, for the fleet to bootstrap.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AddHostRequest {
@@ -280,8 +302,13 @@ pub struct RegisterHostRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_policy: Option<MemoryPolicy>,
     pub machines: usize,
-    #[serde(default, alias = "tenants")]
-    pub namespaces: Vec<String>,
+    #[serde(
+        default,
+        alias = "tenants",
+        deserialize_with = "super::spec::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub namespaces: Option<Vec<String>>,
     #[serde(default)]
     pub version: String,
     /// Free space for disks, in MB; absent when the host cannot read its pool (0 is a full

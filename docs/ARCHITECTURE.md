@@ -463,7 +463,9 @@ Autoscaler, placement counts each create it refuses for want of room by what ran
 `disk`, `pressure`) and region, and the fleet's `/metrics` and `/v1/status` show each region's
 free room and largest slot (`signals.rs`); a scaler outside reads them, buys a server and adds
 it. `POST /v1/hosts/{id}/retire` makes a host `retiring` and forgets it once empty; the server
-is the operator's to give back.
+is the operator's to give back. Permanent retirement uses `POST /v1/hosts/{id}/retirement`
+instead: one registry write removes an already empty host and records a non-reusable ID.
+`GET` on that route reads the committed receipt (ADR 0165).
 
 A server becomes a host in three steps: it is added (`POST /v1/hosts`, `briqyard host add`, its
 SSH and API addresses), the fleet runs `hack/bootstrap-host.sh` on it over SSH (the script on

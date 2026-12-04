@@ -61,6 +61,8 @@ pub(super) struct Daemon {
     pub(super) machine_get_reply: Mutex<Option<(StatusCode, serde_json::Value)>>,
     pub(super) status_body_failure: std::sync::atomic::AtomicBool,
     pub(super) status_reply: Mutex<Option<(StatusCode, serde_json::Value)>>,
+    pub(super) status_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    pub(super) namespaces_failure: std::sync::atomic::AtomicBool,
     /// The runtime classes its status lists besides `default`.
     pub(super) runtime_classes: Mutex<Vec<api::RuntimeClassInfo>>,
     pub(super) backup_records: Mutex<Vec<serde_json::Value>>,
@@ -206,6 +208,8 @@ pub(super) async fn start_daemon_on(
         snapshots: Mutex::new(vec![]),
         machine_get_reply: Mutex::new(None),
         status_reply: Mutex::new(None),
+        status_gate: Mutex::new(None),
+        namespaces_failure: std::sync::atomic::AtomicBool::new(false),
         runtime_classes: Mutex::new(vec![]),
         status_body_failure: std::sync::atomic::AtomicBool::new(false),
         backup_records: Mutex::new(vec![]),
@@ -213,6 +217,16 @@ pub(super) async fn start_daemon_on(
     });
     type D = State<Arc<Daemon>>;
     async fn status(State(d): D) -> Response {
+        let gate = d.status_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            if tokio::time::timeout(std::time::Duration::from_secs(5), release.notified())
+                .await
+                .is_err()
+            {
+                return StatusCode::GATEWAY_TIMEOUT.into_response();
+            }
+        }
         if d.status_body_failure.load(Ordering::SeqCst) {
             return Response::new(Body::from_stream(futures::stream::once(async {
                 Err::<Bytes, _>(std::io::Error::other("status body interrupted"))
@@ -260,14 +274,22 @@ pub(super) async fn start_daemon_on(
         })
         .into_response()
     }
-    async fn namespaces(State(d): D) -> Json<Vec<api::Namespace>> {
+    async fn namespaces(State(d): D) -> Response {
+        if d.namespaces_failure.load(Ordering::SeqCst) {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!([]))).into_response();
+        }
         let mut ids: Vec<String> = {
             let ms = d.machines.lock().unwrap();
             ms.iter().map(|m| m.namespace.clone()).collect()
         };
         ids.sort();
         ids.dedup();
-        Json(ids.iter().filter_map(|id| namespace_of(&d, id)).collect())
+        Json(
+            ids.iter()
+                .filter_map(|id| namespace_of(&d, id))
+                .collect::<Vec<_>>(),
+        )
+        .into_response()
     }
     fn namespace_of(d: &Daemon, id: &str) -> Option<api::Namespace> {
         let machines = d.machines.lock().unwrap();

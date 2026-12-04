@@ -407,6 +407,15 @@
         public_tcp_ports: { type: array, items: { type: integer }, description: "ports its public interface takes besides SSH, from its bootstrap (ADR 0028); absent: none" }
         conditions: { type: array, items: { $ref: "#/components/schemas/Condition" }, description: from its last heartbeat }
         started: { $ref: "#/components/schemas/DaemonStart" }
+    HostRetirement:
+      type: object
+      required: [host_id, retirement_id, retired_at, member]
+      properties:
+        host_id: { type: string, pattern: '^[a-z0-9_-]{1,64}$' }
+        retirement_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        retired_at: { type: string, format: date-time }
+        tls_fingerprint: { type: string, pattern: '^[0-9a-f]{64}$', description: "the retired host's pinned API certificate, if recorded" }
+        member: { type: boolean, enum: [false], description: "the host ID is not a member of this fleet" }
     AddHostRequest:
       type: object
       required: [ssh]
@@ -482,7 +491,7 @@
         capacity: { $ref: "#/components/schemas/Capacity" }
         used: { $ref: "#/components/schemas/Capacity" }
         machines: { type: integer }
-        namespaces: { type: array, items: { type: string } }
+        namespaces: { type: array, items: { type: string }, description: "explicitly empty when the host reports no namespaces; omission does not prove emptiness for permanent retirement" }
         version: { type: string }
         disk_free_mb: { type: integer, description: "free space in the pool, in MB; absent when the host cannot read it (0 is a full pool)" }
         boots_at_once: { type: integer, minimum: 1, description: "how many boots the host runs at once (ADR 0129); absent from a daemon older than ADR 0130" }
