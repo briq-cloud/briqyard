@@ -46,11 +46,12 @@ fn host_requests() {
         json!({
             "id": "h1", "url": "http://10.0.0.5:7420", "region": "",
             "capacity": {"memory_mb": 65536, "vcpus": 16}, "used": {"memory_mb": 0, "vcpus": 0},
-            "machines": 0, "namespaces": [], "version": "",
+            "machines": 0, "version": "",
             "tls_fingerprint": "", "conditions": []
         }),
     );
     assert_eq!(r.region, "");
+    assert_eq!(r.namespaces, None);
     assert_eq!(r.disk_free_mb, None, "no figure is not a full pool");
     let r: RegisterHostRequest = same(json!({
         "memory_policy": {"version": 1, "vmm_overhead_mb": 256},

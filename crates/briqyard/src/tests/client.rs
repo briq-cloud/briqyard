@@ -3,6 +3,30 @@
 use super::*;
 
 #[tokio::test]
+async fn permanent_retirement_never_falls_back_to_the_ordinary_write() {
+    for (status, headers) in [
+        (StatusCode::NOT_FOUND, vec![]),
+        (
+            StatusCode::TEMPORARY_REDIRECT,
+            vec![("location", "/v1/hosts/h1/retire")],
+        ),
+    ] {
+        let (url, stub) = stub(vec![(status, headers, "")]).await;
+        let c = Client {
+            base: url,
+            token: Some("fleet-token".into()),
+            http: crate::client::http_client(None).unwrap(),
+        };
+        let cmd = parse(&["host", "retire", "h1", "--permanent"]).cmd;
+        assert!(run::run(&c, cmd).await.is_err());
+        let seen = stub.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].path, "/v1/hosts/h1/retirement");
+    }
+}
+
+#[tokio::test]
 async fn the_client_sends_the_token_and_the_body() {
     let (url, stub) = stub(vec![
         (

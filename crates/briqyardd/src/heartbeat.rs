@@ -38,7 +38,7 @@ pub async fn run(cfg: FleetClient, api_token: String, tls_fingerprint: String, m
             capacity: mgr.capacity(),
             used,
             machines: total,
-            namespaces: mgr.namespaces().into_iter().map(|t| t.id).collect(),
+            namespaces: Some(mgr.namespaces().into_iter().map(|t| t.id).collect()),
             version: briqyard_version::VERSION.into(),
             disk_free_mb: mgr.disk_free_mb().await,
             boots_at_once: Some(mgr.boots_at_once()),

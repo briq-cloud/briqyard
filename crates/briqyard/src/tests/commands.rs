@@ -416,7 +416,7 @@ fn host_commands() {
     // The fleet buys no server (ADR 0042).
     assert_eq!(fails(&["host", "order"]), ErrorKind::InvalidSubcommand);
     match parse(&["host", "retire", "h_1"]).cmd {
-        Cmd::Host(HostCmd::Retire { id }) => assert_eq!(id, "h_1"),
+        Cmd::Host(HostCmd::Retire { id, permanent }) => assert!(id == "h_1" && !permanent),
         _ => panic!("not a retire"),
     }
     match parse(&["host", "drain", "h_1"]).cmd {

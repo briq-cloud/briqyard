@@ -386,6 +386,7 @@ pub(super) async fn register_host(
     headers: HeaderMap,
     Json(req): Json<api::RegisterHostRequest>,
 ) -> Result<Response, Refusal> {
+    let observed = std::time::Instant::now();
     let now = Utc::now();
     let caller = Caller::of(&st, info, &headers);
     {
@@ -457,7 +458,11 @@ pub(super) async fn register_host(
                 used: req.used,
                 memory_policy: req.memory_policy,
                 machines: req.machines,
-                namespaces: req.namespaces,
+                retirement_observation: Some(registry::RetirementObservation {
+                    started: observed,
+                    empty: req.machines == 0 && req.namespaces.as_ref().is_some_and(Vec::is_empty),
+                }),
+                namespaces: req.namespaces.unwrap_or_default(),
                 last_seen: now,
                 version: req.version,
                 disk_free_mb: req.disk_free_mb,
@@ -535,6 +540,7 @@ pub(super) async fn add_host(
     let h = new_added_host(&st.cfg.bootstrap, req, Utc::now())?;
     {
         let mut reg = st.reg.lock().unwrap();
+        retirement::allow_enrollment(&reg, &h.id)?;
         if let Some(other) = reg.hosts.values().find(|o| {
             o.id == h.id
                 || (!o.url.is_empty() && url_host(&o.url) == url_host(&h.url))
@@ -651,6 +657,7 @@ pub(super) fn new_added_host(
         machines: 0,
         namespaces: vec![],
         last_seen: now,
+        retirement_observation: None,
         version: String::new(),
         disk_free_mb: None,
         boots_at_once: None,
@@ -781,7 +788,11 @@ pub(super) async fn get_json<T: serde::de::DeserializeOwned>(
     if !h.token.is_empty() {
         r = r.bearer_auth(&h.token);
     }
-    r.send().await.ok()?.json::<T>().await.ok()
+    let reply = r.send().await.ok()?;
+    if !reply.status().is_success() {
+        return None;
+    }
+    reply.json::<T>().await.ok()
 }
 
 /// Static hosts send no heartbeat of their own; the fleet asks them.
@@ -798,26 +809,42 @@ pub(super) async fn poll_static_hosts_once(st: &AppState) -> bool {
     // From the configuration, not the registry: a static host forgotten through the API
     // is back on the next poll; it leaves the fleet by leaving the configuration.
     let now = Utc::now();
-    let hosts: Vec<HostRec> = st.cfg.hosts.iter().map(|h| static_host(h, now)).collect();
+    let hosts: Vec<HostRec> = {
+        let reg = st.reg.lock().unwrap();
+        st.cfg
+            .hosts
+            .iter()
+            .map(|h| static_host(h, now))
+            .filter(|h| !reg.retirements.contains_key(&h.id))
+            .collect()
+    };
     let mut unseen = false;
     for h in hosts {
+        let started = std::time::Instant::now();
         if let Some(s) = get_json::<api::Status>(st, &h, "/v1/status").await {
             // The deprecated path, which every daemon serves (ADR 0055): a host not yet upgraded
             // has no /v1/namespaces. A host that does not answer keeps the namespaces it had,
             // since a heartbeat's list is the truth and an empty one would drop their pins.
-            let namespaces: Vec<String> =
+            let (namespaces, empty): (Vec<String>, _) =
                 match get_json::<Vec<api::Namespace>>(st, &h, "/v1/tenants").await {
-                    Some(list) => list.into_iter().map(|t| t.id).collect(),
+                    Some(list) => {
+                        let empty = s.machines == 0 && list.is_empty();
+                        (list.into_iter().map(|t| t.id).collect(), empty)
+                    }
                     None => {
                         let reg = st.reg.lock().unwrap();
-                        reg.hosts
-                            .get(&h.id)
-                            .map(|prev| prev.namespaces.clone())
-                            .unwrap_or_default()
+                        (
+                            reg.hosts
+                                .get(&h.id)
+                                .map(|prev| prev.namespaces.clone())
+                                .unwrap_or_default(),
+                            false,
+                        )
                     }
                 };
             let now = Utc::now();
             let mut rec = h.clone();
+            rec.retirement_observation = Some(registry::RetirementObservation { started, empty });
             rec.egress_siblings_v1 = s.egress_siblings_v1;
             rec.named_memory_fork_v1 = s.named_memory_fork_v1;
             rec.named_memory_profiles = s.named_memory_profiles;
@@ -835,9 +862,14 @@ pub(super) async fn poll_static_hosts_once(st: &AppState) -> bool {
             rec.conditions = s.conditions;
             rec.started = s.started;
             st.reg.lock().unwrap().heartbeat(rec, now);
-        } else if h.capacity.memory_mb == 0 {
-            // Never answered yet (it may be starting with us): ask again soon.
-            unseen = true;
+        } else {
+            if let Some(rec) = st.reg.lock().unwrap().hosts.get_mut(&h.id) {
+                rec.observe_retirement(registry::RetirementObservation {
+                    started,
+                    empty: false,
+                });
+            }
+            unseen |= h.capacity.memory_mb == 0;
         }
     }
     st.reg.lock().unwrap().sweep(&st.policy, Utc::now());

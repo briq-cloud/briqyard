@@ -88,6 +88,10 @@ fn seed(st: &AppState, id: &str, cap: u32, used: u32, machines: usize, namespace
     };
     h.machines = machines;
     h.namespaces = namespaces.iter().map(|t| t.to_string()).collect();
+    h.retirement_observation = Some(registry::RetirementObservation {
+        started: std::time::Instant::now(),
+        empty: machines == 0 && namespaces.is_empty(),
+    });
     let mut reg = st.reg.lock().unwrap();
     reg.heartbeat(h, now);
 }
@@ -260,6 +264,7 @@ mod placement_seed_spill;
 mod placement_spill;
 mod regions;
 mod retention;
+mod retirement;
 mod sessions;
 mod siblings;
 mod templates;

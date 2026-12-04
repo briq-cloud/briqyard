@@ -24,6 +24,7 @@ pub struct Config {
     /// none at all on a loopback listener with `tls` unset (ADR 0042).
     pub metrics_token: String,
     pub state_dir: PathBuf,
+    pub retirement_floor: Option<std::collections::BTreeMap<String, String>>,
     /// Hosts you manage yourself: polled, and expected to register with their token.
     pub hosts: Vec<StaticHost>,
     pub placement: Placement,
@@ -332,6 +333,7 @@ impl Default for Config {
             token: String::new(),
             metrics_token: String::new(),
             state_dir: "/var/lib/briqyard-fleet".into(),
+            retirement_floor: None,
             hosts: vec![],
             placement: Placement::default(),
             bootstrap: Bootstrap::default(),
@@ -346,6 +348,19 @@ impl Config {
     }
 
     fn validate(&mut self) -> Result<()> {
+        if let Some(floor) = &self.retirement_floor {
+            anyhow::ensure!(
+                !self.token.is_empty(),
+                "retirement_floor requires a fleet API token"
+            );
+            for (host, id) in floor {
+                anyhow::ensure!(
+                    briqyard_api::valid_id(host)
+                        && briqyard_api::HostRetirement::valid_retirement_id(id),
+                    "retirement_floor: invalid host or retirement ID for {host:?}"
+                );
+            }
+        }
         if let Some(execution) = &self.execution {
             execution
                 .channel

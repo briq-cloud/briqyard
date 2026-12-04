@@ -851,10 +851,35 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                     }
                 }
             }
-            HostCmd::Retire { id } => print_json(
+            HostCmd::Retire {
+                id,
+                permanent: false,
+            } => print_json(
                 &c.call::<api::Host>(POST, &format!("/v1/hosts/{id}/retire"), NONE)
                     .await?,
             ),
+            HostCmd::Retire {
+                ref id,
+                permanent: true,
+            }
+            | HostCmd::Retirement { ref id } => {
+                anyhow::ensure!(api::valid_id(id), "invalid stable host ID");
+                let method = if matches!(h, HostCmd::Retire { .. }) {
+                    POST
+                } else {
+                    GET
+                };
+                let receipt: api::HostRetirement = c
+                    .call(method, &format!("/v1/hosts/{id}/retirement"), NONE)
+                    .await?;
+                anyhow::ensure!(
+                    receipt.host_id == *id
+                        && !receipt.member
+                        && api::HostRetirement::valid_retirement_id(&receipt.retirement_id),
+                    "the response is not a permanent retirement receipt for host {id}"
+                );
+                print_json(&receipt);
+            }
             HostCmd::Rm { id, force } => {
                 let q = if force { "?force=true" } else { "" };
                 c.raw(DELETE, &format!("/v1/hosts/{id}{q}"), NONE).await?;

@@ -830,6 +830,13 @@ enum HostCmd {
     /// to give back)
     Retire {
         id: String,
+        /// Permanently retire a recently seen, already empty host ID
+        #[arg(long)]
+        permanent: bool,
+    },
+    /// Read a committed permanent retirement receipt without changing the fleet
+    Retirement {
+        id: String,
     },
     /// Forget a host (its machines are not touched). A host with a pool key is refused unless
     /// --force: the key leaves the record, kept only for its backups (ADR 0035), and its pool is

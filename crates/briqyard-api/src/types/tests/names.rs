@@ -141,5 +141,5 @@ fn tenant_is_read_as_namespace() {
         "used": {"memory_mb": 0, "vcpus": 0}, "machines": 1, "tenants": ["t1"]
     }))
     .unwrap();
-    assert_eq!(h.namespaces, ["t1"]);
+    assert_eq!(h.namespaces, Some(vec!["t1".into()]));
 }

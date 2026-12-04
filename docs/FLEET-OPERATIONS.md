@@ -137,7 +137,8 @@ docker compose up -d
 ```
 
 A configuration field new in a release goes into `fleet.yaml` after the upgrade, and a rollback
-is the older tag (see "Upgrade").
+is the older tag (see "Upgrade"), unless it cannot enforce the configured retirement floor.
+Do not strip `retirement_floor` to boot an older image.
 
 What a container loses against the unit (ADR 0051):
 
@@ -194,6 +195,12 @@ shows each one ready) before you admit creates, and treat a host that stays sile
 namespaces the fleet does not know. From the backup's last minute, a restore does not bring back an added host not yet
 keyed (add it again), a rotated token (put it in the record), a drain, or a forget. Placements made since the backup come back from the hosts' heartbeats.
 `age -d -i fleet-backup.key registry.json.age | zstd -dcf` reads a backup without us (the sealed plaintext is zstd-compressed JSON since 0.2.11; `-f` passes an older, plain one through).
+
+If permanent retirement is enabled, refresh `retirement_floor` from the trusted off-fleet
+record **before restoring or starting a replacement fleet**. Both commands refuse a registry
+missing any exact floor entry or containing a live record for a tombstoned ID. If the latest
+backup predates the floor, recover a newer registry; do not lower the floor, invent a
+tombstone, or start an older fleet with a different configuration.
 
 Where the fleet terminates the connection (its `tls`, or plain on loopback), a host's
 heartbeat and key request must come from the address in its `url`: a host is listed by its
@@ -366,6 +373,32 @@ The host is `bootstrapped` once the script succeeds and `ready` at its first hea
 that cannot be installed after `max_attempts` is `failed`, with the last error in its note.
 Without the bootstrap, run the script yourself with `FLEET_URL`, `ADVERTISE` and the
 `BRIQYARD_TOKEN` the fleet holds for the host (an entry under `hosts:`).
+
+#### Permanently retire a host ID (ADR 0165)
+
+Enable `retirement_floor: {}` in the fleet config only if no permanent retirements have been
+accepted. This requires the fleet's API `token`; an older fleet refuses this config. Keep
+the field on fleet upgrades and do not downgrade to a fleet that ignores tombstones.
+Use the authoritative fleet's trusted URL and TLS configuration.
+
+1. Drain the host, move or remove its workloads, and wait for the fleet to see it empty.
+   A static host must have an explicit valid ID. A host bound to this fleet's execution
+   listener must first be removed from that listener's configuration.
+2. Run `briqyard host retire <id> --permanent`. It requires a fresh heartbeat or a
+   successful status and namespace poll since this fleet started. It refuses indexed or
+   reported machines or namespaces, holds, moves, unresolved dispatches and pending or
+   running upgrades. It does not wait for drain, touch the host's disks, or cancel work
+   already delivered.
+3. If the result is uncertain, read `briqyard host retirement <id>`; do not fall back to an
+   ordinary retire. Only a positive receipt proves permanent nonmembership. Keep the
+   `host_id` → `retirement_id` mapping in a trusted record outside the registry and its
+   backups, and use it as the floor before relying on recovery or replacing the fleet.
+
+The old ID cannot be enrolled again, even by stale static configuration. Remove its config
+entry and never assign its credential to a replacement: give the replacement a new ID,
+token and pin. The retired pool key remains available only through the existing backup
+restore path. Registry backup includes the tombstone on its usual schedule; a receipt
+confirms the local save, not publication of a new backup.
 
 #### A server that joins on its own (ADR 0059)
 
