@@ -215,11 +215,13 @@ async fn assert_retired(st: &Arc<AppState>, target: &Daemon, namespace: &str) {
         hosts(st).iter().all(|h| h.id != target.id),
         "a static poll re-added the retired host"
     );
+    let (status, body) = target.heartbeat(st).await;
     assert_eq!(
-        target.heartbeat(st).await,
-        StatusCode::UNAUTHORIZED,
-        "the retired host's credential"
+        status,
+        StatusCode::FORBIDDEN,
+        "the retired host's heartbeat"
     );
+    assert_eq!(json(&body)["code"], "unknown_host");
     let (status, _, body) = call(
         st,
         "POST",
@@ -484,10 +486,11 @@ impl Daemon {
     }
 
     async fn register(&self, st: &Arc<AppState>) {
+        let (status, body) = self.heartbeat(st).await;
         assert_eq!(
-            self.heartbeat(st).await,
+            status,
             StatusCode::NO_CONTENT,
-            "register real target"
+            "register real target: {body}"
         );
     }
 
@@ -499,7 +502,7 @@ impl Daemon {
         assert!(namespaces.is_empty(), "{} reports namespaces", self.id);
     }
 
-    async fn heartbeat(&self, st: &Arc<AppState>) -> StatusCode {
+    async fn heartbeat(&self, st: &Arc<AppState>) -> (StatusCode, String) {
         let status = self.status().await.expect("read real target status");
         let namespaces: Vec<api::Namespace> =
             self.get("/v1/namespaces").await.expect("target namespaces");
@@ -509,15 +512,15 @@ impl Daemon {
         heartbeat["namespaces"] = json!(namespaces.into_iter().map(|ns| ns.id).collect::<Vec<_>>());
         let heartbeat: api::RegisterHostRequest =
             serde_json::from_value(heartbeat).expect("heartbeat from daemon status");
-        call(
+        let (status, _, body) = call(
             st,
             "POST",
             "/v1/hosts/register",
             self.token,
             Some(serde_json::to_value(heartbeat).unwrap()),
         )
-        .await
-        .0
+        .await;
+        (status, body)
     }
 
     async fn cleanup(&self, enrollment: &str) -> Result<()> {
