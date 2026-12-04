@@ -169,6 +169,14 @@ async fn permanent_retirement_of_an_emptied_real_guest_host() {
     let (status, _, body) = call(st, "GET", &floor, &st.cfg.token, None).await;
     assert_eq!(status, StatusCode::CONFLICT, "no floor pair loaded yet");
     assert_eq!(json(&body)["code"], "retirement_floor_unconfirmed");
+    let member = format!("/v1/hosts/{CONTINUING}/retirement/floor");
+    let (status, _, body) = call(st, "GET", &member, &st.cfg.token, None).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a current member has no floor"
+    );
+    assert_eq!(json(&body)["code"], "host_member");
     assert_retired(st, &target, &retiring_ns).await;
     running(st, &peer, &preserved, "preserved").await;
     let continuity = format!("{prefix}-continuity");
