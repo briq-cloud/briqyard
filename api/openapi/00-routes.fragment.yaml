@@ -721,6 +721,64 @@ paths:
         "202": { description: added, bootstrapped within two minutes, content: { application/json: { schema: { $ref: "#/components/schemas/Host" } } } }
         "400": { description: "`invalid`: an SSH address that is not one, an API address that is not an IPv4 address, or apart from the SSH address but outside `bootstrap.private_network`" }
         "409": { description: "`conflict`: a host has that id or address; `host_retired`: that id is permanently retired; `bootstrap_off`: `bootstrap.enabled` is false" }
+  /v1/hosts/initially-withdrawn:
+    post:
+      summary: Add an initially withdrawn host (fleet only, ADR 0166)
+      description: "Requires the configured fleet API bearer and `initially_withdrawn_hosts: true`. Uses normal SSH bootstrap but commits the withdrawal with the host record, before bootstrap and placement. An ordinary host add is not a fallback."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AddWithdrawnHostRequest" }
+      responses:
+        "202": { description: "added with withdrawal committed locally", content: { application/json: { schema: { $ref: "#/components/schemas/HostEnrollment" } } } }
+        "200": { description: "idempotent replay; returns the current committed enrollment", content: { application/json: { schema: { $ref: "#/components/schemas/HostEnrollment" } } } }
+        "400": { description: "invalid host parameters or enrollment ID" }
+        "401": { description: "configured fleet bearer required" }
+        "409": { description: "enrollment disabled or conflicting host or enrollment" }
+  /v1/hosts/{id}/enrollment:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: Read the committed enrollment without changing placement (fleet only, ADR 0166)
+      responses:
+        "200": { description: "current committed enrollment", content: { application/json: { schema: { $ref: "#/components/schemas/HostEnrollment" } } } }
+        "401": { description: "configured fleet bearer required" }
+        "404": { description: "no enrollment for the host" }
+        "503": { description: "the enrollment write is not yet confirmed on disk" }
+  /v1/hosts/{id}/machines:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      summary: Create on this exact withdrawn host (authenticated fleet operator only, ADR 0166)
+      description: "Never falls back to ordinary placement. The target must be current and eligible and agree with source, namespace, region and reservation. Ordinary creates have no destination-host parameter. The caller must separately authorize who may send a host-addressed request."
+      parameters:
+        - { name: x-briqyard-placement-request-id, in: header, required: true, schema: { type: string }, description: "Stable identity of this exact dispatch, not a credential. Never substitute another ID on a lost reply." }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateMachineRequest" }
+      responses:
+        "201": { description: "machine created on the target host", content: { application/json: { schema: { $ref: "#/components/schemas/Machine" } } } }
+        "400": { description: "invalid identity or incompatible request" }
+        "401": { description: "configured fleet bearer required" }
+        "409": { description: "conflicting or unresolved dispatch, target or withdrawal" }
+        "503": { description: "target unavailable or registry write unconfirmed" }
+  /v1/hosts/{id}/readmit:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      summary: Readmit an initially withdrawn host if its enrollment ID matches (fleet only, ADR 0166)
+      description: "Requires the configured fleet API bearer. The enrollment ID is a compare-and-set value, not a credential. The fleet does not verify external qualification evidence. On an uncertain response, read enrollment before making another write."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReadmitHostRequest" }
+      responses:
+        "200": { description: "withdrawal cleared in the local registry", content: { application/json: { schema: { $ref: "#/components/schemas/HostEnrollment" } } } }
+        "400": { description: "invalid enrollment ID" }
+        "401": { description: "configured fleet bearer required" }
+        "404": { description: "no enrollment for the host" }
+        "409": { description: "withdrawal not eligible for readmission, for example an enrollment mismatch or an unresolved dispatch" }
   /v1/hosts/tokens:
     get:
       summary: "Join tokens, newest first (fleet only, ADR 0059): active, expired or revoked, with the number of joins and the last (which host, from which address). The secret is never listed"

@@ -46,6 +46,7 @@ fn host(id: &str, cap: u32, used: u32, machines: usize) -> HostRec {
         labels: Default::default(),
         join_token: String::new(),
         unknown: Unknown::new(),
+        enrollment: None,
         holds: Vec::new(),
     }
 }

@@ -37,7 +37,7 @@ pub(super) async fn status(State(st): S) -> Json<serde_json::Value> {
     };
     let (mut machines, mut ready) = (0, 0);
     for h in reg.hosts.values() {
-        if h.state == "ready" {
+        if h.placement_state() == "ready" {
             ready += 1;
             cap.memory_mb += h.capacity.memory_mb;
             cap.cpu_millis = Some(cap.cpu_millis().saturating_add(h.capacity.cpu_millis()));
@@ -477,6 +477,7 @@ pub(super) async fn register_host(
                 labels: Default::default(),
                 join_token: String::new(),
                 unknown: Default::default(),
+                enrollment: None,
                 holds: Vec::new(),
             },
             now,
@@ -515,6 +516,7 @@ pub(super) async fn set_host_state(
     {
         let mut reg = st.reg.lock().unwrap();
         match reg.hosts.get_mut(id) {
+            Some(h) if h.withdrawn() => return Err(enrollment::held()),
             Some(h) if h.state == "upgrading" || !from(&h.state) => {
                 return Err(err(
                     StatusCode::CONFLICT,
@@ -540,18 +542,7 @@ pub(super) async fn add_host(
     let h = new_added_host(&st.cfg.bootstrap, req, Utc::now())?;
     {
         let mut reg = st.reg.lock().unwrap();
-        retirement::allow_enrollment(&reg, &h.id)?;
-        if let Some(other) = reg.hosts.values().find(|o| {
-            o.id == h.id
-                || (!o.url.is_empty() && url_host(&o.url) == url_host(&h.url))
-                || (!h.ssh.is_empty() && o.ssh == h.ssh)
-        }) {
-            return Err(err(
-                StatusCode::CONFLICT,
-                "conflict",
-                format!("host {} is already at {}", other.id, url_host(&other.url)),
-            ));
-        }
+        check_new_host(&reg, &h)?;
         reg.hosts.insert(h.id.clone(), h.clone());
     }
     st.save().await.map_err(registry_error)?;
@@ -564,10 +555,26 @@ pub(super) async fn add_host(
     Ok((StatusCode::ACCEPTED, Json(h.to_api())).into_response())
 }
 
+pub(super) fn check_new_host(reg: &Registry, h: &HostRec) -> Result<(), Refusal> {
+    retirement::allow_enrollment(reg, &h.id)?;
+    if let Some(other) = reg.hosts.values().find(|o| {
+        o.id == h.id
+            || (!o.url.is_empty() && url_host(&o.url) == url_host(&h.url))
+            || (!h.ssh.is_empty() && o.ssh == h.ssh)
+    }) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "conflict",
+            format!("host {} is already at {}", other.id, url_host(&other.url)),
+        ));
+    }
+    Ok(())
+}
+
 /// The id a host is given: the one asked for, else `h_` and its address.
 pub(super) fn host_id(asked: String, ip: std::net::Ipv4Addr) -> Result<String, Refusal> {
     let id = if asked.is_empty() {
-        format!("h_{}", ip.to_string().replace(['.', ':'], "-"))
+        api::AddHostRequest::default_id(ip)
     } else {
         asked
     };
@@ -671,6 +678,7 @@ pub(super) fn new_added_host(
         labels: Default::default(),
         join_token: String::new(),
         unknown: Default::default(),
+        enrollment: None,
         holds: Vec::new(),
     })
 }
@@ -682,6 +690,7 @@ pub(super) async fn retire_host(State(st): S, Path(id): Path<String>) -> Result<
     let host = {
         let mut reg = st.reg.lock().unwrap();
         match reg.hosts.get_mut(&id) {
+            Some(h) if h.withdrawn() => return Err(enrollment::held()),
             Some(h) if h.state == "upgrading" => {
                 return Err(err(
                     StatusCode::CONFLICT,
@@ -717,6 +726,10 @@ pub(super) async fn retired(st: &AppState, h: &HostRec) -> Result<api::Host> {
     {
         let mut reg = st.reg.lock().unwrap();
         anyhow::ensure!(
+            !reg.hosts.get(&h.id).is_some_and(HostRec::withdrawn),
+            "host now has an enrollment withdrawal"
+        );
+        anyhow::ensure!(
             !crate::create_replay::host_unresolved(&reg, &h.id),
             "host has an unresolved sandbox dispatch"
         );
@@ -748,6 +761,9 @@ pub(super) async fn forget_host(
 ) -> Result<Response, Refusal> {
     {
         let mut reg = st.reg.lock().unwrap();
+        if reg.hosts.get(&id).is_some_and(HostRec::withdrawn) {
+            return Err(enrollment::held());
+        }
         if crate::create_replay::host_unresolved(&reg, &id) {
             return Err(err(
                 StatusCode::CONFLICT,

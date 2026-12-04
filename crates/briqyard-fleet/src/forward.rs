@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(crate) mod request_body;
+
 /// A host that stopped answering is not asked: its machines are unreachable until it is back.
 pub(super) fn down(host: &HostRec) -> Option<Response> {
     (host.state == "down").then(|| {
@@ -26,17 +28,86 @@ pub(super) fn to_host(
     path: &str,
     headers: &HeaderMap,
 ) -> Result<reqwest::RequestBuilder, Refusal> {
-    request_on(st.client(host), host, method, path, headers)
+    let client = if host.withdrawn() {
+        st.client_without_redirects(host)
+    } else {
+        st.client(host)
+    };
+    request_on(client, host, method, HostRoute::Forward(path), headers)
 }
 
-fn request_on(
+pub(super) enum HostRoute<'a> {
+    Forward(&'a str),
+    EnrollmentCreate,
+}
+
+fn existing_operation(method: &Method, route: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return true;
+    }
+    let parts: Vec<_> = route.split('/').collect();
+    match parts.as_slice() {
+        ["", "v1", "machines", id, tail @ ..] if api::valid_id(id) => match method.as_str() {
+            "PATCH" => tail.is_empty(),
+            "DELETE" => matches!(tail, [] | ["snapshots" | "backups", _]),
+            "PUT" => matches!(tail, ["files"] | ["files", "content"]),
+            "POST" => matches!(
+                tail,
+                ["start"
+                    | "stop"
+                    | "wake"
+                    | "restart"
+                    | "move"
+                    | "touch"
+                    | "wait"
+                    | "exec"
+                    | "stopped-update"
+                    | "backups"
+                    | "snapshots"
+                    | "endpoints"]
+                    | ["snapshots", _, "restore"]
+            ),
+            _ => false,
+        },
+        ["", "v1", "endpoints", id] => method == Method::DELETE && api::valid_id(id),
+        ["", "v1", "namespaces" | "tenants", id, tail @ ..] if api::valid_id(id) => {
+            (method == Method::DELETE && matches!(tail, [] | ["gateway"] | ["warm-pools", _]))
+                || (method == Method::POST && tail == ["gateway", "policy-status"])
+        }
+        ["", "v1", "sandbox-requests", "lookup"] => method == Method::POST,
+        _ => false,
+    }
+}
+
+pub(super) fn request_on(
     client: reqwest::Result<reqwest::Client>,
     host: &HostRec,
     method: Method,
-    path: &str,
+    route: HostRoute<'_>,
     headers: &HeaderMap,
 ) -> Result<reqwest::RequestBuilder, Refusal> {
+    let path = match route {
+        HostRoute::Forward(path) => path,
+        HostRoute::EnrollmentCreate => "/v1/machines",
+    };
     let url = format!("{}{}", host.url.trim_end_matches('/'), path);
+    if host.withdrawn() {
+        let raw = path.split_once('?').map_or(path, |(route, _)| route);
+        let target = reqwest::Url::parse(&url).ok();
+        if target
+            .as_ref()
+            .is_none_or(|u| u.path() != raw || u.fragment().is_some())
+        {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "noncanonical host route",
+            ));
+        }
+        if matches!(route, HostRoute::Forward(_)) && !existing_operation(&method, raw) {
+            return Err(enrollment::held());
+        }
+    }
     let client = client.map_err(|e| {
         err(
             StatusCode::BAD_GATEWAY,
@@ -64,20 +135,34 @@ pub(super) async fn forward(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    forward_with(st, host, method, path, headers, body, None).await
+}
+
+pub(super) async fn forward_with(
+    st: &AppState,
+    host: &HostRec,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    needs: Option<request_body::Capabilities>,
+) -> Response {
     if let Some(refused) = down(host) {
         return refused;
     }
-    if matches!(method, Method::POST | Method::PATCH)
-        && path.starts_with("/v1/machines")
-        && serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .is_some_and(|doc| doc["egress"]["siblings"] == true)
+    let needs = match needs
+        .map(Ok)
+        .unwrap_or_else(|| request_body::capabilities(&method, path, &body))
     {
+        Ok(needs) => needs,
+        Err(refused) => return refused.into_response(),
+    };
+    if needs.siblings {
         if let Err(refusal) = require_siblings(host) {
             return refusal.into_response();
         }
     }
-    if needs_gateway_policy(&method, path, &body) {
+    if needs.gateway_policy {
         if let Err(refusal) = require_gateway_policy(st, host).await {
             return refusal.into_response();
         }
@@ -120,7 +205,13 @@ pub(super) async fn forward_quota_at(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
-    let req = match request_on(client, host, Method::PUT, path, &headers) {
+    let req = match request_on(
+        client,
+        host,
+        Method::PUT,
+        HostRoute::Forward(path),
+        &headers,
+    ) {
         Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
         Err(refused) => return refused.into_response(),
     };
@@ -128,33 +219,6 @@ pub(super) async fn forward_quota_at(
         Ok(resp) => relay(resp, host).await,
         Err(e) => unreachable_host(host, e),
     }
-}
-
-/// A request a host without gateway loaded-policy support would answer by silently dropping the
-/// fields that make it one (ADR 0143): a gateway put with a `policy`, a machine create or
-/// change naming `egress.gateway_policy`, a restore that leaves `egress` to the backup, which
-/// may carry one, and the readback itself.
-pub(super) fn needs_gateway_policy(method: &Method, path: &str, body: &[u8]) -> bool {
-    let route = path.split('?').next().unwrap_or(path);
-    let namespace = route.starts_with("/v1/namespaces/") || route.starts_with("/v1/tenants/");
-    if namespace && route.ends_with("/gateway/policy-status") {
-        return true;
-    }
-    let machines =
-        matches!(*method, Method::POST | Method::PATCH) && route.starts_with("/v1/machines");
-    let gateway = *method == Method::PUT && namespace && route.ends_with("/gateway");
-    if !machines && !gateway {
-        return false;
-    }
-    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return false;
-    };
-    (gateway && !doc["policy"].is_null())
-        || (machines && !doc["egress"]["gateway_policy"].is_null())
-        || (*method == Method::POST
-            && route == "/v1/machines"
-            && !doc["restore"].is_null()
-            && doc["egress"].is_null())
 }
 
 /// What a host's answer to the conditional route says about the route.

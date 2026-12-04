@@ -4,6 +4,38 @@ use super::*;
 
 pub(super) const NONE: Option<&()> = None;
 
+async fn host_enrollment(
+    c: &Client,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&impl serde::Serialize>,
+    host_id: Option<&str>,
+    operation_id: Option<&str>,
+) -> Result<api::HostEnrollment> {
+    let response = c
+        .send_unchecked(method, path, body, Some(CALL_TIMEOUT))
+        .await
+        .map_err(|_| anyhow!("could not obtain host enrollment response; read enrollment before retrying a write"))?;
+    let status = response.status();
+    anyhow::ensure!(
+        status == reqwest::StatusCode::OK
+            || (path == "/v1/hosts/initially-withdrawn" && status == reqwest::StatusCode::ACCEPTED),
+        "host enrollment request returned {status}; read enrollment before retrying a write"
+    );
+    let receipt: api::HostEnrollment = response.json().await.map_err(|_| {
+        anyhow!("invalid host enrollment response; read enrollment before retrying a write")
+    })?;
+    anyhow::ensure!(
+        api::valid_id(&receipt.host_id)
+            && host_id.is_none_or(|id| id == receipt.host_id)
+            && enrollment_id_arg(&receipt.enrollment_id).is_ok()
+            && operation_id.is_none_or(|id| id == receipt.enrollment_id)
+            && (status != reqwest::StatusCode::ACCEPTED || receipt.withdrawn),
+        "host enrollment response does not match the request; read enrollment before retrying a write"
+    );
+    Ok(receipt)
+}
+
 pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
     use reqwest::Method;
     const GET: Method = Method::GET;
@@ -783,6 +815,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                 region,
                 id,
                 public_tcp_ports,
+                initially_withdrawn,
             } => {
                 let req = api::AddHostRequest {
                     ssh,
@@ -791,7 +824,68 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                     id,
                     public_tcp_ports: public_tcp_ports.as_deref().map(port_list).transpose()?,
                 };
-                print_json(&c.call::<api::Host>(POST, "/v1/hosts", Some(&req)).await?)
+                if let Some(enrollment_id) = initially_withdrawn {
+                    let body = api::AddWithdrawnHostRequest {
+                        host: req,
+                        enrollment_id,
+                    };
+                    let host_id = if body.host.id.is_empty() {
+                        let address = if body.host.address.is_empty() {
+                            &body.host.ssh
+                        } else {
+                            &body.host.address
+                        };
+                        let ip: std::net::Ipv4Addr =
+                            address.parse().context("invalid host API address")?;
+                        api::AddHostRequest::default_id(ip)
+                    } else {
+                        body.host.id.clone()
+                    };
+                    anyhow::ensure!(api::valid_id(&host_id), "invalid stable host ID");
+                    print_json(
+                        &host_enrollment(
+                            c,
+                            POST,
+                            "/v1/hosts/initially-withdrawn",
+                            Some(&body),
+                            Some(&host_id),
+                            Some(&body.enrollment_id),
+                        )
+                        .await?,
+                    );
+                } else {
+                    print_json(&c.call::<api::Host>(POST, "/v1/hosts", Some(&req)).await?);
+                }
+            }
+            HostCmd::Enrollment { id } => {
+                print_json(
+                    &host_enrollment(
+                        c,
+                        GET,
+                        &format!("/v1/hosts/{id}/enrollment"),
+                        NONE,
+                        Some(&id),
+                        None,
+                    )
+                    .await?,
+                );
+            }
+            HostCmd::Readmit { id, enrollment_id } => {
+                let body = api::ReadmitHostRequest { enrollment_id };
+                let receipt = host_enrollment(
+                    c,
+                    POST,
+                    &format!("/v1/hosts/{id}/readmit"),
+                    Some(&body),
+                    Some(&id),
+                    Some(&body.enrollment_id),
+                )
+                .await?;
+                anyhow::ensure!(
+                    !receipt.withdrawn,
+                    "host enrollment response still reports withdrawal"
+                );
+                print_json(&receipt);
             }
             HostCmd::Token { cmd } => host_token::run(c, cmd).await?,
             HostCmd::Drain { id } => {

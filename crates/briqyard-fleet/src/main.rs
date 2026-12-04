@@ -9,6 +9,8 @@ mod bootstrap;
 mod config;
 mod create;
 mod create_replay;
+mod enrollment;
+mod enrollment_dispatch;
 // Only the explicitly configured execution listener mounts these internal services.
 mod execution_continuation;
 #[allow(dead_code)]
@@ -209,7 +211,10 @@ impl AppState {
 
     /// A client for a host that follows no redirect, for a write that must go where it was sent.
     fn client_without_redirects(&self, h: &HostRec) -> reqwest::Result<reqwest::Client> {
-        let b = client_builder().redirect(reqwest::redirect::Policy::none());
+        let mut b = client_builder().redirect(reqwest::redirect::Policy::none());
+        if h.withdrawn() {
+            b = b.no_proxy().retry(reqwest::retry::never());
+        }
         if h.tls_fingerprint.is_empty() {
             return b.build();
         }
@@ -382,6 +387,7 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         labels: Default::default(),
         join_token: String::new(),
         unknown: Default::default(),
+        enrollment: None,
         holds: Vec::new(),
     }
 }
@@ -463,7 +469,18 @@ async fn run(args: Args) -> Result<()> {
         durable_observed_valid: Default::default(),
     });
     // The registry as pruned reaches the disk now, not with the first heartbeat's write.
-    state.save_after_host().await;
+    if state
+        .reg
+        .lock()
+        .unwrap()
+        .hosts
+        .values()
+        .any(|h| h.enrollment.is_some())
+    {
+        state.save().await?;
+    } else {
+        state.save_after_host().await;
+    }
     tokio::spawn(backup::run(state.clone()));
     tokio::spawn(poll_static_hosts(state.clone()));
     tokio::spawn(forget_retired(state.clone()));
@@ -584,6 +601,7 @@ fn provision_execution(
 fn load_registry(cfg: &config::Config, path: &std::path::Path) -> Result<Registry> {
     let mut reg = Registry::load(path)?;
     retirement::verify_floor(cfg, &reg)?;
+    enrollment::verify_config(cfg, &reg)?;
     let now = Utc::now();
     for h in &cfg.hosts {
         reg.heartbeat(static_host(h, now), now);
@@ -614,6 +632,7 @@ async fn restore(
     }
     let mut reg = b.fetch(from, &backup::identity(identity)?).await?;
     retirement::verify_floor(cfg, &reg)?;
+    enrollment::verify_config(cfg, &reg)?;
     reg.raise_floor_after_restore();
     std::fs::create_dir_all(&cfg.state_dir)?;
     write_registry(state_path, &backup::encode(&reg))
@@ -731,6 +750,14 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/v1/metrics/targets", get(scrape::targets))
         .route("/v1/status", get(status))
         .route("/v1/hosts", get(list_hosts).post(add_host))
+        .route(
+            "/v1/hosts/initially-withdrawn",
+            post(enrollment::add)
+                .delete(|st, q| forget_host(st, Path("initially-withdrawn".into()), q)),
+        )
+        .route("/v1/hosts/:id/enrollment", get(enrollment::status))
+        .route("/v1/hosts/:id/readmit", post(enrollment::readmit))
+        .route("/v1/hosts/:id/machines", post(create_machine_on_host))
         .route("/v1/hosts/register", post(register_host))
         .route("/v1/hosts/key", post(host_key))
         .route("/v1/hosts/join", post(join_host))

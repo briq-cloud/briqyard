@@ -119,9 +119,11 @@ pub(super) fn prune(reg: &mut Registry, now: chrono::DateTime<chrono::Utc>, wind
     });
 }
 pub(super) fn namespace_unresolved(reg: &Registry, namespace: &str) -> bool {
-    reg.namespace_moves
-        .values()
-        .any(|m| m.namespace == namespace)
+    crate::enrollment_dispatch::unresolved_namespace(reg, namespace, None)
+        || reg
+            .namespace_moves
+            .values()
+            .any(|m| m.namespace == namespace)
         || crate::sandbox_admissions::namespace_pending(reg, namespace)
         || reg
             .sandbox_requests
@@ -129,7 +131,15 @@ pub(super) fn namespace_unresolved(reg: &Registry, namespace: &str) -> bool {
             .any(|route| route.namespace == namespace && !route.accepted)
 }
 pub(super) fn host_unresolved(reg: &Registry, host: &str) -> bool {
-    reg.namespace_moves.values().any(|m| m.host == host)
+    reg.hosts
+        .get(host)
+        .and_then(|h| h.enrollment.as_ref())
+        .is_some_and(|e| {
+            e.dispatches
+                .values()
+                .any(crate::enrollment_dispatch::Dispatch::unresolved)
+        })
+        || reg.namespace_moves.values().any(|m| m.host == host)
         || reg
             .sandbox_admissions
             .values()
@@ -140,9 +150,11 @@ pub(super) fn host_unresolved(reg: &Registry, host: &str) -> bool {
             .any(|route| route.host == host && !route.accepted)
 }
 pub(super) fn relocation_unresolved(reg: &Registry, namespace: &str, host: Option<&str>) -> bool {
-    reg.namespace_moves
-        .values()
-        .any(|m| m.namespace == namespace && Some(m.host.as_str()) != host)
+    crate::enrollment_dispatch::unresolved_namespace(reg, namespace, host)
+        || reg
+            .namespace_moves
+            .values()
+            .any(|m| m.namespace == namespace && Some(m.host.as_str()) != host)
         || reg
             .sandbox_admissions
             .values()

@@ -261,9 +261,10 @@ fn classify(
     now: DateTime<Utc>,
     new_namespace: bool,
 ) -> HostClass {
-    if !reqs
-        .iter()
-        .all(|r| host.has_capabilities(&requirement_policy(base, r)))
+    if host.withdrawn()
+        || !reqs
+            .iter()
+            .all(|r| host.has_capabilities(&requirement_policy(base, r)))
     {
         return HostClass::Ignored;
     }
@@ -399,6 +400,9 @@ fn decide(
     seeds: &[Checked],
     now: DateTime<Utc>,
 ) -> Result<Plan, Refusal> {
+    if crate::enrollment_dispatch::unresolved_namespace(reg, namespace, None) {
+        return Err(conflict("namespace has an unresolved enrollment create"));
+    }
     let reqs = &request.requirements;
     let n = needs(reqs);
     let ask = Ask {
