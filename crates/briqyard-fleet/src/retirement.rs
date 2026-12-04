@@ -72,7 +72,11 @@ fn check_route(st: &AppState, id: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn receipt(st: &AppState, reg: &Registry, id: &str) -> Result<Response, Refusal> {
+fn committed_receipt(
+    st: &AppState,
+    reg: &Registry,
+    id: &str,
+) -> Result<api::HostRetirement, Refusal> {
     if reg.hosts.contains_key(id) {
         return Err(err(
             StatusCode::CONFLICT,
@@ -94,22 +98,51 @@ fn receipt(st: &AppState, reg: &Registry, id: &str) -> Result<Response, Refusal>
             "the retirement is not yet confirmed on disk; use read-only receipt recovery",
         ));
     }
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(api::HostRetirement {
-            host_id: id.to_string(),
-            retirement_id: t.retirement_id.clone(),
-            retired_at: t.retired_at,
-            tls_fingerprint: t.tls_fingerprint.clone(),
-            member: false,
-        }),
-    )
-        .into_response())
+    Ok(api::HostRetirement {
+        host_id: id.to_owned(),
+        retirement_id: t.retirement_id.clone(),
+        retired_at: t.retired_at,
+        tls_fingerprint: t.tls_fingerprint.clone(),
+        member: false,
+    })
+}
+
+fn no_store(value: impl Serialize) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+
+fn receipt(st: &AppState, reg: &Registry, id: &str) -> Result<Response, Refusal> {
+    committed_receipt(st, reg, id).map(no_store)
 }
 
 pub(super) async fn get(State(st): S, Path(id): Path<String>) -> Result<Response, Refusal> {
     check_route(&st, &id)?;
     receipt(&st, &st.reg.lock().unwrap(), &id)
+}
+
+pub(super) async fn floor(State(st): S, Path(id): Path<String>) -> Result<Response, Refusal> {
+    check_route(&st, &id)?;
+    let receipt = committed_receipt(&st, &st.reg.lock().unwrap(), &id)?;
+    if !matches!(
+        st.cfg.loaded_identity,
+        api::LoadedConfigIdentity::File { .. }
+    ) || st
+        .cfg
+        .retirement_floor
+        .as_ref()
+        .and_then(|floor| floor.get(&id))
+        != Some(&receipt.retirement_id)
+    {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "retirement_floor_unconfirmed",
+            "the loaded fleet configuration does not confirm this retirement",
+        ));
+    }
+    Ok(no_store(api::HostRetirementFloor {
+        receipt,
+        retirement_floor_version: 1,
+    }))
 }
 
 pub(super) async fn post(State(st): S, Path(id): Path<String>) -> Result<Response, Refusal> {

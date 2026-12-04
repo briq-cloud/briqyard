@@ -758,6 +758,7 @@ fn app(state: Arc<AppState>) -> Router {
             "/v1/hosts/:id/retirement",
             get(retirement::get).post(retirement::post),
         )
+        .route("/v1/hosts/:id/retirement/floor", get(retirement::floor))
         .route("/v1/hosts/:id/metrics", get(scrape::host_metrics))
         .route("/v1/hosts/:id", axum::routing::delete(forget_host))
         .route("/v1/machines", get(list_machines).post(create_machine))

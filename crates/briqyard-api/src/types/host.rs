@@ -254,6 +254,14 @@ impl HostRetirement {
     }
 }
 
+/// GET /v1/hosts/{id}/retirement/floor: the serving fleet loaded this pair in its configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRetirementFloor {
+    #[serde(flatten)]
+    pub receipt: HostRetirement,
+    pub retirement_floor_version: u8,
+}
+
 /// POST /v1/hosts (fleet only): a server bought by hand, for the fleet to bootstrap.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AddHostRequest {
