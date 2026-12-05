@@ -912,6 +912,60 @@ paths:
         "409": { description: "host is not recently seen and empty, has invalid identity, is configured for the fleet's execution listener, an upgrade is active, or permanent retirement is disabled" }
         "500": { description: "the registry write failed; reconcile by GET, not ordinary retire" }
         "503": { description: "an earlier retirement has not yet been confirmed on disk" }
+  /v1/hosts/{id}/retirement/expected:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: Read a durable permanent retirement receipt for an expected predecessor (fleet only, ADR 0167)
+      description: "Read-only, including when the host is still a member. Requires a fleet API token and configured retirement floor. Only a matching committed tombstone supplies a receipt. A structured host_member response proves route support, not the live member's identity."
+      parameters:
+        - name: tls_fingerprint
+          in: query
+          required: true
+          allowEmptyValue: true
+          schema: { type: string, pattern: "^([0-9a-f]{64})?$" }
+          description: "Expected canonical certificate pin; empty requires an enrollment ID and expects no pin."
+        - name: enrollment_id
+          in: query
+          schema: { type: string, pattern: "^[0-9a-f]{32}$" }
+          description: "Expected enrollment ID; omitted expects no enrollment."
+      responses:
+        "200": { description: "the matching durable receipt; Cache-Control: no-store", content: { application/json: { schema: { $ref: "#/components/schemas/HostRetirement" } } } }
+        "400": { description: "invalid host ID, predecessor identity, or query fields" }
+        "401": { description: "fleet API token required" }
+        "404": { description: "not_found: no host or prior permanent retirement" }
+        "409": { description: "host_member: still a member; predecessor_mismatch: the recorded identity differs; predecessor_unknown: legacy tombstone cannot prove the enrollment identity; retirement_disabled: feature not configured" }
+        "503": { description: "retirement_pending: the matching retirement has not yet been confirmed on disk" }
+    post:
+      summary: Permanently retire an empty host only if its recorded predecessor identity matches (fleet only, ADR 0167)
+      description: "Requires a fleet API token and a configured retirement floor. Compares both fields atomically with retirement. A matching replay returns the same durable receipt. Never fall back to the unguarded POST if this route is unavailable."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [tls_fingerprint]
+              properties:
+                tls_fingerprint:
+                  type: string
+                  pattern: "^([0-9a-f]{64})?$"
+                  description: "Expected canonical certificate pin; empty requires an enrollment ID and expects no pin."
+                enrollment_id:
+                  type: string
+                  nullable: true
+                  pattern: "^[0-9a-f]{32}$"
+                  description: "Expected enrollment ID; omitted or null expects no enrollment."
+      responses:
+        "200": { description: "the durable receipt; not cacheable", content: { application/json: { schema: { $ref: "#/components/schemas/HostRetirement" } } } }
+        "400": { description: "invalid host ID or predecessor identity, or malformed JSON" }
+        "401": { description: "fleet API token required" }
+        "404": { description: "no host or prior permanent retirement" }
+        "409": { description: "predecessor_mismatch if a member or tombstone does not prove the expected identity; otherwise the ordinary retirement conflicts" }
+        "415": { description: "JSON content type required" }
+        "422": { description: "body does not match the request schema" }
+        "500": { description: "the registry write failed; use the guarded GET to reconcile" }
+        "503": { description: "the matching retirement has not yet been confirmed on disk" }
   /v1/hosts/{id}/retirement/floor:
     parameters: [{ $ref: "#/components/parameters/id" }]
     get:

@@ -20,6 +20,10 @@ pub struct Enrollment {
 }
 
 impl Enrollment {
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
     fn committed(&self) -> bool {
         self.commit
             .as_ref()

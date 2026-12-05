@@ -455,6 +455,22 @@ Use the authoritative fleet's trusted URL and TLS configuration.
    `retirement_floor_version: 1`, `member: false` and the expected IDs and host pin
    (when recorded). Do not accept a cached reply or use the local receipt as a fallback.
 
+To require a specific predecessor, use the fleet API's
+`POST /v1/hosts/{id}/retirement/expected` (ADR 0167) instead of step 2. Send
+`{"tls_fingerprint":"<64 lowercase hex digits>","enrollment_id":"<32 lowercase hex digits>"}`.
+Omit `enrollment_id` only if the member has no enrollment. For an enrolled plain-HTTP
+host, send `""` for the pin. The fleet compares both fields in the retirement
+transaction. A mismatch returns `409 predecessor_mismatch` and retires nothing.
+Do not retry against the unguarded route if the guarded route is unavailable.
+If the guarded POST result is uncertain, use
+`GET /v1/hosts/{id}/retirement/expected?tls_fingerprint=<pin>&enrollment_id=<id>`.
+Pass the same expected fields as in the POST. This read cannot retire a live
+member, and only a matching durable tombstone returns a receipt. A valid read
+against a member returns `409 host_member`: proof that the route is supported,
+not that the member's identity matches. A legacy tombstone without enrollment
+evidence returns `409 predecessor_unknown`. Neither this GET nor the ordinary
+receipt confirms the loaded floor; use step 4 for that.
+
 The read describes the serving process, not future recovery. Before relying on it,
 the activation and restore procedure must pin the permitted fleet binary and trusted
 configuration independently of the registry, including on rollback. Never admit
