@@ -8,8 +8,57 @@ pub struct Tombstone {
     retired_at: chrono::DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tls_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    predecessor: Option<RecordedPredecessor>,
     #[serde(skip)]
     revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RecordedPredecessor {
+    enrollment_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExpectedPredecessor {
+    tls_fingerprint: String,
+    enrollment_id: Option<String>,
+}
+
+impl ExpectedPredecessor {
+    fn validate(&self) -> Result<(), Refusal> {
+        if self
+            .enrollment_id
+            .as_deref()
+            .is_some_and(|id| !api::valid_host_operation_id(id))
+            || if self.tls_fingerprint.is_empty() {
+                self.enrollment_id.is_none()
+            } else {
+                !api::tls::parse_fingerprint(&self.tls_fingerprint)
+                    .is_ok_and(|parsed| parsed == self.tls_fingerprint)
+            }
+        {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "expected a canonical TLS fingerprint or an enrollment ID; both must match",
+            ));
+        }
+        Ok(())
+    }
+
+    fn matches(&self, pin: &str, enrollment_id: Option<&str>) -> bool {
+        self.tls_fingerprint == pin && self.enrollment_id.as_deref() == enrollment_id
+    }
+}
+
+fn predecessor_mismatch() -> Refusal {
+    err(
+        StatusCode::CONFLICT,
+        "predecessor_mismatch",
+        "the fleet cannot confirm the expected predecessor identity",
+    )
 }
 
 pub(super) fn verify_floor(cfg: &config::Config, reg: &Registry) -> Result<()> {
@@ -146,15 +195,57 @@ pub(super) async fn floor(State(st): S, Path(id): Path<String>) -> Result<Respon
 }
 
 pub(super) async fn post(State(st): S, Path(id): Path<String>) -> Result<Response, Refusal> {
+    retire(st, id, None).await
+}
+
+pub(super) async fn post_expected(
+    State(st): S,
+    Path(id): Path<String>,
+    Json(expected): Json<ExpectedPredecessor>,
+) -> Result<Response, Refusal> {
+    retire(st, id, Some(expected)).await
+}
+
+async fn retire(
+    st: Arc<AppState>,
+    id: String,
+    expected: Option<ExpectedPredecessor>,
+) -> Result<Response, Refusal> {
     check_route(&st, &id)?;
+    if let Some(expected) = &expected {
+        expected.validate()?;
+    }
     {
         let mut reg = st.reg.lock().unwrap();
-        if reg.retirements.contains_key(&id) {
+        if let Some(t) = reg.retirements.get(&id) {
+            if let Some(expected) = &expected {
+                let matched = t.predecessor.as_ref().is_some_and(|r| {
+                    expected.matches(
+                        t.tls_fingerprint.as_deref().unwrap_or_default(),
+                        r.enrollment_id.as_deref(),
+                    )
+                });
+                if !matched {
+                    return Err(predecessor_mismatch());
+                }
+            }
             return receipt(&st, &reg, &id);
         }
         let Some(host) = reg.hosts.get(&id) else {
             return receipt(&st, &reg, &id);
         };
+        let enrollment_id = host.enrollment.as_ref().map(enrollment::Enrollment::id);
+        if let Some(expected) = &expected {
+            let matched = if host.tls_fingerprint.is_empty() {
+                expected.matches("", enrollment_id)
+            } else {
+                api::tls::parse_fingerprint(&host.tls_fingerprint)
+                    .is_ok_and(|pin| expected.matches(&pin, enrollment_id))
+            };
+            if !matched {
+                return Err(predecessor_mismatch());
+            }
+        }
         if host.withdrawn() {
             return Err(enrollment::held());
         }
@@ -206,6 +297,9 @@ pub(super) async fn post(State(st): S, Path(id): Path<String>) -> Result<Respons
                     format!("host {id} has an invalid certificate fingerprint"),
                 )
             })?;
+        let predecessor = Some(RecordedPredecessor {
+            enrollment_id: enrollment_id.map(str::to_owned),
+        });
         reg.forget(&id);
         let revision = reg.rev() + 1;
         reg.retirements.insert(
@@ -214,6 +308,7 @@ pub(super) async fn post(State(st): S, Path(id): Path<String>) -> Result<Respons
                 retirement_id: format!("{:032x}", rand::random::<u128>()),
                 retired_at: Utc::now(),
                 tls_fingerprint,
+                predecessor,
                 revision,
             },
         );
