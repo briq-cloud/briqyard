@@ -84,6 +84,7 @@ async fn withdrawn_host_enrollment_with_real_guests() {
         serde_json::from_value(json!({
             "token": bootstrap::new_token(),
             "initially_withdrawn_hosts": true,
+            "retirement_floor": {},
             "bootstrap": {"enabled": true},
             "hosts": [{"id": PEER, "url": peer.url(), "region": PEER}],
             "placement": {"down_after_sec": 600},
@@ -321,6 +322,98 @@ async fn exercise(
     let auto_guest = place(&st, &target, &auto, "readmitted", WITHDRAWN).await;
     assert_ne!(exact_guest, auto_guest, "ordinary create is not a replay");
     assert_ne!(peer_guest, auto_guest);
+
+    for path in [
+        format!("/v1/machines/{auto_guest}"),
+        format!("/v1/namespaces/{auto}"),
+    ] {
+        let (status, _, _) = call(&st, "DELETE", &path, &st.cfg.token, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "empty the readmitted host");
+    }
+    target.assert_empty().await;
+    target.register(&st).await;
+    guarded_retirement(&st, &enrollment).await;
+}
+
+async fn guarded_retirement(st: &Arc<AppState>, enrollment: &str) {
+    let route = format!("/v1/hosts/{WITHDRAWN}/retirement/expected");
+    let read = |id: &str| format!("{route}?tls_fingerprint=&enrollment_id={id}");
+    let body = |id: &str| json!({"tls_fingerprint": "", "enrollment_id": id});
+    let first = if enrollment.starts_with('0') {
+        '1'
+    } else {
+        '0'
+    };
+    let other = format!("{first}{}", &enrollment[1..]);
+    let unchanged = || {
+        let reg = st.reg.lock().unwrap();
+        assert!(reg.hosts.contains_key(WITHDRAWN));
+        assert!(!reg.retirements.contains_key(WITHDRAWN));
+        (
+            reg.rev(),
+            st.written_rev.load(Ordering::Acquire),
+            std::fs::read(&st.state_path).unwrap(),
+        )
+    };
+    let before = unchanged();
+    let (status, _, response) = call(st, "GET", &read(enrollment), &st.cfg.token, None).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "guarded preflight: {response}"
+    );
+    assert_eq!(json(&response)["code"], "host_member");
+    assert!(unchanged() == before, "preflight changed the registry");
+    let (status, _, response) = call(st, "POST", &route, &st.cfg.token, Some(body(&other))).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "wrong predecessor: {response}"
+    );
+    assert_eq!(json(&response)["code"], "predecessor_mismatch");
+    assert!(
+        unchanged() == before,
+        "mismatched POST changed the registry"
+    );
+
+    let (status, headers, receipt) =
+        call(st, "POST", &route, &st.cfg.token, Some(body(enrollment))).await;
+    assert_eq!(status, StatusCode::OK, "guarded retirement: {receipt}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let retired: api::HostRetirement = serde_json::from_str(&receipt).expect("guarded receipt");
+    assert_eq!(retired.host_id, WITHDRAWN);
+    assert!(!retired.member);
+    assert!(api::HostRetirement::valid_retirement_id(
+        &retired.retirement_id
+    ));
+
+    let cfg = st.cfg.clone();
+    let reg = load_registry(&cfg, &st.state_path).expect("load guarded retirement");
+    assert!(!reg.hosts.contains_key(WITHDRAWN));
+    let mut restarted = private_fleet(cfg);
+    Arc::get_mut(&mut restarted.st).unwrap().reg = RegLock::new(reg);
+    let st = &restarted.st;
+    st.save().await.unwrap();
+    let (status, _, response) = call(st, "GET", &read(&other), &st.cfg.token, None).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "wrong replay identity: {response}"
+    );
+    assert_eq!(json(&response)["code"], "predecessor_mismatch");
+    for (method, uri, payload) in [
+        ("GET", read(enrollment), None),
+        ("POST", route, Some(body(enrollment))),
+    ] {
+        let (status, headers, response) = call(st, method, &uri, &st.cfg.token, payload).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{method} guarded replay: {response}"
+        );
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(json(&response), json(&receipt));
+    }
 }
 
 async fn assert_enrollment(st: &Arc<AppState>, host_path: &str, enrollment: &str) {
