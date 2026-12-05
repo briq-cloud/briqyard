@@ -206,14 +206,17 @@ class Contract:
         self.restore_admission()
 
     def run(self, sandbox_source, sandbox_snapshot):
-        for label, size in [("omitted", None), ("default", {"vcpus": 0, "memory_mb": 0}),
-                            ("empty", {})]:
+        for label, size in [("omitted", None), ("default", {"vcpus": 0, "memory_mb": 0})]:
             self.phase = "cold-" + label
             body = {"image": IMAGE}
             if size is not None:
                 body["size"] = size
-            # An empty Size is a wire error; the others reach the resource predicate.
-            self.refuse("cold-" + label, body, "missing field" if label == "empty" else "size.vcpus")
+            self.refuse("cold-" + label, body, "size.vcpus")
+        self.phase = "cold-empty"
+        status, value, _ = self.create("cold-empty", {"image": IMAGE, "size": {}})
+        self.check(status == 400 and isinstance(value, dict) and value.get("code") == "invalid" and
+                   isinstance(value.get("error"), str) and re.fullmatch(
+                       r"invalid request body at line [1-9][0-9]*, column [1-9][0-9]*", value["error"]))
         # The upgrade fixture made this source directly on the daemon. A fleet
         # listing discovers its registered route before named-clone preflight.
         self.phase = "sandbox-source"
