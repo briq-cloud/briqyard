@@ -51,6 +51,15 @@ impl ExpectedPredecessor {
     fn matches(&self, pin: &str, enrollment_id: Option<&str>) -> bool {
         self.tls_fingerprint == pin && self.enrollment_id.as_deref() == enrollment_id
     }
+
+    fn matches_tombstone(&self, t: &Tombstone) -> Option<bool> {
+        t.predecessor.as_ref().map(|r| {
+            self.matches(
+                t.tls_fingerprint.as_deref().unwrap_or_default(),
+                r.enrollment_id.as_deref(),
+            )
+        })
+    }
 }
 
 fn predecessor_mismatch() -> Refusal {
@@ -125,6 +134,7 @@ fn committed_receipt(
     st: &AppState,
     reg: &Registry,
     id: &str,
+    expected: Option<&ExpectedPredecessor>,
 ) -> Result<api::HostRetirement, Refusal> {
     if reg.hosts.contains_key(id) {
         return Err(err(
@@ -140,6 +150,19 @@ fn committed_receipt(
             format!("no permanent retirement for host {id}"),
         ));
     };
+    if let Some(expected) = expected {
+        match expected.matches_tombstone(t) {
+            Some(true) => {}
+            Some(false) => return Err(predecessor_mismatch()),
+            None => {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "predecessor_unknown",
+                    "the tombstone does not record the predecessor's enrollment identity",
+                ));
+            }
+        }
+    }
     if st.written_rev.load(Acquire) < t.revision.max(1) {
         return Err(err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -161,7 +184,7 @@ fn no_store(value: impl Serialize) -> Response {
 }
 
 fn receipt(st: &AppState, reg: &Registry, id: &str) -> Result<Response, Refusal> {
-    committed_receipt(st, reg, id).map(no_store)
+    committed_receipt(st, reg, id, None).map(no_store)
 }
 
 pub(super) async fn get(State(st): S, Path(id): Path<String>) -> Result<Response, Refusal> {
@@ -169,9 +192,26 @@ pub(super) async fn get(State(st): S, Path(id): Path<String>) -> Result<Response
     receipt(&st, &st.reg.lock().unwrap(), &id)
 }
 
+pub(super) async fn get_expected(
+    State(st): S,
+    Path(id): Path<String>,
+    query: Result<Query<ExpectedPredecessor>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, Refusal> {
+    check_route(&st, &id)?;
+    let Query(expected) = query.map_err(|_| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "expected tls_fingerprint and optional enrollment_id query fields",
+        )
+    })?;
+    expected.validate()?;
+    committed_receipt(&st, &st.reg.lock().unwrap(), &id, Some(&expected)).map(no_store)
+}
+
 pub(super) async fn floor(State(st): S, Path(id): Path<String>) -> Result<Response, Refusal> {
     check_route(&st, &id)?;
-    let receipt = committed_receipt(&st, &st.reg.lock().unwrap(), &id)?;
+    let receipt = committed_receipt(&st, &st.reg.lock().unwrap(), &id, None)?;
     if !matches!(
         st.cfg.loaded_identity,
         api::LoadedConfigIdentity::File { .. }
@@ -218,16 +258,11 @@ async fn retire(
     {
         let mut reg = st.reg.lock().unwrap();
         if let Some(t) = reg.retirements.get(&id) {
-            if let Some(expected) = &expected {
-                let matched = t.predecessor.as_ref().is_some_and(|r| {
-                    expected.matches(
-                        t.tls_fingerprint.as_deref().unwrap_or_default(),
-                        r.enrollment_id.as_deref(),
-                    )
-                });
-                if !matched {
-                    return Err(predecessor_mismatch());
-                }
+            if expected
+                .as_ref()
+                .is_some_and(|expected| expected.matches_tombstone(t) != Some(true))
+            {
+                return Err(predecessor_mismatch());
             }
             return receipt(&st, &reg, &id);
         }

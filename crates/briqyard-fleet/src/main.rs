@@ -787,7 +787,7 @@ fn app(state: Arc<AppState>) -> Router {
         )
         .route(
             "/v1/hosts/:id/retirement/expected",
-            post(retirement::post_expected),
+            get(retirement::get_expected).post(retirement::post_expected),
         )
         .route("/v1/hosts/:id/retirement/floor", get(retirement::floor))
         .route("/v1/hosts/:id/metrics", get(scrape::host_metrics))

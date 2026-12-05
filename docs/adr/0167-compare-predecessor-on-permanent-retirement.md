@@ -22,11 +22,16 @@ member between the two calls. Comparing the receipt's pin is too late.
   retirement. A matching guarded replay returns the same durable receipt.
   An old tombstone without recorded enrollment identity cannot prove a
   match. The receipt and floor read are unchanged.
+- Reconcile an uncertain guarded POST with a guarded GET on the same route,
+  passing the same fields as query parameters. It returns a receipt only for a
+  committed matching tombstone. Unlike repeating the POST, it cannot retire a
+  live member if the original request never arrived. A valid GET against a
+  member returns `409 host_member` without attesting its identity.
 
 ## Consequences
 
 This compares the identity the fleet recorded, not a unique registration
 generation. The registry does not persist the daemon's intrinsic ID separately
 from the stable fleet ID. Never reuse a stable ID, or reuse a pin and enrollment
-ID for a different host. A read-only receipt can reconcile a lost response, but
-does not prove the enrollment match; treat that part as unverified.
+ID for a different host. An ordinary receipt or floor read does not attest the
+enrollment match. The guarded GET does, but does not confirm the floor.

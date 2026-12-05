@@ -5,6 +5,104 @@ const FLOOR: &str = "/v1/hosts/h_a/retirement/floor";
 const EXPECTED: &str = "/v1/hosts/h_a/retirement/expected";
 
 #[tokio::test]
+async fn guarded_read_never_writes_and_distinguishes_a_live_member_from_a_receipt() {
+    let f = retirement_fleet();
+    seed(&f.st, "h_a", 4096, 0, 0, &[]);
+    let pin = "a".repeat(64);
+    let other = "b".repeat(64);
+    f.st.reg
+        .lock()
+        .unwrap()
+        .hosts
+        .get_mut("h_a")
+        .unwrap()
+        .tls_fingerprint = pin.clone();
+    f.st.save().await.unwrap();
+    let check = async |path: &str, fingerprint: &str| {
+        let before = std::fs::read(&f.st.state_path).unwrap();
+        let (rev, member, retired) = {
+            let reg = f.st.reg.lock().unwrap();
+            (
+                reg.rev(),
+                reg.hosts.contains_key("h_a"),
+                reg.retirements.contains_key("h_a"),
+            )
+        };
+        let written = f.st.written_rev.load(Ordering::Acquire);
+        let result = call(
+            &f.st,
+            "GET",
+            &format!("{path}?tls_fingerprint={fingerprint}"),
+            "api",
+            None,
+        )
+        .await;
+        let reg = f.st.reg.lock().unwrap();
+        assert_eq!(reg.rev(), rev);
+        assert_eq!(reg.hosts.contains_key("h_a"), member);
+        assert_eq!(reg.retirements.contains_key("h_a"), retired);
+        assert_eq!(f.st.written_rev.load(Ordering::Acquire), written);
+        assert_eq!(std::fs::read(&f.st.state_path).unwrap(), before);
+        result
+    };
+    for fingerprint in [&pin, &other, &pin] {
+        let (s, _, b) = check(EXPECTED, fingerprint).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        assert_eq!(json(&b)["code"], "host_member");
+    }
+    let (s, _, b) = check("/v1/hosts/missing/retirement/expected", &pin).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(json(&b)["code"], "not_found");
+
+    let (s, _, receipt) = call(
+        &f.st,
+        "POST",
+        EXPECTED,
+        "api",
+        Some(serde_json::json!({"tls_fingerprint": pin})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{receipt}");
+    let (s, _, b) = check(EXPECTED, &other).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(json(&b)["code"], "predecessor_mismatch");
+    for _ in 0..2 {
+        let (s, h, b) = check(EXPECTED, &pin).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(h[header::CACHE_CONTROL], "no-store");
+        assert_eq!(b, receipt);
+    }
+}
+
+#[tokio::test]
+async fn guarded_read_requires_fleet_auth_and_a_strict_query() {
+    let f = retirement_fleet();
+    seed(&f.st, "h_a", 4096, 0, 0, &[]);
+    let pin = "a".repeat(64);
+    let good = format!("{EXPECTED}?tls_fingerprint={pin}");
+    assert_eq!(
+        call(&f.st, "GET", &good, "host-token", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for query in [
+        String::new(),
+        "tls_fingerprint=".into(),
+        "tls_fingerprint=%ff".into(),
+        format!("tls_fingerprint={pin}&typo=1"),
+        format!("tls_fingerprint={pin}&tls_fingerprint={pin}"),
+        format!("tls_fingerprint={pin}&enrollment_id=invalid"),
+    ] {
+        let (s, _, b) = call(&f.st, "GET", &format!("{EXPECTED}?{query}"), "api", None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+        assert_eq!(json(&b)["code"], "invalid");
+    }
+    let reg = f.st.reg.lock().unwrap();
+    assert!(reg.hosts.contains_key("h_a"));
+    assert!(reg.retirements.is_empty());
+    assert!(!f.st.state_path.exists());
+}
+
+#[tokio::test]
 async fn guarded_retirement_refuses_a_same_id_replacement_and_checks_replays() {
     let f = retirement_fleet();
     let old_pin = api::tls::fingerprint(b"old certificate");
@@ -183,6 +281,16 @@ async fn guarded_retirement_distinguishes_an_enrollment_and_legacy_evidence() {
         .await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(b, receipt);
+        let read = format!("{EXPECTED}?tls_fingerprint={tls}&enrollment_id={owner}");
+        let (s, _, b) = call(&restarted.st, "GET", &read, "api", None).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b, receipt);
+        let wrong = format!(
+            "{EXPECTED}?tls_fingerprint={tls}&enrollment_id=00000000000000000000000000000000"
+        );
+        let (s, _, b) = call(&restarted.st, "GET", &wrong, "api", None).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        assert_eq!(json(&b)["code"], "predecessor_mismatch");
         let (s, _, b) = call(
             &f.st,
             "POST",
@@ -208,6 +316,9 @@ async fn guarded_retirement_distinguishes_an_enrollment_and_legacy_evidence() {
         let (s, _, b) = call(&restarted.st, "POST", EXPECTED, "api", Some(request)).await;
         assert_eq!(s, StatusCode::CONFLICT, "{b}");
         assert_eq!(json(&b)["code"], "predecessor_mismatch");
+        let (s, _, b) = call(&restarted.st, "GET", &read, "api", None).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        assert_eq!(json(&b)["code"], "predecessor_unknown");
         assert_eq!(
             call(&restarted.st, "GET", RECEIPT, "api", None).await.2,
             receipt
@@ -591,6 +702,10 @@ async fn pending_and_unacknowledged_saves_never_supply_a_receipt() {
     let (s, _, body) = call(&f.st, "POST", EXPECTED, "api", Some(expected)).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(json(&body)["code"], "retirement_pending");
+    let read = format!("{EXPECTED}?tls_fingerprint={pin}");
+    let (s, _, body) = call(&f.st, "GET", &read, "api", None).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(json(&body)["code"], "retirement_pending");
     assert_eq!(f.st.reg.lock().unwrap().rev(), revision);
     drop(mutation);
     drop(writer);
@@ -605,6 +720,10 @@ async fn pending_and_unacknowledged_saves_never_supply_a_receipt() {
     assert!(!saved(&f.st).hosts.contains_key("h_a"));
     assert_eq!(
         call(&f.st, "GET", RECEIPT, "api", None).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        call(&f.st, "GET", &read, "api", None).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     f.st.save().await.unwrap();
