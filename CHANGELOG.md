@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.23 — 2026-12-05
+
+### Upgrade notes
+
+- Upgrade the fleet before configuring `retirement_floor` or `initially_withdrawn_hosts`; older fleets reject these fields. Keep existing retirement pairs when changing the configuration. Do not remove `retirement_floor` to boot an older binary.
+- Permanent retirement uses `POST /v1/hosts/{id}/retirement`. Prefer `POST /v1/hosts/{id}/retirement/expected` to match the recorded TLS fingerprint and enrollment identity before retiring a host. After an uncertain response, use guarded `GET` on the same path; do not resend the POST or fall back to the unguarded route. `GET /v1/hosts/{id}/retirement/floor` separately confirms the exact retirement pair in the loaded floor.
+- With `initially_withdrawn_hosts` enabled, use `POST /v1/hosts/initially-withdrawn` to enroll a host without opening it to ordinary placement. Read back the enrollment with `GET /v1/hosts/{id}/enrollment`. The exact-host create route `POST /v1/hosts/{id}/machines` checks for an active enrollment, not a caller-supplied enrollment ID. Use `POST /v1/hosts/{id}/readmit` to restore ordinary placement when enrollment is complete.
+- The guest init uses `briqyard-api`, which changed in this release. Compare each architecture’s `briqyard-init` digest in the candidate and v0.2.22 `SHA256SUMS`; reseal seeds for any architecture whose init digest differs.
+
+### Features
+
+- add durable permanent host retirement (#315) ([6c351065](https://github.com/briq-cloud/briqyard/commit/6c351065ed654cdc98d07b449a9e9f3724a57861))
+
+- verify a retirement against the loaded floor (#316) ([f8dcd0c8](https://github.com/briq-cloud/briqyard/commit/f8dcd0c882ba8b515dcec6c22fc8dfdd112ba5ba))
+
+- add hosts with placement initially withdrawn (#317) ([1ed3645c](https://github.com/briq-cloud/briqyard/commit/1ed3645c44cb81cc0d73e67feb950c7584b85866))
+
+- guard permanent retirement with expected predecessor identity (#319) ([aac08482](https://github.com/briq-cloud/briqyard/commit/aac084821ac598db80eb85fe14f9d1e5a963f15b))
+
+
+### Maintenance
+
+- qualify published v0.2.22 at full receipt capacity (#314) ([d15e816b](https://github.com/briq-cloud/briqyard/commit/d15e816b88096c9da90fd1cc4edbca7889d60c6a))
+
+- permanently retire an emptied real-guest host in the two-host KVM fixture (#318) ([20b81423](https://github.com/briq-cloud/briqyard/commit/20b814236365d0050ea2e1423190c826cf0b96e2))
+
+- qualify guarded retirement after real guest enrollment (#320) ([38274c83](https://github.com/briq-cloud/briqyard/commit/38274c837edbebb1f7ff20139252139b582d600b))
+
 ## 0.2.22 — 2026-12-03
 
 ### Upgrade notes
