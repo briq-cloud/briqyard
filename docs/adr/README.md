@@ -175,3 +175,5 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0164: Qualify published binaries against a full legacy receipt store](0164-qualify-published-binaries-at-full-store.md)
 - [0165: Permanent fleet host retirement and receipts](0165-permanent-host-retirement.md)
 - [0166: Initially withdrawn host enrollment](0166-initially-withdrawn-host-enrollment.md)
+- [0167: Compare the predecessor on permanent retirement](0167-compare-predecessor-on-permanent-retirement.md)
+- [0168: Observe receipt maintenance input without opening the daemon](0168-observe-receipt-maintenance-input.md)

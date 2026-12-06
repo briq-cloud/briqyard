@@ -41,6 +41,8 @@ pub use cpu_config::*;
 pub use incarnation::*;
 pub use memory::{enforce as enforce_memory, MemoryProtection};
 pub use process::*;
+#[cfg(target_os = "linux")]
+pub(crate) use recovery::inspect_with_domain_lock;
 #[doc(hidden)]
 pub use recovery::RecoveryMachine;
 pub use recovery::Startup;
