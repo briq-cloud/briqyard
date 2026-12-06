@@ -64,7 +64,7 @@ mod tests {
         let config = Config::default();
         let wrong_boot = "00000000-0000-0000-0000-000000000000";
         let digest = "c".repeat(64);
-        let reason = |config| {
+        let reason = |config: &Config| {
             inspect_receipt_maintenance(config, "h_test", wrong_boot, &digest)
                 .err()
                 .unwrap()
