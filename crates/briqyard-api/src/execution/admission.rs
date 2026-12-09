@@ -5,8 +5,10 @@
 use super::*;
 mod active;
 mod capacity;
+mod commit_stats;
 mod storage;
 pub use capacity::{project as project_capacity, CapacityProjection, CollectionProjection};
+pub use commit_stats::CommitStats;
 use compaction::{compact_authority, near_capacity, over_capacity};
 #[cfg(test)]
 use storage::read_state;
@@ -246,6 +248,7 @@ pub struct Journal {
     view: JournalView,
     published: Arc<RwLock<JournalView>>,
     stored_bytes: usize,
+    commits: CommitStats,
 }
 
 /// What proves this process still owns the journal directory. Shared by the writer and
@@ -287,6 +290,11 @@ impl std::ops::Deref for Journal {
     }
 }
 impl Journal {
+    /// Durable write timings since this journal opened.
+    pub fn commit_stats(&self) -> CommitStats {
+        self.commits
+    }
+
     /// A handle that reads published states without waiting for a write.
     pub fn reader(&self) -> JournalReader {
         JournalReader(self.published.clone())

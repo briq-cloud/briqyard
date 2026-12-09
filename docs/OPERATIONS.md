@@ -1580,6 +1580,18 @@ generation moved past theirs. Within one generation each installation still leav
 | WARN `execution journal near capacity after retirement` (`percent`) | the fullest cap is at 75 % or more after the sweep |
 | ERROR `execution journal full` | an installation was refused with `Full` |
 
+Every operation that takes the issuer lock logs one INFO line, `diagnostic = "execution_authority_timing"`, to split queueing, holding, journal commits and host calls. It carries no grant, token, key, id or payload.
+
+| Field | Meaning |
+| --- | --- |
+| `op` | `register`, `discover`, `ownership`, `protect`, `delegation`, `invalidate`, `revoke`, `observe`, `operation_active`, `operation_protect`, `operation_continue`, `renewal_observe`; `exec` is three lines: `exec_prepare`, `exec_dispatch`, `exec_finish` |
+| `outcome` | `ok`, `cancelled`, or the refusal class: `bad_request`, `not_found`, `conflict`, `unprocessable`, `internal`, `bad_gateway`, `unavailable`, `timeout`, `error` |
+| `lock_count`, `lock_wait_ms`, `lock_held_ms` | acquisitions, time queued for the lock, time holding it (publish included) |
+| `commit_count`, `commit_ms` | journal commits and their summed time |
+| `commit_write_ms`, `commit_file_fsync_ms`, `commit_rename_ms`, `commit_dir_fsync_ms` | `commit_ms` split by stage (the serialisation is in `commit_ms` only) |
+| `rpc_locked_ms`, `rpc_unlocked_ms` | host calls made while holding the lock, and outside it |
+| `total_ms` | the whole operation, or the segment of `exec` |
+
 Expiring records leave within about an hour once installation churn drops. What stays is
 the residue of the host's current registration generation. Only the control plane's
 registration rollover to the next generation frees it, and its sweep recovers a full journal

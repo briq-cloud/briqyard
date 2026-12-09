@@ -358,16 +358,21 @@ where
     }
 }
 
+async fn observed(service: &Service, operation_id: &str) -> Result<ActiveStatus, StatusCode> {
+    crate::execution_timing::measure("renewal_observe", async {
+        let mut issuer = service.issuer.lock().await;
+        live(service, &mut issuer, operation_id).await
+    })
+    .await
+}
+
 pub(super) async fn drive(service: &Service, operation_id: &str, initial_expiry: u64) {
     let Some(provider) = &service.continuation else {
         return;
     };
     let Some(initial) = await_activation(
         initial_expiry,
-        || async {
-            let mut issuer = service.issuer.lock().await;
-            live(service, &mut issuer, operation_id).await
-        },
+        || observed(service, operation_id),
         || clock(service.clock.as_ref()),
     )
     .await
@@ -391,12 +396,8 @@ pub(super) async fn drive(service: &Service, operation_id: &str, initial_expiry:
         if delay > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
         }
-        let status = {
-            let mut issuer = service.issuer.lock().await;
-            match live(service, &mut issuer, operation_id).await {
-                Ok(status) => status,
-                Err(_) => return,
-            }
+        let Ok(status) = observed(service, operation_id).await else {
+            return;
         };
         let Some(evidence) = status
             .evidence
@@ -433,12 +434,8 @@ pub(super) async fn drive(service: &Service, operation_id: &str, initial_expiry:
         {
             return;
         }
-        let status = {
-            let mut issuer = service.issuer.lock().await;
-            match live(service, &mut issuer, operation_id).await {
-                Ok(status) => status,
-                Err(_) => return,
-            }
+        let Ok(status) = observed(service, operation_id).await else {
+            return;
         };
         let Some(current) = status
             .evidence

@@ -753,6 +753,72 @@ async fn reads_proceed_while_a_write_is_held_and_writes_stay_serialized() {
     assert_eq!(json_reply(status).await["state"], "ready");
 }
 
+#[tokio::test]
+async fn a_write_queued_behind_another_records_its_lock_wait() {
+    use std::time::Duration;
+    let captured = crate::execution_timing::testing::capture();
+    let host = GatedHost::start();
+    let (app, _dir, epoch) = fixture_with_host(
+        Arc::new(FixedClock(Some(Clock {
+            now: 1000,
+            uncertainty: 1,
+        }))),
+        host.host.clone(),
+    );
+    let register = |id: &str, generation: u64| {
+        let record = HostRegistration {
+            authority: "region".into(),
+            epoch: epoch.clone(),
+            key_id: "authority".into(),
+            public_key: Ed25519KeyPair::from_seed_unchecked(&[2; 32])
+                .unwrap()
+                .public_key()
+                .as_ref()
+                .try_into()
+                .unwrap(),
+            host_instance: "instance".into(),
+            generation,
+        };
+        let body = serde_json::to_vec(&serde_json::json!({"id":id, "record":record})).unwrap();
+        let app = app.clone();
+        tokio::spawn(async move { request(&app, "register", "central-installer", body).await })
+    };
+    let first = register("registration", 1);
+    host.until_installs(1).await;
+    let second = register("registration-2", 2);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    host.gate.add_permits(2);
+    for write in [first, second] {
+        let response = tokio::time::timeout(Duration::from_secs(5), write)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let lines = captured.lines();
+    assert_eq!(lines.len(), 2);
+    let ms = |line: &serde_json::Value, field: &str| line[field].as_f64().unwrap();
+    let (first, second) = (&lines[0], &lines[1]);
+    assert_eq!(
+        (first["op"].as_str(), second["op"].as_str()),
+        (Some("register"), Some("register"))
+    );
+    assert_eq!(
+        (first["outcome"].as_str(), second["outcome"].as_str()),
+        (Some("ok"), Some("ok"))
+    );
+    assert!(ms(first, "lock_wait_ms") < 100.0);
+    assert!(ms(first, "rpc_locked_ms") >= 200.0);
+    assert_eq!(ms(first, "rpc_unlocked_ms"), 0.0);
+    assert!(ms(first, "lock_held_ms") >= ms(first, "rpc_locked_ms"));
+    assert!(first["commit_count"].as_u64().unwrap() >= 1);
+    assert!(ms(first, "commit_ms") > 0.0);
+    assert!(ms(first, "commit_ms") >= ms(first, "commit_file_fsync_ms"));
+    assert!(ms(first, "total_ms") >= ms(first, "lock_held_ms"));
+    assert_eq!(second["lock_count"], 1);
+    assert!(ms(second, "lock_wait_ms") >= 150.0);
+}
+
 /// A clock that is qualified except at one call: the second after it is armed. For
 /// `register` that is the recheck after the host acknowledged, between the ack commit and
 /// the commit that refuses readiness. It holds that call open until released.
