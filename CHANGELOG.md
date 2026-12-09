@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.24 — 2026-12-09
+
+### Upgrade notes
+
+- This release has the same code as 0.2.23; only the version changed. It exists to exercise an in-place upgrade between two releases of identical code. Follow the 0.2.23 upgrade notes when upgrading from an earlier release.
+- Compare each architecture's `briqyard-init` digest in the candidate and v0.2.23 `SHA256SUMS`; it is expected to match, and seeds need resealing only for an architecture whose init digest differs (ADR 0101).
+
+### Maintenance
+
+- release v0.2.23's code as v0.2.24 without code changes
+
 ## 0.2.23 — 2026-12-05
 
 ### Upgrade notes
