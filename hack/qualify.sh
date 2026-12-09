@@ -934,9 +934,10 @@ gateway_policy() {
   gate_sampler gateway_kill & gp=$!; BGPIDS+=("$gp")
   wait_set gateway_kill_alive 90 "" 'loop_alive_since gateway_kill 0'
   oldinc=$(inc_of "$(readback "$GWP_NS" "$(challenge)" 2>/dev/null)"); nrecv=$(api_count recv "$GWIP")
-  # The kill follows a completed direct probe, so the loop is in its 1 s sleep: its next allowed
-  # probe starts about 1 s later and, blocked for 3 s, lies wholly inside the gate's closed stretch
-  # (10.2 to 18.4 s after the kill, whatever the poll phase of the waits above).
+  # The kill follows a completed direct probe, so the loop is in its 1 s sleep: its allowed probes
+  # start about 1 s after the kill and every 6.2 s after that, and the one at about 13.3 s, blocked
+  # for 3 s, lies wholly inside the gate's closed stretch (10.2 to 18.4 s after the kill, whatever
+  # the poll phase of the waits above).
   wait_direct_done gateway_kill
   if [ -n "$oldinc" ]; then sudo kill -9 "${oldinc%%:*}" && mark gateway_kill kill; fi
   # The restarted gateway's address is read again on every poll: its CA registration names it.
