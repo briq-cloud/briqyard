@@ -279,6 +279,10 @@ impl DurableIssuer {
     pub fn publish(&self) {
         self.journal.publish();
     }
+    /// Durable write timings of the journal behind this issuer since it opened.
+    pub fn commit_stats(&self) -> admission::CommitStats {
+        self.journal.commit_stats()
+    }
     pub fn capacity_warning(&self) -> Option<usize> {
         self.journal.capacity_warning()
     }

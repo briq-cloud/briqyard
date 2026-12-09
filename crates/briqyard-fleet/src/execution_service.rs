@@ -57,28 +57,43 @@ impl TrustConfig {
 struct Issuer(Mutex<briqyard_api::execution::DurableIssuer>);
 impl Issuer {
     async fn lock(&self) -> Held<'_> {
-        Held(self.0.lock().await)
+        let mut queued = crate::execution_timing::queue();
+        let guard = self.0.lock().await;
+        let acquired = queued.acquired();
+        Held {
+            commits: guard.commit_stats(),
+            guard,
+            acquired,
+        }
     }
 }
-struct Held<'a>(MutexGuard<'a, briqyard_api::execution::DurableIssuer>);
+struct Held<'a> {
+    guard: MutexGuard<'a, briqyard_api::execution::DurableIssuer>,
+    acquired: Instant,
+    commits: briqyard_api::execution::admission::CommitStats,
+}
 impl std::ops::Deref for Held<'_> {
     type Target = briqyard_api::execution::DurableIssuer;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.guard
     }
 }
 impl std::ops::DerefMut for Held<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.guard
     }
 }
 impl Drop for Held<'_> {
     /// Runs before the inner guard releases the lock, on success, refusal and early return.
     fn drop(&mut self) {
-        self.0.publish();
-        if let Some(percent) = self.0.capacity_warning() {
+        self.guard.publish();
+        if let Some(percent) = self.guard.capacity_warning() {
             tracing::warn!(target: "execution_journal", diagnostic = "execution_journal", percent, "execution journal near capacity after retirement");
         }
+        crate::execution_timing::unlocked(
+            self.acquired.elapsed(),
+            self.guard.commit_stats().since(self.commits),
+        );
     }
 }
 
@@ -394,10 +409,13 @@ async fn handle(
         Ok(body) => body,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
-    let response = tokio::time::timeout(
-        std::time::Duration::from_secs(300),
-        run(&service, action.as_str(), &body),
-    )
+    let work = run(&service, action.as_str(), &body);
+    let response = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+        match crate::execution_timing::operation(&action) {
+            Some(op) => crate::execution_timing::measure(op, work).await,
+            None => work.await,
+        }
+    })
     .await;
     match response {
         Ok(Ok(value)) => Json(value).into_response(),
@@ -710,6 +728,7 @@ async fn execute(service: &Service, dto: Execution) -> Result<serde_json::Value,
             // owner can only leave unknown evidence; no code reconstructs this RPC.
             let _owner = service.live.enter(&pending.dispatch.admission)?;
             drop(issuer);
+            crate::execution_timing::segment("exec_dispatch");
             let result = if pending.dispatch.bundle.permit.is_empty() {
                 return Err(StatusCode::CONFLICT);
             } else if pending.renewable()
@@ -739,6 +758,7 @@ async fn execute(service: &Service, dto: Execution) -> Result<serde_json::Value,
                     .call(crate::execution_host::Route::Dispatch, &pending.dispatch)
                     .await
             };
+            crate::execution_timing::segment("exec_finish");
             issuer = service.issuer.lock().await;
             Coordinator {
                 issuer: &mut issuer,

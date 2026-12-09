@@ -21,6 +21,7 @@ mod execution_install;
 mod execution_operation;
 #[allow(dead_code)]
 mod execution_service;
+mod execution_timing;
 mod forward;
 mod hosts;
 mod join;

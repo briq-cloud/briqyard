@@ -210,6 +210,15 @@ impl HostTransport {
         route: Route,
         input: &T,
     ) -> Result<R, Error> {
+        let _call = crate::execution_timing::call();
+        self.send(route, input).await
+    }
+
+    async fn send<T: Serialize, R: DeserializeOwned>(
+        &self,
+        route: Route,
+        input: &T,
+    ) -> Result<R, Error> {
         let mut url = self.origin.clone();
         url.set_path(&format!("/internal/execution/v1/{}", route.path()));
         let method = if matches!(route, Route::Instance | Route::Clock) {
