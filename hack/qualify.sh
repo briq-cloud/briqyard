@@ -653,6 +653,11 @@ probe_loop() {
     sleep 1
   done
 }
+# wait_direct_done PHASE: returns as soon as one more direct probe of the loop has completed.
+wait_direct_done() {
+  local n; n=$(gq count --file "$GWP_OBS" --phase "$1" --kind direct_denied)
+  wait_set "$1_direct_done" 200 "" "[ \"\$(gq count --file \"\$GWP_OBS\" --phase $1 --kind direct_denied)\" -gt ${n:-0} ]" true 0.05
+}
 loop_alive_since() { # PHASE SINCE: six of each good kind since SINCE
   [ "$(gq count --file "$GWP_OBS" --phase "$1" --kind allowed_ok --since "$2")" -ge 6 ] &&
     [ "$(gq count --file "$GWP_OBS" --phase "$1" --kind direct_denied --since "$2")" -ge 6 ]
@@ -929,6 +934,10 @@ gateway_policy() {
   gate_sampler gateway_kill & gp=$!; BGPIDS+=("$gp")
   wait_set gateway_kill_alive 90 "" 'loop_alive_since gateway_kill 0'
   oldinc=$(inc_of "$(readback "$GWP_NS" "$(challenge)" 2>/dev/null)"); nrecv=$(api_count recv "$GWIP")
+  # The kill follows a completed direct probe, so the loop is in its 1 s sleep: its next allowed
+  # probe starts about 1 s later and, blocked for 3 s, lies wholly inside the gate's closed stretch
+  # (10.2 to 18.4 s after the kill, whatever the poll phase of the waits above).
+  wait_direct_done gateway_kill
   if [ -n "$oldinc" ]; then sudo kill -9 "${oldinc%%:*}" && mark gateway_kill kill; fi
   # The restarted gateway's address is read again on every poll: its CA registration names it.
   local oldip=$GWIP base
