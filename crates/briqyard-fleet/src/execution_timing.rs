@@ -167,7 +167,7 @@ pub(crate) fn segment(next: &'static str) {
 }
 
 /// The issuer lock was acquired after waiting `waited` for it.
-pub(crate) fn locked(waited: Duration) {
+fn locked(waited: Duration) {
     let _ = SPAN.try_with(|span| {
         span.locks.set(span.locks.get() + 1);
         span.holding.set(span.holding.get() + 1);
@@ -187,7 +187,7 @@ pub(crate) fn unlocked(held: Duration, commits: CommitStats) {
 }
 
 /// A host call took `took`.
-pub(crate) fn rpc(took: Duration) {
+fn rpc(took: Duration) {
     let _ = SPAN.try_with(|span| {
         let sum = if span.holding.get() > 0 {
             &span.rpc_locked
@@ -196,6 +196,50 @@ pub(crate) fn rpc(took: Duration) {
         };
         sum.set(sum.get() + took);
     });
+}
+
+/// Time spent queued for the issuer lock, counted when this is dropped: an operation
+/// cancelled while queued still reports how long it waited.
+pub(crate) struct Queued {
+    since: Instant,
+    acquired: Option<Instant>,
+}
+pub(crate) fn queue() -> Queued {
+    Queued {
+        since: Instant::now(),
+        acquired: None,
+    }
+}
+impl Queued {
+    /// The lock is now held; returns when.
+    pub(crate) fn acquired(&mut self) -> Instant {
+        let now = Instant::now();
+        self.acquired = Some(now);
+        now
+    }
+}
+impl Drop for Queued {
+    fn drop(&mut self) {
+        match self.acquired {
+            Some(at) => locked(at.duration_since(self.since)),
+            None => {
+                let waited = self.since.elapsed();
+                let _ = SPAN.try_with(|span| span.lock_wait.set(span.lock_wait.get() + waited));
+            }
+        }
+    }
+}
+
+/// Time spent in a host call, counted when this is dropped: a call cancelled mid-flight
+/// still reports how long it ran.
+pub(crate) struct Call(Instant);
+pub(crate) fn call() -> Call {
+    Call(Instant::now())
+}
+impl Drop for Call {
+    fn drop(&mut self) {
+        rpc(self.0.elapsed());
+    }
 }
 
 #[cfg(test)]
@@ -385,6 +429,40 @@ mod tests {
         near(&lines[1]["rpc_unlocked_ms"], 4.0);
         near(&lines[1]["lock_wait_ms"], 0.0);
         near(&lines[2]["lock_wait_ms"], 2.0);
+    }
+
+    #[tokio::test]
+    async fn a_wait_or_call_cut_short_is_still_counted_in_the_cancelled_line() {
+        let captured = testing::capture();
+        let slow = tokio::time::timeout(
+            Duration::from_millis(40),
+            measure("exec_finish", async {
+                let mut queued = queue();
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                queued.acquired();
+                Ok::<_, StatusCode>(())
+            }),
+        )
+        .await;
+        assert!(slow.is_err());
+        let cancelled_on_call = tokio::time::timeout(
+            Duration::from_millis(40),
+            measure("exec_dispatch", async {
+                let _call = call();
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok::<_, StatusCode>(())
+            }),
+        )
+        .await;
+        assert!(cancelled_on_call.is_err());
+        let lines = captured.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["outcome"], "cancelled");
+        assert_eq!(lines[0]["lock_count"], 0);
+        assert!(lines[0]["lock_wait_ms"].as_f64().unwrap() >= 30.0);
+        assert_eq!(lines[1]["outcome"], "cancelled");
+        assert!(lines[1]["rpc_unlocked_ms"].as_f64().unwrap() >= 30.0);
+        assert_eq!(lines[1]["rpc_locked_ms"].as_f64().unwrap(), 0.0);
     }
 
     #[tokio::test]

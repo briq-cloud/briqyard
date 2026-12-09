@@ -57,10 +57,9 @@ impl TrustConfig {
 struct Issuer(Mutex<briqyard_api::execution::DurableIssuer>);
 impl Issuer {
     async fn lock(&self) -> Held<'_> {
-        let queued = Instant::now();
+        let mut queued = crate::execution_timing::queue();
         let guard = self.0.lock().await;
-        let acquired = Instant::now();
-        crate::execution_timing::locked(acquired.duration_since(queued));
+        let acquired = queued.acquired();
         Held {
             commits: guard.commit_stats(),
             guard,

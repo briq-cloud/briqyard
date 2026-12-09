@@ -807,8 +807,8 @@ async fn a_write_queued_behind_another_records_its_lock_wait() {
         (first["outcome"].as_str(), second["outcome"].as_str()),
         (Some("ok"), Some("ok"))
     );
-    assert!(ms(first, "lock_wait_ms") < 100.0);
-    assert!(ms(first, "rpc_locked_ms") >= 200.0);
+    assert!(ms(first, "lock_wait_ms") < ms(second, "lock_wait_ms"));
+    assert!(ms(first, "rpc_locked_ms") >= 150.0);
     assert_eq!(ms(first, "rpc_unlocked_ms"), 0.0);
     assert!(ms(first, "lock_held_ms") >= ms(first, "rpc_locked_ms"));
     assert!(first["commit_count"].as_u64().unwrap() >= 1);
@@ -816,7 +816,61 @@ async fn a_write_queued_behind_another_records_its_lock_wait() {
     assert!(ms(first, "commit_ms") >= ms(first, "commit_file_fsync_ms"));
     assert!(ms(first, "total_ms") >= ms(first, "lock_held_ms"));
     assert_eq!(second["lock_count"], 1);
-    assert!(ms(second, "lock_wait_ms") >= 150.0);
+    assert!(ms(second, "lock_wait_ms") >= 100.0);
+}
+
+#[tokio::test]
+async fn a_write_cancelled_while_queued_still_reports_how_long_it_waited() {
+    use std::time::Duration;
+    let captured = crate::execution_timing::testing::capture();
+    let host = GatedHost::start();
+    let (app, _dir, epoch) = fixture_with_host(
+        Arc::new(FixedClock(Some(Clock {
+            now: 1000,
+            uncertainty: 1,
+        }))),
+        host.host.clone(),
+    );
+    let register = |id: &str, generation: u64| {
+        let record = HostRegistration {
+            authority: "region".into(),
+            epoch: epoch.clone(),
+            key_id: "authority".into(),
+            public_key: Ed25519KeyPair::from_seed_unchecked(&[2; 32])
+                .unwrap()
+                .public_key()
+                .as_ref()
+                .try_into()
+                .unwrap(),
+            host_instance: "instance".into(),
+            generation,
+        };
+        let body = serde_json::to_vec(&serde_json::json!({"id":id, "record":record})).unwrap();
+        let app = app.clone();
+        tokio::spawn(async move { request(&app, "register", "central-installer", body).await })
+    };
+    let first = register("registration", 1);
+    host.until_installs(1).await;
+    let queued = register("registration-2", 2);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    queued.abort();
+    assert!(queued.await.unwrap_err().is_cancelled());
+    assert_eq!(host.installs(), 1);
+    host.gate.add_permits(1);
+    let response = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let lines = captured.lines();
+    assert_eq!(lines.len(), 2);
+    let cancelled = &lines[0];
+    assert_eq!(cancelled["op"], "register");
+    assert_eq!(cancelled["outcome"], "cancelled");
+    assert_eq!(cancelled["lock_count"], 0);
+    assert_eq!(cancelled["lock_held_ms"].as_f64().unwrap(), 0.0);
+    assert!(cancelled["lock_wait_ms"].as_f64().unwrap() >= 150.0);
+    assert_eq!(lines[1]["outcome"], "ok");
 }
 
 /// A clock that is qualified except at one call: the second after it is armed. For

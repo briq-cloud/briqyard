@@ -210,10 +210,8 @@ impl HostTransport {
         route: Route,
         input: &T,
     ) -> Result<R, Error> {
-        let started = std::time::Instant::now();
-        let result = self.send(route, input).await;
-        crate::execution_timing::rpc(started.elapsed());
-        result
+        let _call = crate::execution_timing::call();
+        self.send(route, input).await
     }
 
     async fn send<T: Serialize, R: DeserializeOwned>(
