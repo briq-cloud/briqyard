@@ -1602,9 +1602,9 @@ The switch and the legacy path are removed once a release that carries the lean 
 
 Each execution journal is a directory: `journal.json` (the snapshot), `journal.next` (only while a
 write is in progress or went wrong), `writer.lock`, and from the release that writes logs
-`journal.log`. This release reads a log and writes none: a journal it stops cleanly is today's v1
+`journal.log`. The release carrying ADR 0175's reader reads a log and writes none: a journal it stops cleanly is today's v1
 file. A `journal.json` that starts `{"v":2,` is a v2 snapshot with a log beside it; every runtime
-older than this one refuses it.
+older than that release refuses it.
 
 A refused open stops the whole daemon (or the authority). Nothing below is run while the unit
 runs, and none of it is guessed: **read the refusal first** (`journalctl -u briqyardd` or
@@ -1616,6 +1616,8 @@ runs, and none of it is guessed: **read the refusal first** (`journalctl -u briq
 | `journal.log ends in an incomplete frame` | A crash inside one append | [A torn tail](#a-torn-tail) |
 | `journal.json is v1 but journal.log holds frames`, `journal.json is v2 but journal.log is missing`, `journal.log is present without journal.json` | Files of different moments: a restore of one file, or an archive that moved only one | Do not repair. Restore both files from the same copy, or keep the files for the owner |
 | `a journal.log frame before the last is damaged`, `… do not follow the snapshot one by one`, `… belongs to another instance`, `… holds frames at or below the snapshot mixed with frames above it`, `… has a format this runtime does not know` | The log is not what a writer produces | Do not repair and do not run `repair-tail` (it refuses). Keep the directory for the owner |
+| `a frame removes a key the journal does not hold` | A frame that cannot follow its snapshot: a log from another moment or a damaged disk | Do not repair and do not run `repair-tail` (it refuses). Keep the directory for the owner |
+| `journal.log is larger than a log may be (32 MiB)` | A log no writer of this format produces (a writer snapshots at 4 MiB): a file replaced or grown by hand, or a newer release that raised its threshold past this reader's bound | Do not repair; `journal fold` of this release refuses it too. Start the release that wrote it and stop it with SIGTERM, which folds, then roll back. Keep the directory for the owner |
 | `a guarded open needs a v1 journal.json with no log or an empty one` | A sealed start found a live log | Stop the predecessor with SIGTERM if it runs, or `journal fold` its directory, then start again |
 
 #### A retained `journal.next`
@@ -1636,7 +1638,7 @@ that failed, whose caller got an error and made no external effect. This holds w
 
 #### A torn tail
 
-Release N and later refuse a log whose last frame is incomplete. It is a crash inside one `write`,
+The release carrying ADR 0175's reader, and every later one, refuse a log whose last frame is incomplete. It is a crash inside one `write`,
 or a disk that lost data it had acknowledged; open cannot tell which, so it never truncates.
 
 ```sh
@@ -1670,7 +1672,7 @@ accepts the directory as well as `journal.json`.
 
 #### Before a rollback below this release, and before a guarded open
 
-A rollback to a runtime older than the first release that reads logs is refused by the installer
+A rollback to a runtime older than the release carrying ADR 0175's reader is refused by the installer
 once a release writes them. By hand, fold first, with **both units stopped**:
 
 ```sh

@@ -1,6 +1,6 @@
 # ADR 0175: Append-only execution journals
 
-Date: 2026-12-10 · Status: proposed · Amends: [ADR 0149](0149-authority-journal-retirement.md) and [ADR 0168](0168-host-journal-retirement.md) (the rollback sentence) · Builds on: [ADR 0174](0174-lean-journal-commit.md), [ADR 0144](0144-authority-journal-compaction.md)
+Date: 2026-12-10 · Status: accepted · Amends: [ADR 0149](0149-authority-journal-retirement.md) and [ADR 0168](0168-host-journal-retirement.md) (the rollback sentence) · Builds on: [ADR 0174](0174-lean-journal-commit.md), [ADR 0144](0144-authority-journal-compaction.md)
 
 ## Context
 
@@ -113,7 +113,7 @@ own snapshot with the new instance, so frames above a snapshot always carry its 
   kill tests cover small frames that cross a page boundary.
 - **First log after a v1 file or an empty directory:** the v1 file is written first when there is
   none, the empty log is created and fsynced with its directory, then the v2 snapshot is renamed
-  in. A crash at any point is row 1.
+  in. A crash before that rename is row 1 (v1 with no log, or an empty one); after it, row 4.
 
 ### Close
 
