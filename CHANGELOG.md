@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.25 — 2026-12-10
+
+### Upgrade notes
+
+- Upgrade the fleet before setting `placement.suspect_read_ms` (optional, default 1000, 1 to 5000 ms): the placement section rejects unknown fields, so an older fleet refuses it. Do not leave it set when booting an older fleet.
+- A host that fails a liveness read or a forward through its own fault is now ranked below every other host for new namespaces. This is a preference, never a refusal: when every host is suspect, placement is unchanged. Any answer or heartbeat clears it. Watch `briqyard_fleet_host_suspect_transitions_total` (`to`, `cause`); each transition also logs `host suspect state`.
+- Read forwards now stop after 30 s without response headers. Creates and execs keep their 900 s bound. A lost host is found through the connection (5 s connect timeout, `TCP_USER_TIMEOUT` of 10 s on the control client, Linux only), which answers 502 `host_unreachable`.
+- The host's execution journal now drops evidence of execs, grants and protections that expired more than an hour ago, so a busy host no longer fills it until every exec fails. No format change and nothing to configure. `execution journal full` is now logged as an error. Registration, highwaters, tombstones and fences are never dropped (ADR 0168).
+- The execution authority logs one `execution_authority_timing` line per operation that waits for the issuer lock. Durations and an outcome class only; behaviour is unchanged.
+- `briqyard-api` changed, which the guest init uses. The x86_64 init digest was identical to v0.2.24 in a local build. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.24 `SHA256SUMS`; reseal seeds only for an architecture whose digest differs (ADR 0101).
+
+### Features
+
+- time the execution authority's issuer lock per operation (#326) ([3914e9eb](https://github.com/briq-cloud/briqyard/commit/3914e9eb3213d2410a8d607848a9baaa28e3d922))
+
+- suspect host preference and fast-failing forwards (ADR 0169) (#329) ([fa407144](https://github.com/briq-cloud/briqyard/commit/fa407144a6eb18740285ee5038c5ed388d25d4cb))
+
+
+### Fixes
+
+- kill the gateway right after a direct probe so an allowed probe falls inside the closed window (#327) ([ccb30384](https://github.com/briq-cloud/briqyard/commit/ccb30384667bdf8617335edb7474744686d5cc73))
+
+- retire host journal evidence by expiry (ADR 0168) (#328) ([442572b6](https://github.com/briq-cloud/briqyard/commit/442572b6ac8ae77648bf0f2705b90d1fd81166e2))
+
 ## 0.2.24 — 2026-12-09
 
 ### Upgrade notes
