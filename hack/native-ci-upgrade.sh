@@ -298,6 +298,13 @@ check "the host is ready on the head, a new daemon start" '[ "$(hostf .state)" =
 check "nothing stopped, every running machine adopted" '[ "$(hostf .started.stopped)" = 0 ] && [ "$(hostf .started.adopted)" -ge 4 ]'
 check "memory_protection is clear" 'briqyard status | jq -e "all(.conditions[] | select(.type == \"memory_protection\"); .status == false)" >/dev/null'
 check "no condition says recovery_unresolved" '! briqyard status | grep -q recovery_unresolved'
+# ADR 0172: the upgrade rewrote every init digest the old init was bound to (the harness gave both
+# recipes and init-ready the previous release's init), so the head's daemon still offers the profiles.
+# A source whose init differs from the head's makes this a migration; the same init, a no-op.
+bound() { sudo python3 -c 'import sys, yaml; t = yaml.safe_load(open("/etc/briqyard/config.yaml"))["templates"]; print(t["init_ready_init_sha256"], *[r["init_sha256"] for r in t["sandbox_recipes"]])' ; }
+check "every init digest of the configuration is the head's init (previous ${OLD_INIT:0:12}, head ${NEW_INIT:0:12})" '[ "$(bound)" = "$NEW_INIT $NEW_INIT" ]'
+profiles=0; for _ in $(seq 1 60); do [ "$(hostf '[.named_memory_profiles[] | select(. == "init-ready-v1" or . == "sandbox-ready-v1")] | length')" = 2 ] && profiles=1 && break; sleep 1; done
+check "init-ready-v1 and sandbox-ready-v1 are still offered by the host" '[ "$profiles" = 1 ]'
 echo "   status: $(briqyard status | jq -c '[.conditions[] | select(.status) | .type]')"
 check "the API was silent at most ${API_DOWN_MAX} s" 'awk -v g="$API_GAP" -v m="$API_DOWN_MAX" "BEGIN{exit !(g <= m)}"'
 check "the endpoint served throughout, no gap over ${GAP_MAX} s" 'awk -v g="$EP_GAP" -v m="$GAP_MAX" "BEGIN{exit !(g <= m && g > 0)}"'

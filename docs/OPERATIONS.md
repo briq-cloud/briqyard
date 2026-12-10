@@ -376,6 +376,13 @@ briqyard host ls                                          # VERSION, and each ho
 The init's digest changes only when the init does (ADR 0101), so a release that does not touch
 the init, its dependencies or the toolchain keeps its seeds. `RELEASING.md` says how to check.
 
+A release whose init has another digest moves the init digests of the host's configuration
+itself (ADR 0172): the values of `templates.sandbox_recipes[*].init_sha256` and
+`templates.init_ready_init_sha256` that equal the digest of the init the host runs become the
+installed init's, so the host keeps offering its profiles after the hand-over. Nobody edits them
+by hand on a registered host. The seeds sealed on the previous init are refused at launch (a
+cold start) until they are sealed again.
+
 A release that changes the boot identity (ADR 0087: the CPU template) makes every seed sealed
 before it refused by name. With a control plane that names seeds in its creates: it stops naming
 them first (its creates boot cold), then the hosts upgrade and the seeds are sealed and qualified
