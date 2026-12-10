@@ -28,10 +28,33 @@ pub(super) fn to_host(
     path: &str,
     headers: &HeaderMap,
 ) -> Result<reqwest::RequestBuilder, Refusal> {
+    to_host_over(st, host, Link::Control, method, path, headers)
+}
+
+/// `to_host` for a stream (a session, a watch, a file transfer): a connection whose peer may
+/// stop reading for a while without being gone.
+pub(super) fn to_host_streaming(
+    st: &AppState,
+    host: &HostRec,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<reqwest::RequestBuilder, Refusal> {
+    to_host_over(st, host, Link::Stream, method, path, headers)
+}
+
+fn to_host_over(
+    st: &AppState,
+    host: &HostRec,
+    link: Link,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<reqwest::RequestBuilder, Refusal> {
     let client = if host.withdrawn() {
-        st.client_without_redirects(host)
+        st.client_without_redirects_over(host, link)
     } else {
-        st.client(host)
+        st.client_over(host, link)
     };
     request_on(client, host, method, HostRoute::Forward(path), headers)
 }
@@ -167,13 +190,115 @@ pub(super) async fn forward_with(
             return refusal.into_response();
         }
     }
+    let bound = answer_bound(st.answer_timeout, &method, path);
     let req = match to_host(st, host, method, path, headers) {
         Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
         Err(refused) => return refused.into_response(),
     };
-    match req.send().await {
-        Ok(resp) => relay(resp, host).await,
-        Err(e) => unreachable_host(host, e),
+    send_bounded(st, host, req, bound).await
+}
+
+/// Sends `req`, giving the host `bound` to start answering. A host that cannot be connected to or
+/// stays silent past the bound is unreachable, and a suspect for placement (ADR 0169); any
+/// answer clears the suspicion.
+async fn send_bounded(
+    st: &AppState,
+    host: &HostRec,
+    req: reqwest::RequestBuilder,
+    bound: std::time::Duration,
+) -> Response {
+    let sent = tokio::time::timeout(bound, req.send()).await;
+    note_reached(st, host, sent.as_ref().ok());
+    match sent {
+        Ok(Ok(resp)) => relay(resp, host).await,
+        Ok(Err(e)) => unreachable_host(host, e),
+        Err(_) => unanswered(host, bound),
+    }
+}
+
+/// Whether a failed send is the host's doing: its connection failed, broke or was closed by the
+/// kernel after unacknowledged data (`TCP_USER_TIMEOUT`, keep-alive: reqwest calls that a timeout
+/// too), a certificate was refused. Not the caller's (a body stream that failed: an upload cut
+/// short), not our own cap on a long call (`FORWARD_TIMEOUT`, a transfer's: a reqwest timeout with
+/// no socket error under it), not a request we could not build.
+pub(super) fn host_fault(e: &reqwest::Error) -> bool {
+    use std::io::ErrorKind::*;
+    if e.is_builder() || e.is_redirect() {
+        return false;
+    }
+    let mut socket = false;
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        if cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(|h| h.is_user())
+        {
+            return false;
+        }
+        socket |= cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                TimedOut
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | BrokenPipe
+                    | HostUnreachable
+                    | NetworkUnreachable
+            )
+        });
+        source = cause.source();
+    }
+    socket || e.is_connect() || !e.is_timeout()
+}
+
+/// Records what a send to `host` came to: `None` is no answer within its bound. A host that
+/// answers, with any status, is reachable; one that is at fault in a failed send is not.
+pub(super) fn note_reached(
+    st: &AppState,
+    host: &HostRec,
+    sent: Option<&Result<reqwest::Response, reqwest::Error>>,
+) {
+    let reachable = match sent {
+        Some(Ok(_)) => Some(true),
+        Some(Err(e)) => host_fault(e).then_some(false),
+        None => Some(false),
+    };
+    let mut reg = st.reg.lock().unwrap();
+    match reachable {
+        Some(true) => reg.mark_heard(&host.id, "forward"),
+        Some(false) => reg.mark_suspect(&host.id, "forward"),
+        None => {}
+    }
+}
+
+/// How long a host is given to start answering a forwarded call (its response headers). A read
+/// every supported daemon answers from memory gets `prompt` (`AppState::answer_timeout`). A wait
+/// declares its own deadline (`timeout`, 600 s at most) and gets it with a margin. Any other call
+/// may run as long as `FORWARD_TIMEOUT`: a create answers at once on a host of ADR 0048 but blocks
+/// for the pull, the disks and the boot on an older one, and an exec first wakes the machine, as
+/// long as the host's `boot_timeout_sec` and its boot queue allow. A host that vanished under
+/// those is found by the connection (`client_builder`), not by waiting for headers.
+pub(super) fn answer_bound(
+    prompt: std::time::Duration,
+    method: &Method,
+    path: &str,
+) -> std::time::Duration {
+    const WAIT_MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
+    const WAIT_DEFAULT_SEC: u64 = 60;
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let parts: Vec<&str> = route.split('/').collect();
+    match (method.as_str(), parts.as_slice()) {
+        ("POST", ["", "v1", "machines", _, "wait"]) => {
+            let sec = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("timeout="))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(WAIT_DEFAULT_SEC);
+            (std::time::Duration::from_secs(sec) + WAIT_MARGIN).min(FORWARD_TIMEOUT)
+        }
+        ("GET", [.., "files" | "content" | "logs" | "exec"]) => FORWARD_TIMEOUT,
+        ("GET", _) => prompt,
+        _ => FORWARD_TIMEOUT,
     }
 }
 
@@ -215,10 +340,7 @@ pub(super) async fn forward_quota_at(
         Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
         Err(refused) => return refused.into_response(),
     };
-    match req.send().await {
-        Ok(resp) => relay(resp, host).await,
-        Err(e) => unreachable_host(host, e),
-    }
+    send_bounded(st, host, req, FORWARD_TIMEOUT).await
 }
 
 /// What a host's answer to the conditional route says about the route.
@@ -336,6 +458,20 @@ pub(super) fn host_header(host: &HostRec) -> HeaderValue {
     HeaderValue::from_str(&host.id).unwrap_or(HeaderValue::from_static("?"))
 }
 
+/// A host that stayed silent past the time it is given to start answering.
+pub(super) fn unanswered(host: &HostRec, bound: std::time::Duration) -> Response {
+    err(
+        StatusCode::BAD_GATEWAY,
+        "host_unreachable",
+        format!(
+            "host {}: no answer within {} s",
+            host.id,
+            bound.as_secs_f64().ceil()
+        ),
+    )
+    .into_response()
+}
+
 /// A host that did not answer: its id and why, never the URL (a session's query holds its env).
 pub(super) fn unreachable_host(host: &HostRec, e: reqwest::Error) -> Response {
     err(
@@ -386,13 +522,15 @@ pub(super) async fn exec_session(
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_default();
-    let mut to = to_host(&st, &host, Method::GET, &path, req.headers())?;
+    let mut to = to_host_streaming(&st, &host, Method::GET, &path, req.headers())?;
     for h in &UPGRADE_HEADERS {
         if let Some(v) = req.headers().get(h) {
             to = to.header(h, v);
         }
     }
-    let resp = match to.send().await {
+    let sent = to.send().await;
+    note_reached(&st, &host, Some(&sent));
+    let resp = match sent {
         Ok(r) => r,
         Err(e) => return Ok(unreachable_host(&host, e)),
     };
@@ -439,11 +577,13 @@ pub(super) async fn forward_watch(
     if let Some(refused) = down(host) {
         return refused;
     }
-    let req = match to_host(st, host, Method::GET, path, headers) {
+    let req = match to_host_streaming(st, host, Method::GET, path, headers) {
         Ok(r) => r,
         Err(refused) => return refused.into_response(),
     };
-    match req.send().await {
+    let sent = req.send().await;
+    note_reached(st, host, Some(&sent));
+    match sent {
         Ok(resp) => {
             let status = resp.status();
             let ct = resp.headers().get(header::CONTENT_TYPE).cloned();
@@ -527,7 +667,7 @@ pub(super) async fn file_stream(
         .path_and_query()
         .map(|p| p.as_str())
         .unwrap_or_default();
-    let mut to = to_host(&st, &host, req.method().clone(), path, req.headers())?;
+    let mut to = to_host_streaming(&st, &host, req.method().clone(), path, req.headers())?;
     if req.method() == Method::PUT {
         if let Some(value) = req.headers().get(header::CONTENT_LENGTH) {
             let length = value
@@ -544,7 +684,9 @@ pub(super) async fn file_stream(
             req.into_body().into_data_stream(),
         ))
         .timeout(std::time::Duration::from_secs(wire::TRANSFER_SEC));
-    let resp = match to.send().await {
+    let sent = to.send().await;
+    note_reached(&st, &host, Some(&sent));
+    let resp = match sent {
         Ok(r) => r,
         Err(e) => return Ok(unreachable_host(&host, e)),
     };

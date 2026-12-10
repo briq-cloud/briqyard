@@ -139,17 +139,29 @@ pub(super) async fn holder(
 }
 
 /// A host's memory and disk asked of it now, as its heartbeat would report them (ADR 0044).
-/// Not answering within five seconds is nothing: the heartbeat comes.
+/// Not answering within five seconds is nothing but a suspect: the heartbeat comes.
 pub(super) async fn refresh(st: &AppState, host: &HostRec) {
-    refresh_within(st, host, std::time::Duration::from_secs(5)).await;
+    if !refresh_within(st, host, std::time::Duration::from_secs(5)).await {
+        st.reg.lock().unwrap().mark_suspect(&host.id, "read");
+    }
 }
 
-/// `refresh`, giving the host `within` to answer.
-pub(crate) async fn refresh_within(st: &AppState, host: &HostRec, within: std::time::Duration) {
+/// `refresh`, giving the host `within` to answer. Whether it did, with any status: an answer
+/// clears the host's suspicion (ADR 0169). Not answering is for the caller to judge, since a
+/// bound that is short for a far host is no proof it is gone.
+pub(crate) async fn refresh_within(
+    st: &AppState,
+    host: &HostRec,
+    within: std::time::Duration,
+) -> bool {
     let asked = Utc::now();
-    let status = get_json::<api::Status>(st, host, "/v1/status");
-    if let Ok(Some(s)) = tokio::time::timeout(within, status).await {
-        if let Some(h) = st.reg.lock().unwrap().hosts.get_mut(&host.id) {
+    let read = read_json::<api::Status>(st, host, "/v1/status");
+    let Ok(Read::Answered(status)) = tokio::time::timeout(within, read).await else {
+        return false;
+    };
+    let mut reg = st.reg.lock().unwrap();
+    if let Some(s) = status {
+        if let Some(h) = reg.hosts.get_mut(&host.id) {
             h.egress_siblings_v1 = s.egress_siblings_v1;
             h.named_memory_fork_v1 = s.named_memory_fork_v1;
             h.volume_lineage_v1 = s.volume_lineage_v1;
@@ -160,6 +172,8 @@ pub(crate) async fn refresh_within(st: &AppState, host: &HostRec, within: std::t
             h.memory_policy = s.memory_policy;
         }
     }
+    reg.mark_heard(&host.id, "read");
+    true
 }
 
 pub(super) async fn by_machine(
