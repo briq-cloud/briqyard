@@ -48,11 +48,13 @@ fn fleet_at(mut cfg: config::Config, dir: tempfile::TempDir, state_path: PathBuf
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap(),
+        http_stream: reqwest::Client::new(),
         pinned: Mutex::new(HashMap::new()),
         upgrade: Default::default(),
         backup,
         key_turn: Default::default(),
         list_timeout: LIST_TIMEOUT,
+        answer_timeout: ANSWER_TIMEOUT,
         restores: Default::default(),
         refusals: Default::default(),
         spills: Default::default(),
@@ -265,6 +267,7 @@ mod placement_admission;
 mod placement_lineage;
 mod placement_seed_spill;
 mod placement_spill;
+mod placement_suspect;
 mod regions;
 mod retention;
 mod retirement;

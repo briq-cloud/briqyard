@@ -1,4 +1,4 @@
-# 0168: Observe receipt maintenance input without opening the daemon
+# 0170: Observe receipt maintenance input without opening the daemon
 
 At 4,096 committed receipts, a legacy daemon refuses new protections. Normal startup
 may discard unpublished stamps and writes host state. It is not an inventory reader.

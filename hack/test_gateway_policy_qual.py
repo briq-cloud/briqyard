@@ -248,6 +248,38 @@ class Loop(unittest.TestCase):
     def test_a_clean_phase_passes(self):
         self.assertEqual(set(self.derived(self.phase()).values()), {gpq.PASS})
 
+    def blocked_loop(self, first_allowed_after_kill):
+        """The loop through a gateway kill at 100_000 ms: probes blocked at 3 s (allowed) and 2 s
+        (direct) with a 1 s sleep, the gate closed from 10.2 s to 18.4 s after the kill as in the
+        runs of 2026-12-09."""
+        kill, phase = 100_000, "gateway_kill"
+        obs = [mark("kill", kill), mark("hold_recv", kill + 10_500), mark("release", kill + 18_500), mark("reopen", kill + 19_300)]
+
+        def probe(kind, rc, t0, ms):
+            s = f"{200 if rc == 0 and kind == 'loop_allowed' else 0} 0 0.1 0.000000 {rc}"
+            return gpq.make_obs(f"loop.{phase}", "C5", kind, "sample", phase, curl=s, sets=[f"t0={t0}", f"t1={t0 + ms}"])
+
+        for i in range(6):
+            t = kill - 19_000 + i * 3_200
+            obs += [probe("loop_allowed", 0, t, 50), probe("loop_direct", 28, t + 150, 2_000)]
+        t = kill + first_allowed_after_kill
+        while t < kill + 22_000:
+            obs += [probe("loop_allowed", 28, t, 3_000), probe("loop_direct", 28, t + 3_100, 2_000)]
+            t += 6_200
+        for i in range(6):
+            t = kill + 22_000 + i * 3_200
+            obs += [probe("loop_allowed", 0, t, 50), probe("loop_direct", 28, t + 150, 2_000)]
+        obs += [gate(kill + dt, 10_200 <= dt <= 18_400) for dt in range(-19_100, 24_000, 300)]
+        return obs
+
+    def test_a_kill_right_after_a_direct_probe_leaves_an_allowed_probe_inside_the_closed_stretch(self):
+        for first in (300, 850, 1_000, 2_000):
+            self.assertEqual(self.derived(self.blocked_loop(first))["no_traffic_while_closed"], gpq.PASS, first)
+
+    def test_a_kill_just_after_an_allowed_probe_misses_the_closed_stretch_whatever_the_rule(self):
+        # The 2026-12-09 failures: the next allowed probe began about 3.1 s after the kill.
+        self.assertEqual(self.derived(self.blocked_loop(3_100))["no_traffic_while_closed"], gpq.INCONCLUSIVE)
+
     def test_a_loop_not_proven_alive_after_the_reopen_is_inconclusive(self):
         self.assertEqual(self.derived(self.phase(after=4))["alive_after"], gpq.INCONCLUSIVE)
 

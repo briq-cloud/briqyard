@@ -3,6 +3,7 @@ use std::{
     fs::OpenOptions,
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    time::Instant,
 };
 
 type GuardedJournalOpen<'a> = (
@@ -188,6 +189,7 @@ impl Journal {
             published: Arc::new(RwLock::new(view.clone())),
             view,
             stored_bytes: 0,
+            commits: CommitStats::default(),
         };
         journal.persist(State::clone(&journal.state))?;
         journal.publish();
@@ -229,6 +231,11 @@ impl Journal {
                     retirement::retire(&next, earliest).0,
                     reserve.map(|reserve| retirement::retire(&reserve, earliest).0),
                 )
+            }
+            Some(clock) if matches!(next.role, Role::Host(_)) => {
+                let mut next = next;
+                host_retirement::retire(&mut next, clock);
+                (next, reserve)
             }
             _ => (next, reserve),
         };
@@ -272,10 +279,12 @@ impl Journal {
         if over_capacity(&next) {
             return Err(Error::Full);
         }
+        let started = Instant::now();
         let bytes = serde_json::to_vec(&next).map_err(|_| Error::Persistence)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(Error::Full);
         }
+        let mut times = CommitStats::default();
         let mut write = || -> std::io::Result<()> {
             let mut checkpoint = |stage| -> std::io::Result<()> {
                 if fail(stage) {
@@ -284,6 +293,7 @@ impl Journal {
                     Ok(())
                 }
             };
+            let mut stage = Instant::now();
             checkpoint("create")?;
             let mut file = OpenOptions::new()
                 .write(true)
@@ -293,18 +303,27 @@ impl Journal {
                 .open(self.fence.root.join("journal.next"))?;
             checkpoint("write")?;
             file.write_all(&bytes)?;
+            times.write = lap(&mut stage);
             checkpoint("file_fsync")?;
             file.sync_all()?;
+            times.file_fsync = lap(&mut stage);
             checkpoint("rename")?;
             std::fs::rename(
                 self.fence.root.join("journal.next"),
                 self.fence.root.join("journal.json"),
             )?;
+            times.rename = lap(&mut stage);
             checkpoint("directory_fsync")?;
-            self.fence.directory.sync_all()
+            let synced = self.fence.directory.sync_all();
+            times.directory_fsync = lap(&mut stage);
+            synced
         };
         // A retained temp file is uncertain evidence. It is not silently removed or retried.
-        if write().is_err() {
+        let written = write();
+        times.count = 1;
+        times.total = started.elapsed();
+        self.commits.add(times);
+        if written.is_err() {
             self.fence.poisoned.store(true, Ordering::SeqCst);
             return Err(Error::Persistence);
         }
@@ -313,6 +332,13 @@ impl Journal {
         self.stored_bytes = bytes.len();
         Ok(())
     }
+}
+
+fn lap(since: &mut Instant) -> std::time::Duration {
+    let now = Instant::now();
+    let elapsed = now.duration_since(*since);
+    *since = now;
+    elapsed
 }
 
 pub(super) fn guarded_clean(root: &Path) -> Result<(), Error> {

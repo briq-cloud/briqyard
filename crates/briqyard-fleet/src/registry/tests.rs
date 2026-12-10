@@ -48,6 +48,7 @@ fn host(id: &str, cap: u32, used: u32, machines: usize) -> HostRec {
         unknown: Unknown::new(),
         enrollment: None,
         holds: Vec::new(),
+        suspect: false,
     }
 }
 
@@ -1004,6 +1005,71 @@ fn a_new_namespace_prefers_a_host_that_is_not_avoided_but_still_lands_on_one() {
     // A host whose probe recovered counts as before.
     reg.hosts.get_mut("b").unwrap().conditions = vec![avoid(false)];
     assert_eq!(reg.place("t3", "", 512, 0, 0, &p).as_deref(), Some("b"));
+}
+
+#[test]
+fn a_new_namespace_prefers_a_host_that_is_not_suspect_but_still_lands_on_one() {
+    let now = Utc::now();
+    let mut reg = Registry::default();
+    reg.heartbeat(host("a", 100_000, 10_000, 1), now);
+    reg.heartbeat(host("b", 100_000, 60_000, 6), now);
+    let p = Policy::default();
+    reg.mark_suspect("a", "read");
+    assert!(
+        reg.hosts["a"].takes_new_namespaces(&p),
+        "a suspect is not a refusal"
+    );
+    assert_eq!(reg.place("t1", "", 512, 0, 0, &p).as_deref(), Some("b"));
+    // Every host suspect: the share decides again.
+    reg.mark_suspect("b", "read");
+    assert_eq!(reg.place("t2", "", 512, 0, 0, &p).as_deref(), Some("a"));
+}
+
+#[test]
+fn a_suspect_ranks_below_an_avoided_host_that_is_reachable() {
+    let now = Utc::now();
+    let mut reg = Registry::default();
+    let mut avoided = host("a", 100_000, 60_000, 6);
+    avoided.conditions = vec![avoid(true)];
+    reg.heartbeat(avoided, now);
+    reg.heartbeat(host("b", 100_000, 10_000, 1), now);
+    reg.mark_suspect("b", "read");
+    assert_eq!(
+        reg.place("t1", "", 512, 0, 0, &Policy::default())
+            .as_deref(),
+        Some("a")
+    );
+}
+
+#[test]
+fn a_heartbeat_or_an_answer_clears_a_suspect() {
+    let now = Utc::now();
+    let mut reg = Registry::default();
+    reg.heartbeat(host("a", 100_000, 10_000, 1), now);
+    reg.mark_suspect("a", "read");
+    assert!(reg.hosts["a"].suspect);
+    reg.heartbeat(host("a", 100_000, 10_000, 1), now);
+    assert!(!reg.hosts["a"].suspect);
+    reg.mark_suspect("a", "read");
+    reg.mark_heard("a", "read");
+    assert!(!reg.hosts["a"].suspect);
+    // Nothing about a host the fleet does not know.
+    reg.mark_suspect("nobody", "read");
+}
+
+#[test]
+fn a_namespace_pinned_to_a_suspect_host_stays() {
+    let now = Utc::now();
+    let mut reg = Registry::default();
+    reg.heartbeat(host("a", 100_000, 10_000, 1), now);
+    reg.heartbeat(host("b", 100_000, 1_000, 0), now);
+    reg.pin("t1", "a");
+    reg.mark_suspect("a", "read");
+    assert_eq!(
+        reg.place("t1", "", 512, 0, 0, &Policy::default())
+            .as_deref(),
+        Some("a")
+    );
 }
 
 #[test]

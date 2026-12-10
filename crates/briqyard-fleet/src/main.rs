@@ -21,6 +21,7 @@ mod execution_install;
 mod execution_operation;
 #[allow(dead_code)]
 mod execution_service;
+mod execution_timing;
 mod forward;
 mod hosts;
 mod join;
@@ -116,9 +117,11 @@ struct AppState {
     policy: Policy,
     /// The client to hosts on plain HTTP.
     http: reqwest::Client,
+    /// The same for streams, with no `TCP_USER_TIMEOUT` (`Link::Stream`).
+    http_stream: reqwest::Client,
     /// A client per pinned certificate (fingerprint → client), each accepting that one
     /// certificate and nothing else (ADR 0020).
-    pinned: Mutex<HashMap<String, reqwest::Client>>,
+    pinned: Mutex<HashMap<(String, Link), reqwest::Client>>,
     state_path: PathBuf,
     /// Held by the host upgrade under way: one at a time (ADR 0027).
     upgrade: Arc<tokio::sync::Mutex<()>>,
@@ -129,6 +132,8 @@ struct AppState {
     key_turn: tokio::sync::Mutex<()>,
     /// How long a host has to answer a list built from several (`LIST_TIMEOUT`).
     list_timeout: std::time::Duration,
+    /// What a host is given to start answering a read (`forward::answer_bound`).
+    answer_timeout: std::time::Duration,
     /// Restores forwarded and not over: what a backup's key is served for (ADR 0035).
     restores: restores::Restores,
     /// Creates refused for want of room, for an external scaler (ADR 0042).
@@ -185,33 +190,86 @@ fn write_registry_with_sync(
 }
 
 /// A host that does not even accept the connection is given five seconds. No deadline for
-/// the whole call here: each call sets its own (`FORWARD_TIMEOUT`), a watch none.
+/// the whole call here: each call sets its own (`FORWARD_TIMEOUT`), a watch none. A connection
+/// idle for ten seconds is not kept (a host that vanished leaves none to be reused, ADR 0169), and
+/// an idle one that stops answering keep-alive probes is closed after about fifteen.
 fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5))
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .pool_idle_timeout(std::time::Duration::from_secs(10))
+        .tcp_keepalive(std::time::Duration::from_secs(10))
+        .tcp_keepalive_interval(std::time::Duration::from_secs(5))
+        .tcp_keepalive_retries(3)
+}
+
+/// `client_builder` for calls that send little and wait for an answer: written data left
+/// unacknowledged for ten seconds closes the connection (Linux's `TCP_USER_TIMEOUT`, which
+/// keep-alive does not cover: it probes only a connection with nothing in flight). Not for a
+/// stream, which a peer may stop reading for longer without being gone (a guest that stalls
+/// a file's writes): the peer's zero window would end it.
+fn control_client_builder() -> reqwest::ClientBuilder {
+    let builder = client_builder();
+    #[cfg(target_os = "linux")]
+    let builder = builder.tcp_user_timeout(std::time::Duration::from_secs(10));
+    builder
+}
+
+/// Which clients a call goes through: the one of `control_client_builder`, or the one of a
+/// stream (a file transfer, a session, a watch).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Link {
+    Control,
+    Stream,
+}
+
+impl Link {
+    fn builder(self) -> reqwest::ClientBuilder {
+        match self {
+            Link::Control => control_client_builder(),
+            Link::Stream => client_builder(),
+        }
+    }
 }
 
 impl AppState {
     /// The client for a host: the one of its pinned certificate, or the plain one when it has
     /// none. A pinned client speaks https only, so a pin never goes out in clear.
     fn client(&self, h: &HostRec) -> reqwest::Result<reqwest::Client> {
+        self.client_over(h, Link::Control)
+    }
+
+    fn client_over(&self, h: &HostRec, link: Link) -> reqwest::Result<reqwest::Client> {
         if h.tls_fingerprint.is_empty() {
-            return Ok(self.http.clone());
+            return Ok(match link {
+                Link::Control => self.http.clone(),
+                Link::Stream => self.http_stream.clone(),
+            });
         }
         let mut pinned = self.pinned.lock().unwrap();
-        if let Some(c) = pinned.get(&h.tls_fingerprint) {
+        let key = (h.tls_fingerprint.clone(), link);
+        if let Some(c) = pinned.get(&key) {
             return Ok(c.clone());
         }
-        let c = client_builder()
+        let c = link
+            .builder()
             .use_preconfigured_tls(api::tls::pinned_client(&h.tls_fingerprint))
             .https_only(true)
             .build()?;
-        pinned.insert(h.tls_fingerprint.clone(), c.clone());
+        pinned.insert(key, c.clone());
         Ok(c)
     }
 
     /// A client for a host that follows no redirect, for a write that must go where it was sent.
     fn client_without_redirects(&self, h: &HostRec) -> reqwest::Result<reqwest::Client> {
-        let mut b = client_builder().redirect(reqwest::redirect::Policy::none());
+        self.client_without_redirects_over(h, Link::Control)
+    }
+
+    fn client_without_redirects_over(
+        &self,
+        h: &HostRec,
+        link: Link,
+    ) -> reqwest::Result<reqwest::Client> {
+        let mut b = link.builder().redirect(reqwest::redirect::Policy::none());
         if h.withdrawn() {
             b = b.no_proxy().retry(reqwest::retry::never());
         }
@@ -308,6 +366,9 @@ const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900)
 /// What a host is given to answer a list the fleet puts together from several hosts: one that
 /// takes longer is listed as unreachable, so a single host never holds the list.
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// What a host is given to start answering a read every supported daemon answers promptly. One
+/// that stays silent longer is unreachable.
+const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn authority_projection(args: &Args) -> Option<(&std::path::Path, u64)> {
     if let Some(Cmd::Authority {
@@ -389,6 +450,7 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         unknown: Default::default(),
         enrollment: None,
         holds: Vec::new(),
+        suspect: false,
     }
 }
 
@@ -452,13 +514,15 @@ async fn run(args: Args) -> Result<()> {
         policy,
         // A host that does not even accept the connection is given five seconds; each call
         // has its own deadline (`FORWARD_TIMEOUT`, none for a watch).
-        http: client_builder().build()?,
+        http: control_client_builder().build()?,
+        http_stream: client_builder().build()?,
         pinned: Mutex::new(HashMap::new()),
         state_path,
         upgrade: Default::default(),
         backup: published.map(|b| b.with_acks(acks_file)),
         key_turn: Default::default(),
         list_timeout: LIST_TIMEOUT,
+        answer_timeout: ANSWER_TIMEOUT,
         restores: Default::default(),
         refusals: Default::default(),
         spills: Default::default(),
