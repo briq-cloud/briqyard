@@ -23,7 +23,7 @@ The rule is symmetric. When the installer is run with an older release (a rollba
 The function refuses, with a message and before anything is activated, when the configuration holds a digest key and:
 
 - the running init cannot be read (no `init:` key, a relative or symlinked path, no file): which digests to move is unknown, and after a drain the file of a registered host cannot be edited;
-- a digest is not a scalar, is aliased, or is written other than as a plain, single- or double-quoted 64-hex scalar;
+- a digest key holds something other than a scalar, or a digest that has to change is written other than as a plain, single- or double-quoted 64-hex scalar;
 - `templates` holds an anchor or an alias, a merge key, a complex key, or a duplicate key under `templates` or a recipe.
 
 A configuration without `templates`, with an empty one, or without any of the keys is not read further.
