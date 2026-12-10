@@ -259,6 +259,7 @@ pub(super) async fn put_on_namespace(
         let Some(host) = chosen.and_then(|h| reg.hosts.get(&h).cloned()) else {
             return Err(no_room(st, &reg, &ask));
         };
+        crate::vacate::refuse_vacated(&reg, id, &host.id)?;
         let physical = host
             .reservation_mb(need_mb)
             .ok_or_else(|| no_room(st, &reg, &ask))?;

@@ -15,6 +15,7 @@ pub(super) fn down(host: &HostRec) -> Option<Response> {
                 host.id
             ),
         )
+        .with_fields(serde_json::json!({ "host": host.id }))
         .into_response()
     })
 }
@@ -137,6 +138,7 @@ pub(super) fn request_on(
             "host_unreachable",
             format!("host {}: a client for its certificate: {e}", host.id),
         )
+        .with_fields(serde_json::json!({ "host": host.id }))
     })?;
     let mut req = client.request(method, &url);
     for h in [header::CONTENT_TYPE, header::IF_MATCH] {
@@ -469,6 +471,7 @@ pub(super) fn unanswered(host: &HostRec, bound: std::time::Duration) -> Response
             bound.as_secs_f64().ceil()
         ),
     )
+    .with_fields(serde_json::json!({ "host": host.id }))
     .into_response()
 }
 
@@ -479,6 +482,7 @@ pub(super) fn unreachable_host(host: &HostRec, e: reqwest::Error) -> Response {
         "host_unreachable",
         format!("host {}: {}", host.id, causes(&e.without_url())),
     )
+    .with_fields(serde_json::json!({ "host": host.id }))
     .into_response()
 }
 

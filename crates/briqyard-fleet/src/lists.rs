@@ -40,7 +40,11 @@ pub(super) async fn list_machines(State(st): S, headers: HeaderMap, uri: Uri) ->
         let reg = st.reg.lock().unwrap();
         match namespace.as_deref().and_then(|t| reg.host_of_namespace(t)) {
             Some(h) => vec![h.clone()],
-            None => reg.listed(),
+            None => reg
+                .listed()
+                .into_iter()
+                .filter(|h| !reg.left_out(&h.id, namespace.as_deref()))
+                .collect(),
         }
     };
     let mut all: Vec<serde_json::Value> = Vec::new();
@@ -75,6 +79,9 @@ pub(super) async fn list_machines(State(st): S, headers: HeaderMap, uri: Uri) ->
             Ok(ms) => {
                 let mut reg = st.reg.lock().unwrap();
                 for mut m in ms {
+                    if reg.vacated_value(&h.id, &m) {
+                        continue;
+                    }
                     if let Some(id) = m["id"].as_str() {
                         reg.machines.insert(id.to_string(), h.id.clone());
                     }
@@ -105,6 +112,15 @@ pub(super) async fn list_machines(State(st): S, headers: HeaderMap, uri: Uri) ->
         }
     }
     out
+}
+
+/// Every host a listing asks, but those a namespace-scoped listing may not ask about it.
+fn listed_for(st: &AppState, namespace: Option<&str>) -> Vec<HostRec> {
+    let reg = st.reg.lock().unwrap();
+    reg.listed()
+        .into_iter()
+        .filter(|h| !reg.left_out(&h.id, namespace))
+        .collect()
 }
 
 /// A status that says the host is unwell or misconfigured, not that the request is wrong:
@@ -147,11 +163,13 @@ pub(super) async fn list_endpoints(State(st): S, headers: HeaderMap) -> Response
         let (_, data) = read(resp).await;
         match serde_json::from_slice::<Vec<api::Endpoint>>(&data) {
             Ok(eps) => {
-                let mut reg = st.reg.lock().unwrap();
-                for e in &eps {
-                    reg.endpoints.insert(e.id.clone(), h.id.clone());
+                let reg = &mut *st.reg.lock().unwrap();
+                for e in eps {
+                    if !reg.vacated_machine_on(&h.id, &e.machine_id) {
+                        reg.endpoints.insert(e.id.clone(), h.id.clone());
+                        all.push(e);
+                    }
                 }
-                all.extend(eps);
             }
             Err(e) => return unreadable(&h, e),
         }
@@ -163,7 +181,8 @@ pub(super) async fn list_endpoints(State(st): S, headers: HeaderMap) -> Response
 /// query as it came, never partial. A namespace's too: a host it moved from still holds the
 /// backups of the machines destroyed there (ADR 0045).
 pub(super) async fn all_backups(State(st): S, headers: HeaderMap, uri: Uri) -> Response {
-    let hosts = st.reg.lock().unwrap().listed();
+    let namespace = query_namespace(&uri);
+    let hosts = listed_for(&st, namespace.as_deref());
     let path = match uri.query() {
         Some(q) => format!("/v1/backups?{q}"),
         None => "/v1/backups".into(),
@@ -176,7 +195,13 @@ pub(super) async fn all_backups(State(st): S, headers: HeaderMap, uri: Uri) -> R
         }
         let (_, data) = read(resp).await;
         match serde_json::from_slice::<Vec<api::Backup>>(&data) {
-            Ok(bs) => all.extend(bs),
+            Ok(bs) => {
+                let reg = st.reg.lock().unwrap();
+                all.extend(
+                    bs.into_iter()
+                        .filter(|b| !reg.vacated_item(&h.id, &b.namespace, &b.machine_id)),
+                )
+            }
             Err(e) => return unreadable(&h, e),
         }
     }
@@ -187,7 +212,7 @@ pub(super) async fn all_backups(State(st): S, headers: HeaderMap, uri: Uri) -> R
 /// Every listed host is asked, the query as it came (the hosts check it), and
 /// each bucket says which host measured it.
 pub(super) async fn usage(State(st): S, headers: HeaderMap, uri: Uri) -> Response {
-    let hosts = st.reg.lock().unwrap().listed();
+    let hosts = listed_for(&st, query_namespace(&uri).as_deref());
     let path = match uri.query() {
         Some(q) => format!("/v1/usage?{q}"),
         None => "/v1/usage".into(),
@@ -200,10 +225,17 @@ pub(super) async fn usage(State(st): S, headers: HeaderMap, uri: Uri) -> Respons
         }
         let (_, data) = read(resp).await;
         match serde_json::from_slice::<Vec<api::UsageBucket>>(&data) {
-            Ok(bs) => all.extend(bs.into_iter().map(|b| api::UsageBucket {
-                host: h.id.clone(),
-                ..b
-            })),
+            Ok(bs) => {
+                let reg = st.reg.lock().unwrap();
+                all.extend(
+                    bs.into_iter()
+                        .filter(|b| !reg.vacated_item(&h.id, &b.namespace, &b.machine_id))
+                        .map(|b| api::UsageBucket {
+                            host: h.id.clone(),
+                            ..b
+                        }),
+                )
+            }
             Err(e) => return unreadable(&h, e),
         }
     }
@@ -218,7 +250,11 @@ pub(super) async fn top(State(st): S, headers: HeaderMap, uri: Uri) -> Response 
         let reg = st.reg.lock().unwrap();
         match namespace.as_deref().and_then(|t| reg.host_of_namespace(t)) {
             Some(h) => vec![h.clone()],
-            None => reg.listed(),
+            None => reg
+                .listed()
+                .into_iter()
+                .filter(|h| !reg.left_out(&h.id, namespace.as_deref()))
+                .collect(),
         }
     };
     let path = match uri.query() {
@@ -233,10 +269,17 @@ pub(super) async fn top(State(st): S, headers: HeaderMap, uri: Uri) -> Response 
         }
         let (_, data) = read(resp).await;
         match serde_json::from_slice::<Vec<api::TopMachine>>(&data) {
-            Ok(ms) => all.extend(ms.into_iter().map(|m| api::TopMachine {
-                host: h.id.clone(),
-                ..m
-            })),
+            Ok(ms) => {
+                let reg = st.reg.lock().unwrap();
+                all.extend(
+                    ms.into_iter()
+                        .filter(|m| !reg.vacated_item(&h.id, &m.namespace, &m.machine_id))
+                        .map(|m| api::TopMachine {
+                            host: h.id.clone(),
+                            ..m
+                        }),
+                )
+            }
             Err(e) => return unreadable(&h, e),
         }
     }
@@ -322,6 +365,11 @@ pub(super) async fn events(
         }
         None => "/v1/events".into(),
     };
+    if let (Some(host), Some(namespace)) = (&q.host, &q.namespace) {
+        if st.reg.lock().unwrap().vacated_on(namespace, host) {
+            return crate::vacate::refuse_vacated_read(namespace, host).into_response();
+        }
+    }
     let host = match (&q.host, &q.namespace, &q.machine) {
         (Some(h), _, _) => st.reg.lock().unwrap().hosts.get(h).cloned().ok_or_else(|| {
             err(StatusCode::NOT_FOUND, "not_found", format!("host {h} not found"))
@@ -394,7 +442,7 @@ pub(super) async fn events_of_every_host(
         .filter(|kv| !kv.is_empty() && !kv.starts_with("since="))
         .map(|kv| format!("&{kv}"))
         .collect();
-    let hosts = st.reg.lock().unwrap().listed();
+    let hosts = listed_for(st, q.namespace.as_deref());
     let mut all: Vec<api::Event> = Vec::new();
     let mut next = std::collections::BTreeMap::new();
     let mut logs = std::collections::BTreeMap::new();
@@ -415,10 +463,16 @@ pub(super) async fn events_of_every_host(
                 if let Some(log) = log.as_ref().and_then(|l| l.to_str().ok()) {
                     logs.insert(h.id.clone(), log.to_owned());
                 }
-                all.extend(page.events.into_iter().map(|e| api::Event {
-                    host: h.id.clone(),
-                    ..e
-                }));
+                let reg = st.reg.lock().unwrap();
+                all.extend(
+                    page.events
+                        .into_iter()
+                        .filter(|e| !reg.vacated_item(&h.id, &e.namespace, &e.machine_id))
+                        .map(|e| api::Event {
+                            host: h.id.clone(),
+                            ..e
+                        }),
+                );
             }
             Err(e) => return unreadable(&h, e),
         }
@@ -461,10 +515,18 @@ pub(super) async fn list_lineages(State(st): S, headers: HeaderMap, uri: Uri) ->
         }
         let (_, data) = read(response).await;
         match serde_json::from_slice::<Vec<api::Lineage>>(&data) {
-            Ok(lineages) => all.extend(lineages.into_iter().map(|lineage| api::Lineage {
-                host: host.id.clone(),
-                ..lineage
-            })),
+            Ok(lineages) => {
+                let reg = st.reg.lock().unwrap();
+                all.extend(
+                    lineages
+                        .into_iter()
+                        .filter(|lineage| !reg.vacated_on(&lineage.team, &host.id))
+                        .map(|lineage| api::Lineage {
+                            host: host.id.clone(),
+                            ..lineage
+                        }),
+                )
+            }
             Err(error) => return unreadable(&host, error),
         }
     }

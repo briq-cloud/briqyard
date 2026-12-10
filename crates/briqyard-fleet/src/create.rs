@@ -344,6 +344,16 @@ async fn create(
                 &req.region,
             )?;
             refuse_under_pressure(&st, &reg, bound.as_deref(), &ask)?;
+            let plain = first
+                && exact.is_none()
+                && admission_id.is_none()
+                && source.is_none()
+                && req.sandbox_seed.is_none()
+                && req.fork.is_none()
+                && req.restore.is_none()
+                && req.template_build.is_none()
+                && !needs_lineage
+                && !needs.gateway_policy;
             let chosen = exact
                 .as_ref()
                 .map(|e| e.host.clone())
@@ -361,6 +371,7 @@ async fn create(
             let Some(host) = chosen.and_then(|id| reg.hosts.get(&id).cloned()) else {
                 return Err(no_room(&st, &reg, &ask));
             };
+            crate::vacate::refuse_vacated(&reg, &req.namespace, &host.id)?;
             if needs_siblings {
                 require_siblings(&host)?;
             }
@@ -416,6 +427,9 @@ async fn create(
             }
             let id = reg.hold(&host.id, physical, ask.disk_mb, ask.cpu_millis);
             reg.bind_hold_namespace(&host.id, id, &req.namespace);
+            if plain {
+                reg.note_first_create(&req.namespace, &host.id, Utc::now());
+            }
             Placement::Admitted(
                 Box::new(host),
                 first,
@@ -496,6 +510,9 @@ async fn create(
                         &mut reg,
                         &crate::create_replay::request_route(&req, host.id.clone())?,
                     );
+                }
+                if m.namespace == req.namespace && api::valid_id(&m.id) {
+                    reg.note_first_machine(&req.namespace, &host.id, &m.id);
                 }
                 reg.machines.insert(m.id, host.id.clone());
             }

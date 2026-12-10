@@ -1,7 +1,7 @@
 //! The selected host's own word gates every request that carries a gateway policy (ADR 0143).
 use super::*;
 
-fn bound(namespace: &str) -> serde_json::Value {
+pub(super) fn bound(namespace: &str) -> serde_json::Value {
     let mut body = create_body(namespace, "consumer", 128);
     body["egress"] = serde_json::json!({
         "mode": "via", "via": "gateway",

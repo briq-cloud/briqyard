@@ -38,6 +38,7 @@ mod scrape;
 mod signals;
 mod upgrade;
 mod upgrade_timing;
+mod vacate;
 mod warm;
 
 use anyhow::{anyhow, Context, Result};
@@ -501,6 +502,7 @@ async fn run(args: Args) -> Result<()> {
         down_after: Duration::seconds(cfg.placement.down_after_sec as i64),
         admission_hold: Duration::seconds(cfg.placement.admission_hold_sec as i64),
         spill_waves: cfg.placement.spill_waves,
+        vacate_window: Duration::seconds(cfg.placement.vacate_window_sec as i64),
     };
     let acks_file = cfg.state_dir.join("published-keys.json");
     let published = backup::Backup::open(&cfg.backup)?;
@@ -549,6 +551,7 @@ async fn run(args: Args) -> Result<()> {
     tokio::spawn(poll_static_hosts(state.clone()));
     tokio::spawn(forget_retired(state.clone()));
     tokio::spawn(bootstrap::run(state.clone()));
+    tokio::spawn(vacate::run(state.clone()));
     // The peer address is what a host's own calls are checked against (`the_host`).
     let execution = if let Some(execution) = &cfg.execution {
         Some(provision_execution(&state, execution)?)
@@ -805,6 +808,10 @@ fn namespace_routes(prefix: &str) -> Router<Arc<AppState>> {
             post(claim_warm_pool),
         )
         .route(&format!("{prefix}/:id/unpin"), post(unpin_namespace))
+        .route(
+            &format!("{prefix}/:id/vacate"),
+            post(vacate::vacate_namespace),
+        )
 }
 
 fn app(state: Arc<AppState>) -> Router {
@@ -884,6 +891,10 @@ fn app(state: Arc<AppState>) -> Router {
         )
         .route("/v1/machines/:id/*rest", any(by_machine))
         .route("/v1/endpoints/:id", any(by_endpoint))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            vacate::gone,
+        ))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
 }

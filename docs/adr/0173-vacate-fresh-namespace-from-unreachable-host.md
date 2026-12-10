@@ -56,6 +56,18 @@ If no other host of the region has room, the create fails as today. Every fan-ou
 
 No daemon change is needed, so every supported daemon version works (ADR 0048). The fleet advertises `namespace_vacate_v1`.
 
+**Details settled in the fleet's build.**
+- **One tombstone per namespace**, `vacated[ns] = { host, at, machines, reclaimed_at }`: what `vacated_elsewhere` already implies. It sits in the registry file beside the pins, and a fleet that does not know the field keeps it (`unknown`).
+- **Checks run cheap first:** a tombstone for `(ns, H)` answers `vacated` again; then `not_vacatable`, then `vacated_elsewhere`; then `host_reachable` (suspect, then the connect). The state is checked again after the connect, under the lock: a create, a gateway or a probe answer meanwhile refuses.
+- **`machines` is the machine the host answered the first create with.** The fleet's machine index maps an id to a host and says nothing of its namespace, so the first-create record is the one source. Any other machine of `ns` on `H` is not known: the reclaim lists and deletes it by namespace, and what `H` answers about it is never indexed (the answer's `namespace` names a tombstone).
+- **The tombstone ends on a report received after the reclaim finished** and omitting `ns`, not on any report that omits it: a report sent just before a delayed create lands would otherwise end it too soon. A forgotten or retired host ends it.
+- **The probe reads the hosts the fleet forwards to** (`ready`, `draining`, `retiring`, `upgrading`), not a host still being provisioned. A host marked `down` is not read; its heartbeat brings it back, and the reclaim runs at the first probe after that.
+- **The reclaim** starts at most every 10 s per namespace, is bounded at 120 s, and runs apart from the probe so a slow clean never delays the next read of a host. A machine or a namespace the host no longer has (404) counts as deleted.
+- **410 `vacated`** answers every `/v1/machines/{id}…` route for a machine id of a tombstone, after the token check. An id named only in a request body (a fork or restore source, a warm source) is unknown to the index and answers as an unknown id does.
+- **Listings** leave out an item whose `namespace` (lineages: `team`) is tombstoned for the host, or whose machine is; a listing scoped by `namespace` does not ask that host. `GET /v1/events?namespace=ns&host=H` answers `410 vacated`. A listing of a host that cannot answer still fails as before.
+- **`host`** is added to the answers of `host_unreachable` and `host_down` that name a host in `forward.rs`.
+- **Config:** `placement.probe_ms` (0, or 100 to 60000), `placement.vacate_connect_ms` (100 to 10000), `placement.vacate_window_sec` (10 to 3600). The connect proof counts refused, unreachable, reset and timed-out connections and its own bound; a name that does not resolve proves nothing.
+
 ### 3. The API re-places an unanswered create once its host is proven unreachable (up-lab/briq)
 
 **Eligible rows:** a `briq` row in `creating`, never answered ready, in its own namespace (the default stack). It has no `volumeFrom`, fork, template or restore source, no sandbox seed, no gateway policy or gateway egress, no `publish` port, no placement admission record, and has not been vacated before. The flag is persisted on the row: one vacate per row.

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 mod admission_holds;
 mod shared;
 mod tokens;
+mod vacate;
 pub use shared::*;
 pub use tokens::*;
 
@@ -521,6 +522,8 @@ pub struct Policy {
     /// Waves of queued boots from which a region is busy for a request that spills (ADR 0130);
     /// 0: no spill.
     pub spill_waves: u32,
+    /// How long after a plain first create its namespace can be vacated (ADR 0173).
+    pub vacate_window: Duration,
 }
 
 impl Default for Policy {
@@ -535,6 +538,7 @@ impl Default for Policy {
             down_after: Duration::seconds(60),
             admission_hold: Duration::minutes(4),
             spill_waves: 2,
+            vacate_window: Duration::seconds(600),
         }
     }
 }
@@ -575,6 +579,12 @@ pub struct Registry {
     /// The join tokens (ADR 0059): their hashes, never a secret.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub join_tokens: Vec<JoinTokenRec>,
+    /// The plain first create of a namespace, while it can still be vacated (ADR 0173).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub first_creates: HashMap<String, FirstCreate>,
+    /// namespace → the host it was vacated from and may not be placed on again (ADR 0173).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub vacated: HashMap<String, Vacated>,
     /// Fields this fleet does not know, written back as they were.
     #[serde(flatten)]
     pub unknown: Unknown,
@@ -585,6 +595,61 @@ pub struct Registry {
     /// (ADR 0169): `to` is `suspect` or `clear`, `cause` what showed it.
     #[serde(skip)]
     pub suspect_transitions: BTreeMap<(&'static str, &'static str), u64>,
+    /// Reads of every host by the probe since the fleet started, by `result` (ADR 0173):
+    /// `answered` or `failed`.
+    #[serde(skip)]
+    pub probes: BTreeMap<&'static str, u64>,
+    /// Hosts whose probe is in flight.
+    #[serde(skip)]
+    pub probing: std::collections::HashSet<String>,
+    /// When the reclaim of a vacated namespace last started.
+    #[serde(skip)]
+    pub reclaims: HashMap<String, std::time::Instant>,
+}
+
+/// A plain first create (no admission, seed, lineage, enrollment, gateway, source or move), kept
+/// for `placement.vacate_window_sec` (ADR 0173).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FirstCreate {
+    pub host: String,
+    /// The namespace's placement version once the create had pinned it: a later change of the
+    /// namespace advances it.
+    pub version: u64,
+    pub at: DateTime<Utc>,
+    /// The machine the host answered with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// A namespace taken from a host the fleet could not reach (ADR 0173): nothing places it there
+/// again, nothing of it there is listed or learned, until the host has been cleaned and reports
+/// the namespace gone.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Vacated {
+    pub host: String,
+    pub at: DateTime<Utc>,
+    /// The machines the fleet knew of the namespace on the host.
+    #[serde(default)]
+    pub machines: Vec<String>,
+    /// When the fleet had deleted the namespace's machines and the namespace on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaimed_at: Option<DateTime<Utc>>,
+}
+
+/// Why a namespace cannot be vacated from a host (ADR 0173).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VacateRefusal {
+    NotVacatable,
+    VacatedElsewhere,
+}
+
+/// What `Registry::vacatable` found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Vacatable {
+    /// The namespace was vacated from the host already.
+    Done,
+    /// It can be, once the host is proven unreachable.
+    Now,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -719,12 +784,13 @@ impl Registry {
                 self.note_namespace_create(&t);
             }
         }
-        for t in h.namespaces {
-            if !self.namespaces.contains_key(&t) {
+        for t in &h.namespaces {
+            if !self.namespaces.contains_key(t) && !self.vacated_on(t, &id) {
                 self.namespaces.insert(t.clone(), id.clone());
-                self.note_namespace_create(&t);
+                self.note_namespace_create(t);
             }
         }
+        self.settle_vacated(&id, &h.namespaces, now);
         self.pinned_at
             .retain(|t, _| self.namespaces.contains_key(t));
         self.mark_heard(&id, "heartbeat");
@@ -826,6 +892,7 @@ impl Registry {
         }
         self.machines.retain(|_, h| h != id);
         self.endpoints.retain(|_, h| h != id);
+        self.vacated.retain(|_, v| v.host != id);
         self.pinned_at
             .retain(|t, _| self.namespaces.contains_key(t));
     }
@@ -840,13 +907,13 @@ impl Registry {
             .collect()
     }
 
-    /// Notes that the fleet could not reach `host` (`cause`: `read` or `forward`): new namespaces
+    /// Notes that the fleet could not reach `host` (`cause`: `read`, `probe` or `forward`): new namespaces
     /// prefer another host until it answers (ADR 0169).
     pub fn mark_suspect(&mut self, host: &str, cause: &'static str) {
         self.set_suspect(host, true, cause);
     }
 
-    /// Notes that `host` answered the fleet (`cause`: `read`, `forward` or `heartbeat`).
+    /// Notes that `host` answered the fleet (`cause`: `read`, `probe`, `forward` or `heartbeat`).
     pub fn mark_heard(&mut self, host: &str, cause: &'static str) {
         self.set_suspect(host, false, cause);
     }
@@ -870,6 +937,7 @@ impl Registry {
                 h.state = "down".into();
             }
         }
+        self.expire_vacate(now, policy.vacate_window);
     }
 
     /// The host of a namespace, or the best host for a new one: of `region` when one is asked
@@ -901,7 +969,8 @@ impl Registry {
                     .hosts
                     .values()
                     .filter(|h| {
-                        h.takes_new_namespaces(policy)
+                        !self.vacated_on(namespace, &h.id)
+                            && h.takes_new_namespaces(policy)
                             && h.has_capabilities(policy)
                             && (region.is_empty() || h.region == region)
                             && h.reservation_mb(need_mb)
@@ -995,7 +1064,7 @@ impl Registry {
     /// host without a placement (a move or a fork into a new one, ADR 0056). Kept at least as
     /// long as a placement's, until the host lists the namespace.
     pub fn pin(&mut self, namespace: &str, host: &str) {
-        if !self.namespaces.contains_key(namespace) {
+        if !self.namespaces.contains_key(namespace) && !self.vacated_on(namespace, host) {
             self.namespaces.insert(namespace.into(), host.into());
             self.note_namespace_create(namespace);
             self.pinned_at.insert(namespace.into(), Utc::now());
@@ -1012,10 +1081,12 @@ impl Registry {
             self.note_namespace_create(namespace);
         }
         self.pinned_at.remove(namespace);
+        self.first_creates.remove(namespace);
     }
 
     /// Advance placement identity on every admitted create, including an existing network.
     pub fn note_namespace_create(&mut self, namespace: &str) {
+        self.first_creates.remove(namespace);
         let floor = self.namespace_version_floor;
         let version = self.namespace_versions.entry(namespace.into()).or_default();
         *version = (*version).max(floor).saturating_add(1);

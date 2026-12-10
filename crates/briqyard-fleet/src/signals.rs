@@ -149,8 +149,20 @@ pub fn render(reg: &Registry, regions: &[RegionRoom]) -> String {
         o,
         "briqyard_fleet_host_suspect_transitions_total",
         "counter",
-        "Hosts that became suspects (to=suspect) or stopped being one (to=clear) since the fleet started, by what showed it: a read, a forward or a heartbeat.",
+        "Hosts that became suspects (to=suspect) or stopped being one (to=clear) since the fleet started, by what showed it: a read, a probe, a forward or a heartbeat.",
         transitions,
+    );
+    let probes = reg
+        .probes
+        .iter()
+        .map(|(result, n)| (format!("result=\"{}\"", label_value(result)), n.to_string()))
+        .collect();
+    family(
+        o,
+        "briqyard_fleet_host_probes_total",
+        "counter",
+        "Reads of every host by the probe since the fleet started (ADR 0173), by result: answered, or failed (no connection, or no answer within placement.suspect_read_ms).",
+        probes,
     );
     // One series per host, its state now (kube-state-metrics' node shape): a scrape target's
     // labels stay what does not change, so a drain never starts a host's series over.

@@ -433,7 +433,11 @@ fn decide(
         .find_map(|requirement| requirement.volume_from.clone());
     let requested_volume = volume_from.clone();
     let volume_decision = volume_from.as_ref().map(|from| {
-        let Some(host) = reg.hosts.get(&from.host) else {
+        let Some(host) = reg
+            .hosts
+            .get(&from.host)
+            .filter(|h| !reg.vacated_on(namespace, &h.id))
+        else {
             return VolumeDecision {
                 hit: false,
                 reason: Some("host_unavailable".into()),
@@ -579,7 +583,7 @@ fn decide(
         let hosts: Vec<(&HostRec, HostClass)> = reg
             .hosts
             .values()
-            .filter(|h| h.region == *region)
+            .filter(|h| h.region == *region && !reg.vacated_on(namespace, &h.id))
             .map(|h| (h, classify(h, reqs, &st.policy, now, true)))
             .collect();
         let classes: Vec<HostClass> = hosts.iter().map(|(_, c)| *c).collect();
@@ -771,11 +775,11 @@ async fn read_fresh(st: &AppState, busy: Vec<HostRec>, landing: Option<HostRec>)
     };
     futures::future::join_all(due.iter().map(|h| async {
         if landing_id.as_deref() == Some(h.id.as_str()) {
-            if !crate::locate::refresh_within(st, h, landing_within).await {
+            if !crate::locate::refresh_within(st, h, landing_within, "read").await {
                 st.reg.lock().unwrap().mark_suspect(&h.id, "read");
             }
         } else {
-            crate::locate::refresh_within(st, h, busy_within).await;
+            crate::locate::refresh_within(st, h, busy_within, "read").await;
         }
     }))
     .await;

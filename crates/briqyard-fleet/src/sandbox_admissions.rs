@@ -207,6 +207,7 @@ pub(super) async fn admit(
             crate::create::require_memory_profile(host, st.policy.down_after, "sandbox-ready-v1")?;
             refuse_outside(&reg, Some(&host.id), &namespace, &request.region)?;
             let host = host.id.clone();
+            crate::vacate::refuse_vacated(&reg, &namespace, &host)?;
             refuse_outside(
                 &reg,
                 reg.namespaces.get(&namespace).map(String::as_str),
