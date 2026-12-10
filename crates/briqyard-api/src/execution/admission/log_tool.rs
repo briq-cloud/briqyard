@@ -51,13 +51,20 @@ fn read_recovered(root: &Path) -> Result<(State, log::Recovered), Error> {
             .map(|m| (m.dev(), m.ino()))
     };
     let before = identity();
-    let recovered = log::recover(root, owner);
     // A snapshot or a fold replaced journal.json while its log was read: what was read is
-    // two moments, whatever it looks like.
-    if identity() != before {
-        return Err(Error::Log(LogRefusal::Changed));
+    // two moments, whatever it looks like, and a refusal it produced is a `Changed`.
+    let recovered = match log::recover(root, owner) {
+        Ok(recovered) => recovered,
+        Err(_) if identity() != before => return Err(Error::Log(LogRefusal::Changed)),
+        Err(error) => return Err(error),
+    };
+    // The handle read is still open, so no replacement can have reused its inode.
+    if let Some(file) = &recovered.snapshot {
+        let held = file.metadata().map_err(|_| Error::Persistence)?;
+        if held.nlink() == 0 || identity() != Some((held.dev(), held.ino())) {
+            return Err(Error::Log(LogRefusal::Changed));
+        }
     }
-    let recovered = recovered?;
     let state = recovered
         .state
         .as_ref()

@@ -1616,7 +1616,7 @@ runs, and none of it is guessed: **read the refusal first** (`journalctl -u briq
 | `journal.log ends in an incomplete frame` | A crash inside one append | [A torn tail](#a-torn-tail) |
 | `journal.json is v1 but journal.log holds frames`, `journal.json is v2 but journal.log is missing`, `journal.log is present without journal.json` | Files of different moments: a restore of one file, or an archive that moved only one | Do not repair. Restore both files from the same copy, or keep the files for the owner |
 | `a journal.log frame before the last is damaged`, `… do not follow the snapshot one by one`, `… belongs to another instance`, `… holds frames at or below the snapshot mixed with frames above it`, `… has a format this runtime does not know` | The log is not what a writer produces | Do not repair and do not run `repair-tail` (it refuses). Keep the directory for the owner |
-| `a guarded open needs a v1 journal.json and no frames` | A sealed start found a live log | Stop the predecessor with SIGTERM if it runs, or `journal fold` its directory, then start again |
+| `a guarded open needs a v1 journal.json with no log or an empty one` | A sealed start found a live log | Stop the predecessor with SIGTERM if it runs, or `journal fold` its directory, then start again |
 
 #### A retained `journal.next`
 
@@ -1683,7 +1683,7 @@ It writes the v2 journal back as v1 as a clean stop does, keeping its instance, 
 One stopped with SIGKILL, or after `TimeoutStopSec`, or killed by a crash, or left by a hand-over,
 is v2 plus a log until it opens or is folded.
 
-The sealed (guarded) authority start accepts only a v1 `journal.json` and no frames. Stop its
+The sealed (guarded) authority start accepts only a v1 `journal.json` with no log, or an empty log (no frames). Stop its
 predecessor with SIGTERM, or fold its directory, before it.
 
 #### Probe

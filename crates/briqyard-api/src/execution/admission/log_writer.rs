@@ -368,13 +368,14 @@ impl Journal {
     /// A journal opened from v2 by a runtime that does not write a log is folded at once: it
     /// continues on v1, as before.
     pub(super) fn fold_at_open(&mut self) -> Result<(), Error> {
-        let file = append_handle(&self.fence.root).map_err(|_| Error::Persistence)?;
-        self.log = Some(LogWriter { file, bytes: 0 });
         self.fold()
     }
 
     fn fold(&mut self) -> Result<(), Error> {
         let v1 = serialise(&self.state).map_err(|_| Error::Persistence)?;
+        if v1.len() as u64 > MAX_BYTES {
+            return Err(Error::Full);
+        }
         let started = Instant::now();
         let mut times = CommitStats::default();
         let written = {

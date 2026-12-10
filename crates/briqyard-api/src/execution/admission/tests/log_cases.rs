@@ -283,9 +283,38 @@ fn a_log_the_reader_cannot_place_is_larger_than_a_log_may_be() {
     let dir = tempfile::tempdir().unwrap();
     let path = three_commits(dir.path());
     let mut log = read(&path, "journal.log");
-    log.resize(log::LOG_SNAPSHOT_BYTES as usize + 1, b' ');
+    log.resize(log::LOG_READ_BYTES as usize + 1, b' ');
     write(&path, "journal.log", &log);
     assert_eq!(refusal(&path), LogRefusal::LogTooLarge);
+}
+
+#[test]
+fn a_log_past_the_writers_snapshot_threshold_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let mut journal = Journal::open_logged(&path, authority()).unwrap();
+    journal.hooks.limit.set(Some(log::LOG_READ_BYTES));
+    for generation in 0..3 {
+        let mut next = State::clone(&journal.state);
+        next.uncertain_installations.clear();
+        for n in 0..16_000 {
+            next.uncertain_installations
+                .insert(format!("authority:{generation}-{n:05}-{}", "x".repeat(100)));
+        }
+        journal.persist(next).unwrap();
+    }
+    drop(journal);
+    let log = read(&path, "journal.log");
+    assert!(log.len() as u64 > log::LOG_SNAPSHOT_BYTES);
+    assert!((log.len() as u64) < log::LOG_READ_BYTES);
+    let recovered = log::recover(&path, Owner::Caller).unwrap();
+    assert_eq!(recovered.seq, 3);
+    assert_eq!(
+        recovered.state.unwrap().uncertain_installations.len(),
+        16_000
+    );
+    let reopened = Journal::open(&path, authority()).unwrap();
+    assert_eq!(reopened.state.uncertain_installations.len(), 16_000);
 }
 
 #[test]

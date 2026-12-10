@@ -30,7 +30,11 @@ fn after_failure(path: &Path, pre: &[&str], post: &[&str], what: &str) {
                 "{what}: found {found:?}"
             );
         }
-        Err(Error::Persistence | Error::Log(LogRefusal::TornTail)) => {}
+        Err(Error::Persistence) => assert!(
+            path.join("journal.next").exists(),
+            "{what}: refused with no retained journal.next"
+        ),
+        Err(Error::Log(LogRefusal::TornTail)) => {}
         Err(other) => panic!("{what}: {other}"),
     }
 }
@@ -158,6 +162,45 @@ fn opening_a_log_writer_fails_at_every_step_to_a_known_state() {
         }
         assert!(steps >= 5, "{start}: {steps} steps");
     }
+}
+
+/// The fold a runtime that writes no log runs when it opens a v2 directory (a rollback): a
+/// failure at any step leaves a retained `journal.next` that refuses the next open, or a
+/// directory that opens at once with every acknowledged commit.
+#[test]
+fn the_fold_of_a_rollback_open_fails_at_every_step_to_a_known_state() {
+    let (mut refused, mut opened) = (0, 0);
+    let mut steps = 0;
+    for n in 0..40 {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, journal) = setup(dir.path(), &["a", "b"]);
+        drop(journal);
+        NEXT_OPEN_FAILS.with(|f| f.set(Some(("*", n))));
+        let result = Journal::open(&path, authority());
+        NEXT_OPEN_FAILS.with(|f| f.set(None));
+        if result.is_ok() {
+            break;
+        }
+        steps += 1;
+        let retained = path.join("journal.next").exists();
+        match Journal::open(&path, authority()) {
+            Err(Error::Persistence) => {
+                assert!(retained, "fold {n}: refused with no retained journal.next");
+                refused += 1;
+            }
+            Ok(journal) => {
+                assert!(!retained, "fold {n}: opened over a retained journal.next");
+                assert_eq!(marks(&journal), expected(&["a", "b"]), "fold {n}");
+                opened += 1;
+            }
+            Err(other) => panic!("fold {n}: {other}"),
+        }
+    }
+    assert!(steps >= 12, "{steps} steps");
+    assert!(
+        refused >= 4 && opened >= 4,
+        "{refused} refused, {opened} opened"
+    );
 }
 
 #[test]

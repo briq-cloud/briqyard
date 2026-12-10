@@ -168,6 +168,7 @@ impl Protected {
         if host_read.body.gate.phase != GatePhase::Sealed {
             return Err(Error::Binding);
         }
+        crate::authority::journal_commit_path();
         let issuer = DurableIssuer::open_guarded(
             root,
             ordinary,

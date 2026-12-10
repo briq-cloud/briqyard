@@ -67,6 +67,11 @@ One line: `<sha256 hex of the payload> <payload>\n`, with the payload compact JS
 - **Snapshot.** A commit whose frame would take the log past `LOG_SNAPSHOT_BYTES` (4 MiB) writes
   a v2 snapshot at its seq instead, through today's `journal.next` sequence, then
   `ftruncate(journal.log, 0)` and an fsync. A crash between the two is row 4. Open snapshots too.
+- **Reader bound.** A reader refuses a log over `LOG_READ_BYTES` (32 MiB, twice the journal cap)
+  with `LogTooLarge`. It is a bound of the format a release reads, separate from the writer's
+  snapshot threshold, so a later release can raise its threshold up to it. **A release's writer
+  threshold must stay at or below the reader bound of every release it can roll back to**:
+  a rollback reads the log the newer release left, and refuses one over its own bound.
 - **Caps** keep their meaning: 16 MiB and 16,384 records, on the **v1 canonical size**, kept
   incrementally. Compact JSON is additive over `BTreeMap` and `BTreeSet` collections, so a
   commit changes the size by the serialised changed entries and the `{}` / `,` of the collections
@@ -119,7 +124,7 @@ v1 and `journal.log` unlinked. Every crash point is row 4, row 1 or a v1 file.
 
 It runs **on SIGTERM only**: the daemon after its machines are closed, the authority after its
 server drained, under the issuer lock. A SIGUSR2 hand-over ends in `process::exit` and runs
-nothing: the next process replays at most 4 MiB. A close that fails leaves v2 and a log, which
+nothing: the next process replays at most one log (4 MiB at the writer's threshold). A close that fails leaves v2 and a log, which
 the next open accepts. A runtime that writes no log (N) and opens a v2 journal replays it and
 folds it at once, so it goes on in v1.
 
@@ -138,7 +143,7 @@ every production path and finds no `journal.log`.
 | Writer | frames, snapshots, the incremental size and its re-base check, format `f: 1`, `format: 1`; tested, not reachable |
 | Probe | `execution-journal-capabilities` answers `execution-journal-log-v1` in `briqyardd` and `briqyard-fleet`; N requires it of no candidate |
 | Verbs | `briqyard-fleet journal read`, `repair-tail`, `fold`; `authority journal-project` on a directory |
-| Guarded open | accepts only a v1 `journal.json` and no non-empty log; a guarded authority never appends |
+| Guarded open | accepts only a v1 `journal.json` with no log, or an empty log (no frames); a guarded authority never appends |
 | Not in N | any log written by a service; the install reserve as a delta (N+1 computes the reserve's size by the full serialisation it does today) |
 
 ### Operator verbs

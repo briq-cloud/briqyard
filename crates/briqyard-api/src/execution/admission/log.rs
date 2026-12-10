@@ -10,6 +10,9 @@ pub(super) const WRAPPER_FORMAT: u8 = 1;
 pub(super) const FRAME_FORMAT: u64 = 1;
 /// A commit whose frame would take the log past this writes a snapshot instead.
 pub(super) const LOG_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
+/// The largest log a reader accepts: twice the journal cap, so a later release can raise its
+/// snapshot threshold up to this and a rollback to this reader still opens (ADR 0175).
+pub(super) const LOG_READ_BYTES: u64 = 32 * 1024 * 1024;
 /// What a v2 snapshot adds to the v1 bytes it holds.
 pub(super) const WRAPPER_SLACK: u64 = 64;
 
@@ -45,11 +48,11 @@ pub enum LogRefusal {
     TornTail,
     #[error("a frame removes a key the journal does not hold")]
     Replay,
-    #[error("journal.log is larger than a log may be")]
+    #[error("journal.log is larger than a log may be (32 MiB)")]
     LogTooLarge,
     #[error("journal.json was replaced while it was read (journal_changed)")]
     Changed,
-    #[error("a guarded open needs a v1 journal.json and no frames: run `journal fold` first")]
+    #[error("a guarded open needs a v1 journal.json with no log or an empty one: run `journal fold` first")]
     Guarded,
 }
 
@@ -565,6 +568,9 @@ pub(super) struct Recovered {
     pub(super) seq: u64,
     pub(super) log_bytes: u64,
     pub(super) tail: Tail,
+    /// The snapshot as it was read. Held open, its inode cannot be reused by a replacement
+    /// while a reader compares it with the path.
+    pub(super) snapshot: Option<File>,
 }
 
 /// The ten rows of ADR 0175 in one place. It never writes, truncates or guesses: what it
@@ -572,19 +578,25 @@ pub(super) struct Recovered {
 pub(super) fn recover(root: &Path, owner: Owner) -> Result<Recovered, Error> {
     let read = |name: &str, limit| read_file(&root.join(name), owner, limit);
     let snapshot = read(SNAPSHOT, MAX_BYTES + WRAPPER_SLACK)?;
-    let log = match read(LOG, LOG_SNAPSHOT_BYTES) {
+    let log = match read(LOG, LOG_READ_BYTES) {
         Err(Error::Full) => return Err(Error::Log(LogRefusal::LogTooLarge)),
         other => other?.map(|(bytes, _)| bytes),
     };
     let log_bytes = log.as_ref().map_or(0, |bytes| bytes.len() as u64);
+    let (snapshot, held) = match snapshot {
+        Some((bytes, file)) => (Some(bytes), Some(file)),
+        None => (None, None),
+    };
+    let held = std::cell::RefCell::new(held);
     let settled = |layout, state, seq| Recovered {
         state,
         layout,
         seq,
         log_bytes,
         tail: Tail::Complete,
+        snapshot: held.take(),
     };
-    let Some((bytes, _)) = snapshot else {
+    let Some(bytes) = snapshot else {
         // Row 10: an archive that moved only the snapshot.
         return match log {
             Some(_) => Err(Error::Log(LogRefusal::LogWithoutSnapshot)),
@@ -638,6 +650,7 @@ pub(super) fn recover(root: &Path, owner: Owner) -> Result<Recovered, Error> {
                 seq: last,
                 log_bytes,
                 tail,
+                snapshot: held.take(),
             })
         }
     }
