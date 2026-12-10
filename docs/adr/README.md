@@ -180,3 +180,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0169: A host the fleet could not reach is a suspect; forwards to it fail fast](0169-suspect-host-and-fast-failing-forwards.md)
 - [0172: `host upgrade` moves the init digests of a host's configuration to the init it installs](0172-host-upgrade-migrates-init-digests.md)
 - [0173: A fresh namespace on a host the fleet cannot reach can be vacated and placed again](0173-vacate-fresh-namespace-from-unreachable-host.md)
+- [0174: A journal commit copies and serialises the state once](0174-lean-journal-commit.md)

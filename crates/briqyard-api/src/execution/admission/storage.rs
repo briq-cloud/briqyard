@@ -13,7 +13,13 @@ type GuardedJournalOpen<'a> = (
 );
 impl Journal {
     pub fn open(root: &Path, role: Role) -> Result<Self, Error> {
-        Self::open_inner(root, role, None)
+        Self::open_inner(root, role, None, CommitPath::selected())
+    }
+
+    /// A journal on `commit_path` whatever the process selected, from its first write on.
+    #[cfg(test)]
+    pub(super) fn open_on(root: &Path, role: Role, commit_path: CommitPath) -> Result<Self, Error> {
+        Self::open_inner(root, role, None, commit_path)
     }
 
     pub(in crate::execution) fn open_guarded(
@@ -27,13 +33,19 @@ impl Journal {
             return Err(Error::Binding);
         }
         validate_authority_plan(plan)?;
-        Self::open_inner(root, role, Some((clock, plan, start)))
+        Self::open_inner(
+            root,
+            role,
+            Some((clock, plan, start)),
+            CommitPath::selected(),
+        )
     }
 
     fn open_inner(
         root: &Path,
         role: Role,
         guarded: Option<GuardedJournalOpen<'_>>,
+        commit_path: CommitPath,
     ) -> Result<Self, Error> {
         if !valid_id(match &role {
             Role::Authority(id) | Role::Host(id) => id,
@@ -190,6 +202,9 @@ impl Journal {
             view,
             stored_bytes: 0,
             commits: CommitStats::default(),
+            commit_path,
+            #[cfg(test)]
+            fail_at: None,
         };
         journal.persist(State::clone(&journal.state))?;
         journal.publish();
@@ -218,6 +233,9 @@ impl Journal {
         self.ownership()?;
         if self.is_guarded_authority() {
             return Err(Error::Binding);
+        }
+        if self.commit_path == CommitPath::Lean {
+            return self.commit_lean(next, clock, reserve);
         }
         let (next, reserve) = match clock {
             Some(clock) if matches!(next.role, Role::Authority(_)) => {
@@ -251,19 +269,93 @@ impl Journal {
                     self.persist(next)
                 };
             };
-            self.check(clock)?;
-            let (compacted, report) = compact_authority(&next, clock)?;
-            debug_assert_eq!(report.retired_versions > 0, report.reclaimed_bytes > 0);
-            if let Some(mut reserve) = reserve {
-                capacity::compact_reserve(&next, &compacted, &mut reserve)?;
-                if over_capacity(&reserve) {
-                    return Err(Error::Full);
-                }
-            }
-            self.persist(compacted)
+            self.compact_and_persist(next, clock, reserve)
         } else {
             self.persist(next)
         }
+    }
+
+    /// The commit of the default path: the state is retired where it is and serialised once,
+    /// and the bytes serve the capacity checks and the write.
+    fn commit_lean(
+        &mut self,
+        mut next: State,
+        clock: Option<Clock>,
+        mut reserve: Option<State>,
+    ) -> Result<(), Error> {
+        match clock {
+            Some(clock) if matches!(next.role, Role::Authority(_)) => {
+                self.check(clock)?;
+                let earliest = clock
+                    .now
+                    .checked_sub(clock.uncertainty)
+                    .and_then(|now| now.checked_mul(1000))
+                    .ok_or(Error::Binding)?;
+                retirement::retire_in_place(&mut next, earliest);
+                if let Some(reserve) = reserve.as_mut() {
+                    retirement::retire_in_place(reserve, earliest);
+                }
+            }
+            Some(clock) if matches!(next.role, Role::Host(_)) => {
+                host_retirement::retire(&mut next, clock);
+            }
+            _ => {}
+        }
+        if !matches!(next.role, Role::Authority(_)) {
+            return self.persist(next);
+        }
+        let mut started = Instant::now();
+        let bytes = serialise(&next).map_err(|_| Error::Full)?;
+        let (near, over) = capacity_at(&next, bytes.len());
+        let reserve_over = match reserve.as_ref() {
+            Some(reserve) if !near && !over => {
+                let checking = Instant::now();
+                let reserve_over = over_capacity(reserve);
+                started += checking.elapsed();
+                reserve_over
+            }
+            _ => false,
+        };
+        if near || over || reserve_over {
+            let Some(clock) = clock else {
+                return if over {
+                    Err(Error::Full)
+                } else {
+                    self.persist_serialised(next, bytes, started, &mut |_| false)
+                };
+            };
+            self.compact_and_persist(next, clock, reserve)
+        } else {
+            self.persist_serialised(next, bytes, started, &mut |_| false)
+        }
+    }
+
+    fn compact_and_persist(
+        &mut self,
+        next: State,
+        clock: Clock,
+        reserve: Option<State>,
+    ) -> Result<(), Error> {
+        self.check(clock)?;
+        let (compacted, report) = compact_authority(&next, clock)?;
+        debug_assert_eq!(report.retired_versions > 0, report.reclaimed_bytes > 0);
+        if let Some(mut reserve) = reserve {
+            capacity::compact_reserve(&next, &compacted, &mut reserve)?;
+            if over_capacity(&reserve) {
+                return Err(Error::Full);
+            }
+        }
+        self.persist(compacted)
+    }
+
+    #[cfg(test)]
+    fn injected_failure(&self, stage: &str) -> bool {
+        self.fail_at == Some(stage)
+    }
+
+    #[cfg(not(test))]
+    fn injected_failure(&self, _stage: &str) -> bool {
+        false
     }
 
     pub(super) fn persist(&mut self, next: State) -> Result<(), Error> {
@@ -276,18 +368,30 @@ impl Journal {
         fail: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), Error> {
         self.ownership()?;
-        if over_capacity(&next) {
+        if self.commit_path == CommitPath::Legacy && over_capacity(&next) {
             return Err(Error::Full);
         }
         let started = Instant::now();
-        let bytes = serde_json::to_vec(&next).map_err(|_| Error::Persistence)?;
-        if bytes.len() as u64 > MAX_BYTES {
+        let bytes = serialise(&next).map_err(|_| Error::Persistence)?;
+        self.persist_serialised(next, bytes, started, fail)
+    }
+
+    /// Writes `next`, already serialised as `bytes`, after the capacity checks that need
+    /// no further serialisation.
+    pub(super) fn persist_serialised(
+        &mut self,
+        next: State,
+        bytes: Vec<u8>,
+        started: Instant,
+        fail: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), Error> {
+        if over_records(&next) || bytes.len() as u64 > MAX_BYTES {
             return Err(Error::Full);
         }
         let mut times = CommitStats::default();
         let mut write = || -> std::io::Result<()> {
             let mut checkpoint = |stage| -> std::io::Result<()> {
-                if fail(stage) {
+                if fail(stage) || self.injected_failure(stage) {
                     Err(std::io::ErrorKind::WriteZero.into())
                 } else {
                     Ok(())

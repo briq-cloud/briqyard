@@ -8,13 +8,25 @@ pub(super) fn setup(
     ActiveOperationBinding,
     InstalledProtection,
 ) {
+    setup_as(path, CommitPath::selected())
+}
+
+pub(super) fn setup_as(
+    path: &Path,
+    commit_path: CommitPath,
+) -> (
+    Journal,
+    Fixture,
+    ActiveOperationBinding,
+    InstalledProtection,
+) {
     let mut f = Fixture::new("epoch-1");
     f.grant.limits.execution_mode = Some(ExecutionMode::RenewableExecV1);
     f.grant.limits.max_duration_seconds = 60;
     f.grant_token = sign(&f.grant, GRANT_TYPE, 1, "central-test");
     f.permit.grant_digest = token_digest(&f.grant_token);
     f.permit.limits = f.grant.limits.clone();
-    let mut j = host(path, &f);
+    let mut j = host_as(path, &f, commit_path);
     let instance = j.instance().to_owned();
     j.register_host(
         HostRegistration {

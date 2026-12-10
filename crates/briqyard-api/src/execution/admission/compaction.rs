@@ -183,18 +183,48 @@ pub(super) fn collection_lengths(state: &State) -> [usize; 21] {
     ]
 }
 
+/// `(near_capacity, over_capacity)` of `state` whose serialisation is `bytes` long.
+pub(super) fn capacity_at(state: &State, bytes: usize) -> (bool, bool) {
+    let lengths = collection_lengths(state);
+    let near = lengths
+        .into_iter()
+        .any(|length| length >= MAX_RECORDS * COMPACTION_PERCENT / 100)
+        || bytes >= MAX_BYTES as usize * COMPACTION_PERCENT / 100;
+    let over = lengths.into_iter().any(|len| len > MAX_RECORDS) || bytes as u64 > MAX_BYTES;
+    (near, over)
+}
+
+/// Whether a collection alone is past its record cap.
+pub(super) fn over_records(state: &State) -> bool {
+    collection_lengths(state)
+        .into_iter()
+        .any(|len| len > MAX_RECORDS)
+}
+
+/// The one serialisation of a commit's state; a test counts them.
+pub(super) fn serialise(state: &State) -> serde_json::Result<Vec<u8>> {
+    #[cfg(test)]
+    SERIALISATIONS.with(|count| count.set(count.get() + 1));
+    serde_json::to_vec(state)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SERIALISATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn over_capacity(state: &State) -> bool {
     collection_lengths(state)
         .into_iter()
         .any(|len| len > MAX_RECORDS)
-        || serde_json::to_vec(state).map_or(true, |bytes| bytes.len() as u64 > MAX_BYTES)
+        || serialise(state).map_or(true, |bytes| bytes.len() as u64 > MAX_BYTES)
 }
 
 pub fn near_capacity(state: &State) -> bool {
     collection_lengths(state)
         .into_iter()
         .any(|length| length >= MAX_RECORDS * COMPACTION_PERCENT / 100)
-        || serde_json::to_vec(state)
+        || serialise(state)
             .is_ok_and(|bytes| bytes.len() >= MAX_BYTES as usize * COMPACTION_PERCENT / 100)
 }
 
@@ -735,6 +765,97 @@ mod tests {
             .acknowledgement
             .is_none());
         assert!(journal.owned().is_ok());
+    }
+
+    /// What a journal at the edge of its cap writes when it compacts, and what it leaves on
+    /// disk when a commit is refused as full, with the instance masked.
+    fn near_full_files(path: CommitPath) -> (String, String) {
+        let (directory, mut journal, _) = boundary_fixture(MAX_BYTES as usize - 812);
+        journal.set_commit_path(path);
+        let file = directory.path().join("authority/journal.json");
+        journal.persist(State::clone(&journal.state)).unwrap();
+        let near = String::from_utf8(std::fs::read(&file).unwrap()).unwrap();
+        assert!(near.len() >= MAX_BYTES as usize * COMPACTION_PERCENT / 100);
+        journal.prune(at(200)).unwrap();
+        let compacted = String::from_utf8(std::fs::read(&file).unwrap()).unwrap();
+        assert!(compacted.len() < near.len(), "nothing compacted");
+        let instance = journal.instance().to_owned();
+
+        let (directory, mut full, _) = boundary_fixture(MAX_BYTES as usize - 20);
+        full.set_commit_path(path);
+        Arc::make_mut(&mut full.view.state)
+            .delegation_intents
+            .get_mut("old")
+            .unwrap()
+            .acknowledgement = None;
+        let file = directory.path().join("authority/journal.json");
+        let before = std::fs::read(&file).unwrap();
+        let next = State::clone(&full.state);
+        assert!(matches!(
+            full.commit_install(next.clone(), at(200), next),
+            Err(Error::Full)
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), before, "a refusal wrote");
+        assert!(!directory.path().join("authority/journal.next").exists());
+        assert!(!full.state.delegation_intents["old"]
+            .request
+            .grant
+            .is_empty());
+        assert!(full.owned().is_ok());
+        (
+            compacted.replace(&instance, "INSTANCE"),
+            String::from_utf8(before)
+                .unwrap()
+                .replace(full.instance(), "INSTANCE"),
+        )
+    }
+
+    #[test]
+    fn both_commit_paths_compact_and_refuse_alike_near_the_cap() {
+        let lean = near_full_files(CommitPath::Lean);
+        let legacy = near_full_files(CommitPath::Legacy);
+        assert!(lean.0 == legacy.0, "the compacted journals differ");
+        assert!(lean.1 == legacy.1, "the refused journals differ");
+    }
+
+    #[test]
+    fn capacity_at_agrees_with_the_serialising_checks_at_every_boundary() {
+        let base = state();
+        let sized = |target: usize| {
+            let mut sized = base.clone();
+            sized.uncertain_installations.insert(String::new());
+            let empty = serialise(&sized).unwrap().len();
+            sized.uncertain_installations.clear();
+            sized
+                .uncertain_installations
+                .insert("x".repeat(target - empty));
+            assert_eq!(serialise(&sized).unwrap().len(), target);
+            sized
+        };
+        let near = MAX_BYTES as usize * COMPACTION_PERCENT / 100;
+        let cap = MAX_BYTES as usize;
+        for target in [near - 1, near, near + 1, cap - 1, cap, cap + 1] {
+            let state = sized(target);
+            assert_eq!(
+                capacity_at(&state, target),
+                (near_capacity(&state), over_capacity(&state)),
+                "{target} bytes"
+            );
+        }
+        let near_records = MAX_RECORDS * COMPACTION_PERCENT / 100;
+        for records in [near_records - 1, near_records, MAX_RECORDS, MAX_RECORDS + 1] {
+            let mut full = base.clone();
+            for index in 0..records {
+                full.uncertain_installations.insert(format!("m{index}"));
+            }
+            let bytes = serialise(&full).unwrap().len();
+            assert_eq!(
+                capacity_at(&full, bytes),
+                (near_capacity(&full), over_capacity(&full)),
+                "{records} records"
+            );
+            assert_eq!(over_records(&full), records > MAX_RECORDS);
+        }
     }
 
     #[test]

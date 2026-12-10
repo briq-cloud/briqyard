@@ -154,7 +154,11 @@ impl Fixture {
     }
 }
 fn host(path: &Path, fixture: &Fixture) -> Journal {
-    let mut j = Journal::open(path, Role::Host("host-1".into())).unwrap();
+    host_as(path, fixture, CommitPath::selected())
+}
+
+fn host_as(path: &Path, fixture: &Fixture, commit_path: CommitPath) -> Journal {
+    let mut j = Journal::open_on(path, Role::Host("host-1".into()), commit_path).unwrap();
     let instance = j.instance().to_owned();
     j.fence(
         "authority-1",
