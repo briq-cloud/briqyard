@@ -3,7 +3,9 @@
 //! could place the namespace there again, and the reclaim.
 
 use super::placement_admission::{admit, both, create_under, fill};
-use super::placement_suspect::{config, refused_host, silent_host, suspect, two_hosts};
+use super::placement_suspect::{
+    at, config, refused_host, silent_host, slow_host, suspect, two_hosts,
+};
 use super::*;
 use serde_json::{json, Value};
 use std::time::Duration as Wait;
@@ -144,16 +146,38 @@ async fn the_probe_is_bounded_by_the_suspect_read() {
 }
 
 #[tokio::test]
-async fn a_host_whose_probe_is_in_flight_is_skipped_and_every_probe_is_registered() {
-    let (f, _ds) = fleet_with_daemons(2).await;
+async fn a_host_whose_probe_is_in_flight_is_skipped() {
+    let (f, ds) = fleet_with_daemons(2).await;
     f.st.reg.lock().unwrap().probing.insert("d1".into());
+    ds[0].stub.calls.lock().unwrap().clear();
     crate::vacate::probe_hosts(&f.st);
     eventually("d2 is probed", || {
-        f.st.busy_reads.lock().unwrap().contains_key("d2")
+        f.st.reg.lock().unwrap().probes.get("answered") == Some(&1)
     })
     .await;
-    assert!(!f.st.busy_reads.lock().unwrap().contains_key("d1"));
+    assert!(ds[0].stub.calls.lock().unwrap().is_empty());
     assert!(f.st.reg.lock().unwrap().probing.contains("d1"));
+}
+
+/// A probe does not stand for the read of ADR 0169 at admission: a host that went silent just
+/// after a probe tick is still found by the admission's own read of the host it lands on.
+#[tokio::test]
+async fn an_admission_after_a_probe_still_reads_the_host_it_lands_on() {
+    let f = fleet(config());
+    two_hosts(&f);
+    at(&f, "h1", slow_host(Wait::from_millis(0)).await);
+    at(&f, "h2", slow_host(Wait::from_millis(0)).await);
+    probe_once(&f.st).await;
+    assert!(!suspect(&f, "h1"));
+    assert!(
+        f.st.busy_reads.lock().unwrap().is_empty(),
+        "the probe registers no read"
+    );
+    at(&f, "h1", silent_host(false).await);
+    let (s, b) = admit(&f, "ns", "r1", both(&["bhs"])).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["host"], "h2", "{b}");
+    assert!(suspect(&f, "h1"));
 }
 
 #[tokio::test]
@@ -664,7 +688,7 @@ fn a_pin_to_the_vacated_host_is_refused_by_the_registry_itself() {
 }
 
 #[tokio::test]
-async fn a_report_from_the_vacated_host_neither_pins_nor_forgets_the_tombstone() {
+async fn a_report_from_the_vacated_host_neither_pins_nor_ends_the_tombstone_early() {
     let (f, _ds, _) = healed_world().await;
     let report = |namespaces: &[&str], at: chrono::DateTime<Utc>| {
         let mut reg = f.st.reg.lock().unwrap();
@@ -672,6 +696,7 @@ async fn a_report_from_the_vacated_host_neither_pins_nor_forgets_the_tombstone()
         h.namespaces = namespaces.iter().map(|n| n.to_string()).collect();
         reg.heartbeat(h, at);
     };
+    let made = tombstone(&f, "ns").unwrap().at;
     report(&["ns", "kept"], Utc::now());
     assert!(pinned(&f.st, "ns").is_none(), "not pinned again");
     assert_eq!(
@@ -680,20 +705,61 @@ async fn a_report_from_the_vacated_host_neither_pins_nor_forgets_the_tombstone()
         "its other namespaces are"
     );
     // Not cleaned yet: a report that omits it does not end the tombstone.
-    report(&["kept"], Utc::now());
+    report(&["kept"], made + chrono::Duration::seconds(2000));
     assert!(tombstone(&f, "ns").is_some());
-    // Cleaned: a report before that still lists it, one after that omits it ends it.
-    let done = Utc::now();
-    f.st.reg.lock().unwrap().reclaimed("ns", "d1", done);
-    report(&["ns", "kept"], done + chrono::Duration::seconds(1));
-    assert!(tombstone(&f, "ns").is_some(), "still listed");
-    report(&["kept"], done - chrono::Duration::seconds(1));
+    let done = made + chrono::Duration::seconds(1);
+    f.st.reg.lock().unwrap().reclaimed("ns", "d1", made, done);
+    // A report from before the clean, or one soon after it, does not end it.
+    report(&["kept"], done - chrono::Duration::milliseconds(500));
     assert!(
         tombstone(&f, "ns").is_some(),
         "a report from before the clean"
     );
-    report(&["kept"], done + chrono::Duration::seconds(2));
+    report(&["kept"], made + chrono::Duration::seconds(899));
+    assert!(
+        tombstone(&f, "ns").is_some(),
+        "the tombstone stands for a forward's time"
+    );
+    report(&["kept"], made + chrono::Duration::seconds(901));
     assert!(tombstone(&f, "ns").is_none());
+}
+
+#[tokio::test]
+async fn a_namespace_listed_again_after_the_clean_is_cleaned_again() {
+    let (f, ds, _id, url) = vacated_world().await;
+    heal(&f, "d1", &url);
+
+    probe_once(&f.st).await;
+    eventually("cleaned", || {
+        tombstone(&f, "ns").is_some_and(|t| t.reclaimed_at.is_some())
+    })
+    .await;
+    assert!(ds[0].stub.machines.lock().unwrap().is_empty());
+    // A create that reached the host late.
+    let late = ds[0].stub.add("ns", "late", 128);
+    tokio::time::sleep(Wait::from_millis(5)).await;
+    {
+        let mut reg = f.st.reg.lock().unwrap();
+        let mut h = reg.hosts["d1"].clone();
+        h.namespaces = vec!["ns".into()];
+        reg.heartbeat(h, Utc::now());
+        assert!(reg.vacated["ns"].reclaimed_at.is_none(), "owed again");
+        assert!(!reg.namespaces.contains_key("ns"), "and still not pinned");
+        assert_eq!(reg.unreclaimed("d1"), vec!["ns".to_string()]);
+        reg.reclaim_started.clear();
+    }
+    probe_once(&f.st).await;
+    eventually("cleaned again", || {
+        tombstone(&f, "ns").is_some_and(|t| t.reclaimed_at.is_some())
+    })
+    .await;
+    assert!(ds[0]
+        .stub
+        .machines
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|m| m.id != late.id));
 }
 
 #[tokio::test]
@@ -868,7 +934,10 @@ async fn a_probe_answer_cleans_the_returned_host_and_a_later_report_ends_the_tom
     let mut reg = f.st.reg.lock().unwrap();
     let mut h = reg.hosts["d1"].clone();
     h.namespaces = vec!["other".into()];
-    reg.heartbeat(h, Utc::now());
+    let made = reg.vacated["ns"].at;
+    reg.heartbeat(h.clone(), Utc::now());
+    assert!(!reg.vacated.is_empty(), "a forward's time has not passed");
+    reg.heartbeat(h, made + chrono::Duration::seconds(901));
     assert!(reg.vacated.is_empty());
 }
 
@@ -883,7 +952,7 @@ async fn a_clean_that_fails_is_tried_again_and_the_tombstone_stands() {
     assert!(tombstone(&f, "ns").unwrap().reclaimed_at.is_none());
     *ds[0].stub.list_answer.lock().unwrap() = None;
     // Not again within the pause.
-    f.st.reg.lock().unwrap().reclaims.clear();
+    f.st.reg.lock().unwrap().reclaim_started.clear();
     probe_once(&f.st).await;
     eventually("cleaned", || {
         tombstone(&f, "ns").is_some_and(|t| t.reclaimed_at.is_some())
@@ -956,4 +1025,259 @@ async fn vacate_needs_the_api_token_and_a_valid_body() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+}
+
+// What review found.
+
+fn ready<I: Iterator<Item = std::net::SocketAddr>>(
+    addresses: I,
+) -> std::future::Ready<std::io::Result<I>> {
+    std::future::ready(Ok(addresses))
+}
+
+#[tokio::test]
+async fn a_name_that_does_not_resolve_in_time_proves_nothing() {
+    let never = std::future::pending::<std::io::Result<std::vec::IntoIter<std::net::SocketAddr>>>();
+    let proof = crate::vacate::unreachable_at(never, Wait::from_millis(100)).await;
+    assert!(proof.is_err(), "{proof:?}");
+    let failed = std::future::ready(Err::<std::vec::IntoIter<std::net::SocketAddr>, _>(
+        std::io::Error::other("no such name"),
+    ));
+    assert!(
+        crate::vacate::unreachable_at(failed, Wait::from_millis(100))
+            .await
+            .is_err()
+    );
+    let none = ready(Vec::new().into_iter());
+    assert!(crate::vacate::unreachable_at(none, Wait::from_millis(100))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn every_address_of_the_name_must_refuse() {
+    let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = live.local_addr().unwrap();
+    let dead = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap()
+    };
+    let one =
+        crate::vacate::unreachable_at(ready(vec![dead].into_iter()), Wait::from_millis(500)).await;
+    assert!(one.is_ok(), "{one:?}");
+    for order in [vec![dead, live], vec![live, dead]] {
+        let proof =
+            crate::vacate::unreachable_at(ready(order.into_iter()), Wait::from_millis(500)).await;
+        assert!(
+            proof.is_err(),
+            "one address that answers is a host that is there: {proof:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_repeat_of_a_vacate_whose_save_failed_saves_before_it_answers() {
+    let (f, _ds) = fleet_with_daemons(2).await;
+    create(&f, "ns", "web").await;
+    cut(&f, "d1").await;
+    // The registry file cannot be replaced: a directory with something in it stands there.
+    let path = f.st.state_path.clone();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir_all(path.join("blocked")).unwrap();
+    let (s, b) = vacate(&f, "ns", "d1").await;
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (StatusCode::INTERNAL_SERVER_ERROR, Some("registry")),
+        "{b}"
+    );
+    assert!(tombstone(&f, "ns").is_some(), "made in memory");
+    std::fs::remove_dir_all(&path).unwrap();
+    let (s, b) = vacate(&f, "ns", "d1").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(
+        saved(&f.st).vacated.contains_key("ns"),
+        "on disk before the answer"
+    );
+}
+
+#[test]
+fn a_clean_runs_one_at_a_time_per_namespace() {
+    let mut reg = Registry::default();
+    let at = Utc::now();
+    reg.vacated.insert(
+        "ns".into(),
+        registry::Vacated {
+            host: "h1".into(),
+            at,
+            machines: vec![],
+            reclaimed_at: None,
+        },
+    );
+    let pause = Wait::from_secs(10);
+    assert_eq!(reg.start_reclaim("ns", pause), Some(at));
+    assert_eq!(reg.start_reclaim("ns", pause), None, "one is running");
+    assert_eq!(
+        reg.start_reclaim("ns", Wait::ZERO),
+        None,
+        "however long it runs"
+    );
+    reg.end_reclaim("ns");
+    assert_eq!(
+        reg.start_reclaim("ns", pause),
+        None,
+        "not again within the pause"
+    );
+    reg.reclaim_started.clear();
+    assert_eq!(reg.start_reclaim("ns", pause), Some(at));
+    assert_eq!(
+        reg.start_reclaim("other", pause),
+        None,
+        "no tombstone, no clean"
+    );
+}
+
+#[tokio::test]
+async fn a_clean_whose_tombstone_is_gone_or_new_deletes_nothing() {
+    let (f, ds, _id, url) = vacated_world().await;
+    heal(&f, "d1", &url);
+    let host = f.st.reg.lock().unwrap().hosts["d1"].clone();
+    let generation = tombstone(&f, "ns").unwrap().at;
+    // The tombstone ended and the namespace was placed on the host again.
+    let kept = ds[0].stub.add("ns", "new", 128);
+    ds[0].stub.calls.lock().unwrap().clear();
+    f.st.reg.lock().unwrap().vacated.clear();
+    let gone = crate::vacate::clean(&f.st, &host, "ns", generation).await;
+    assert!(gone.is_err(), "{gone:?}");
+    // A tombstone of a later vacate is not the one this clean was started for.
+    f.st.reg.lock().unwrap().vacated.insert(
+        "ns".into(),
+        registry::Vacated {
+            host: "d1".into(),
+            at: generation + chrono::Duration::seconds(1),
+            machines: vec![],
+            reclaimed_at: None,
+        },
+    );
+    let newer = crate::vacate::clean(&f.st, &host, "ns", generation).await;
+    assert!(newer.is_err(), "{newer:?}");
+    let calls = ds[0].stub.calls.lock().unwrap().clone();
+    assert!(!calls.iter().any(|c| c.starts_with("DELETE")), "{calls:?}");
+    assert!(ds[0]
+        .stub
+        .machines
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m.id == kept.id));
+}
+
+#[tokio::test]
+async fn forgetting_the_host_fences_a_clean_in_flight() {
+    let (f, ds, _id, url) = vacated_world().await;
+    heal(&f, "d1", &url);
+    let host = f.st.reg.lock().unwrap().hosts["d1"].clone();
+    let generation = tombstone(&f, "ns").unwrap().at;
+    f.st.reg.lock().unwrap().forget("d1");
+    ds[0].stub.calls.lock().unwrap().clear();
+    assert!(crate::vacate::clean(&f.st, &host, "ns", generation)
+        .await
+        .is_err());
+    assert!(!ds[0]
+        .stub
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.starts_with("DELETE")));
+}
+
+#[tokio::test]
+async fn host_scoped_events_and_egress_signals_leave_out_the_vacated_namespace() {
+    let (f, ds, id) = healed_world().await;
+    ds[0].stub.log(1, "ns", "started");
+    ds[0].stub.log(2, "other", "started");
+    let signal = |namespace: &str| api::RaisedEgressSignal {
+        machine_id: if namespace == "ns" {
+            id.clone()
+        } else {
+            "m_other".into()
+        },
+        namespace: namespace.into(),
+        signal: "volume".into(),
+        raised_seq: 1,
+        raised_at: Utc::now(),
+        data: json!({}),
+    };
+    ds[0]
+        .stub
+        .raised
+        .lock()
+        .unwrap()
+        .extend([signal("ns"), signal("other")]);
+    let (s, page) = get(&f, "/v1/events?host=d1").await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let names: Vec<&str> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["namespace"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["other"], "{page}");
+    let (s, page) = get(&f, "/v1/egress-signals?host=d1").await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let names: Vec<&str> = page["raised"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["namespace"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["other"], "{page}");
+    // A stream cannot be filtered.
+    let (s, b) = get(&f, "/v1/events?host=d1&watch=true").await;
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (StatusCode::CONFLICT, Some("vacated")),
+        "{b}"
+    );
+    // The other host is read as before.
+    let (s, _) = get(&f, "/v1/events?host=d2").await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_machine_answered_after_its_namespace_was_vacated_is_not_indexed_to_the_host() {
+    let (f, ds) = fleet_with_daemons(2).await;
+    let st = f.st.clone();
+    *ds[0].stub.on_create.lock().unwrap() = Some(Box::new(move || {
+        st.reg.lock().unwrap().vacate("ns", "d1", Utc::now());
+    }));
+    let (s, m) = create(&f, "ns", "web").await;
+    assert_eq!(s, StatusCode::CREATED, "{m}");
+    let id = m["id"].as_str().unwrap();
+    let reg = f.st.reg.lock().unwrap();
+    assert!(
+        !reg.machines.contains_key(id),
+        "never indexed to the host again"
+    );
+    assert!(
+        reg.vacated["ns"].machines.iter().any(|m| m == id),
+        "the tombstone names it"
+    );
+    drop(reg);
+    let (s, b) = get(&f, &format!("/v1/machines/{id}")).await;
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (StatusCode::GONE, Some("vacated")),
+        "{b}"
+    );
+}
+
+#[tokio::test]
+async fn a_create_with_published_ports_is_not_a_plain_first_create() {
+    let (f, _ds) = fleet_with_daemons(2).await;
+    let mut body = create_body("ns", "web", 256);
+    body["ports"] = json!([80]);
+    let (s, _, b) = call(&f.st, "POST", "/v1/machines", "api", Some(body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert!(first(&f, "ns").is_none());
 }

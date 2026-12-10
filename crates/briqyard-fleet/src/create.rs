@@ -14,12 +14,11 @@ pub(super) struct Held<'a> {
 }
 
 impl Held<'_> {
-    pub(super) fn made(mut self) {
-        self.st
-            .reg
-            .lock()
-            .unwrap()
-            .made(&self.host, self.id, Utc::now());
+    /// The host made the machine, noted in `reg`, which the caller holds: the hold and what the
+    /// caller then writes of the machine are one step to anyone else (a vacate refuses while a
+    /// create is unanswered, and finds the machine's id once it is).
+    pub(super) fn made(mut self, reg: &mut Registry) {
+        reg.made(&self.host, self.id, Utc::now());
         // Ids start at 1: nothing left to release.
         self.id = 0;
     }
@@ -27,6 +26,11 @@ impl Held<'_> {
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
+        // Ids start at 1: 0 is a hold the host made, with nothing to release (and the caller of
+        // `made` may still hold the registry).
+        if self.id == 0 {
+            return;
+        }
         if let Ok(mut reg) = self.st.reg.lock() {
             reg.release(&self.host, self.id);
         }
@@ -353,7 +357,9 @@ async fn create(
                 && req.restore.is_none()
                 && req.template_build.is_none()
                 && !needs_lineage
-                && !needs.gateway_policy;
+                && !needs.gateway_policy
+                && req.ports.is_empty()
+                && req.clone_hooks.is_none();
             let chosen = exact
                 .as_ref()
                 .map(|e| e.host.clone())
@@ -481,10 +487,10 @@ async fn create(
     }
     let (parts, data) = read(resp).await;
     if parts.status.is_success() {
-        hold.made();
         let machine = serde_json::from_slice::<api::Machine>(&data);
         {
             let mut reg = st.reg.lock().unwrap();
+            hold.made(&mut reg);
             if let Some(exact) = &exact {
                 let m = machine
                     .as_ref()
@@ -514,7 +520,9 @@ async fn create(
                 if m.namespace == req.namespace && api::valid_id(&m.id) {
                     reg.note_first_machine(&req.namespace, &host.id, &m.id);
                 }
-                reg.machines.insert(m.id, host.id.clone());
+                // Vacated while this create was answered: the machine is the tombstone's, never
+                // indexed to the host again.
+                reg.index_machine(&m.id, &req.namespace, &host.id);
             }
         }
         // The machine exists: its answer is the caller's, whatever this write does.

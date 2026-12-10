@@ -590,7 +590,7 @@ A repeat for the same host answers `200` again. The fleet then refuses to place 
 (creates, gateway, quota, moves, admissions), ignores what the host reports of it, leaves it out of every
 list, never asks the host about it, and answers `410 vacated` for the machine ids it knew there. When the
 host answers a read of the fleet again, the fleet deletes the namespace's machines on it and the namespace;
-the record is dropped once a report from the host, received after that, no longer lists the namespace, or
-when the host is forgotten. If the host was cut off rather than dead, the first boot of the image may have run
+the record is dropped once a report from the host, received after that, no longer lists the namespace and
+15 minutes have passed since the vacate, or when the host is forgotten. A namespace the host lists again is cleaned again. If the host was cut off rather than dead, the first boot of the image may have run
 there until then. `placement.probe_ms` (1000; 0 turns it off) reads every host that takes calls,
 `briqyard_fleet_host_probes_total{result}` counts the reads.

@@ -329,7 +329,7 @@ pub(super) async fn put_on_namespace(
         }
     }
     if parts.status.is_success() {
-        hold.made();
+        hold.made(&mut st.reg.lock().unwrap());
         return Ok(Response::from_parts(
             parts,
             Body::from(with_host(data, &host.id)),

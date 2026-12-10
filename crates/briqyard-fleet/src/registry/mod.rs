@@ -602,9 +602,11 @@ pub struct Registry {
     /// Hosts whose probe is in flight.
     #[serde(skip)]
     pub probing: std::collections::HashSet<String>,
-    /// When the reclaim of a vacated namespace last started.
+    /// Vacated namespaces whose host is being cleaned now, and when each clean last started.
     #[serde(skip)]
-    pub reclaims: HashMap<String, std::time::Instant>,
+    pub reclaiming: std::collections::HashSet<String>,
+    #[serde(skip)]
+    pub reclaim_started: HashMap<String, std::time::Instant>,
 }
 
 /// A plain first create (no admission, seed, lineage, enrollment, gateway, source or move), kept

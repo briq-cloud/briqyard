@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// How long a tombstone stands whatever the host's reports say: as long as a forward is given.
+pub const TOMBSTONE_FLOOR: Duration = Duration::seconds(900);
+
 impl Registry {
     /// Records that a plain first create pinned `namespace` to `host` at its current version.
     pub fn note_first_create(&mut self, namespace: &str, host: &str, now: DateTime<Utc>) {
@@ -40,6 +43,21 @@ impl Registry {
             .iter()
             .find(|(_, v)| v.machines.iter().any(|m| m == machine))
             .map(|(namespace, _)| namespace.as_str())
+    }
+
+    /// Indexes a machine `host` made in `namespace`, unless the namespace was vacated from the
+    /// host meanwhile: then the tombstone names the machine, so it answers 410 and is cleaned.
+    pub fn index_machine(&mut self, machine: &str, namespace: &str, host: &str) {
+        match self.vacated.get_mut(namespace).filter(|v| v.host == host) {
+            Some(v) => {
+                if !v.machines.iter().any(|m| m == machine) {
+                    v.machines.push(machine.into());
+                }
+            }
+            None => {
+                self.machines.insert(machine.into(), host.into());
+            }
+        }
     }
 
     /// Whether `machine` is one the fleet knew of a namespace vacated from `host`.
@@ -149,40 +167,75 @@ impl Registry {
         out
     }
 
-    /// Notes that the fleet deleted `namespace`'s machines and the namespace itself on `host`.
-    pub fn reclaimed(&mut self, namespace: &str, host: &str, now: DateTime<Utc>) {
-        if let Some(v) = self
-            .vacated
-            .get_mut(namespace)
-            .filter(|v| v.host == host && v.reclaimed_at.is_none())
-        {
-            v.reclaimed_at = Some(now);
-        }
-    }
-
-    /// Whether a reclaim of `namespace` may start: none began within `within`.
-    pub fn may_reclaim(&mut self, namespace: &str, within: std::time::Duration) -> bool {
-        let now = std::time::Instant::now();
-        let due = self
-            .reclaims
+    /// Whether the tombstone `namespace` has now is the one made at `generation` for `host`, not
+    /// yet cleaned: a clean checks it right before each delete, so one that outlived its
+    /// tombstone (cleaned by another, dropped, the host forgotten) deletes nothing.
+    pub fn reclaim_current(&self, namespace: &str, host: &str, generation: DateTime<Utc>) -> bool {
+        self.vacated
             .get(namespace)
-            .is_none_or(|at| now.duration_since(*at) >= within);
-        if due {
-            self.reclaims.insert(namespace.into(), now);
-        }
-        due
+            .is_some_and(|v| v.host == host && v.at == generation && v.reclaimed_at.is_none())
     }
 
-    /// Drops what a report from `host`, received at `at`, shows is over: the tombstone of a
-    /// namespace the fleet cleaned the host of and the host no longer lists.
+    /// Notes that the fleet deleted `namespace`'s machines and the namespace itself on `host`.
+    pub fn reclaimed(
+        &mut self,
+        namespace: &str,
+        host: &str,
+        generation: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) {
+        if self.reclaim_current(namespace, host, generation) {
+            if let Some(v) = self.vacated.get_mut(namespace) {
+                v.reclaimed_at = Some(now);
+            }
+        }
+    }
+
+    /// Starts the clean of `namespace`'s tombstone when none runs and none started within
+    /// `within`: the tombstone's generation to clean for. One at a time per namespace, whatever
+    /// a clean's duration.
+    pub fn start_reclaim(
+        &mut self,
+        namespace: &str,
+        within: std::time::Duration,
+    ) -> Option<DateTime<Utc>> {
+        let generation = self.vacated.get(namespace)?.at;
+        let now = std::time::Instant::now();
+        let due = !self.reclaiming.contains(namespace)
+            && self
+                .reclaim_started
+                .get(namespace)
+                .is_none_or(|at| now.duration_since(*at) >= within);
+        due.then(|| {
+            self.reclaiming.insert(namespace.into());
+            self.reclaim_started.insert(namespace.into(), now);
+            generation
+        })
+    }
+
+    /// The clean of `namespace` is over, whatever it came to.
+    pub fn end_reclaim(&mut self, namespace: &str) {
+        self.reclaiming.remove(namespace);
+    }
+
+    /// What a report from `host`, received at `at`, says of its tombstones. A namespace it still
+    /// lists after the clean is back (a create that reached the host late): the clean is owed
+    /// again. One it omits ends the tombstone, once the tombstone is `TOMBSTONE_FLOOR` old: a
+    /// create blocked on the host for a pull may still land, and a retry of the caller's may
+    /// still ask for the machine.
     pub(super) fn settle_vacated(&mut self, host: &str, listed: &[String], at: DateTime<Utc>) {
         self.vacated.retain(|namespace, v| {
-            v.host != host
-                || !v.reclaimed_at.is_some_and(|done| done < at)
-                || listed.contains(namespace)
+            if v.host != host {
+                return true;
+            }
+            let cleaned = v.reclaimed_at.is_some_and(|done| done < at);
+            if cleaned && listed.contains(namespace) {
+                v.reclaimed_at = None;
+            }
+            !cleaned || listed.contains(namespace) || at - v.at < TOMBSTONE_FLOOR
         });
         let vacated = &self.vacated;
-        self.reclaims
+        self.reclaim_started
             .retain(|namespace, _| vacated.contains_key(namespace));
     }
 

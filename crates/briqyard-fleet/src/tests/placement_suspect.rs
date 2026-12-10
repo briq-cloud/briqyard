@@ -42,7 +42,7 @@ pub(super) async fn silent_host(answer_first: bool) -> String {
 }
 
 /// A host that answers every request with `{}` after `delay`: a far host on a cold connection.
-async fn slow_host(delay: Wait) -> String {
+pub(super) async fn slow_host(delay: Wait) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {

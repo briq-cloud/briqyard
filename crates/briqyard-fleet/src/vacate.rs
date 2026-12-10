@@ -3,6 +3,7 @@
 //! the reclaim that cleans that host when it answers again.
 
 use super::*;
+use chrono::DateTime;
 use registry::{Vacatable, VacateRefusal};
 
 /// What a namespace placed on a host it was vacated from answers: nothing puts it back.
@@ -58,11 +59,6 @@ pub(super) fn probe_hosts(st: &Arc<AppState>) {
 
 async fn probe(st: Arc<AppState>, host: HostRec) {
     let within = std::time::Duration::from_millis(st.cfg.placement.suspect_read_ms);
-    // The read of the same host in the next second is this one's.
-    st.busy_reads
-        .lock()
-        .unwrap()
-        .insert(host.id.clone(), std::time::Instant::now());
     let answered = crate::locate::refresh_within(&st, &host, within, "probe").await;
     let owed = {
         let mut reg = st.reg.lock().unwrap();
@@ -79,13 +75,13 @@ async fn probe(st: Arc<AppState>, host: HostRec) {
         }
     };
     for namespace in owed {
-        let due = st
+        let generation = st
             .reg
             .lock()
             .unwrap()
-            .may_reclaim(&namespace, RECLAIM_EVERY);
-        if due {
-            tokio::spawn(reclaim(st.clone(), host.clone(), namespace));
+            .start_reclaim(&namespace, RECLAIM_EVERY);
+        if let Some(generation) = generation {
+            tokio::spawn(reclaim(st.clone(), host.clone(), namespace, generation));
         }
     }
 }
@@ -98,14 +94,15 @@ const RECLAIM_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
 /// Deletes what the host holds of a namespace vacated from it: its machines, then the namespace.
 /// Run once the fleet got an answer from the host itself, not a heartbeat (which can arrive
 /// under a one-way cut). The tombstone stays until a report from the host omits the namespace.
-async fn reclaim(st: Arc<AppState>, host: HostRec, namespace: String) {
-    let done = tokio::time::timeout(RECLAIM_BOUND, clean(&st, &host, &namespace)).await;
+async fn reclaim(st: Arc<AppState>, host: HostRec, namespace: String, generation: DateTime<Utc>) {
+    let done = tokio::time::timeout(RECLAIM_BOUND, clean(&st, &host, &namespace, generation)).await;
+    st.reg.lock().unwrap().end_reclaim(&namespace);
     match done {
         Ok(Ok(())) => {
             st.reg
                 .lock()
                 .unwrap()
-                .reclaimed(&namespace, &host.id, Utc::now());
+                .reclaimed(&namespace, &host.id, generation, Utc::now());
             st.save_after_host().await;
             tracing::info!(namespace, host = host.id, "vacated namespace cleaned");
         }
@@ -120,7 +117,20 @@ async fn reclaim(st: Arc<AppState>, host: HostRec, namespace: String) {
     }
 }
 
-async fn clean(st: &AppState, host: &HostRec, namespace: &str) -> Result<(), String> {
+/// Deletes right before each call only while the tombstone it cleans for is the one standing: a
+/// namespace placed on the host again after its tombstone ended is never deleted by a late clean.
+pub(super) async fn clean(
+    st: &AppState,
+    host: &HostRec,
+    namespace: &str,
+    generation: DateTime<Utc>,
+) -> Result<(), String> {
+    let current = || {
+        st.reg
+            .lock()
+            .unwrap()
+            .reclaim_current(namespace, &host.id, generation)
+    };
     let none = HeaderMap::new();
     let listed = forward(
         st,
@@ -141,11 +151,17 @@ async fn clean(st: &AppState, host: &HostRec, namespace: &str) -> Result<(), Str
         if !api::valid_id(id) {
             continue;
         }
+        if !current() {
+            return Err("its tombstone is gone".into());
+        }
         let path = format!("/v1/machines/{id}");
         let resp = forward(st, host, Method::DELETE, &path, &none, Bytes::new()).await;
         if !resp.status().is_success() && resp.status() != StatusCode::NOT_FOUND {
             return Err(format!("delete machine {id}: {}", resp.status()));
         }
+    }
+    if !current() {
+        return Err("its tombstone is gone".into());
     }
     let path = format!("/v1/namespaces/{namespace}");
     let resp = forward(st, host, Method::DELETE, &path, &none, Bytes::new()).await;
@@ -191,6 +207,7 @@ pub(super) async fn vacate_namespace(
         check(&reg, &id, &host, window)?
     };
     if found == Vacatable::Done {
+        st.save().await.map_err(registry_error)?;
         return Ok(vacated_answer(&host));
     }
     let record = st
@@ -214,17 +231,15 @@ pub(super) async fn vacate_namespace(
     {
         let mut reg = st.reg.lock().unwrap();
         // The proof took time: the namespace and the host are checked again.
-        if check(&reg, &id, &host, window)? == Vacatable::Done {
-            drop(reg);
-            return Ok(vacated_answer(&host));
+        if check(&reg, &id, &host, window)? == Vacatable::Now {
+            if !reg.hosts.get(&host).is_some_and(|h| h.suspect) {
+                return Err(refuse(
+                    "host_reachable",
+                    format!("host {host} answered while it was being proven unreachable"),
+                ));
+            }
+            reg.vacate(&id, &host, Utc::now());
         }
-        if !reg.hosts.get(&host).is_some_and(|h| h.suspect) {
-            return Err(refuse(
-                "host_reachable",
-                format!("host {host} answered while it was being proven unreachable"),
-            ));
-        }
-        reg.vacate(&id, &host, Utc::now());
     }
     st.save().await.map_err(registry_error)?;
     Ok(vacated_answer(&host))
@@ -249,15 +264,15 @@ fn check(
         })
 }
 
-/// A new TCP connection to `url` that fails now: refused, unreachable, or no SYN-ACK within
-/// `bound`. A kernel's verdict that does not depend on the host's load; a slow or unanswered
-/// read is not proof (`locate::refresh`). Any other failure (a name that does not resolve, a
-/// URL without a port) proves nothing.
+/// A new TCP connection to `url` that fails now, to every address its name resolves to: refused,
+/// unreachable, or no SYN-ACK within `bound`. A kernel's verdict that does not depend on the
+/// host's load; a slow or unanswered read is not proof (`locate::refresh`). Resolving the name
+/// comes first and has its own bound: a name that does not resolve in time proves nothing, as
+/// does any other failure.
 pub(super) async fn unreachable_by_connect(
     url: &str,
     bound: std::time::Duration,
 ) -> Result<(), String> {
-    use std::io::ErrorKind::*;
     let target = reqwest::Url::parse(url)
         .ok()
         .and_then(|u| {
@@ -267,26 +282,54 @@ pub(super) async fn unreachable_by_connect(
             ))
         })
         .ok_or_else(|| format!("{url}: no address to connect to"))?;
-    match tokio::time::timeout(bound, tokio::net::TcpStream::connect(target)).await {
-        Err(_) => Ok(()),
-        Ok(Ok(_)) => Err("accepts a new connection".into()),
-        Ok(Err(e))
-            if matches!(
-                e.kind(),
-                ConnectionRefused
-                    | HostUnreachable
-                    | NetworkUnreachable
-                    | TimedOut
-                    | ConnectionReset
-                    | ConnectionAborted
-            ) =>
-        {
-            Ok(())
+    unreachable_at(tokio::net::lookup_host(target), bound).await
+}
+
+pub(super) async fn unreachable_at<I>(
+    resolve: impl std::future::Future<Output = std::io::Result<I>>,
+    bound: std::time::Duration,
+) -> Result<(), String>
+where
+    I: Iterator<Item = std::net::SocketAddr>,
+{
+    use std::io::ErrorKind::*;
+    let addresses: Vec<_> = match tokio::time::timeout(bound, resolve).await {
+        Err(_) => return Err("its name did not resolve in time, which proves nothing".into()),
+        Ok(Err(e)) => {
+            return Err(format!(
+                "its name did not resolve, which proves nothing: {e}"
+            ))
         }
-        Ok(Err(e)) => Err(format!(
-            "a new connection failed, which proves nothing: {e}"
-        )),
+        Ok(Ok(found)) => found.collect(),
+    };
+    if addresses.is_empty() {
+        return Err("its name resolves to no address, which proves nothing".into());
     }
+    let attempts = addresses
+        .into_iter()
+        .map(|address| tokio::time::timeout(bound, tokio::net::TcpStream::connect(address)));
+    for attempt in futures::future::join_all(attempts).await {
+        match attempt {
+            Err(_) => {}
+            Ok(Ok(_)) => return Err("accepts a new connection".into()),
+            Ok(Err(e))
+                if matches!(
+                    e.kind(),
+                    ConnectionRefused
+                        | HostUnreachable
+                        | NetworkUnreachable
+                        | TimedOut
+                        | ConnectionReset
+                        | ConnectionAborted
+                ) => {}
+            Ok(Err(e)) => {
+                return Err(format!(
+                    "a new connection failed, which proves nothing: {e}"
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A machine id of a vacated namespace answers 410, never a 404 that reads as "gone for good".

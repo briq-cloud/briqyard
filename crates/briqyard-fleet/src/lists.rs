@@ -310,13 +310,24 @@ pub(super) async fn egress_signals(
         .find(|host| &host.id == id);
     match host {
         Some(host) => {
-            forward(
+            let resp = forward(
                 &st,
                 &host,
                 Method::GET,
                 "/v1/egress-signals",
                 &headers,
                 Bytes::new(),
+            )
+            .await;
+            without_vacated(
+                &st,
+                &host.id,
+                resp,
+                |reg, host, mut page: api::EgressSignals| {
+                    page.raised
+                        .retain(|s| !reg.vacated_item(host, &s.namespace, &s.machine_id));
+                    page
+                },
             )
             .await
         }
@@ -392,10 +403,62 @@ pub(super) async fn events(
         (None, None, None) => return events_of_every_host(&st, &headers, &uri, q).await,
     };
     match host {
-        Ok(h) if q.watch => forward_watch(&st, &h, &path, &headers).await,
-        Ok(h) => forward(&st, &h, Method::GET, &path, &headers, Bytes::new()).await,
+        Ok(h) if q.watch => {
+            // A stream cannot be filtered: it is not offered of a host that holds a namespace
+            // vacated from it.
+            let holds = st
+                .reg
+                .lock()
+                .unwrap()
+                .vacated
+                .values()
+                .any(|v| v.host == h.id);
+            if holds {
+                return err(
+                    StatusCode::CONFLICT,
+                    "vacated",
+                    format!("host {} holds namespaces vacated from it: read its events, or watch a namespace", h.id),
+                )
+                .into_response();
+            }
+            forward_watch(&st, &h, &path, &headers).await
+        }
+        Ok(h) => {
+            let resp = forward(&st, &h, Method::GET, &path, &headers, Bytes::new()).await;
+            without_vacated(&st, &h.id, resp, |reg, host, mut page: api::EventsPage| {
+                page.events
+                    .retain(|e| !reg.vacated_item(host, &e.namespace, &e.machine_id));
+                page
+            })
+            .await
+        }
         Err(refused) => refused.into_response(),
     }
+}
+
+/// A host's answer with what belongs to a namespace vacated from it taken out by `filter`.
+async fn without_vacated<T>(
+    st: &AppState,
+    host: &str,
+    resp: Response,
+    filter: impl FnOnce(&Registry, &str, T) -> T,
+) -> Response
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    if !resp.status().is_success() {
+        return resp;
+    }
+    let (mut parts, data) = read(resp).await;
+    let data = match serde_json::from_slice::<T>(&data) {
+        Ok(page) => {
+            let page = filter(&st.reg.lock().unwrap(), host, page);
+            parts.headers.remove(header::CONTENT_LENGTH);
+            Bytes::from(serde_json::to_vec(&page).expect("a page serializes"))
+        }
+        Err(_) => data,
+    };
+    Response::from_parts(parts, Body::from(data))
 }
 
 /// A fleet-wide cursor, `<host>:<seq>,…`, as each host's seq; a host it does not name reads
