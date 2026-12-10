@@ -87,7 +87,7 @@ Add up to 3 s for the vacate's connect proof. The worst case, a create waiting f
 
 ## What a customer sees
 
-- A create whose host vanishes finishes on another host of the region, about 5 to 17 s later than usual, with the same briq id. Today it hangs, then fails.
+- A create whose host vanishes finishes on another host of the region, about 5 to 21 s later than usual, with the same briq id. Today it hangs, then fails.
 - **At-least-once first boot.** If the host was cut off rather than dead, the image's first boot may also have run there until the host rejoins. The fleet then wipes it. This is what a client retrying after a timeout causes. The docs say so.
 - **Billing:** unchanged. One row is billed once. The cut-off copy is ours to pay for until it is reclaimed.
 - **API contract:** no request or response shape changes. The host a briq lands on can differ from the first one tried.
