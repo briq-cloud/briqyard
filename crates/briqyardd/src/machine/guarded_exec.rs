@@ -781,7 +781,7 @@ impl GuardedManager {
             self.pin_execution_receipt(&bundle.permit().admission, &bundle.grant().idle.admission)?;
         ledger
             .consume(&bundle, execution_clock(clock_uncertainty_seconds)?)
-            .map_err(|_| MError::Conflict("execution admission refused; query status".into()))?;
+            .map_err(super::execution_resources::admission_refused)?;
         let operation_deadline = initial_active.as_ref().map(|(_, _, deadline)| *deadline);
         if let Some((binding, protection, _)) = initial_active {
             ledger
@@ -793,6 +793,7 @@ impl GuardedManager {
                 )
                 .map_err(|_| invalid("consumed operation persistence unresolved"))?;
         }
+        super::execution_resources::warn_journal_capacity(&ledger);
         let in_use = entries
             .iter()
             .map(|e| InUse::new(e.clone()))

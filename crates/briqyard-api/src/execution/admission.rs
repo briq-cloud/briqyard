@@ -14,6 +14,7 @@ use compaction::{compact_authority, near_capacity, over_capacity};
 use storage::read_state;
 use storage::read_state_size;
 mod compaction;
+mod host_retirement;
 mod retirement;
 pub use active::{ActiveOperation, ActivePhase};
 mod authority_install;

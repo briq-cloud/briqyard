@@ -863,3 +863,6 @@ fn incompatible_journal_evidence_is_refused_without_rewrite() {
 
 #[path = "active_tests.rs"]
 mod active_tests;
+
+#[path = "host_retirement_tests.rs"]
+mod host_retirement_tests;

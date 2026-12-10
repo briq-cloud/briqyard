@@ -105,6 +105,7 @@ fn near_capacity_journal(path: &std::path::Path) -> (Journal, HostRegistration) 
     next["fences"][&current.authority] = serde_json::to_value(&current.epoch).unwrap();
     next["clock_floor"] = serde_json::json!(crate::api::execution::test_fixtures::CLOCK.now);
     let mut padded = permit.clone();
+    padded.exp = 4_102_444_800;
     let allocation = padded.allocations[0].clone();
     padded.allocations = (0..access::MAX_ALLOCATIONS)
         .map(|n| access::AllocationRef {

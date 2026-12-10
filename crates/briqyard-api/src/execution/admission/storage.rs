@@ -232,6 +232,11 @@ impl Journal {
                     reserve.map(|reserve| retirement::retire(&reserve, earliest).0),
                 )
             }
+            Some(clock) if matches!(next.role, Role::Host(_)) => {
+                let mut next = next;
+                host_retirement::retire(&mut next, clock);
+                (next, reserve)
+            }
             _ => (next, reserve),
         };
         if matches!(next.role, Role::Authority(_))
