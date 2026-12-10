@@ -450,7 +450,7 @@ impl Fixture {
         });
         let service = Protected {
             verifier: issuer.authority_verifier().unwrap(),
-            issuer: Issuer(tokio::sync::Mutex::new(issuer)),
+            issuer: Issuer::new(issuer),
             plan,
             plan_hash,
             proc: ap,

@@ -194,7 +194,7 @@ impl Protected {
             return Err(Error::Binding);
         }
         Ok(Self {
-            issuer: Issuer(tokio::sync::Mutex::new(issuer)),
+            issuer: Issuer::new(issuer),
             verifier,
             plan: start.plan,
             plan_hash: start.plan_hash,

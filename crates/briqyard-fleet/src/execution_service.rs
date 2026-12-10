@@ -19,8 +19,8 @@ use briqyard_api::execution::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{sync::Arc, time::Instant};
-use tokio::sync::{Mutex, MutexGuard};
 
+pub(crate) mod priority;
 pub(crate) mod protected;
 pub(crate) mod renewal;
 
@@ -54,45 +54,61 @@ impl TrustConfig {
 
 /// The issuer behind the write lock. Releasing the guard publishes what the action
 /// committed, so a read sees the state before the action or after it, never between.
-struct Issuer(Mutex<briqyard_api::execution::DurableIssuer>);
+struct Issuer(priority::Prioritised<briqyard_api::execution::DurableIssuer>);
 impl Issuer {
+    fn new(issuer: briqyard_api::execution::DurableIssuer) -> Self {
+        Self(priority::Prioritised::new(issuer, None))
+    }
+    /// exec steps go ahead of grant steps, a grant step waiting at
+    /// most `defer`. `None` is the plain FIFO lock.
+    fn with_exec_priority(
+        issuer: briqyard_api::execution::DurableIssuer,
+        defer: Option<std::time::Duration>,
+    ) -> Self {
+        Self(priority::Prioritised::new(issuer, defer))
+    }
     async fn lock(&self) -> Held<'_> {
+        self.lock_as(priority::Class::Normal).await
+    }
+    async fn lock_as(&self, class: priority::Class) -> Held<'_> {
+        let (admission, deferral) = self.0.admit(class).await;
+        crate::execution_timing::deferred(deferral);
         let mut queued = crate::execution_timing::queue();
-        let guard = self.0.lock().await;
+        let locked = self.0.lock(admission).await;
         let acquired = queued.acquired();
         Held {
-            commits: guard.commit_stats(),
-            guard,
+            commits: locked.guard.commit_stats(),
+            locked,
             acquired,
         }
     }
 }
 struct Held<'a> {
-    guard: MutexGuard<'a, briqyard_api::execution::DurableIssuer>,
+    locked: priority::Locked<'a, 'a, briqyard_api::execution::DurableIssuer>,
     acquired: Instant,
     commits: briqyard_api::execution::admission::CommitStats,
 }
 impl std::ops::Deref for Held<'_> {
     type Target = briqyard_api::execution::DurableIssuer;
     fn deref(&self) -> &Self::Target {
-        &self.guard
+        &self.locked.guard
     }
 }
 impl std::ops::DerefMut for Held<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
+        &mut self.locked.guard
     }
 }
 impl Drop for Held<'_> {
     /// Runs before the inner guard releases the lock, on success, refusal and early return.
     fn drop(&mut self) {
-        self.guard.publish();
-        if let Some(percent) = self.guard.capacity_warning() {
+        self.locked.guard.publish();
+        if let Some(percent) = self.locked.guard.capacity_warning() {
             tracing::warn!(target: "execution_journal", diagnostic = "execution_journal", percent, "execution journal near capacity after retirement");
         }
         crate::execution_timing::unlocked(
             self.acquired.elapsed(),
-            self.guard.commit_stats().since(self.commits),
+            self.locked.guard.commit_stats().since(self.commits),
         );
     }
 }
@@ -213,8 +229,12 @@ pub(super) fn router_with_continuation(
     {
         return Err("invalid authority configuration");
     }
+    let defer = priority::defer_from_env();
+    if let Some(defer) = defer {
+        tracing::info!(target: "execution_journal", diagnostic = "execution_priority", defer_ms = defer.as_millis() as u64, "prototype: exec steps go ahead of grant steps on the issuer lock");
+    }
     let state = Arc::new(Service {
-        issuer: Issuer(Mutex::new(issuer)),
+        issuer: Issuer::with_exec_priority(issuer, defer),
         reader,
         authority,
         authority_epoch,
@@ -516,7 +536,13 @@ async fn run(
     if let Some(reply) = read_only(service, action, body)? {
         return Ok(reply);
     }
-    let mut issuer = service.issuer.lock().await;
+    let mut issuer = service
+        .issuer
+        .lock_as(match action {
+            "discover" | "ownership" | "protect" | "delegation" => priority::Class::Grant,
+            _ => priority::Class::Normal,
+        })
+        .await;
     let host_id = &service.host_id;
     let mut installer = Installer {
         journal: issuer.installation_journal(),
@@ -698,7 +724,7 @@ fn read_only(
 }
 
 async fn execute(service: &Service, dto: Execution) -> Result<serde_json::Value, StatusCode> {
-    let mut issuer = service.issuer.lock().await;
+    let mut issuer = service.issuer.lock_as(priority::Class::Exec).await;
     let prepared = Coordinator {
         issuer: &mut issuer,
         host: &service.host,
@@ -759,7 +785,7 @@ async fn execute(service: &Service, dto: Execution) -> Result<serde_json::Value,
                     .await
             };
             crate::execution_timing::segment("exec_finish");
-            issuer = service.issuer.lock().await;
+            issuer = service.issuer.lock_as(priority::Class::Exec).await;
             Coordinator {
                 issuer: &mut issuer,
                 host: &service.host,
