@@ -304,10 +304,19 @@ impl Journal {
         if !matches!(next.role, Role::Authority(_)) {
             return self.persist(next);
         }
-        let started = Instant::now();
+        let mut started = Instant::now();
         let bytes = serialise(&next).map_err(|_| Error::Full)?;
         let (near, over) = capacity_at(&next, bytes.len());
-        if near || over || reserve.as_ref().is_some_and(over_capacity) {
+        let reserve_over = match reserve.as_ref() {
+            Some(reserve) if !near && !over => {
+                let checking = Instant::now();
+                let reserve_over = over_capacity(reserve);
+                started += checking.elapsed();
+                reserve_over
+            }
+            _ => false,
+        };
+        if near || over || reserve_over {
             let Some(clock) = clock else {
                 return if over {
                     Err(Error::Full)

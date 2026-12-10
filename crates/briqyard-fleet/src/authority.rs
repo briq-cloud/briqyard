@@ -224,7 +224,7 @@ pub(super) async fn run(path: &Path) -> Result<()> {
 /// `BRIQYARD_JOURNAL_COMMIT`, read once before the journal opens: `lean` (the default) or
 /// `legacy`, the commit path of v0.2.27 (ADR 0174). A value it does not know takes the
 /// default, with a warning. Every journal of the process follows the one choice.
-fn journal_commit_path() {
+pub(crate) fn journal_commit_path() {
     if let Err(value) = api::execution::admission::CommitPath::from_env() {
         tracing::warn!(
             value,
