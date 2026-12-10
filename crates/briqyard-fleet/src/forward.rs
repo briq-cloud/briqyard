@@ -194,7 +194,7 @@ async fn send_bounded(
 }
 
 /// Records what a send to `host` came to: `None` is no answer within its bound. A host that
-/// answers, with any status, is reachable; one that cannot be connected to or timed out is not.
+/// answers, with any status, is reachable; one whose connection failed, broke or timed out is not.
 pub(super) fn note_reached(
     st: &AppState,
     host: &HostRec,
@@ -202,14 +202,13 @@ pub(super) fn note_reached(
 ) {
     let reachable = match sent {
         Some(Ok(_)) => Some(true),
-        Some(Err(e)) if e.is_connect() || e.is_timeout() => Some(false),
-        Some(Err(_)) => None,
-        None => Some(false),
+        Some(Err(e)) if e.is_builder() || e.is_redirect() => None,
+        Some(Err(_)) | None => Some(false),
     };
     let mut reg = st.reg.lock().unwrap();
     match reachable {
-        Some(true) => reg.mark_heard(&host.id),
-        Some(false) => reg.mark_suspect(&host.id),
+        Some(true) => reg.mark_heard(&host.id, "forward"),
+        Some(false) => reg.mark_suspect(&host.id, "forward"),
         None => {}
     }
 }
@@ -225,12 +224,15 @@ pub(super) fn answer_bound(
     path: &str,
     body: &[u8],
 ) -> std::time::Duration {
-    const MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
+    // A wait answers at its timeout; an exec first wakes the machine (up to the host's
+    // `boot_timeout_sec`, 120 s, and a dispatch of 20 s), then runs its command, which the
+    // host cuts 10 s after `timeout_ms`.
+    const WAIT_MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
+    const EXEC_MARGIN: std::time::Duration = std::time::Duration::from_secs(160);
     const EXEC_DEFAULT_MS: u64 = 300_000;
     const WAIT_DEFAULT_SEC: u64 = 60;
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
     let parts: Vec<&str> = route.split('/').collect();
-    let declared = |d: std::time::Duration| (d + MARGIN).min(FORWARD_TIMEOUT);
     match (method.as_str(), parts.as_slice()) {
         ("POST", ["", "v1", "machines"]) => prompt,
         ("POST", ["", "v1", "machines", _, "wait"]) => {
@@ -239,18 +241,20 @@ pub(super) fn answer_bound(
                 .find_map(|kv| kv.strip_prefix("timeout="))
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(WAIT_DEFAULT_SEC);
-            declared(std::time::Duration::from_secs(sec))
+            (std::time::Duration::from_secs(sec) + WAIT_MARGIN).min(FORWARD_TIMEOUT)
         }
         ("POST", ["", "v1", "machines", _, "exec"]) => {
             #[derive(serde::Deserialize)]
             struct Declared {
                 timeout_ms: Option<u64>,
             }
-            let ms = serde_json::from_slice::<Declared>(body)
+            let ms = request_body::object::<Declared>(body)
                 .ok()
                 .map(|d| d.timeout_ms.unwrap_or(EXEC_DEFAULT_MS));
             match ms {
-                Some(ms) if ms > 0 => declared(std::time::Duration::from_millis(ms)),
+                Some(ms) if ms > 0 => {
+                    (std::time::Duration::from_millis(ms) + EXEC_MARGIN).min(FORWARD_TIMEOUT)
+                }
                 _ => FORWARD_TIMEOUT,
             }
         }

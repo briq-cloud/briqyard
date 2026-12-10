@@ -15,6 +15,12 @@ fn queue(f: &Fleet, id: &str, at_once: u32, queued: u32) {
     h.boot_queue = Some(queued);
     h.last_seen = Utc::now() - chrono::Duration::seconds(5);
 }
+/// The hosts an admission read, sorted.
+fn read_set(f: &Fleet) -> Vec<String> {
+    let mut hosts: Vec<String> = f.st.busy_reads.lock().unwrap().keys().cloned().collect();
+    hosts.sort();
+    hosts
+}
 /// Every host heard of just now: an admission reads none of them, neither for a busy region nor
 /// for the host it lands on (ADR 0169).
 fn heard(f: &Fleet) {
@@ -155,6 +161,7 @@ async fn holds_count_in_the_queue_until_the_host_reports_them() {
     // 10 queued, a gate of 4: two waves, a tie with the idle region. One admission adds its
     // two holds (gateway, consumer) to its host.
     busy_both(&f, 10);
+    heard(&f);
     let (_, a) = admit(&f, "ns1", "r1", spilling(both(&["bhs", "gra"]))).await;
     assert_eq!(a["region"], "bhs");
     let host = a["host"].as_str().unwrap();
@@ -239,12 +246,11 @@ async fn without_the_flag_nothing_changes() {
     }] {
         let f = world3();
         busy_both(&f, 40);
-        heard(&f);
         let (s, b) = admit(&f, "ns", "r1", body).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(b["region"], "bhs");
         assert_eq!(outcomes(&b), vec![pair("bhs", "placed")]);
-        assert!(f.st.busy_reads.lock().unwrap().is_empty());
+        assert_eq!(read_set(&f), ["h1"], "only the host it lands on");
     }
     assert_eq!(before, 0);
 }
@@ -253,10 +259,9 @@ async fn without_the_flag_nothing_changes() {
 async fn one_region_or_no_spill_waves_is_the_walk_of_adr_0128() {
     let f = world3();
     busy_both(&f, 40);
-    heard(&f);
     let (_, b) = admit(&f, "ns", "r1", spilling(both(&["bhs"]))).await;
     assert_eq!(outcomes(&b), vec![pair("bhs", "placed")]);
-    assert!(f.st.busy_reads.lock().unwrap().is_empty());
+    assert_eq!(read_set(&f), ["h1"], "only the host it lands on");
 
     let f = fleet(config::Config {
         placement: config::Placement {
@@ -269,12 +274,11 @@ async fn one_region_or_no_spill_waves_is_the_walk_of_adr_0128() {
         put_host(&f, id, region, 10_000, 1_000);
     }
     queue(&f, "h1", 4, 40);
-    heard(&f);
     // The field is accepted, and the walk is ADR 0128.
     let (s, b) = admit(&f, "ns", "r1", spilling(both(&["bhs", "gra"]))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(outcomes(&b), vec![pair("bhs", "placed")]);
-    assert!(f.st.busy_reads.lock().unwrap().is_empty());
+    assert_eq!(read_set(&f), ["h1"], "only the host it lands on");
 }
 
 #[tokio::test]

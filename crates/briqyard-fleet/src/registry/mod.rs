@@ -581,6 +581,10 @@ pub struct Registry {
     /// The id of the last hold made (ADR 0044).
     #[serde(skip)]
     last_hold: u64,
+    /// Hosts that became suspects and stopped being one since the fleet started, by `(to, cause)`
+    /// (ADR 0169): `to` is `suspect` or `clear`, `cause` what showed it.
+    #[serde(skip)]
+    pub suspect_transitions: BTreeMap<(&'static str, &'static str), u64>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -674,7 +678,6 @@ impl Registry {
         entry.conditions = h.conditions.clone();
         entry.started = h.started;
         entry.last_seen = now;
-        entry.suspect = false;
         if let Some(observation) = h.retirement_observation {
             entry.observe_retirement(observation);
         }
@@ -724,6 +727,7 @@ impl Registry {
         }
         self.pinned_at
             .retain(|t, _| self.namespaces.contains_key(t));
+        self.mark_heard(&id, "heartbeat");
         self.prune(now);
     }
 
@@ -836,19 +840,27 @@ impl Registry {
             .collect()
     }
 
-    /// Notes that the fleet could not reach `host`: new namespaces prefer another host until it
-    /// answers (ADR 0169).
-    pub fn mark_suspect(&mut self, host: &str) {
-        if let Some(h) = self.hosts.get_mut(host) {
-            h.suspect = true;
-        }
+    /// Notes that the fleet could not reach `host` (`cause`: `read` or `forward`): new namespaces
+    /// prefer another host until it answers (ADR 0169).
+    pub fn mark_suspect(&mut self, host: &str, cause: &'static str) {
+        self.set_suspect(host, true, cause);
     }
 
-    /// Notes that `host` answered the fleet.
-    pub fn mark_heard(&mut self, host: &str) {
-        if let Some(h) = self.hosts.get_mut(host) {
-            h.suspect = false;
+    /// Notes that `host` answered the fleet (`cause`: `read`, `forward` or `heartbeat`).
+    pub fn mark_heard(&mut self, host: &str, cause: &'static str) {
+        self.set_suspect(host, false, cause);
+    }
+
+    fn set_suspect(&mut self, host: &str, suspect: bool, cause: &'static str) {
+        let Some(h) = self.hosts.get_mut(host) else {
+            return;
+        };
+        if std::mem::replace(&mut h.suspect, suspect) == suspect {
+            return;
         }
+        let to = if suspect { "suspect" } else { "clear" };
+        *self.suspect_transitions.entry((to, cause)).or_default() += 1;
+        tracing::info!(host, to, cause, "host suspect state");
     }
 
     /// Marks silent hosts down.

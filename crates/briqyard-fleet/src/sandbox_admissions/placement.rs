@@ -747,29 +747,37 @@ fn replay(
     }
 }
 
-/// Reads `hosts` afresh, in parallel: the candidates of the regions found busy (ADR 0130) and the
-/// host a new namespace is about to be pinned to (ADR 0169). A host read, or heard from, less
-/// than a second ago keeps its figures, so a burst of creates costs each host one read a second;
-/// one that does not answer within `placement.busy_read_ms` keeps them too, and is a suspect.
-async fn read_fresh(st: &AppState, hosts: Vec<HostRec>) {
+/// Reads hosts afresh, in parallel: the candidates of the regions found busy (ADR 0130), and
+/// `landing`, the host a new namespace is about to be pinned to (ADR 0169). A host read, or heard
+/// from, less than a second ago keeps its figures, so a burst of creates costs each host one read
+/// a second. A busy host that does not answer within `placement.busy_read_ms` keeps them too; the
+/// landing host is given `placement.suspect_read_ms`, and one that stays silent is a suspect.
+async fn read_fresh(st: &AppState, busy: Vec<HostRec>, landing: Option<HostRec>) {
     let fresh = std::time::Duration::from_secs(1);
-    let within = std::time::Duration::from_millis(st.cfg.placement.busy_read_ms);
+    let busy_within = std::time::Duration::from_millis(st.cfg.placement.busy_read_ms);
+    let landing_within = std::time::Duration::from_millis(st.cfg.placement.suspect_read_ms);
+    let landing_id = landing.as_ref().map(|h| h.id.clone());
     let now = std::time::Instant::now();
     let due: Vec<HostRec> = {
         let mut reads = st.busy_reads.lock().unwrap();
         reads.retain(|_, at| now.duration_since(*at) < fresh);
-        hosts
-            .into_iter()
+        busy.into_iter()
+            .chain(landing)
             .filter(|h| {
                 let heard = Utc::now() - h.last_seen < Duration::from_std(fresh).unwrap();
                 !heard && reads.insert(h.id.clone(), now).is_none()
             })
             .collect()
     };
-    futures::future::join_all(
-        due.iter()
-            .map(|h| crate::locate::refresh_within(st, h, within)),
-    )
+    futures::future::join_all(due.iter().map(|h| async {
+        if landing_id.as_deref() == Some(h.id.as_str()) {
+            if !crate::locate::refresh_within(st, h, landing_within).await {
+                st.reg.lock().unwrap().mark_suspect(&h.id, "read");
+            }
+        } else {
+            crate::locate::refresh_within(st, h, busy_within).await;
+        }
+    }))
     .await;
 }
 
@@ -840,23 +848,22 @@ pub(crate) async fn admit(
     // of its hosts, and the host a new namespace lands on is read too, so one that cannot be
     // reached is passed over (ADR 0169). Outside the lock, then decided once more; that decision
     // is final (ADR 0130). A namespace already pinned stays on its host and is not read for.
-    let reads = {
+    let (busy, landing) = {
         let reg = st.reg.lock().unwrap();
         match replay(&reg, &namespace, &id, &fingerprint)? {
-            Some(_) => Vec::new(),
+            Some(_) => (Vec::new(), None),
             None => {
                 let plan = decide(&st, &reg, &namespace, &request, &seeds, Utc::now())?;
-                let mut reads = plan.busy_hosts;
-                let landing = reg.hosts.get(&plan.host).filter(|h| {
-                    plan.binding == Binding::New && !reads.iter().any(|r| r.id == h.id)
-                });
-                reads.extend(landing.cloned());
-                reads
+                let landing = reg
+                    .hosts
+                    .get(&plan.host)
+                    .filter(|_| plan.binding == Binding::New);
+                (plan.busy_hosts, landing.cloned())
             }
         }
     };
-    if !reads.is_empty() {
-        read_fresh(&st, reads).await;
+    if !busy.is_empty() || landing.is_some() {
+        read_fresh(&st, busy, landing).await;
     }
     let decision = {
         let mut reg = st.reg.lock().unwrap();

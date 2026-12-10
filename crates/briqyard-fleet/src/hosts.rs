@@ -798,19 +798,42 @@ pub(super) async fn get_json<T: serde::de::DeserializeOwned>(
     h: &HostRec,
     path: &str,
 ) -> Option<T> {
-    let mut r = st
-        .client(h)
-        .ok()?
+    match read_json(st, h, path).await {
+        Read::Answered(answer) => answer,
+        Read::Silent => None,
+    }
+}
+
+/// What a read of a host came to: it answered (with the document, or with a status or a body
+/// that is none), or it could not be reached.
+pub(super) enum Read<T> {
+    Answered(Option<T>),
+    Silent,
+}
+
+/// `get_json`, telling a host that answered with anything from one that could not be reached
+/// (a connection that failed, a certificate refused, no answer): only the latter is a suspect.
+pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
+    st: &AppState,
+    h: &HostRec,
+    path: &str,
+) -> Read<T> {
+    let Ok(client) = st.client(h) else {
+        return Read::Answered(None);
+    };
+    let mut r = client
         .get(format!("{}{}", h.url.trim_end_matches('/'), path))
         .timeout(FORWARD_TIMEOUT);
     if !h.token.is_empty() {
         r = r.bearer_auth(&h.token);
     }
-    let reply = r.send().await.ok()?;
+    let Ok(reply) = r.send().await else {
+        return Read::Silent;
+    };
     if !reply.status().is_success() {
-        return None;
+        return Read::Answered(None);
     }
-    reply.json::<T>().await.ok()
+    Read::Answered(reply.json::<T>().await.ok())
 }
 
 /// Static hosts send no heartbeat of their own; the fleet asks them.

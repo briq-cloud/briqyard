@@ -131,6 +131,27 @@ pub fn render(reg: &Registry, regions: &[RegionRoom]) -> String {
         "Hosts in the registry, by state.",
         states,
     );
+    let transitions = reg
+        .suspect_transitions
+        .iter()
+        .map(|((to, cause), n)| {
+            (
+                format!(
+                    "to=\"{}\",cause=\"{}\"",
+                    label_value(to),
+                    label_value(cause)
+                ),
+                n.to_string(),
+            )
+        })
+        .collect();
+    family(
+        o,
+        "briqyard_fleet_host_suspect_transitions_total",
+        "counter",
+        "Hosts that became suspects (to=suspect) or stopped being one (to=clear) since the fleet started, by what showed it: a read, a forward or a heartbeat.",
+        transitions,
+    );
     // One series per host, its state now (kube-state-metrics' node shape): a scrape target's
     // labels stay what does not change, so a drain never starts a host's series over.
     let mut each: Vec<_> = reg.hosts.values().collect();

@@ -189,8 +189,10 @@ fn write_registry_with_sync(
 
 /// A host that does not even accept the connection is given five seconds. No deadline for
 /// the whole call here: each call sets its own (`FORWARD_TIMEOUT`), a watch none. A connection
-/// idle for ten seconds is not kept (a host that vanished leaves none to be reused, ADR 0169), and
-/// one that stops answering probes is closed after about twenty-five.
+/// idle for ten seconds is not kept (a host that vanished leaves none to be reused, ADR 0169); one
+/// that stops answering probes is closed after about twenty-five, and one whose written data goes
+/// unacknowledged for ten seconds at once (Linux's `TCP_USER_TIMEOUT`, which keep-alive does not
+/// cover: it probes only a connection with nothing in flight).
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -198,6 +200,7 @@ fn client_builder() -> reqwest::ClientBuilder {
         .tcp_keepalive(std::time::Duration::from_secs(10))
         .tcp_keepalive_interval(std::time::Duration::from_secs(5))
         .tcp_keepalive_retries(3)
+        .tcp_user_timeout(std::time::Duration::from_secs(10))
 }
 
 impl AppState {

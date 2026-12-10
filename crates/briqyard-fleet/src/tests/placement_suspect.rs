@@ -41,6 +41,30 @@ async fn silent_host(answer_first: bool) -> String {
     url
 }
 
+/// A host that answers every request with `{}` after `delay`: a far host on a cold connection.
+async fn slow_host(delay: Wait) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut conn, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while matches!(conn.read(&mut buf).await, Ok(n) if n > 0) {
+                    tokio::time::sleep(delay).await;
+                    let reply = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}";
+                    if conn.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    url
+}
+
 /// An address nothing listens on: a connection to it is refused at once.
 async fn refused_host() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -50,6 +74,7 @@ async fn refused_host() -> String {
 fn config() -> config::Config {
     let mut c = cfg();
     c.placement.busy_read_ms = 100;
+    c.placement.suspect_read_ms = 100;
     c
 }
 
@@ -85,8 +110,75 @@ async fn a_host_that_does_not_answer_the_liveness_read_is_passed_over() {
     assert_eq!(pinned(&f.st, "ns").as_deref(), Some("h2"));
     assert!(
         took >= Wait::from_millis(100) && took < Wait::from_millis(900),
-        "bounded by placement.busy_read_ms: {took:?}"
+        "bounded by placement.suspect_read_ms: {took:?}"
     );
+}
+
+#[tokio::test]
+async fn a_host_that_answers_with_any_status_is_not_a_suspect() {
+    for (status, body) in [
+        (StatusCode::UNAUTHORIZED, json!({"code": "unauthorized"})),
+        (StatusCode::SERVICE_UNAVAILABLE, json!({"code": "internal"})),
+    ] {
+        let (f, ds) = fleet_with_daemons(1).await;
+        ds[0]
+            .stub
+            .status_reply
+            .lock()
+            .unwrap()
+            .replace((status, body));
+        f.st.reg
+            .lock()
+            .unwrap()
+            .hosts
+            .get_mut("d1")
+            .unwrap()
+            .last_seen = Utc::now() - chrono::Duration::seconds(5);
+        let (s, b) = admit(&f, "ns", "r1", both(&["fsn"])).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(
+            f.st.busy_reads.lock().unwrap().len(),
+            1,
+            "read for {status}"
+        );
+        assert!(!suspect(&f, "d1"), "{status} is an answer");
+    }
+}
+
+#[tokio::test]
+async fn the_liveness_read_is_given_its_own_bound() {
+    // A far host on a cold connection answers after the busy read's bound and within the
+    // liveness read's.
+    let mut c = config();
+    c.placement.busy_read_ms = 100;
+    c.placement.suspect_read_ms = 1500;
+    let f = fleet(c);
+    two_hosts(&f);
+    at(&f, "h1", slow_host(Wait::from_millis(400)).await);
+    let (s, b) = admit(&f, "ns", "r1", both(&["bhs"])).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["host"], "h1", "{b}");
+    assert!(!suspect(&f, "h1"));
+}
+
+#[tokio::test]
+async fn suspect_transitions_are_counted_by_cause() {
+    let f = fleet(config());
+    two_hosts(&f);
+    at(&f, "h1", refused_host().await);
+    admit(&f, "ns", "r1", both(&["bhs"])).await;
+    assert!(suspect(&f, "h1"));
+    // Marking it again is not a transition.
+    f.st.reg.lock().unwrap().mark_suspect("h1", "read");
+    let heartbeat = f.st.reg.lock().unwrap().hosts["h1"].clone();
+    f.st.reg.lock().unwrap().heartbeat(heartbeat, Utc::now());
+    let (_, _, m) = call(&f.st, "GET", "/metrics", "api", None).await;
+    for series in [
+        r#"briqyard_fleet_host_suspect_transitions_total{to="suspect",cause="read"} 1"#,
+        r#"briqyard_fleet_host_suspect_transitions_total{to="clear",cause="heartbeat"} 1"#,
+    ] {
+        assert!(m.contains(series), "{series}\n{m}");
+    }
 }
 
 #[tokio::test]
@@ -106,8 +198,8 @@ async fn every_host_suspect_still_places() {
     two_hosts(&f);
     {
         let mut reg = f.st.reg.lock().unwrap();
-        reg.mark_suspect("h1");
-        reg.mark_suspect("h2");
+        reg.mark_suspect("h1", "read");
+        reg.mark_suspect("h2", "read");
     }
     at(&f, "h1", silent_host(false).await);
     at(&f, "h2", silent_host(false).await);
@@ -122,7 +214,7 @@ async fn a_suspect_is_placed_in_when_the_other_host_is_full() {
     let f = fleet(config());
     two_hosts(&f);
     super::placement_admission::fill(&f, "h2");
-    f.st.reg.lock().unwrap().mark_suspect("h1");
+    f.st.reg.lock().unwrap().mark_suspect("h1", "read");
     let (s, b) = admit(&f, "ns", "r1", both(&["bhs"])).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["host"], "h1");
@@ -235,7 +327,7 @@ async fn get_machine(f: &Fleet) -> (StatusCode, Value) {
     let (s, _, text) = call(&f.st, "GET", "/v1/machines/m1", "api", None).await;
     (s, json(&text))
 }
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[tokio::test]
 async fn a_forward_that_cannot_connect_marks_the_host_suspect() {
@@ -276,7 +368,7 @@ async fn a_dead_pooled_connection_fails_within_the_bound_and_an_answer_clears_th
     at(&f, "h1", silent_host(true).await);
     index_machine(&f, "h1");
     Arc::get_mut(&mut f.st).unwrap().answer_timeout = Wait::from_millis(200);
-    f.st.reg.lock().unwrap().mark_suspect("h1");
+    f.st.reg.lock().unwrap().mark_suspect("h1", "read");
     // The first call is answered on a connection the pool then keeps.
     let (s, b) = get_machine(&f).await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -305,12 +397,13 @@ fn what_a_host_is_given_to_start_answering_follows_what_the_call_declares() {
     let wait = |q: &str| bound(prompt, &post, &format!("/v1/machines/m1/wait{q}"), no);
     assert_eq!(wait("?for=ready&timeout=120"), Wait::from_secs(180));
     assert_eq!(wait("?for=ready"), Wait::from_secs(120));
+    // An exec first wakes the machine (up to 120 s and a dispatch of 20 s), then runs.
     let exec = |b: &str| bound(prompt, &post, "/v1/machines/m1/exec", b.as_bytes());
     assert_eq!(
         exec(r#"{"cmd":["x"],"timeout_ms":10000}"#),
-        Wait::from_secs(70)
+        Wait::from_secs(170)
     );
-    assert_eq!(exec(r#"{"cmd":["x"]}"#), Wait::from_secs(360));
+    assert_eq!(exec(r#"{"cmd":["x"]}"#), Wait::from_secs(460));
     assert_eq!(exec(r#"{"cmd":["x"],"timeout_ms":3600000}"#), long);
     assert_eq!(exec(r#"{"cmd":["x"],"timeout_ms":0}"#), long);
     assert_eq!(exec("not json"), long);
