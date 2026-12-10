@@ -242,13 +242,14 @@ pub(super) fn answer_bound(
             declared(std::time::Duration::from_secs(sec))
         }
         ("POST", ["", "v1", "machines", _, "exec"]) => {
-            let ms = serde_json::from_slice::<serde_json::Value>(body)
+            #[derive(serde::Deserialize)]
+            struct Declared {
+                timeout_ms: Option<u64>,
+            }
+            let ms = serde_json::from_slice::<Declared>(body)
                 .ok()
-                .map(|v| {
-                    v.get("timeout_ms")
-                        .map_or(Some(EXEC_DEFAULT_MS), |t| t.as_u64())
-                });
-            match ms.flatten() {
+                .map(|d| d.timeout_ms.unwrap_or(EXEC_DEFAULT_MS));
+            match ms {
                 Some(ms) if ms > 0 => declared(std::time::Duration::from_millis(ms)),
                 _ => FORWARD_TIMEOUT,
             }
