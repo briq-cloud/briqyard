@@ -1,6 +1,6 @@
 # ADR 0173: A fresh namespace on a host the fleet cannot reach can be vacated and placed again
 
-Date: 2026-12-10 · Status: proposed · Extends: [ADR 0169](0169-suspect-host-and-fast-failing-forwards.md) (suspect hosts) · Amends: the fleet's pins (ADR 0025) and the host report (a host's namespaces are pinned to it)
+Date: 2026-12-10 · Status: accepted · Extends: [ADR 0169](0169-suspect-host-and-fast-failing-forwards.md) (suspect hosts) · Amends: the fleet's pins (ADR 0025) and the host report (a host's namespaces are pinned to it)
 
 ## Context
 
