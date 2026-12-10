@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.26 — 2026-12-10
+
+### Upgrade notes
+
+- `host upgrade` now moves the init digests of a host's configuration to the init it installs (ADR 0172): the values of `templates.init_ready_init_sha256` and `templates.sandbox_recipes[*].init_sha256` that equal the digest of the init the host runs now become the installed init's, in the candidate configuration, before `runtime_config`. A host keeps offering `init-ready-v1`, `service-ready-v1` and `sandbox-ready-v1` across a release whose init differs, and nobody edits the configuration of a registered host. Values that are not the running init's digest are left as they are. The upgrade is refused before anything is activated when the running init cannot be read while digests exist, or when `templates` holds an anchor, an alias, a merge key or a duplicate key, or a digest that has to change is not written as a plain or quoted 64-hex scalar.
+- A rollback through the current bootstrap moves the digests back to the older init. Seeds sealed on the previous init are refused at launch (HTTP 400) until they are sealed again; the migration does not clear them (ADR 0101).
+- A fleet-side prediction of a host's configuration digest after an upgrade must apply `runtime_init_digests` before `runtime_config`, with the digest of the target release's init.
+- The init is unchanged by this release: compare each architecture's `briqyard-init` digest in the candidate and v0.2.25 `SHA256SUMS`; they are expected to match.
+
+### Features
+
+- host upgrade moves the configuration's init digests to the installed init (ADR 0172) (#331) ([a107f263](https://github.com/briq-cloud/briqyard/commit/a107f2633095fa74f23958483a993db213651457))
+
 ## 0.2.25 — 2026-12-10
 
 ### Upgrade notes
