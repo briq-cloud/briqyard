@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.25 — 2026-12-10
+
+### Features
+
+- time the execution authority's issuer lock per operation (#326) ([3914e9eb](https://github.com/briq-cloud/briqyard/commit/3914e9eb3213d2410a8d607848a9baaa28e3d922))
+
+- suspect host preference and fast-failing forwards (ADR 0169) (#329) ([fa407144](https://github.com/briq-cloud/briqyard/commit/fa407144a6eb18740285ee5038c5ed388d25d4cb))
+
+
+### Fixes
+
+- kill the gateway right after a direct probe so an allowed probe falls inside the closed window (#327) ([ccb30384](https://github.com/briq-cloud/briqyard/commit/ccb30384667bdf8617335edb7474744686d5cc73))
+
+- retire host journal evidence by expiry (ADR 0168) (#328) ([442572b6](https://github.com/briq-cloud/briqyard/commit/442572b6ac8ae77648bf0f2705b90d1fd81166e2))
+
 ## 0.2.24 — 2026-12-09
 
 ### Upgrade notes
