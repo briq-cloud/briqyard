@@ -256,7 +256,7 @@ pub(super) fn retire(state: &State, earliest_ms: u64) -> (State, usize) {
 }
 
 /// `retire` on a state the caller owns: the same result with no copy of the state. The
-/// production path keeps `retire`; this one is the `lean` prototype's.
+/// legacy commit path keeps `retire`; the default one uses this.
 pub(super) fn retire_in_place(state: &mut State, earliest_ms: u64) -> usize {
     plan(state, earliest_ms).map_or(0, |kept| apply(state, &kept))
 }

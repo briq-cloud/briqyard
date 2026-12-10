@@ -11,7 +11,9 @@ mod storage;
 pub use capacity::{project as project_capacity, CapacityProjection, CollectionProjection};
 pub use commit_path::CommitPath;
 pub use commit_stats::CommitStats;
-use compaction::{capacity_at, compact_authority, near_capacity, over_capacity, over_records};
+use compaction::{
+    capacity_at, compact_authority, near_capacity, over_capacity, over_records, serialise,
+};
 #[cfg(test)]
 use storage::read_state;
 use storage::read_state_size;
@@ -253,6 +255,8 @@ pub struct Journal {
     stored_bytes: usize,
     commits: CommitStats,
     commit_path: CommitPath,
+    #[cfg(test)]
+    fail_at: Option<&'static str>,
 }
 
 /// What proves this process still owns the journal directory. Shared by the writer and
@@ -294,8 +298,8 @@ impl std::ops::Deref for Journal {
     }
 }
 impl Journal {
-    /// Chooses the commit path (`BRIQYARD_JOURNAL_COMMIT`). Set once, before the journal serves.
-    pub fn set_commit_path(&mut self, path: CommitPath) {
+    #[cfg(test)]
+    pub(super) fn set_commit_path(&mut self, path: CommitPath) {
         self.commit_path = path;
     }
 

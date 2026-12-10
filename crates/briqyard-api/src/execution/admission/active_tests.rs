@@ -8,7 +8,7 @@ pub(super) fn setup(
     ActiveOperationBinding,
     InstalledProtection,
 ) {
-    setup_as(path, CommitPath::from_env().unwrap_or_default())
+    setup_as(path, CommitPath::selected())
 }
 
 pub(super) fn setup_as(

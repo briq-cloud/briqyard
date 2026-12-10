@@ -134,11 +134,11 @@ pub(super) fn provision(
         })
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let mut journal = api::execution::admission::Journal::open(
+    journal_commit_path();
+    let journal = api::execution::admission::Journal::open(
         &channel.journal,
         api::execution::admission::Role::Authority(execution.authority.clone()),
     )?;
-    journal.set_commit_path(journal_commit_path());
     let key = api::execution::provision::read(&execution.signing_key, true, 16 * 1024)
         .map_err(anyhow::Error::msg)?;
     let issuer =
@@ -221,19 +221,20 @@ pub(super) async fn run(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `BRIQYARD_JOURNAL_COMMIT`, read once at startup: `lean` (the default) or `legacy`, the
-/// commit path of v0.2.27 (ADR 0174). A value it does not know takes the default, with a
-/// warning.
-fn journal_commit_path() -> api::execution::admission::CommitPath {
-    let path = api::execution::admission::CommitPath::from_env().unwrap_or_else(|value| {
+/// `BRIQYARD_JOURNAL_COMMIT`, read once before the journal opens: `lean` (the default) or
+/// `legacy`, the commit path of v0.2.27 (ADR 0174). A value it does not know takes the
+/// default, with a warning. Every journal of the process follows the one choice.
+fn journal_commit_path() {
+    if let Err(value) = api::execution::admission::CommitPath::from_env() {
         tracing::warn!(
             value,
             "unknown BRIQYARD_JOURNAL_COMMIT, using the lean journal commit"
         );
-        api::execution::admission::CommitPath::default()
-    });
-    tracing::info!(commit = path.as_str(), "execution authority journal commit");
-    path
+    }
+    tracing::info!(
+        commit = api::execution::admission::CommitPath::selected().as_str(),
+        "execution authority journal commit"
+    );
 }
 
 #[cfg(test)]

@@ -13,7 +13,13 @@ type GuardedJournalOpen<'a> = (
 );
 impl Journal {
     pub fn open(root: &Path, role: Role) -> Result<Self, Error> {
-        Self::open_inner(root, role, None)
+        Self::open_inner(root, role, None, CommitPath::selected())
+    }
+
+    /// A journal on `commit_path` whatever the process selected, from its first write on.
+    #[cfg(test)]
+    pub(super) fn open_on(root: &Path, role: Role, commit_path: CommitPath) -> Result<Self, Error> {
+        Self::open_inner(root, role, None, commit_path)
     }
 
     pub(in crate::execution) fn open_guarded(
@@ -27,13 +33,19 @@ impl Journal {
             return Err(Error::Binding);
         }
         validate_authority_plan(plan)?;
-        Self::open_inner(root, role, Some((clock, plan, start)))
+        Self::open_inner(
+            root,
+            role,
+            Some((clock, plan, start)),
+            CommitPath::selected(),
+        )
     }
 
     fn open_inner(
         root: &Path,
         role: Role,
         guarded: Option<GuardedJournalOpen<'_>>,
+        commit_path: CommitPath,
     ) -> Result<Self, Error> {
         if !valid_id(match &role {
             Role::Authority(id) | Role::Host(id) => id,
@@ -190,7 +202,9 @@ impl Journal {
             view,
             stored_bytes: 0,
             commits: CommitStats::default(),
-            commit_path: default_commit_path(),
+            commit_path,
+            #[cfg(test)]
+            fail_at: None,
         };
         journal.persist(State::clone(&journal.state))?;
         journal.publish();
@@ -290,19 +304,20 @@ impl Journal {
         if !matches!(next.role, Role::Authority(_)) {
             return self.persist(next);
         }
-        let bytes = serde_json::to_vec(&next).map_err(|_| Error::Full)?;
+        let started = Instant::now();
+        let bytes = serialise(&next).map_err(|_| Error::Full)?;
         let (near, over) = capacity_at(&next, bytes.len());
         if near || over || reserve.as_ref().is_some_and(over_capacity) {
             let Some(clock) = clock else {
                 return if over {
                     Err(Error::Full)
                 } else {
-                    self.persist_serialised(next, bytes, Instant::now(), &mut |_| false)
+                    self.persist_serialised(next, bytes, started, &mut |_| false)
                 };
             };
             self.compact_and_persist(next, clock, reserve)
         } else {
-            self.persist_serialised(next, bytes, Instant::now(), &mut |_| false)
+            self.persist_serialised(next, bytes, started, &mut |_| false)
         }
     }
 
@@ -324,6 +339,16 @@ impl Journal {
         self.persist(compacted)
     }
 
+    #[cfg(test)]
+    fn injected_failure(&self, stage: &str) -> bool {
+        self.fail_at == Some(stage)
+    }
+
+    #[cfg(not(test))]
+    fn injected_failure(&self, _stage: &str) -> bool {
+        false
+    }
+
     pub(super) fn persist(&mut self, next: State) -> Result<(), Error> {
         self.persist_inner(next, &mut |_| false)
     }
@@ -338,7 +363,7 @@ impl Journal {
             return Err(Error::Full);
         }
         let started = Instant::now();
-        let bytes = serde_json::to_vec(&next).map_err(|_| Error::Persistence)?;
+        let bytes = serialise(&next).map_err(|_| Error::Persistence)?;
         self.persist_serialised(next, bytes, started, fail)
     }
 
@@ -357,7 +382,7 @@ impl Journal {
         let mut times = CommitStats::default();
         let mut write = || -> std::io::Result<()> {
             let mut checkpoint = |stage| -> std::io::Result<()> {
-                if fail(stage) {
+                if fail(stage) || self.injected_failure(stage) {
                     Err(std::io::ErrorKind::WriteZero.into())
                 } else {
                     Ok(())
@@ -402,15 +427,6 @@ impl Journal {
         self.stored_bytes = bytes.len();
         Ok(())
     }
-}
-
-/// The commit path of a journal that no service has configured. A test run can ask for the
-/// other one: `BRIQYARD_JOURNAL_COMMIT=legacy cargo test`.
-fn default_commit_path() -> CommitPath {
-    #[cfg(test)]
-    return CommitPath::from_env().unwrap_or_default();
-    #[cfg(not(test))]
-    CommitPath::default()
 }
 
 fn lap(since: &mut Instant) -> std::time::Duration {

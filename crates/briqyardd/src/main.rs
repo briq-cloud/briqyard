@@ -310,11 +310,11 @@ async fn run(args: Args) -> Result<()> {
             &cfg.state_dir(),
             briqyardd::assignment_compatibility::Requirement::ScopedExecution,
         )?;
-        let mut journal = briqyard_api::execution::admission::Journal::open(
+        journal_commit_path();
+        let journal = briqyard_api::execution::admission::Journal::open(
             &execution.journal,
             briqyard_api::execution::admission::Role::Host(mgr.host_id().into()),
         )?;
-        journal.set_commit_path(journal_commit_path());
         let channel = api::execution::HostExecutionChannel::new(
             mgr.clone(),
             journal,
@@ -568,17 +568,18 @@ fn api_certificate(cfg: &config::Config) -> Result<String> {
     tls::ensure(&cfg.tls_cert(), &cfg.tls_key(), &cfg.tls_names())
 }
 
-/// `BRIQYARD_JOURNAL_COMMIT`, read once at startup: `lean` (the default) or `legacy`, the
-/// commit path of v0.2.27 (ADR 0174). A value it does not know takes the default, with a
-/// warning.
-fn journal_commit_path() -> briqyard_api::execution::admission::CommitPath {
-    let path = briqyard_api::execution::admission::CommitPath::from_env().unwrap_or_else(|value| {
+/// `BRIQYARD_JOURNAL_COMMIT`, read once before the journal opens: `lean` (the default) or
+/// `legacy`, the commit path of v0.2.27 (ADR 0174). A value it does not know takes the
+/// default, with a warning. Every journal of the process follows the one choice.
+fn journal_commit_path() {
+    if let Err(value) = briqyard_api::execution::admission::CommitPath::from_env() {
         tracing::warn!(
             value,
             "unknown BRIQYARD_JOURNAL_COMMIT, using the lean journal commit"
         );
-        briqyard_api::execution::admission::CommitPath::default()
-    });
-    tracing::info!(commit = path.as_str(), "execution host journal commit");
-    path
+    }
+    tracing::info!(
+        commit = briqyard_api::execution::admission::CommitPath::selected().as_str(),
+        "execution host journal commit"
+    );
 }

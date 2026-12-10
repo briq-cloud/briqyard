@@ -201,18 +201,30 @@ pub(super) fn over_records(state: &State) -> bool {
         .any(|len| len > MAX_RECORDS)
 }
 
+/// The one serialisation of a commit's state; a test counts them.
+pub(super) fn serialise(state: &State) -> serde_json::Result<Vec<u8>> {
+    #[cfg(test)]
+    SERIALISATIONS.with(|count| count.set(count.get() + 1));
+    serde_json::to_vec(state)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SERIALISATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn over_capacity(state: &State) -> bool {
     collection_lengths(state)
         .into_iter()
         .any(|len| len > MAX_RECORDS)
-        || serde_json::to_vec(state).map_or(true, |bytes| bytes.len() as u64 > MAX_BYTES)
+        || serialise(state).map_or(true, |bytes| bytes.len() as u64 > MAX_BYTES)
 }
 
 pub fn near_capacity(state: &State) -> bool {
     collection_lengths(state)
         .into_iter()
         .any(|length| length >= MAX_RECORDS * COMPACTION_PERCENT / 100)
-        || serde_json::to_vec(state)
+        || serialise(state)
             .is_ok_and(|bytes| bytes.len() >= MAX_BYTES as usize * COMPACTION_PERCENT / 100)
 }
 
@@ -804,6 +816,46 @@ mod tests {
         let legacy = near_full_files(CommitPath::Legacy);
         assert!(lean.0 == legacy.0, "the compacted journals differ");
         assert!(lean.1 == legacy.1, "the refused journals differ");
+    }
+
+    #[test]
+    fn capacity_at_agrees_with_the_serialising_checks_at_every_boundary() {
+        let base = state();
+        let sized = |target: usize| {
+            let mut sized = base.clone();
+            sized.uncertain_installations.insert(String::new());
+            let empty = serialise(&sized).unwrap().len();
+            sized.uncertain_installations.clear();
+            sized
+                .uncertain_installations
+                .insert("x".repeat(target - empty));
+            assert_eq!(serialise(&sized).unwrap().len(), target);
+            sized
+        };
+        let near = MAX_BYTES as usize * COMPACTION_PERCENT / 100;
+        let cap = MAX_BYTES as usize;
+        for target in [near - 1, near, near + 1, cap - 1, cap, cap + 1] {
+            let state = sized(target);
+            assert_eq!(
+                capacity_at(&state, target),
+                (near_capacity(&state), over_capacity(&state)),
+                "{target} bytes"
+            );
+        }
+        let near_records = MAX_RECORDS * COMPACTION_PERCENT / 100;
+        for records in [near_records - 1, near_records, MAX_RECORDS, MAX_RECORDS + 1] {
+            let mut full = base.clone();
+            for index in 0..records {
+                full.uncertain_installations.insert(format!("m{index}"));
+            }
+            let bytes = serialise(&full).unwrap().len();
+            assert_eq!(
+                capacity_at(&full, bytes),
+                (near_capacity(&full), over_capacity(&full)),
+                "{records} records"
+            );
+            assert_eq!(over_records(&full), records > MAX_RECORDS);
+        }
     }
 
     #[test]

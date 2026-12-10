@@ -790,8 +790,8 @@ fn a_legacy_ownership_retires_once_its_host_registered_again() {
 }
 
 fn open_as(path: &Path, commit_path: CommitPath) -> Journal {
-    let mut journal = open(path);
-    journal.set_commit_path(commit_path);
+    let mut journal =
+        Journal::open_on(path, Role::Authority("region".into()), commit_path).unwrap();
     Arc::make_mut(&mut journal.view.state).instance = "fixed-instance".into();
     journal.persist(State::clone(&journal.state)).unwrap();
     journal
@@ -843,6 +843,9 @@ fn retiring_in_place_removes_what_the_copying_retirement_removes() {
         let (copied, removed) = retire(&state, later * 1000);
         let mut in_place = state.clone();
         assert_eq!(retire_in_place(&mut in_place, later * 1000), removed);
+        if later >= 60_000 {
+            assert!(removed > 0, "nothing retired at {later}");
+        }
         assert_eq!(
             serde_json::to_vec(&copied).unwrap(),
             serde_json::to_vec(&in_place).unwrap()
@@ -851,21 +854,71 @@ fn retiring_in_place_removes_what_the_copying_retirement_removes() {
 }
 
 #[test]
-fn every_durability_boundary_poisons_the_writer_on_both_commit_paths() {
+fn every_durability_boundary_poisons_the_writer_through_both_commits_on_both_paths() {
     for path in [CommitPath::Lean, CommitPath::Legacy] {
-        for failure in ["create", "write", "file_fsync", "rename", "directory_fsync"] {
-            let directory = tempfile::tempdir().unwrap();
-            let mut journal = open_as(&directory.path().join("authority"), path);
-            register(&mut journal, 1, 10_000);
-            let next = State::clone(&journal.state);
-            let bytes = serde_json::to_vec(&next).unwrap();
-            assert!(matches!(
-                journal
-                    .persist_serialised(next, bytes, std::time::Instant::now(), &mut |stage| stage
-                        == failure),
-                Err(Error::Persistence)
-            ));
-            assert!(matches!(journal.owned(), Err(Error::Persistence)));
+        for stage in ["create", "write", "file_fsync", "rename", "directory_fsync"] {
+            for installing in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let file = directory.path().join("authority/journal.json");
+                let mut journal = open_as(&directory.path().join("authority"), path);
+                register(&mut journal, 1, 10_000);
+                let before = std::fs::read(&file).unwrap();
+                let mut next = State::clone(&journal.state);
+                next.clock_floor = 10_010;
+                journal.fail_at = Some(stage);
+                let refused = if installing {
+                    let reserve = next.clone();
+                    journal.commit_install(next, at(10_010), reserve)
+                } else {
+                    journal.commit(next, Some(at(10_010)))
+                };
+                assert!(
+                    matches!(refused, Err(Error::Persistence)),
+                    "{path:?} {stage} installing {installing}"
+                );
+                assert!(matches!(journal.owned(), Err(Error::Persistence)));
+                let stored = std::fs::read(&file).unwrap();
+                if stage == "directory_fsync" {
+                    assert_ne!(stored, before, "the rename was lost");
+                } else {
+                    assert_eq!(stored, before, "{stage} replaced the journal");
+                }
+            }
         }
     }
+}
+
+fn serialisations() -> usize {
+    compaction::SERIALISATIONS.with(std::cell::Cell::get)
+}
+
+#[test]
+fn a_journal_follows_its_commit_path_from_its_first_write() {
+    for (path, opening, commit) in [(CommitPath::Lean, 2, 1), (CommitPath::Legacy, 3, 4)] {
+        let directory = tempfile::tempdir().unwrap();
+        let before = serialisations();
+        let mut journal = open_as_raw(&directory.path().join("authority"), path);
+        assert_eq!(journal.commit_path, path);
+        assert_eq!(serialisations() - before, opening, "{path:?} opening");
+        let before = serialisations();
+        let mut next = State::clone(&journal.state);
+        next.clock_floor = 10_010;
+        journal.commit(next, Some(at(10_010))).unwrap();
+        assert_eq!(serialisations() - before, commit, "{path:?} commit");
+    }
+}
+
+fn open_as_raw(path: &Path, commit_path: CommitPath) -> Journal {
+    Journal::open_on(path, Role::Authority("region".into()), commit_path).unwrap()
+}
+
+#[test]
+fn a_journal_opened_without_a_path_follows_the_process_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = open(&directory.path().join("authority"));
+    assert_eq!(journal.commit_path, CommitPath::selected());
+    assert_eq!(
+        CommitPath::selected(),
+        CommitPath::from_env().unwrap_or_default()
+    );
 }
