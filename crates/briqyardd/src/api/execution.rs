@@ -1,6 +1,7 @@
 //! Host installation and dispatch on a dedicated opt-in authenticated TLS listener.
 
 pub mod context;
+pub(crate) mod fence;
 pub mod guarded;
 #[cfg(test)]
 mod parity_tests;
@@ -33,7 +34,7 @@ use briqyard_api::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 
 mod renewal;
 
@@ -57,7 +58,7 @@ fn ack<T: Serialize>(
 pub struct HostExecutionChannel {
     manager: Manager,
     journal: Mutex<Journal>,
-    admission: RwLock<()>,
+    fences: fence::Fences,
     active: Arc<crate::guestc::active_operations::ActiveOperations>,
     installer_token: String,
     execution_token: String,
@@ -70,8 +71,8 @@ pub struct HostExecutionChannel {
 
 impl HostExecutionChannel {
     #[cfg(test)]
-    async fn hold_ordinary_admission_for_test(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
-        self.admission.write().await
+    async fn hold_ordinary_admission_for_test(&self) -> fence::Hold {
+        self.fences.host_write("register").await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -100,7 +101,7 @@ impl HostExecutionChannel {
         Ok(Self {
             manager,
             journal: Mutex::new(journal),
-            admission: RwLock::new(()),
+            fences: fence::Fences::new(fence::Mode::from_env()),
             active: Arc::new(crate::guestc::active_operations::ActiveOperations::default()),
             installer_token,
             execution_token,
@@ -218,7 +219,7 @@ async fn authorization_clock(State(st): Channel, headers: HeaderMap) -> Answer<C
 
 async fn instance(State(st): Channel, headers: HeaderMap) -> Answer<Instance> {
     st.authorize(&headers, true)?;
-    let _read = st.admission.read().await;
+    let _read = st.fences.read("").await;
     let journal = st.journal.lock().await;
     Ok(Json(Instance {
         host_instance: journal.instance().into(),
@@ -231,7 +232,7 @@ async fn register(
     Json(record): Json<HostRegistration>,
 ) -> Answer<InstallationAck> {
     st.authorize(&headers, true)?;
-    let _write = st.admission.write().await;
+    let _write = st.fences.host_write("register").await;
     let mut journal = st.journal.lock().await;
     st.registered_keys(&record)?;
     let changed = journal.registration().map_err(|_| StatusCode::CONFLICT)? != Some(&record);
@@ -253,7 +254,7 @@ async fn discover(
     Json(req): Json<access::DiscoveryRequest>,
 ) -> Answer<access::DiscoveryReceipt> {
     st.authorize(&headers, true)?;
-    let _read = st.admission.read().await;
+    let _read = st.fences.read("").await;
     let journal = st.journal.lock().await;
     if journal
         .registration()
@@ -328,16 +329,20 @@ async fn ownership(
     Json(owner): Json<HostOwnership>,
 ) -> Answer<InstallationAck> {
     st.authorize(&headers, true)?;
-    let _write = st.admission.write().await;
+    let mut trace = fence::Trace::new("ownership", st.fences.mode());
+    let write = st.fences.write(&owner.installation).await;
+    trace.fence(&write);
     st.manager
         .verify_execution_ownership(&owner, &st.journal)
         .await
         .map_err(|_| StatusCode::CONFLICT)?;
-    st.journal
-        .lock()
-        .await
-        .install_ownership(owner.clone(), st.clock()?)
+    let mut journal = trace.journal(&st.journal).await;
+    let clock = st.clock()?;
+    trace
+        .commit(|| journal.install_ownership(owner.clone(), clock))
         .map_err(|_| StatusCode::CONFLICT)?;
+    drop(journal);
+    drop(write);
     Ok(Json(ack(&owner.host_instance, owner.generation, &owner)?))
 }
 
@@ -347,7 +352,7 @@ async fn protect(
     Json(req): Json<Protect>,
 ) -> Answer<ProtectionAck> {
     st.authorize(&headers, true)?;
-    let _read = st.admission.read().await;
+    let _read = st.fences.read(&req.installation).await;
     let owner = st
         .journal
         .lock()
@@ -434,10 +439,11 @@ async fn delegation(
     Json(req): Json<InstallDelegation>,
 ) -> Answer<HostDelegation> {
     st.authorize(&headers, true)?;
-    let _write = st.admission.write().await;
-    let owner = st
-        .journal
-        .lock()
+    let mut trace = fence::Trace::new("delegation", st.fences.mode());
+    let write = st.fences.write(&req.installation).await;
+    trace.fence(&write);
+    let owner = trace
+        .journal(&st.journal)
         .await
         .installed_ownership(&req.installation)
         .map_err(|_| delegation_conflict(DelegationRefusal::OwnershipRead))?
@@ -516,11 +522,13 @@ async fn delegation(
         principal: checked.grant().principal.clone(),
         expires_at: checked.grant().exp,
     };
-    st.journal
-        .lock()
-        .await
-        .install_delegation(record.clone(), st.clock()?)
+    let mut journal = trace.journal(&st.journal).await;
+    let clock = st.clock()?;
+    trace
+        .commit(|| journal.install_delegation(record.clone(), clock))
         .map_err(|_| delegation_conflict(DelegationRefusal::JournalInstall))?;
+    drop(journal);
+    drop(write);
     Ok(Json(record))
 }
 
@@ -541,11 +549,13 @@ async fn invalidate(
     Json(req): Json<Invalidate>,
 ) -> Answer<Instance> {
     st.authorize(&headers, true)?;
-    let _write = st.admission.write().await;
-    let mut journal = st.journal.lock().await;
+    let mut trace = fence::Trace::new("invalidate", st.fences.mode());
+    let write = st.fences.drain(&req.installation).await;
+    trace.fence(&write);
+    let mut journal = trace.journal(&st.journal).await;
     let order = journal.revocation_order();
-    journal
-        .invalidate_ownership(&req.installation, req.generation, order)
+    trace
+        .commit(|| journal.invalidate_ownership(&req.installation, req.generation, order))
         .map_err(|_| {
             st.active.end_all();
             StatusCode::CONFLICT
@@ -563,11 +573,21 @@ async fn revoke(
     Json(req): Json<Revoke>,
 ) -> Answer<Instance> {
     st.authorize(&headers, true)?;
-    let _write = st.admission.write().await;
-    let mut journal = st.journal.lock().await;
+    let mut trace = fence::Trace::new("revoke", st.fences.mode());
+    let write = st
+        .fences
+        .resolve(&st.journal, "revoke_unknown_delegation", true, |j| {
+            j.delegation(&req.id)
+                .ok()
+                .flatten()
+                .map(|d| d.ownership.clone())
+        })
+        .await;
+    trace.fence(&write);
+    let mut journal = trace.journal(&st.journal).await;
     let order = journal.revocation_order();
-    journal
-        .revoke_delegation(&req.id, req.version, order)
+    trace
+        .commit(|| journal.revoke_delegation(&req.id, req.version, order))
         .map_err(|_| {
             st.active.end_all();
             StatusCode::CONFLICT
@@ -663,7 +683,9 @@ async fn prepare(
     Json(req): Json<Prepare>,
 ) -> Answer<PreparedAdmission> {
     st.authorize(&headers, false)?;
-    let _read = st.admission.read().await;
+    let mut trace = fence::Trace::new("prepare", st.fences.mode());
+    let read = st.fences.read(&req.bundle.installation).await;
+    trace.fence(&read);
     let (owner, registration, delegation) = installed(&st, &req.bundle).await?;
     st.manager
         .verify_execution_ownership(&owner, &st.journal)
@@ -715,13 +737,17 @@ async fn prepare(
         expires_at: checked.permit().exp,
         dispatched: false,
     };
-    let mut journal = st.journal.lock().await;
-    journal
-        .install(&checked, &host_instance, st.clock()?)
+    let mut journal = trace.journal(&st.journal).await;
+    let clock = st.clock()?;
+    trace
+        .commit(|| journal.install(&checked, &host_instance, clock))
         .map_err(|_| StatusCode::CONFLICT)?;
-    journal
-        .prepare(record.clone(), st.clock()?)
+    let clock = st.clock()?;
+    trace
+        .commit(|| journal.prepare(record.clone(), clock))
         .map_err(|_| StatusCode::CONFLICT)?;
+    drop(journal);
+    drop(read);
     Ok(Json(record))
 }
 
@@ -731,7 +757,9 @@ async fn dispatch(
     Json(req): Json<Dispatch>,
 ) -> Answer<api::ExecResult> {
     st.authorize(&headers, false)?;
-    let admission_guard = st.admission.read().await;
+    let mut trace = fence::Trace::new("dispatch", st.fences.mode());
+    let admission_guard = st.fences.read(&req.bundle.installation).await;
+    trace.fence(&admission_guard);
     let (owner, registration, delegation) = installed(&st, &req.bundle).await?;
     st.manager
         .verify_execution_ownership(&owner, &st.journal)
@@ -793,11 +821,40 @@ async fn dispatch(
     } else {
         None
     };
-    st.journal
-        .lock()
-        .await
-        .mark_dispatched(&req.admission, st.clock()?)
+    let hold = if renewable_policy.is_some() {
+        trace.path("renewable");
+        // The renewable path hands its lease to the registry at the first ACK;
+        // revoke ends it there, so nothing waits on it.
+        fence::ExecHold::new(
+            admission_guard,
+            None,
+            true,
+            "renewable",
+            req.bundle.installation.clone(),
+        )
+    } else {
+        trace.path("legacy");
+        // After the checks and before the permit is spent: a revoke already queued
+        // for this installation refuses the dispatch with its permit unspent.
+        let inflight = st
+            .fences
+            .try_inflight(&req.bundle.installation)
+            .ok_or(StatusCode::CONFLICT)?;
+        fence::ExecHold::new(
+            admission_guard,
+            Some(inflight),
+            st.fences.release_legacy_at_ack(),
+            "legacy",
+            req.bundle.installation.clone(),
+        )
+    };
+    let mut journal = trace.journal(&st.journal).await;
+    let clock = st.clock()?;
+    trace
+        .commit(|| journal.mark_dispatched(&req.admission, clock))
         .map_err(|_| StatusCode::CONFLICT)?;
+    drop(journal);
+    drop(trace);
     let credentials = ScopedCredentials {
         grant: &req.bundle.grant,
         permit: &req.bundle.permit,
@@ -820,22 +877,22 @@ async fn dispatch(
                 &st.journal,
                 st.clock_uncertainty_seconds,
                 RenewableDispatch {
-                    guard: admission_guard,
+                    guard: hold,
                     registry: st.active.clone(),
                     policy,
                 },
             )
             .await
     } else {
-        let _legacy_fence = admission_guard;
         st.manager
-            .scoped_exec(
+            .scoped_exec_held(
                 req.request,
                 credentials,
                 &st.trust(&keys),
                 installed,
                 &st.journal,
                 st.clock_uncertainty_seconds,
+                hold,
             )
             .await
     };
@@ -848,7 +905,7 @@ async fn status(
     Json(req): Json<StatusRequest>,
 ) -> Answer<AdmissionStatus> {
     st.authorize(&headers, false)?;
-    let _read = st.admission.read().await;
+    let _read = st.fences.read("").await;
     let journal = st.journal.lock().await;
     let prepared = journal
         .prepared(&req.admission)
