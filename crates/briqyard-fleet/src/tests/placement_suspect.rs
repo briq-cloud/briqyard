@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// A host that accepts connections and never answers: what a host behind a cut network looks
 /// like once its connection is open. With `answer_first`, it answers the first request of each
 /// connection and then goes silent, as a pooled keep-alive connection does once its peer is gone.
-async fn silent_host(answer_first: bool) -> String {
+pub(super) async fn silent_host(answer_first: bool) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -42,7 +42,7 @@ async fn silent_host(answer_first: bool) -> String {
 }
 
 /// A host that answers every request with `{}` after `delay`: a far host on a cold connection.
-async fn slow_host(delay: Wait) -> String {
+pub(super) async fn slow_host(delay: Wait) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -66,12 +66,12 @@ async fn slow_host(delay: Wait) -> String {
 }
 
 /// An address nothing listens on: a connection to it is refused at once.
-async fn refused_host() -> String {
+pub(super) async fn refused_host() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     format!("http://{}", listener.local_addr().unwrap())
 }
 
-fn config() -> config::Config {
+pub(super) fn config() -> config::Config {
     let mut c = cfg();
     c.placement.busy_read_ms = 100;
     c.placement.suspect_read_ms = 100;
@@ -80,7 +80,7 @@ fn config() -> config::Config {
 
 /// `h1` (the emptier) and `h2` in `bhs`, both last heard of five seconds ago, so an admission
 /// reads the host it picks.
-fn two_hosts(f: &Fleet) {
+pub(super) fn two_hosts(f: &Fleet) {
     put_host(f, "h1", "bhs", 10_000, 1_000);
     put_host(f, "h2", "bhs", 10_000, 5_000);
     let mut reg = f.st.reg.lock().unwrap();
@@ -88,10 +88,10 @@ fn two_hosts(f: &Fleet) {
         reg.hosts.get_mut(id).unwrap().last_seen = Utc::now() - chrono::Duration::seconds(5);
     }
 }
-fn at(f: &Fleet, id: &str, url: String) {
+pub(super) fn at(f: &Fleet, id: &str, url: String) {
     f.st.reg.lock().unwrap().hosts.get_mut(id).unwrap().url = url;
 }
-fn suspect(f: &Fleet, id: &str) -> bool {
+pub(super) fn suspect(f: &Fleet, id: &str) -> bool {
     f.st.reg.lock().unwrap().hosts[id].suspect
 }
 

@@ -705,6 +705,34 @@ paths:
       summary: Release a namespace from its host without touching the host (fleet only); its next machine is placed afresh, and the host's next heartbeat pins it again if the namespace still has machines there
       responses:
         "204": { description: released }
+  /v1/namespaces/{id}/vacate:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      summary: "Take a namespace whose first create was sent to a host the fleet cannot reach off that host, so its next machine is placed afresh (fleet only, ADR 0173). Send it only to a fleet whose status says `namespace_vacate_v1`"
+      description: "Done only when the namespace is pinned to `host`, its first machine create (plain: no placement admission, seed, volume source, fork, restore, template, gateway policy or move) was the last thing that touched it, within `placement.vacate_window_sec`, with no other request on it in flight, `host` is already a suspect, and a new TCP connection to it fails now (refused, unreachable, or no SYN-ACK within `placement.vacate_connect_ms`). The fleet then records that the namespace may not be placed on that host again, drops its pin and the machine ids it knew there, and saves before it answers. A repeat for the same host answers 200 again. When the host answers the fleet again, the fleet deletes what it still holds of the namespace. Until then every call for a machine of the namespace answers 410 `vacated`"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [host]
+              properties:
+                host: { type: string, description: "the host the namespace's first create was sent to" }
+      responses:
+        "200":
+          description: vacated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vacated, host]
+                properties:
+                  vacated: { type: boolean }
+                  host: { type: string }
+        "400": { description: "`invalid`: a namespace id that is not one" }
+        "409": { description: "nothing changed. `not_vacatable`: the namespace is not a plain first create on that host that nothing touched since; `host_reachable`: the host is not a suspect, or accepts a new connection; `vacated_elsewhere`: the namespace was vacated from another host that is not cleaned yet", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
   /v1/hosts:
     get:
       summary: Hosts (fleet only)

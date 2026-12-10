@@ -39,6 +39,8 @@ pub(super) struct Daemon {
     pub(super) move_finished: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(super) create_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     pub(super) on_create: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// The egress signals its status read says are raised.
+    pub(super) raised: Mutex<Vec<api::RaisedEgressSignal>>,
     pub(super) creates: Mutex<Vec<api::CreateMachineRequest>>,
     pub(super) egress_siblings: std::sync::atomic::AtomicBool,
     pub(super) gateway_policy: std::sync::atomic::AtomicBool,
@@ -195,6 +197,7 @@ pub(super) async fn start_daemon_on(
         move_finished: Mutex::new(None),
         create_gate: Mutex::new(None),
         on_create: Mutex::new(None),
+        raised: Mutex::new(vec![]),
         creates: Mutex::new(vec![]),
         egress_siblings: std::sync::atomic::AtomicBool::new(true),
         gateway_policy: std::sync::atomic::AtomicBool::new(true),
@@ -840,7 +843,7 @@ pub(super) async fn start_daemon_on(
         Json(api::EgressSignals {
             log_id: format!("log-{}", d.id),
             seq: 9,
-            raised: Vec::new(),
+            raised: d.raised.lock().unwrap().clone(),
         })
     }
     // Every request is recorded, with its query, and checked for the daemon's token.

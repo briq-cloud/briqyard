@@ -289,6 +289,7 @@
         prepared_upgrade_v1: { type: boolean, default: false, description: "fleet with embedded bootstrap only: upgrade prepares with unchanged admission, withdraws only at activation, honors stay_draining on success and checks require_ready at ownership (ADR 0136). Callers MUST require true before sending stay_draining; older fleets ignore unknown request fields" }
         placement_admission_v1: { type: boolean, default: false, description: "fleet: it serves `/v1/namespaces/{namespace}/admissions/{request_id}` (ADR 0128); absent means the route is not there (404), never capacity" }
         placement_spill_v1: { type: boolean, default: false, description: "fleet: the admission body accepts `spill_when_busy` (ADR 0130); absent means it does not, and the body is refused" }
+        namespace_vacate_v1: { type: boolean, default: false, description: "fleet: it serves `POST /v1/namespaces/{id}/vacate` (ADR 0173); absent means the route is not there" }
         named_memory_fork_v1: { type: boolean, default: false, description: "explicit availability of configured named memory cloning; supported profiles are listed separately; absent or stale reports are unsupported" }
         volume_lineage_v1: { type: boolean, default: false, description: "support for volume lineage clones, durable readers, publish-on-destroy, tidy, tombstones and lineage admission; absent or stale reports are unsupported" }
         named_memory_profiles: { type: array, items: { type: string, enum: [init-ready-v1] }, description: "implemented configured profiles; init-ready does not clone already-running services" }
@@ -547,8 +548,9 @@
       type: object
       properties:
         error: { type: string }
-        code: { type: string, enum: [invalid, path_refused, pool_empty, not_found, conflict, not_running, not_ready, bad_state, boot_failed, capacity, quota, namespace_in_use, namespace_protected, gateway_in_use, gateway, other_host, gone, unauthorized, unknown_host, tls_mismatch, host_unreachable, host_down, registry, pool_key, backup, internal, timeout, capability_unsupported, quota_unsynced] }
+        code: { type: string, enum: [invalid, path_refused, pool_empty, not_found, conflict, not_running, not_ready, bad_state, boot_failed, capacity, quota, namespace_in_use, namespace_protected, gateway_in_use, gateway, other_host, gone, unauthorized, unknown_host, tls_mismatch, host_unreachable, host_down, registry, pool_key, backup, internal, timeout, capability_unsupported, quota_unsynced, vacated, not_vacatable, host_reachable, vacated_elsewhere] }
         request_id: { type: string }
+        host: { type: string, description: "fleet: with `host_unreachable` and `host_down`, the host that did not answer (ADR 0173)" }
         machine:
           allOf: [{ $ref: "#/components/schemas/Machine" }]
           description: "with `boot_failed`, the machine left in state `error`; with `conflict` on a stale `If-Match`, the machine as it is"

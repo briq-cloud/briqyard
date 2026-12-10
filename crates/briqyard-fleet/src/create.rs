@@ -14,12 +14,11 @@ pub(super) struct Held<'a> {
 }
 
 impl Held<'_> {
-    pub(super) fn made(mut self) {
-        self.st
-            .reg
-            .lock()
-            .unwrap()
-            .made(&self.host, self.id, Utc::now());
+    /// The host made the machine, noted in `reg`, which the caller holds: the hold and what the
+    /// caller then writes of the machine are one step to anyone else (a vacate refuses while a
+    /// create is unanswered, and finds the machine's id once it is).
+    pub(super) fn made(mut self, reg: &mut Registry) {
+        reg.made(&self.host, self.id, Utc::now());
         // Ids start at 1: nothing left to release.
         self.id = 0;
     }
@@ -27,6 +26,11 @@ impl Held<'_> {
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
+        // Ids start at 1: 0 is a hold the host made, with nothing to release (and the caller of
+        // `made` may still hold the registry).
+        if self.id == 0 {
+            return;
+        }
         if let Ok(mut reg) = self.st.reg.lock() {
             reg.release(&self.host, self.id);
         }
@@ -344,6 +348,18 @@ async fn create(
                 &req.region,
             )?;
             refuse_under_pressure(&st, &reg, bound.as_deref(), &ask)?;
+            let plain = first
+                && exact.is_none()
+                && admission_id.is_none()
+                && source.is_none()
+                && req.sandbox_seed.is_none()
+                && req.fork.is_none()
+                && req.restore.is_none()
+                && req.template_build.is_none()
+                && !needs_lineage
+                && !needs.gateway_policy
+                && req.ports.is_empty()
+                && req.clone_hooks.is_none();
             let chosen = exact
                 .as_ref()
                 .map(|e| e.host.clone())
@@ -361,6 +377,7 @@ async fn create(
             let Some(host) = chosen.and_then(|id| reg.hosts.get(&id).cloned()) else {
                 return Err(no_room(&st, &reg, &ask));
             };
+            crate::vacate::refuse_vacated(&reg, &req.namespace, &host.id)?;
             if needs_siblings {
                 require_siblings(&host)?;
             }
@@ -416,6 +433,9 @@ async fn create(
             }
             let id = reg.hold(&host.id, physical, ask.disk_mb, ask.cpu_millis);
             reg.bind_hold_namespace(&host.id, id, &req.namespace);
+            if plain {
+                reg.note_first_create(&req.namespace, &host.id, Utc::now());
+            }
             Placement::Admitted(
                 Box::new(host),
                 first,
@@ -467,10 +487,10 @@ async fn create(
     }
     let (parts, data) = read(resp).await;
     if parts.status.is_success() {
-        hold.made();
         let machine = serde_json::from_slice::<api::Machine>(&data);
         {
             let mut reg = st.reg.lock().unwrap();
+            hold.made(&mut reg);
             if let Some(exact) = &exact {
                 let m = machine
                     .as_ref()
@@ -497,7 +517,12 @@ async fn create(
                         &crate::create_replay::request_route(&req, host.id.clone())?,
                     );
                 }
-                reg.machines.insert(m.id, host.id.clone());
+                if m.namespace == req.namespace && api::valid_id(&m.id) {
+                    reg.note_first_machine(&req.namespace, &host.id, &m.id);
+                }
+                // Vacated while this create was answered: the machine is the tombstone's, never
+                // indexed to the host again.
+                reg.index_machine(&m.id, &req.namespace, &host.id);
             }
         }
         // The machine exists: its answer is the caller's, whatever this write does.

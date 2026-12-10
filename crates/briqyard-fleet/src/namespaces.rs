@@ -259,6 +259,7 @@ pub(super) async fn put_on_namespace(
         let Some(host) = chosen.and_then(|h| reg.hosts.get(&h).cloned()) else {
             return Err(no_room(st, &reg, &ask));
         };
+        crate::vacate::refuse_vacated(&reg, id, &host.id)?;
         let physical = host
             .reservation_mb(need_mb)
             .ok_or_else(|| no_room(st, &reg, &ask))?;
@@ -328,7 +329,7 @@ pub(super) async fn put_on_namespace(
         }
     }
     if parts.status.is_success() {
-        hold.made();
+        hold.made(&mut st.reg.lock().unwrap());
         return Ok(Response::from_parts(
             parts,
             Body::from(with_host(data, &host.id)),

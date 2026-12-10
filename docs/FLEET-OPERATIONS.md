@@ -571,3 +571,26 @@ the host, for a host that is down for good or a pin left on a full host. A names
 while it still has machines on a host is pinned back there by the host's next heartbeat, and a
 machine created in between lands on another host, where it cannot reach the others: unpin
 once the namespace has nothing left on the host, or mean to abandon what is there.
+
+### Vacating a fresh namespace from a host the fleet cannot reach
+
+A create sent to a host that vanished stays pinned to it, and every retry goes back there (ADR 0173).
+`POST /v1/namespaces/{id}/vacate` with `{"host": "<host>"}` takes such a namespace off the host so its next
+machine is placed on another host of the region, with the same ids. The fleet advertises
+`namespace_vacate_v1` in its status. It answers `200 {"vacated": true, "host": …}`, or `409` and changes
+nothing:
+
+| Code | Why |
+|---|---|
+| `not_vacatable` | The namespace is not pinned to that host, its first create was not plain (a placement admission, seed, volume source, fork, restore, template, gateway policy or move), something touched it since (a later create, a gateway, a quota, a move), it is older than `placement.vacate_window_sec`, or a request on it is in flight |
+| `host_reachable` | The host is not a suspect (no read or call of it failed lately), or a new TCP connection to it works now. Only a refused, unreachable or unanswered connection within `placement.vacate_connect_ms` is proof; a slow read is not |
+| `vacated_elsewhere` | The namespace was vacated from another host that is not cleaned yet |
+
+A repeat for the same host answers `200` again. The fleet then refuses to place the namespace on that host
+(creates, gateway, quota, moves, admissions), ignores what the host reports of it, leaves it out of every
+list, never asks the host about it, and answers `410 vacated` for the machine ids it knew there. When the
+host answers a read of the fleet again, the fleet deletes the namespace's machines on it and the namespace;
+the record is dropped once a report from the host, received after that, no longer lists the namespace and
+15 minutes have passed since the vacate, or when the host is forgotten. A namespace the host lists again is cleaned again. If the host was cut off rather than dead, the first boot of the image may have run
+there until then. `placement.probe_ms` (1000; 0 turns it off) reads every host that takes calls,
+`briqyard_fleet_host_probes_total{result}` counts the reads.

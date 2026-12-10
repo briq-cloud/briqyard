@@ -40,6 +40,7 @@ fn fleet_at(mut cfg: config::Config, dir: tempfile::TempDir, state_path: PathBuf
             down_after: Duration::seconds(cfg.placement.down_after_sec as i64),
             admission_hold: Duration::seconds(cfg.placement.admission_hold_sec as i64),
             spill_waves: cfg.placement.spill_waves,
+            vacate_window: Duration::seconds(cfg.placement.vacate_window_sec as i64),
         },
         cfg,
         reg: RegLock::new(reg),
@@ -275,6 +276,7 @@ mod sessions;
 mod siblings;
 mod templates;
 mod tls;
+mod vacate;
 mod warm;
 
 use daemon::*;
