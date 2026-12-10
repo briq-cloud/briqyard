@@ -66,6 +66,10 @@ impl Protection {
     pub(super) fn load(store: &Store) -> Result<Self> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         discard_unpublished_receipts(store, deadline)?;
+        Self::load_committed(store, deadline)
+    }
+
+    fn load_committed(store: &Store, deadline: tokio::time::Instant) -> Result<Self> {
         let mut budget = InspectionBudget::new(deadline);
         let receipts = store.inspect::<Receipt>(KIND, &mut budget)?;
         anyhow::ensure!(
@@ -311,7 +315,7 @@ fn safe_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn discard_unpublished_receipts(store: &Store, deadline: tokio::time::Instant) -> Result<()> {
+fn unpublished_receipts(store: &Store, deadline: tokio::time::Instant) -> Result<Vec<PathBuf>> {
     let dir = store.dir(KIND);
     anyhow::ensure!(
         std::fs::symlink_metadata(&dir)?.file_type().is_dir(),
@@ -351,6 +355,11 @@ fn discard_unpublished_receipts(store: &Store, deadline: tokio::time::Instant) -
             );
         }
     }
+    Ok(unpublished)
+}
+
+fn discard_unpublished_receipts(store: &Store, deadline: tokio::time::Instant) -> Result<()> {
+    let unpublished = unpublished_receipts(store, deadline)?;
     if !unpublished.is_empty() {
         anyhow::ensure!(
             tokio::time::Instant::now() < deadline,
@@ -362,6 +371,40 @@ fn discard_unpublished_receipts(store: &Store, deadline: tokio::time::Instant) -
         store.sync_dir(KIND)?;
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Serialize)]
+pub(super) struct MaintenanceStore {
+    receipts: usize,
+    available_receipts: usize,
+    receipt_bytes: usize,
+    committed_sha256: String,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn inspect_maintenance(store: &Store) -> Result<MaintenanceStore> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    anyhow::ensure!(
+        unpublished_receipts(store, deadline)?.is_empty(),
+        "unpublished execution idle protection receipts"
+    );
+    let state = Protection::load_committed(store, deadline)?;
+    let mut hasher = sha2::Sha256::new();
+    for (id, receipt) in &state.receipts {
+        let bytes = serde_json::to_vec(receipt)?;
+        hasher.update((id.len() as u64).to_be_bytes());
+        hasher.update(id.as_bytes());
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+    let receipts = state.receipts.len();
+    Ok(MaintenanceStore {
+        receipts,
+        available_receipts: MAX_RECEIPTS - receipts,
+        receipt_bytes: state.bytes,
+        committed_sha256: hex::encode(hasher.finalize()),
+    })
 }
 
 fn commit_namespace_protection(
@@ -529,6 +572,32 @@ mod tests {
             };
             std::fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn maintenance_inspects_a_full_legacy_store_without_startup_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        seed_legacy_receipts(&store, MAX_RECEIPTS);
+        let before = store.dir(KIND).join("legacy_0.json");
+        let bytes = std::fs::read(&before).unwrap();
+        let temp = store.dir(KIND).join("legacy_0.json.tmp");
+        std::fs::write(&temp, b"incomplete").unwrap();
+
+        let inspected = Store::existing(dir.path()).unwrap();
+        assert!(inspect_maintenance(&inspected).is_err());
+        assert_eq!(std::fs::read(&temp).unwrap(), b"incomplete");
+        assert_eq!(std::fs::read(&before).unwrap(), bytes);
+
+        std::fs::remove_file(temp).unwrap();
+        let measured = inspect_maintenance(&inspected).unwrap();
+        assert_eq!(measured.receipts, MAX_RECEIPTS);
+        assert_eq!(measured.available_receipts, 0);
+        assert_ne!(measured.receipt_bytes, 0);
+        assert_eq!(std::fs::read(&before).unwrap(), bytes);
+        assert!(!dir.path().join("does-not-exist").exists());
+        assert!(Store::existing(&dir.path().join("does-not-exist")).is_err());
+        assert!(!dir.path().join("does-not-exist").exists());
     }
 
     #[test]

@@ -54,6 +54,16 @@ enum Cmd {
     CheckConfig,
     /// Print retained scoped execution protection support without opening host state.
     ScopedExecutionCapabilities,
+    /// Read a boot- and config-bound receipt inventory; does not authorize retirement.
+    #[cfg(target_os = "linux")]
+    ReceiptMaintenanceInspect {
+        #[arg(long)]
+        expect_host: String,
+        #[arg(long)]
+        expect_boot: String,
+        #[arg(long)]
+        expect_config_sha256: String,
+    },
     /// Print the SHA-256 of the API's certificate, making the certificate if there is none
     /// yet; nothing when the API is plain HTTP. What the fleet pins (ADR 0020).
     TlsFingerprint,
@@ -75,6 +85,31 @@ fn main() {
     match args.cmd.as_ref() {
         Some(Cmd::SealedGuard(options)) => options.refuse(sealed_entry::Mode::Guard),
         Some(Cmd::SealedCustodian(options)) => options.refuse(sealed_entry::Mode::Custodian),
+        #[cfg(target_os = "linux")]
+        Some(Cmd::ReceiptMaintenanceInspect {
+            expect_host,
+            expect_boot,
+            expect_config_sha256,
+        }) => {
+            match config::Config::load(Some(&args.config)).and_then(|cfg| {
+                machine::inspect_receipt_maintenance(
+                    &cfg,
+                    expect_host,
+                    expect_boot,
+                    expect_config_sha256,
+                )
+            }) {
+                Ok(observed) => println!(
+                    "{}",
+                    serde_json::to_string(&observed).expect("observation JSON")
+                ),
+                Err(_) => {
+                    eprintln!("receipt_maintenance_inspection_refused");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         _ => {}
     }
     // This path validates only configuration: no runtime, host state, TLS or listeners.

@@ -36,6 +36,14 @@ mod unit;
 /// every record counts, stopped machines too (ADR 0068).
 pub(super) const MAX_LEAVES: usize = 65_536;
 
+#[cfg(target_os = "linux")]
+pub(crate) fn inspect_with_domain_lock<T>(inspect: impl FnOnce() -> Result<T>) -> Result<T> {
+    let held = lock::DomainLock::existing().context("existing machine domain lock unavailable")?;
+    let observed = inspect()?;
+    held.check().context("machine domain lock changed")?;
+    Ok(observed)
+}
+
 /// Acquired before host helpers and held by the VMM factory for its entire lifetime.
 /// Only the supported official service can construct a native startup authority.
 pub struct Startup {

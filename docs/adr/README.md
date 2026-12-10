@@ -178,4 +178,5 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0167: Compare predecessor on permanent retirement](0167-compare-predecessor-on-permanent-retirement.md)
 - [0168: Retire host execution evidence by expiry](0168-host-journal-retirement.md)
 - [0169: A host the fleet could not reach is a suspect; forwards to it fail fast](0169-suspect-host-and-fast-failing-forwards.md)
+- [0170: Observe receipt maintenance input without opening the daemon](0170-observe-receipt-maintenance-input.md)
 - [0172: `host upgrade` moves the init digests of a host's configuration to the init it installs](0172-host-upgrade-migrates-init-digests.md)

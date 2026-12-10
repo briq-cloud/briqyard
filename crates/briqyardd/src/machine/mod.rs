@@ -45,6 +45,10 @@ mod gateway_policy;
 mod handover_witness;
 pub use handover_witness::HandoverFence;
 mod idle_protection;
+#[cfg(target_os = "linux")]
+mod receipt_maintenance;
+#[cfg(target_os = "linux")]
+pub use receipt_maintenance::inspect_receipt_maintenance;
 mod launch_identity;
 mod leaves;
 mod lineage_publish;

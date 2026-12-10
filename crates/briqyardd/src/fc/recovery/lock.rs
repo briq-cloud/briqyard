@@ -18,6 +18,10 @@ impl DomainLock {
     pub(super) fn acquire() -> io::Result<Self> {
         Self::at(Path::new("/run"), Owner::ROOT)
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn existing() -> io::Result<Self> {
+        Self::open_existing(Path::new("/run"), Owner::ROOT)
+    }
     fn at(base: &Path, owner: Owner) -> io::Result<Self> {
         let base_dir = Dir::absolute(base)?;
         base_dir.owned(owner, false)?;
@@ -40,6 +44,18 @@ impl DomainLock {
             }
             Err(e) => return Err(e),
         };
+        Self::take(base, parent, file, owner)
+    }
+    #[cfg(any(target_os = "linux", test))]
+    fn open_existing(base: &Path, owner: Owner) -> io::Result<Self> {
+        let base_dir = Dir::absolute(base)?;
+        base_dir.owned(owner, false)?;
+        let parent = base_dir.child(c"briqyard")?;
+        parent.owned(owner, true)?;
+        let file = parent.open(c"cgroup-domain.lock", libc::O_RDWR, 0)?;
+        Self::take(base, parent, file, owner)
+    }
+    fn take(base: &Path, parent: Dir, file: File, owner: Owner) -> io::Result<Self> {
         let m = file.metadata()?;
         if !m.is_file()
             || m.uid() != owner.uid
@@ -145,6 +161,21 @@ mod tests {
             .unwrap()
             .contains("1 passed; 0 failed"));
     }
+    #[test]
+    fn existing_lock_neither_creates_nor_joins_an_active_domain() {
+        let t = domain_base();
+        let p = t.path().canonicalize().unwrap();
+        assert!(DomainLock::open_existing(&p, uid()).is_err());
+        assert!(!p.join("briqyard").exists());
+        let daemon = DomainLock::at(&p, uid()).unwrap();
+        assert!(DomainLock::open_existing(&p, uid()).is_err());
+        let inode = daemon.file.metadata().unwrap().ino();
+        drop(daemon);
+        let inspected = DomainLock::open_existing(&p, uid()).unwrap();
+        assert_eq!(inspected.file.metadata().unwrap().ino(), inode);
+        assert!(DomainLock::at(&p, uid()).is_err());
+    }
+
     #[test]
     fn fixed_domain_serializes_different_configuration_directories_and_keeps_inode() {
         let t = domain_base();

@@ -101,6 +101,7 @@ config.write_text(yaml.safe_dump(host,sort_keys=False))
 state=Path(host['data_dir'])/'state'
 host_id=(state/'meta/host_id.json').read_text()
 if sys.argv[2] == 'full':
+    (p/'maintenance-host').write_text(host_id)
     receipts = state / 'execution-idle-protection'
     if any(receipts.iterdir()):
         raise SystemExit('expected empty disposable receipt store')
@@ -121,6 +122,22 @@ authority=dict(execution=dict(channel=authority_channel,host_id=host_id,host_url
 for file in p.iterdir():
     os.chmod(file,0o600)
 PY
+if [ "$MODE" = full ]; then
+  PHASE=receipt_maintenance_observation
+  MAINTENANCE_HOST=$(sudo cat "$D/maintenance-host")
+  MAINTENANCE_BOOT=$(cat /proc/sys/kernel/random/boot_id)
+  MAINTENANCE_CONFIG=$(sudo sha256sum /etc/briqyard/config.yaml | cut -d' ' -f1)
+  sudo /usr/local/bin/briqyardd receipt-maintenance-inspect \
+    --expect-host "$MAINTENANCE_HOST" \
+    --expect-boot "$MAINTENANCE_BOOT" \
+    --expect-config-sha256 "$MAINTENANCE_CONFIG" |
+    jq -e --arg host "$MAINTENANCE_HOST" --arg boot "$MAINTENANCE_BOOT" --arg config "$MAINTENANCE_CONFIG" '
+      .schema == 1 and .kind == "receipt-maintenance-observation" and
+      .host_id == $host and .boot_id == $boot and .config_sha256 == $config and
+      .store.receipts == 4096 and .store.available_receipts == 0 and
+      .store.receipt_bytes > 0 and (.store.committed_sha256 | test("^[0-9a-f]{64}$"))
+    ' >/dev/null
+fi
 # CLI setup and cleanup use the ordinary local API; guest commands below use only scoped TLS.
 PHASE=host_start
 BRIQYARD_TOKEN=$(sudo cat "$D/host-admin")

@@ -84,6 +84,41 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 impl Store {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn existing(root: &Path) -> Result<Self> {
+        anyhow::ensure!(
+            root.is_absolute() && std::fs::symlink_metadata(root)?.is_dir(),
+            "state inspection requires an existing absolute directory"
+        );
+        Ok(Self::at(root))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inspect_host_id(&self) -> Result<String> {
+        use std::io::Read;
+        anyhow::ensure!(
+            std::fs::symlink_metadata(self.dir("meta"))?.is_dir(),
+            "host identity directory is not a directory"
+        );
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.path("meta", "host_id")?)?;
+        anyhow::ensure!(file.metadata()?.is_file(), "invalid host identity file");
+        let mut bytes = Vec::new();
+        file.take(257).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() <= 256, "host identity exceeds inspection limit");
+        let identity = String::from_utf8(bytes)?;
+        anyhow::ensure!(
+            !identity.is_empty()
+                && identity
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+            "invalid host identity"
+        );
+        Ok(identity)
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         let assignment_required = crate::assignment_compatibility::requirement(root)?;
         private_dir(root)?;
@@ -117,7 +152,11 @@ impl Store {
         if assignment_required != crate::assignment_compatibility::Requirement::None {
             crate::assignment_compatibility::ensure_floor_at(root, assignment_required)?;
         }
-        Ok(Self {
+        Ok(Self::at(root))
+    }
+
+    fn at(root: &Path) -> Self {
+        Self {
             root: root.to_path_buf(),
             #[cfg(test)]
             fail_next_sync: Default::default(),
@@ -125,7 +164,7 @@ impl Store {
             fail_sync_after: Default::default(),
             #[cfg(test)]
             park_next_sync: Default::default(),
-        })
+        }
     }
 
     /// The directory of a kind, for a log that is not one record per file (events).
@@ -400,6 +439,22 @@ impl Store {
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inspection_reads_existing_raw_host_identity_without_following_a_link() {
+        let (_dir, store) = open();
+        assert!(store.inspect_host_id().is_err());
+        let host = store.path("meta", "host_id").unwrap();
+        assert!(!host.exists());
+        store.put_meta("host_id", "h_source21").unwrap();
+        let reader = Store::existing(&store.root).unwrap();
+        assert_eq!(reader.inspect_host_id().unwrap(), "h_source21");
+        let other = store.root.join("other-id");
+        std::fs::rename(&host, &other).unwrap();
+        std::os::unix::fs::symlink(other, host).unwrap();
+        assert!(reader.inspect_host_id().is_err());
+    }
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     struct Rec {
