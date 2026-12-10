@@ -14,6 +14,8 @@ pub struct CommitStats {
     pub cloning: Duration,
     /// Every serialisation of the state a commit made, the one written included.
     pub serializing: Duration,
+    /// Compacting a near-full journal: its copy and its two serialisations are counted here only.
+    pub compacting: Duration,
 }
 
 impl CommitStats {
@@ -28,6 +30,7 @@ impl CommitStats {
             directory_fsync: self.directory_fsync.saturating_sub(earlier.directory_fsync),
             cloning: self.cloning.saturating_sub(earlier.cloning),
             serializing: self.serializing.saturating_sub(earlier.serializing),
+            compacting: self.compacting.saturating_sub(earlier.compacting),
         }
     }
 
@@ -40,6 +43,7 @@ impl CommitStats {
         self.directory_fsync = self.directory_fsync.saturating_add(other.directory_fsync);
         self.cloning = self.cloning.saturating_add(other.cloning);
         self.serializing = self.serializing.saturating_add(other.serializing);
+        self.compacting = self.compacting.saturating_add(other.compacting);
     }
 }
 

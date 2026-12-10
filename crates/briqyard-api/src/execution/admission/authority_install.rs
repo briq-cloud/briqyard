@@ -212,7 +212,7 @@ impl Journal {
             let ack = next.authority_intents[id]
                 .payload
                 .expected_ack(host_instance)?;
-            let mut reserve = next.clone();
+            let mut reserve = self.reserve_copy(&next);
             reserve
                 .authority_intents
                 .get_mut(id)

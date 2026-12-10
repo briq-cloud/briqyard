@@ -787,6 +787,20 @@ mod tests {
     }
 
     #[test]
+    fn compacting_a_near_full_journal_is_timed_apart_from_the_copies() {
+        let (_directory, mut journal, _) = boundary_fixture(MAX_BYTES as usize - 434);
+        let before = journal.commit_stats();
+        assert_eq!(before.compacting, std::time::Duration::ZERO);
+        journal.prune(at(200)).unwrap();
+        let spent = journal.commit_stats().since(before);
+        assert!(spent.compacting > std::time::Duration::ZERO);
+        assert!(
+            spent.cloning > std::time::Duration::ZERO
+                && spent.serializing > std::time::Duration::ZERO
+        );
+    }
+
+    #[test]
     fn failed_compaction_persistence_keeps_the_original_and_poisons_the_writer() {
         let (directory, mut journal, _) = boundary_fixture(MAX_BYTES as usize - 434);
         let before = std::fs::read(directory.path().join("authority/journal.json")).unwrap();

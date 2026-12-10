@@ -1597,12 +1597,13 @@ Every operation of the regional authority listener that takes the issuer lock lo
 | `lock_count`, `lock_wait_ms`, `lock_held_ms` | acquisitions, time queued for the lock, time holding it (publish included) |
 | `commit_count`, `commit_ms` | journal commits and their summed time |
 | `commit_write_ms`, `commit_file_fsync_ms`, `commit_rename_ms`, `commit_dir_fsync_ms` | `commit_ms` split by stage (the serialisation of the bytes written is in `commit_ms` only) |
-| `clone_ms` | time copying the state for each transition and retiring it before the write, outside `commit_ms` |
+| `clone_ms` | time copying the state for each transition (the installation's reserve included) and retiring it before the write, outside `commit_ms` |
 | `serialize_ms` | time of every serialisation the commits made, the capacity checks and the bytes written; the last is also inside `commit_ms` |
+| `compact_ms` | time compacting a journal at 75 % or more of a cap, its own copy and serialisations included (they are not in `clone_ms` or `serialize_ms`); zero below that |
 | `rpc_locked_ms`, `rpc_unlocked_ms` | host calls made while holding the lock, and outside it |
 | `total_ms` | the whole operation, or the segment of `exec` |
 
-`BRIQYARD_JOURNAL_PROTO` (measurement only, read once when the regional authority starts) selects the journal's commit path. Unset or `off` is the production path. `lean` retires the state in place and serialises it once per commit, for the capacity checks and the write; `journal.json` is byte-identical. `lean,coalesce` also writes the two groups of an exec's back-to-back commits (before and after the host `Prepare` call) as one commit each; the state is durable before every host call. Any other value logs a warning and leaves the switch off.
+`BRIQYARD_JOURNAL_PROTO` (measurement only, read once when the regional authority starts) selects the journal's commit path. Unset or `off` is the production path. `lean` retires the state in place and serialises it once per commit, for the capacity checks and the write; `journal.json` is byte-identical. `lean,coalesce` also writes the two groups of an exec's back-to-back commits (before and after the host `Prepare` call) as one commit each; the state is durable before every host call. Coalescing is measured below the 75 % compaction threshold only. The guarded authority transition's copies are not timed. Any other value logs a warning and leaves the switch off.
 
 A cancelled operation (handler timeout, client disconnect) logs its line with `outcome` `cancelled`, including the lock wait or host call it was in when cut. The guarded-transition service (`protected`) is not served by any listener yet and logs no timing line.
 

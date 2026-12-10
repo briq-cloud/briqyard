@@ -343,10 +343,16 @@ impl Journal {
         reserve: Option<State>,
     ) -> Result<(), Error> {
         self.check(clock)?;
-        let (compacted, report) = compact_authority(&next, clock)?;
+        let spent = Instant::now();
+        let compacted = compact_authority(&next, clock);
+        self.commits.compacting += spent.elapsed();
+        let (compacted, report) = compacted?;
         debug_assert_eq!(report.retired_versions > 0, report.reclaimed_bytes > 0);
         if let Some(mut reserve) = reserve {
-            capacity::compact_reserve(&next, &compacted, &mut reserve)?;
+            let spent = Instant::now();
+            let compacted_reserve = capacity::compact_reserve(&next, &compacted, &mut reserve);
+            self.commits.compacting += spent.elapsed();
+            compacted_reserve?;
             if self.serializing(|| over_capacity(&reserve)) {
                 return Err(Error::Full);
             }
@@ -388,6 +394,14 @@ impl Journal {
     pub(super) fn working_copy(&mut self) -> State {
         let spent = Instant::now();
         let copy = State::clone(&self.view.state);
+        self.commits.cloning += spent.elapsed();
+        copy
+    }
+
+    /// The reserve a trusted installation commits with `next`, timed as `cloning`.
+    pub(super) fn reserve_copy(&mut self, next: &State) -> State {
+        let spent = Instant::now();
+        let copy = State::clone(next);
         self.commits.cloning += spent.elapsed();
         copy
     }

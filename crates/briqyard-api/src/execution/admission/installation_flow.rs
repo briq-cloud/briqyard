@@ -235,7 +235,7 @@ impl Journal {
         let mut next = self.working_copy();
         next.discovery_intents.insert(id.into(), intended);
         next.clock_floor = clock.now;
-        let mut reserve = next.clone();
+        let mut reserve = self.reserve_copy(&next);
         let receipt = maximum_discovery_receipt(&next.discovery_intents[id]);
         reserve
             .discovery_intents
@@ -348,7 +348,7 @@ impl Journal {
         let mut next = self.working_copy();
         next.protection_intents.insert(id.into(), intended);
         next.clock_floor = clock.now;
-        let mut reserve = next.clone();
+        let mut reserve = self.reserve_copy(&next);
         let intent = reserve
             .protection_intents
             .get_mut(id)

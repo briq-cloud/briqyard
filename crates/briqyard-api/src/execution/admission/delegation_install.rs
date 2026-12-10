@@ -131,7 +131,7 @@ impl Journal {
         let mut next = self.working_copy();
         next.delegation_intents.insert(intent_id.into(), intended);
         next.clock_floor = clock.now;
-        let mut reserve = next.clone();
+        let mut reserve = self.reserve_copy(&next);
         let intent = reserve
             .delegation_intents
             .get_mut(intent_id)

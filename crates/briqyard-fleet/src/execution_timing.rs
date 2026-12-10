@@ -94,6 +94,7 @@ impl Line {
             commit_dir_fsync_ms = ms(self.commits.directory_fsync),
             clone_ms = ms(self.commits.cloning),
             serialize_ms = ms(self.commits.serializing),
+            compact_ms = ms(self.commits.compacting),
             rpc_locked_ms = ms(self.rpc_locked),
             rpc_unlocked_ms = ms(self.rpc_unlocked),
             total_ms = ms(self.total),
@@ -326,6 +327,7 @@ mod tests {
             directory_fsync: Duration::from_millis(3),
             cloning: Duration::from_millis(6),
             serializing: Duration::from_millis(8),
+            compacting: Duration::from_millis(5),
         };
         measure("register", async {
             locked(Duration::from_millis(7));
@@ -344,6 +346,7 @@ mod tests {
         let mut expected = [
             "clone_ms",
             "commit_count",
+            "compact_ms",
             "commit_dir_fsync_ms",
             "commit_file_fsync_ms",
             "commit_ms",
@@ -376,6 +379,7 @@ mod tests {
         near(&line["commit_dir_fsync_ms"], 3.0);
         near(&line["clone_ms"], 6.0);
         near(&line["serialize_ms"], 8.0);
+        near(&line["compact_ms"], 5.0);
         near(&line["rpc_locked_ms"], 3.0);
         near(&line["rpc_unlocked_ms"], 2.0);
         assert!(line["total_ms"].as_f64().unwrap() >= 0.0);
