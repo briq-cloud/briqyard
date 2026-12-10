@@ -23,12 +23,13 @@ impl JournalProto {
         coalesce: true,
     };
 
-    /// `BRIQYARD_JOURNAL_PROTO`; unset or not a known value is off.
-    pub fn from_env() -> Self {
-        std::env::var("BRIQYARD_JOURNAL_PROTO")
-            .ok()
-            .and_then(|value| Self::parse(&value))
-            .unwrap_or_default()
+    /// `BRIQYARD_JOURNAL_PROTO`: off when unset, and the value itself when it is not one
+    /// the switch knows, so a service can warn before it falls back to off.
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var("BRIQYARD_JOURNAL_PROTO") {
+            Ok(value) => Self::parse(&value).ok_or(value),
+            Err(_) => Ok(Self::OFF),
+        }
     }
 
     /// `None` for a value that is not `off`, `lean` or `lean,coalesce`.

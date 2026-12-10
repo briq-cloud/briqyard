@@ -222,19 +222,22 @@ pub(super) async fn run(path: &Path) -> Result<()> {
 }
 
 /// `BRIQYARD_JOURNAL_PROTO`, read once at startup: unset or `off`, `lean`, `lean,coalesce`.
-/// A value it does not know is refused to the production path, with a warning.
+/// A value it does not know leaves the switch off, with a warning.
 fn journal_proto() -> api::execution::admission::JournalProto {
     use api::execution::admission::JournalProto;
-    let Ok(value) = std::env::var("BRIQYARD_JOURNAL_PROTO") else {
-        return JournalProto::OFF;
-    };
-    JournalProto::parse(&value).unwrap_or_else(|| {
+    let proto = JournalProto::from_env().unwrap_or_else(|value| {
         tracing::warn!(
             value,
             "unknown BRIQYARD_JOURNAL_PROTO, journal prototype off"
         );
         JournalProto::OFF
-    })
+    });
+    tracing::info!(
+        lean = proto.lean,
+        coalesce = proto.coalesce,
+        "execution authority journal prototype"
+    );
+    proto
 }
 
 #[cfg(test)]

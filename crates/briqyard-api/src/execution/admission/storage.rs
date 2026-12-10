@@ -505,7 +505,7 @@ impl Journal {
 /// Lets `BRIQYARD_JOURNAL_PROTO=lean cargo test` run every journal test on the lean path.
 #[cfg(test)]
 fn test_proto() -> JournalProto {
-    JournalProto::from_env()
+    JournalProto::from_env().unwrap_or_default()
 }
 
 #[cfg(not(test))]
