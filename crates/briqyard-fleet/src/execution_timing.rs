@@ -92,6 +92,9 @@ impl Line {
             commit_file_fsync_ms = ms(self.commits.file_fsync),
             commit_rename_ms = ms(self.commits.rename),
             commit_dir_fsync_ms = ms(self.commits.directory_fsync),
+            clone_ms = ms(self.commits.cloning),
+            serialize_ms = ms(self.commits.serializing),
+            compact_ms = ms(self.commits.compacting),
             rpc_locked_ms = ms(self.rpc_locked),
             rpc_unlocked_ms = ms(self.rpc_unlocked),
             total_ms = ms(self.total),
@@ -322,6 +325,9 @@ mod tests {
             file_fsync: Duration::from_millis(4),
             rename: Duration::from_millis(2),
             directory_fsync: Duration::from_millis(3),
+            cloning: Duration::from_millis(6),
+            serializing: Duration::from_millis(8),
+            compacting: Duration::from_millis(5),
         };
         measure("register", async {
             locked(Duration::from_millis(7));
@@ -338,7 +344,9 @@ mod tests {
         let mut keys: Vec<_> = line.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         let mut expected = [
+            "clone_ms",
             "commit_count",
+            "compact_ms",
             "commit_dir_fsync_ms",
             "commit_file_fsync_ms",
             "commit_ms",
@@ -353,6 +361,7 @@ mod tests {
             "outcome",
             "rpc_locked_ms",
             "rpc_unlocked_ms",
+            "serialize_ms",
             "total_ms",
         ];
         expected.sort();
@@ -368,6 +377,9 @@ mod tests {
         near(&line["commit_file_fsync_ms"], 4.0);
         near(&line["commit_rename_ms"], 2.0);
         near(&line["commit_dir_fsync_ms"], 3.0);
+        near(&line["clone_ms"], 6.0);
+        near(&line["serialize_ms"], 8.0);
+        near(&line["compact_ms"], 5.0);
         near(&line["rpc_locked_ms"], 3.0);
         near(&line["rpc_unlocked_ms"], 2.0);
         assert!(line["total_ms"].as_f64().unwrap() >= 0.0);

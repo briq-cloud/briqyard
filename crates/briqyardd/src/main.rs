@@ -310,10 +310,11 @@ async fn run(args: Args) -> Result<()> {
             &cfg.state_dir(),
             briqyardd::assignment_compatibility::Requirement::ScopedExecution,
         )?;
-        let journal = briqyard_api::execution::admission::Journal::open(
+        let mut journal = briqyard_api::execution::admission::Journal::open(
             &execution.journal,
             briqyard_api::execution::admission::Role::Host(mgr.host_id().into()),
         )?;
+        journal.set_proto(journal_proto());
         let channel = api::execution::HostExecutionChannel::new(
             mgr.clone(),
             journal,
@@ -565,4 +566,24 @@ async fn terminated() {
 /// The API's certificate, made on the first call, and its fingerprint.
 fn api_certificate(cfg: &config::Config) -> Result<String> {
     tls::ensure(&cfg.tls_cert(), &cfg.tls_key(), &cfg.tls_names())
+}
+
+/// `BRIQYARD_JOURNAL_PROTO` for the host journal: unset or `off`, `lean`, `lean,coalesce`
+/// (`coalesce` has no effect on a host). A value it does not know leaves the switch off,
+/// with a warning.
+fn journal_proto() -> briqyard_api::execution::admission::JournalProto {
+    use briqyard_api::execution::admission::JournalProto;
+    let proto = JournalProto::from_env().unwrap_or_else(|value| {
+        tracing::warn!(
+            value,
+            "unknown BRIQYARD_JOURNAL_PROTO, journal prototype off"
+        );
+        JournalProto::OFF
+    });
+    tracing::info!(
+        lean = proto.lean,
+        coalesce = proto.coalesce,
+        "execution host journal prototype"
+    );
+    proto
 }

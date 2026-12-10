@@ -10,6 +10,12 @@ pub struct CommitStats {
     pub file_fsync: Duration,
     pub rename: Duration,
     pub directory_fsync: Duration,
+    /// Copying the state for a transition and retiring it before the write, outside `total`.
+    pub cloning: Duration,
+    /// Every serialisation of the state a commit made, the one written included.
+    pub serializing: Duration,
+    /// Compacting a near-full journal: its copy and its two serialisations are counted here only.
+    pub compacting: Duration,
 }
 
 impl CommitStats {
@@ -22,6 +28,9 @@ impl CommitStats {
             file_fsync: self.file_fsync.saturating_sub(earlier.file_fsync),
             rename: self.rename.saturating_sub(earlier.rename),
             directory_fsync: self.directory_fsync.saturating_sub(earlier.directory_fsync),
+            cloning: self.cloning.saturating_sub(earlier.cloning),
+            serializing: self.serializing.saturating_sub(earlier.serializing),
+            compacting: self.compacting.saturating_sub(earlier.compacting),
         }
     }
 
@@ -32,6 +41,9 @@ impl CommitStats {
         self.file_fsync = self.file_fsync.saturating_add(other.file_fsync);
         self.rename = self.rename.saturating_add(other.rename);
         self.directory_fsync = self.directory_fsync.saturating_add(other.directory_fsync);
+        self.cloning = self.cloning.saturating_add(other.cloning);
+        self.serializing = self.serializing.saturating_add(other.serializing);
+        self.compacting = self.compacting.saturating_add(other.compacting);
     }
 }
 

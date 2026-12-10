@@ -2,7 +2,7 @@
 //! operation's protection at 1,050 s, its deadline at 1,090 s, the delegation at 1,050 s and
 //! the allocations at 1,060 s. With one second of uncertainty, a record anchored at `A`
 //! seconds goes at the first action whose clock is `A + 3,601`.
-use super::active_tests::{active, continuation, extended, later, setup, verify};
+use super::active_tests::{active, continuation, extended, later, setup, setup_as, verify};
 use super::*;
 use crate::execution::admission::host_retirement::retire;
 
@@ -422,4 +422,35 @@ fn a_journal_full_of_live_records_still_refuses_and_changes_nothing() {
     assert!(matches!(j.consume(&f.bundle(), clock()), Err(Error::Full)));
     assert_eq!(j.state.admissions.len(), MAX_RECORDS);
     assert_eq!(j.status(&f.permit.admission).unwrap(), None);
+}
+
+/// The journal file of a host exec that finishes and retires, with its instance masked, and
+/// the commits it took. The proto is armed before the first commit.
+fn host_file(proto: JournalProto) -> (String, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = host_path(&dir);
+    let (mut j, f, b, p) = setup_as(&path, proto);
+    active(&mut j, &f, &b, &p);
+    j.finish(&f.permit, later()).unwrap();
+    let live = std::fs::metadata(path.join("journal.json")).unwrap().len();
+    assert_eq!(units(&j), (1, 1, 1));
+    advance(&mut j, ALL_ANCHORS_PAST);
+    assert_eq!(units(&j), (0, 0, 0), "nothing retired");
+    let file = String::from_utf8(std::fs::read(path.join("journal.json")).unwrap()).unwrap();
+    assert!(
+        (file.len() as u64) < live,
+        "retirement did not shrink the file"
+    );
+    (
+        file.replace(j.instance(), "INSTANCE"),
+        j.commit_stats().count,
+    )
+}
+
+#[test]
+fn the_lean_path_writes_the_host_journal_the_production_path_writes() {
+    let (off, off_commits) = host_file(JournalProto::OFF);
+    let (lean, lean_commits) = host_file(JournalProto::LEAN);
+    assert_eq!(off_commits, lean_commits);
+    assert!(off == lean, "the host journal differs");
 }

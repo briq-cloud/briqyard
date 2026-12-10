@@ -134,10 +134,11 @@ pub(super) fn provision(
         })
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let journal = api::execution::admission::Journal::open(
+    let mut journal = api::execution::admission::Journal::open(
         &channel.journal,
         api::execution::admission::Role::Authority(execution.authority.clone()),
     )?;
+    journal.set_proto(journal_proto());
     let key = api::execution::provision::read(&execution.signing_key, true, 16 * 1024)
         .map_err(anyhow::Error::msg)?;
     let issuer =
@@ -218,6 +219,25 @@ pub(super) async fn run(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `BRIQYARD_JOURNAL_PROTO`, read once at startup: unset or `off`, `lean`, `lean,coalesce`.
+/// A value it does not know leaves the switch off, with a warning.
+fn journal_proto() -> api::execution::admission::JournalProto {
+    use api::execution::admission::JournalProto;
+    let proto = JournalProto::from_env().unwrap_or_else(|value| {
+        tracing::warn!(
+            value,
+            "unknown BRIQYARD_JOURNAL_PROTO, journal prototype off"
+        );
+        JournalProto::OFF
+    });
+    tracing::info!(
+        lean = proto.lean,
+        coalesce = proto.coalesce,
+        "execution authority journal prototype"
+    );
+    proto
 }
 
 #[cfg(test)]

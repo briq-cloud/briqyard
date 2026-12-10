@@ -590,7 +590,7 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         let guarded = next.sealed_authority.as_mut().ok_or(Error::Binding)?;
         guarded.guard.phase = GuardPhase::Adopted;
         guarded.guard.bind = Some(ticket.bind.clone());
@@ -634,7 +634,7 @@ impl Journal {
             return Err(Error::Binding);
         }
         witness.verify(Tag::Intent, ak).map_err(binding)?;
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         put_origin(&mut next, bind, make_origin(permit, &witness)?)?;
         next.clock_floor = clock.now;
         validate_state(&next)?;
@@ -659,7 +659,7 @@ impl Journal {
         if state.ready {
             return Ok(false);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         ack_candidate(&mut next, bind)?;
         next.clock_floor = clock.now;
         let reserve = reserve_ack(next.clone(), bind)?;
@@ -671,7 +671,7 @@ impl Journal {
         let result = (|| {
             let current = self.authority_transition()?;
             let id = &current.guard().bind.as_ref().ok_or(Error::Binding)?.intent;
-            let mut next = State::clone(&self.state);
+            let mut next = self.working_copy();
             next.uncertain_installations
                 .insert(format!("authority:{id}"));
             self.persist(next)

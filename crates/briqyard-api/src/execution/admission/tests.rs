@@ -154,7 +154,12 @@ impl Fixture {
     }
 }
 fn host(path: &Path, fixture: &Fixture) -> Journal {
+    host_as(path, fixture, JournalProto::from_env().unwrap_or_default())
+}
+
+fn host_as(path: &Path, fixture: &Fixture, proto: JournalProto) -> Journal {
     let mut j = Journal::open(path, Role::Host("host-1".into())).unwrap();
+    j.set_proto(proto);
     let instance = j.instance().to_owned();
     j.fence(
         "authority-1",

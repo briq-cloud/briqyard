@@ -183,6 +183,24 @@ pub(super) fn collection_lengths(state: &State) -> [usize; 21] {
     ]
 }
 
+/// `(near_capacity, over_capacity)` of `state` whose serialisation is `bytes` long.
+pub(super) fn capacity_at(state: &State, bytes: usize) -> (bool, bool) {
+    let lengths = collection_lengths(state);
+    let near = lengths
+        .into_iter()
+        .any(|length| length >= MAX_RECORDS * COMPACTION_PERCENT / 100)
+        || bytes >= MAX_BYTES as usize * COMPACTION_PERCENT / 100;
+    let over = lengths.into_iter().any(|len| len > MAX_RECORDS) || bytes as u64 > MAX_BYTES;
+    (near, over)
+}
+
+/// Whether a collection alone is past its record cap.
+pub(super) fn over_records(state: &State) -> bool {
+    collection_lengths(state)
+        .into_iter()
+        .any(|len| len > MAX_RECORDS)
+}
+
 pub fn over_capacity(state: &State) -> bool {
     collection_lengths(state)
         .into_iter()
@@ -766,6 +784,20 @@ mod tests {
                 assert_eq!(stored, original, "{failure} replaced the original journal");
             }
         }
+    }
+
+    #[test]
+    fn compacting_a_near_full_journal_is_timed_apart_from_the_copies() {
+        let (_directory, mut journal, _) = boundary_fixture(MAX_BYTES as usize - 434);
+        let before = journal.commit_stats();
+        assert_eq!(before.compacting, std::time::Duration::ZERO);
+        journal.prune(at(200)).unwrap();
+        let spent = journal.commit_stats().since(before);
+        assert!(spent.compacting > std::time::Duration::ZERO);
+        assert!(
+            spent.cloning > std::time::Duration::ZERO
+                && spent.serializing > std::time::Duration::ZERO
+        );
     }
 
     #[test]

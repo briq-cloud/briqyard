@@ -6,10 +6,12 @@ use super::*;
 mod active;
 mod capacity;
 mod commit_stats;
+mod proto;
 mod storage;
 pub use capacity::{project as project_capacity, CapacityProjection, CollectionProjection};
 pub use commit_stats::CommitStats;
-use compaction::{compact_authority, near_capacity, over_capacity};
+use compaction::{capacity_at, compact_authority, near_capacity, over_capacity, over_records};
+pub use proto::JournalProto;
 #[cfg(test)]
 use storage::read_state;
 use storage::read_state_size;
@@ -250,6 +252,14 @@ pub struct Journal {
     published: Arc<RwLock<JournalView>>,
     stored_bytes: usize,
     commits: CommitStats,
+    proto: JournalProto,
+    deferred: Option<Deferred>,
+}
+
+/// Commits staged in memory by `defer_commits` until `flush_deferred` writes them.
+struct Deferred {
+    durable: Arc<State>,
+    clock: Option<Clock>,
 }
 
 /// What proves this process still owns the journal directory. Shared by the writer and
@@ -291,6 +301,11 @@ impl std::ops::Deref for Journal {
     }
 }
 impl Journal {
+    /// Chooses the commit path (`BRIQYARD_JOURNAL_PROTO`). Set once, before the journal serves.
+    pub fn set_proto(&mut self, proto: JournalProto) {
+        self.proto = proto;
+    }
+
     /// Durable write timings since this journal opened.
     pub fn commit_stats(&self) -> CommitStats {
         self.commits
@@ -340,7 +355,7 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.uncertain_installations.insert(format!("{kind}:{id}"));
         let result = self.commit(next, None);
         if result.is_err() {
@@ -380,7 +395,7 @@ impl Journal {
             &record.host_instance,
             clock,
         )?;
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.registration_highwater = record.generation;
         next.registration = Some(record);
         for operation in next.active_operations.values_mut() {
@@ -493,7 +508,7 @@ impl Journal {
         }) {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.ownership_highwater
             .insert(record.installation.clone(), record.generation);
         next.delegations
@@ -524,7 +539,7 @@ impl Journal {
         if generation < high {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.ownership_highwater
             .insert(installation.into(), generation);
         next.ownership.remove(installation);
@@ -598,7 +613,7 @@ impl Journal {
                 return Err(Error::Binding);
             }
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.protections.insert(record.admission.clone(), record);
         next.clock_floor = clock.now;
         self.commit(next, Some(clock))
@@ -609,7 +624,7 @@ impl Journal {
         if !valid_id(id) || version == 0 {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         let high = next.delegation_tombstones.get(id).copied().unwrap_or(0);
         if version < high {
             return Err(Error::Binding);
@@ -657,7 +672,7 @@ impl Journal {
         if self.state.prepared.contains_key(&record.admission) {
             return Err(Error::AlreadyAdmitted);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.prepared.insert(record.admission.clone(), record);
         next.clock_floor = clock.now;
         self.commit(next, Some(clock))
@@ -689,7 +704,7 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         let saved = next.prepared.get_mut(id).ok_or(Error::Binding)?;
         if saved.dispatched {
             return Err(Error::AlreadyAdmitted);
@@ -803,7 +818,7 @@ impl Journal {
         allocations: impl Iterator<Item = (&'a Allocation, &'a str)>,
         clock: Clock,
     ) -> Result<(), Error> {
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         for (allocation, digest) in allocations {
             if allocation.exp <= clock.now.saturating_add(clock.uncertainty) {
                 return Err(Error::Binding);
@@ -874,7 +889,7 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         for (allocation, reference) in bundle.allocations().iter().zip(&permit.allocations) {
             let installed = next
                 .allocations
@@ -920,7 +935,7 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         let saved = next
             .admissions
             .get_mut(&permit.admission)
@@ -945,7 +960,7 @@ impl Journal {
             .now
             .checked_sub(clock.uncertainty)
             .ok_or(Error::Binding)?;
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.admissions
             .retain(|id, a| a.permit.exp > earliest || next.active_operations.contains_key(id));
         next.allocations.retain(|_, a| a.allocation.exp > earliest);
