@@ -423,3 +423,27 @@ fn a_journal_full_of_live_records_still_refuses_and_changes_nothing() {
     assert_eq!(j.state.admissions.len(), MAX_RECORDS);
     assert_eq!(j.status(&f.permit.admission).unwrap(), None);
 }
+
+/// The journal file of a host exec that finishes and retires, with its instance masked.
+fn host_file(proto: JournalProto) -> (String, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = host_path(&dir);
+    let (mut j, f, b, p) = setup(&path);
+    j.set_proto(proto);
+    active(&mut j, &f, &b, &p);
+    j.finish(&f.permit, later()).unwrap();
+    advance(&mut j, ALL_ANCHORS_PAST);
+    let file = String::from_utf8(std::fs::read(path.join("journal.json")).unwrap()).unwrap();
+    (
+        file.replace(j.instance(), "INSTANCE"),
+        j.commit_stats().count,
+    )
+}
+
+#[test]
+fn the_lean_path_writes_the_host_journal_the_production_path_writes() {
+    let (off, off_commits) = host_file(JournalProto::OFF);
+    let (lean, lean_commits) = host_file(JournalProto::LEAN);
+    assert_eq!(off_commits, lean_commits);
+    assert!(off == lean, "the host journal differs");
+}

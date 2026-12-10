@@ -310,10 +310,11 @@ async fn run(args: Args) -> Result<()> {
             &cfg.state_dir(),
             briqyardd::assignment_compatibility::Requirement::ScopedExecution,
         )?;
-        let journal = briqyard_api::execution::admission::Journal::open(
+        let mut journal = briqyard_api::execution::admission::Journal::open(
             &execution.journal,
             briqyard_api::execution::admission::Role::Host(mgr.host_id().into()),
         )?;
+        journal.set_proto(briqyard_api::execution::admission::JournalProto::from_env());
         let channel = api::execution::HostExecutionChannel::new(
             mgr.clone(),
             journal,

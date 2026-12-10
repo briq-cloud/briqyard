@@ -23,6 +23,14 @@ impl JournalProto {
         coalesce: true,
     };
 
+    /// `BRIQYARD_JOURNAL_PROTO`; unset or not a known value is off.
+    pub fn from_env() -> Self {
+        std::env::var("BRIQYARD_JOURNAL_PROTO")
+            .ok()
+            .and_then(|value| Self::parse(&value))
+            .unwrap_or_default()
+    }
+
     /// `None` for a value that is not `off`, `lean` or `lean,coalesce`.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
