@@ -1593,7 +1593,7 @@ A commit copies and serialises the state once, and `journal.json` is byte-identi
 | Value | Path |
 | --- | --- |
 | unset, `lean` | the default: one copy and one serialisation per commit |
-| `legacy` | the previous path, to roll the change back without a new release. A restart applies it: the daemon reads `/etc/briqyard/briqyardd.env` at its next start, by a hand-over (ADR 0041); the regional authority reads the environment of the process that runs it (`/etc/briqyard/fleet.env` when briqyard-fleet runs it) |
+| `legacy` | the previous path, to roll the change back without a new release. A restart applies it. The daemon reads `/etc/briqyard/briqyardd.env` at its next start, by a hand-over (ADR 0041). The regional authority reads the environment of its own unit: add `Environment=BRIQYARD_JOURNAL_COMMIT=legacy` in a drop-in, or in the env file of the unit when it loads one (`/etc/briqyard/fleet.env` for briqyard-fleet in a container). A unit with neither takes the default |
 | anything else | a WARN `unknown BRIQYARD_JOURNAL_COMMIT, using the lean journal commit`, and the default |
 
 The switch and the legacy path are removed once a release that carries the lean path has served production hosts.
