@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.27 — 2026-12-10
+
+### Upgrade notes
+
+- Fleet only, no daemon change (ADR 0173, #336): every supported daemon version works, and hosts need no upgrade for this release. The fleet advertises the capability `namespace_vacate_v1`.
+- New optional `placement` settings, so upgrade the fleet before setting them (the placement section rejects unknown fields, so an older fleet refuses them): `placement.probe_ms` (default 1000 ms, 0 turns the probe off, otherwise 100 to 60000), `placement.vacate_window_sec` (default 600 s, 10 to 3600) and `placement.vacate_connect_ms` (default 3000 ms, 100 to 10000). Do not leave them set when booting an older fleet.
+- A fresh namespace created on a host the fleet can prove unreachable can now be vacated and placed again. The fleet also probes `/v1/status` on every host that is not `down` every `placement.probe_ms`; probes are counted in `briqyard_fleet_host_probes_total{result="answered|failed"}`.
+- The init is unchanged by this release: no crate it depends on changed since v0.2.26. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.26 `SHA256SUMS`; they are expected to match, and seeds are not sealed again (ADR 0101).
+
+### Features
+
+- vacate a fresh namespace from an unreachable host (ADR 0173) (#336) ([ef17d020](https://github.com/briq-cloud/briqyard/commit/ef17d020aa7edc9182787bda32a478b929ca22c1))
+
 ## 0.2.26 — 2026-12-10
 
 ### Upgrade notes
