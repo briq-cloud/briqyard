@@ -85,13 +85,15 @@ fn bootstrap_config_creation_preserves_existing_operator_warm_policy() {
     for name in ["briqyard", "briqyard-fleet", "briqyardd"] {
         std::fs::write(installed.join(name), "original executable").unwrap();
     }
+    let init = dir.path().join("init");
+    std::fs::write(&init, "init").unwrap();
     let validated = dir.path().join("validated");
     let run = |script: &str, reject: &str| {
         std::process::Command::new("bash")
             .args([
                 "-c",
                 &format!(
-                    "set -eu\nruntime_config() {{ cmp -s \"$EXPECTED\" \"$1\"; }}\nruntime_disk_defaults() {{ cmp -s \"$EXPECTED\" \"$1\"; }}\nruntime_assignment_compatible() {{ test \"$#\" -eq 3 && test \"$1\" = \"$new/briqyardd\" && cmp -s \"$EXPECTED\" \"$2\" && cmp -s \"$EXPECTED\" \"$3\"; }}\nfail() {{ exit 1; }}\n{script}"
+                    "set -eu\nruntime_init_digests() {{ test \"$#\" -eq 2 && cmp -s \"$EXPECTED\" \"$1\" && test \"${{#2}}\" -eq 64; }}\nruntime_config() {{ cmp -s \"$EXPECTED\" \"$1\"; }}\nruntime_disk_defaults() {{ cmp -s \"$EXPECTED\" \"$1\"; }}\nruntime_assignment_compatible() {{ test \"$#\" -eq 3 && test \"$1\" = \"$new/briqyardd\" && cmp -s \"$EXPECTED\" \"$2\" && cmp -s \"$EXPECTED\" \"$3\"; }}\nfail() {{ exit 1; }}\n{script}"
                 ),
             ])
             .env("new", &staged)
@@ -103,13 +105,13 @@ fn bootstrap_config_creation_preserves_existing_operator_warm_policy() {
             .env("firecracker", "/test/firecracker")
             .env("jailer", "/test/jailer")
             .env("kernel", "/test/kernel")
-            .env("init", "/test/init")
+            .env("init", &init)
             .env("NESTED", "0")
             .status()
             .unwrap()
     };
     // Exercise candidate creation and the staged daemon's validation. Runtime path
-    // rewriting and the disk defaults are covered by hack/test_bootstrap.py's real installer fixture.
+    // rewriting, the init digests and the disk defaults are covered by hack/test_bootstrap.py's real installer fixture.
     let preparation = block
         .split("# Retain a complete rollback set")
         .next()
