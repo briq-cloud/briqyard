@@ -134,10 +134,11 @@ pub(super) fn provision(
         })
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let journal = api::execution::admission::Journal::open(
+    let mut journal = api::execution::admission::Journal::open(
         &channel.journal,
         api::execution::admission::Role::Authority(execution.authority.clone()),
     )?;
+    journal.set_proto(journal_proto());
     let key = api::execution::provision::read(&execution.signing_key, true, 16 * 1024)
         .map_err(anyhow::Error::msg)?;
     let issuer =
@@ -218,6 +219,22 @@ pub(super) async fn run(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `BRIQYARD_JOURNAL_PROTO`, read once at startup: unset or `off`, `lean`, `lean,coalesce`.
+/// A value it does not know is refused to the production path, with a warning.
+fn journal_proto() -> api::execution::admission::JournalProto {
+    use api::execution::admission::JournalProto;
+    let Ok(value) = std::env::var("BRIQYARD_JOURNAL_PROTO") else {
+        return JournalProto::OFF;
+    };
+    JournalProto::parse(&value).unwrap_or_else(|| {
+        tracing::warn!(
+            value,
+            "unknown BRIQYARD_JOURNAL_PROTO, journal prototype off"
+        );
+        JournalProto::OFF
+    })
 }
 
 #[cfg(test)]

@@ -190,6 +190,8 @@ impl Journal {
             view,
             stored_bytes: 0,
             commits: CommitStats::default(),
+            proto: test_proto(),
+            deferred: None,
         };
         journal.persist(State::clone(&journal.state))?;
         journal.publish();
@@ -219,6 +221,9 @@ impl Journal {
         if self.is_guarded_authority() {
             return Err(Error::Binding);
         }
+        if self.proto.lean {
+            return self.commit_lean(next, clock, reserve);
+        }
         let (next, reserve) = match clock {
             Some(clock) if matches!(next.role, Role::Authority(_)) => {
                 self.check(clock)?;
@@ -227,10 +232,13 @@ impl Journal {
                     .checked_sub(clock.uncertainty)
                     .and_then(|now| now.checked_mul(1000))
                     .ok_or(Error::Binding)?;
-                (
+                let spent = Instant::now();
+                let retired = (
                     retirement::retire(&next, earliest).0,
                     reserve.map(|reserve| retirement::retire(&reserve, earliest).0),
-                )
+                );
+                self.commits.cloning += spent.elapsed();
+                retired
             }
             Some(clock) if matches!(next.role, Role::Host(_)) => {
                 let mut next = next;
@@ -240,30 +248,160 @@ impl Journal {
             _ => (next, reserve),
         };
         if matches!(next.role, Role::Authority(_))
-            && (near_capacity(&next)
-                || over_capacity(&next)
-                || reserve.as_ref().is_some_and(over_capacity))
+            && (self.serializing(|| near_capacity(&next))
+                || self.serializing(|| over_capacity(&next))
+                || reserve
+                    .as_ref()
+                    .is_some_and(|reserve| self.serializing(|| over_capacity(reserve))))
         {
             let Some(clock) = clock else {
-                return if over_capacity(&next) {
+                return if self.serializing(|| over_capacity(&next)) {
                     Err(Error::Full)
                 } else {
                     self.persist(next)
                 };
             };
-            self.check(clock)?;
-            let (compacted, report) = compact_authority(&next, clock)?;
-            debug_assert_eq!(report.retired_versions > 0, report.reclaimed_bytes > 0);
-            if let Some(mut reserve) = reserve {
-                capacity::compact_reserve(&next, &compacted, &mut reserve)?;
-                if over_capacity(&reserve) {
-                    return Err(Error::Full);
-                }
-            }
-            self.persist(compacted)
+            self.compact_and_persist(next, clock, reserve)
         } else {
             self.persist(next)
         }
+    }
+
+    /// The `lean` commit: the state is retired where it is and serialised once, and the
+    /// bytes serve the capacity checks and the write.
+    fn commit_lean(
+        &mut self,
+        mut next: State,
+        clock: Option<Clock>,
+        mut reserve: Option<State>,
+    ) -> Result<(), Error> {
+        match clock {
+            Some(clock) if matches!(next.role, Role::Authority(_)) => {
+                self.check(clock)?;
+                let earliest = clock
+                    .now
+                    .checked_sub(clock.uncertainty)
+                    .and_then(|now| now.checked_mul(1000))
+                    .ok_or(Error::Binding)?;
+                let spent = Instant::now();
+                retirement::retire_in_place(&mut next, earliest);
+                if let Some(reserve) = reserve.as_mut() {
+                    retirement::retire_in_place(reserve, earliest);
+                }
+                self.commits.cloning += spent.elapsed();
+            }
+            Some(clock) if matches!(next.role, Role::Host(_)) => {
+                host_retirement::retire(&mut next, clock);
+            }
+            _ => {}
+        }
+        if !matches!(next.role, Role::Authority(_)) {
+            return self.persist(next);
+        }
+        if let (Some(deferred), Some(clock), None) = (self.deferred.as_mut(), clock, &reserve) {
+            if over_records(&next) {
+                return Err(Error::Full);
+            }
+            deferred.clock = Some(clock);
+            self.view.state = Arc::new(next);
+            return Ok(());
+        }
+        self.settle_lean(next, clock, reserve)
+    }
+
+    fn settle_lean(
+        &mut self,
+        next: State,
+        clock: Option<Clock>,
+        reserve: Option<State>,
+    ) -> Result<(), Error> {
+        let bytes = self.serialize(&next).map_err(|_| Error::Full)?;
+        let (near, over) = capacity_at(&next, bytes.len());
+        if near
+            || over
+            || reserve
+                .as_ref()
+                .is_some_and(|reserve| self.serializing(|| over_capacity(reserve)))
+        {
+            let Some(clock) = clock else {
+                return if over {
+                    Err(Error::Full)
+                } else {
+                    self.persist_serialised(next, Some(bytes), &mut |_| false)
+                };
+            };
+            self.compact_and_persist(next, clock, reserve)
+        } else {
+            self.persist_serialised(next, Some(bytes), &mut |_| false)
+        }
+    }
+
+    fn compact_and_persist(
+        &mut self,
+        next: State,
+        clock: Clock,
+        reserve: Option<State>,
+    ) -> Result<(), Error> {
+        self.check(clock)?;
+        let (compacted, report) = compact_authority(&next, clock)?;
+        debug_assert_eq!(report.retired_versions > 0, report.reclaimed_bytes > 0);
+        if let Some(mut reserve) = reserve {
+            capacity::compact_reserve(&next, &compacted, &mut reserve)?;
+            if self.serializing(|| over_capacity(&reserve)) {
+                return Err(Error::Full);
+            }
+        }
+        self.persist(compacted)
+    }
+
+    /// Commits made until `flush_deferred` stay in memory when `coalesce` is on and
+    /// otherwise write at once. The caller flushes before any effect outside the journal.
+    pub fn defer_commits(&mut self) {
+        if self.proto.coalesce && self.deferred.is_none() {
+            self.deferred = Some(Deferred {
+                durable: self.view.state.clone(),
+                clock: None,
+            });
+        }
+    }
+
+    /// Writes what `defer_commits` staged as one commit. On a refusal the journal returns to
+    /// the last durable state.
+    pub fn flush_deferred(&mut self) -> Result<(), Error> {
+        let Some(deferred) = self.deferred.take() else {
+            return Ok(());
+        };
+        let Some(clock) = deferred.clock else {
+            return Ok(());
+        };
+        let next = self.working_copy();
+        let written = self
+            .ownership()
+            .and_then(|()| self.settle_lean(next, Some(clock), None));
+        if written.is_err() && !self.fence.poisoned.load(Ordering::SeqCst) {
+            self.view.state = deferred.durable;
+        }
+        written
+    }
+
+    /// The copy of the state a transition edits and commits, timed as `cloning`.
+    pub(super) fn working_copy(&mut self) -> State {
+        let spent = Instant::now();
+        let copy = State::clone(&self.view.state);
+        self.commits.cloning += spent.elapsed();
+        copy
+    }
+
+    fn serializing<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let spent = Instant::now();
+        let out = work();
+        self.commits.serializing += spent.elapsed();
+        out
+    }
+
+    fn serialize(&mut self, state: &State) -> Result<Vec<u8>, Error> {
+        self.serializing(|| serde_json::to_vec(state))
+            .map_err(|_| Error::Persistence)
     }
 
     pub(super) fn persist(&mut self, next: State) -> Result<(), Error> {
@@ -275,12 +413,28 @@ impl Journal {
         next: State,
         fail: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), Error> {
+        self.persist_serialised(next, None, fail)
+    }
+
+    /// `bytes` is `next` already serialised by a `lean` commit.
+    pub(super) fn persist_serialised(
+        &mut self,
+        next: State,
+        bytes: Option<Vec<u8>>,
+        fail: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), Error> {
         self.ownership()?;
-        if over_capacity(&next) {
+        if !self.proto.lean && self.serializing(|| over_capacity(&next)) {
             return Err(Error::Full);
         }
         let started = Instant::now();
-        let bytes = serde_json::to_vec(&next).map_err(|_| Error::Persistence)?;
+        let bytes = match bytes {
+            Some(bytes) => bytes,
+            None => self.serialize(&next)?,
+        };
+        if self.proto.lean && over_records(&next) {
+            return Err(Error::Full);
+        }
         if bytes.len() as u64 > MAX_BYTES {
             return Err(Error::Full);
         }
@@ -332,6 +486,20 @@ impl Journal {
         self.stored_bytes = bytes.len();
         Ok(())
     }
+}
+
+/// Lets `BRIQYARD_JOURNAL_PROTO=lean cargo test` run every journal test on the lean path.
+#[cfg(test)]
+fn test_proto() -> JournalProto {
+    std::env::var("BRIQYARD_JOURNAL_PROTO")
+        .ok()
+        .and_then(|value| JournalProto::parse(&value))
+        .unwrap_or_default()
+}
+
+#[cfg(not(test))]
+fn test_proto() -> JournalProto {
+    JournalProto::OFF
 }
 
 fn lap(since: &mut Instant) -> std::time::Duration {

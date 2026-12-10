@@ -232,7 +232,7 @@ impl Journal {
             }
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.discovery_intents.insert(id.into(), intended);
         next.clock_floor = clock.now;
         let mut reserve = next.clone();
@@ -270,7 +270,7 @@ impl Journal {
         if intent.receipt.is_some() {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.discovery_intents
             .get_mut(id)
             .ok_or(Error::Binding)?
@@ -345,7 +345,7 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.protection_intents.insert(id.into(), intended);
         next.clock_floor = clock.now;
         let mut reserve = next.clone();
@@ -394,7 +394,7 @@ impl Journal {
         if intent.acknowledgement.is_some() {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.protection_intents
             .get_mut(id)
             .ok_or(Error::Binding)?

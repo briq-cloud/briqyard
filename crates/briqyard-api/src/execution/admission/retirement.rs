@@ -15,8 +15,36 @@ pub(super) const RETENTION_SECONDS: u64 = 3_600;
 /// Returns the retired state and the number of removed records. `earliest_ms` is the
 /// qualified lower bound of the committing action's clock.
 pub(super) fn retire(state: &State, earliest_ms: u64) -> (State, usize) {
-    if !matches!(state.role, Role::Authority(_)) {
+    let Some(kept) = plan(state, earliest_ms) else {
         return (State::clone(state), 0);
+    };
+    let mut next = State::clone(state);
+    let removed = apply(&mut next, &kept);
+    (next, removed)
+}
+
+/// `retire` on a state the caller owns: the same result with no copy of the state.
+pub(super) fn retire_in_place(state: &mut State, earliest_ms: u64) -> usize {
+    plan(state, earliest_ms).map_or(0, |kept| apply(state, &kept))
+}
+
+/// What a retirement keeps, owned so it can be applied to the state it was read from.
+struct Kept {
+    horizon: u64,
+    operations: BTreeSet<String>,
+    renewals: BTreeSet<String>,
+    delegations: BTreeSet<String>,
+    protections: BTreeSet<String>,
+    discoveries: BTreeSet<String>,
+    authority: BTreeSet<String>,
+    fences: BTreeSet<String>,
+    installations: BTreeSet<String>,
+    delegation_ids: BTreeSet<String>,
+}
+
+fn plan(state: &State, earliest_ms: u64) -> Option<Kept> {
+    if !matches!(state.role, Role::Authority(_)) {
+        return None;
     }
     let horizon = earliest_ms.saturating_sub(RETENTION_SECONDS * 1000);
     let live = |seconds: u64| seconds > MAX_SAFE_INTEGER || seconds * 1000 > horizon;
@@ -218,20 +246,49 @@ pub(super) fn retire(state: &State, earliest_ms: u64) -> (State, usize) {
         .map(|id| state.authority_intents[*id].payload.fence().0)
         .collect();
 
-    let mut next = State::clone(state);
+    let owned = |keys: &mut dyn Iterator<Item = &str>| keys.map(str::to_owned).collect();
+    Some(Kept {
+        horizon,
+        operations: owned(&mut operations.iter().map(|id| id.as_str())),
+        renewals: owned(&mut renewals.keys().map(|id| id.as_str())),
+        delegations: owned(&mut delegations.keys().map(|id| id.as_str())),
+        protections: owned(&mut protections.keys().map(|id| id.as_str())),
+        discoveries: owned(&mut discoveries.keys().map(|id| id.as_str())),
+        authority: owned(&mut authority.iter().map(|id| id.as_str())),
+        fences,
+        installations: owned(&mut installations.iter().copied()),
+        delegation_ids: owned(&mut delegation_ids.iter().copied()),
+    })
+}
+
+fn apply(next: &mut State, kept: &Kept) -> usize {
+    let before = records(next);
+    let horizon = kept.horizon;
+    let live = |seconds: u64| seconds > MAX_SAFE_INTEGER || seconds * 1000 > horizon;
+    let Kept {
+        operations,
+        renewals,
+        delegations,
+        protections,
+        discoveries,
+        authority,
+        fences,
+        installations,
+        delegation_ids,
+        ..
+    } = kept;
     next.operation_intents
         .retain(|id, _| operations.contains(id));
-    next.renewal_attempts
-        .retain(|id, _| renewals.contains_key(id));
+    next.renewal_attempts.retain(|id, _| renewals.contains(id));
     next.admissions
         .retain(|id, a| operations.contains(id) || live(a.permit.exp));
     next.allocations.retain(|_, a| live(a.allocation.exp));
     next.delegation_intents
-        .retain(|id, _| delegations.contains_key(id));
+        .retain(|id, _| delegations.contains(id));
     next.protection_intents
-        .retain(|id, _| protections.contains_key(id));
+        .retain(|id, _| protections.contains(id));
     next.discovery_intents
-        .retain(|id, _| discoveries.contains_key(id));
+        .retain(|id, _| discoveries.contains(id));
     next.authority_intents
         .retain(|id, _| authority.contains(id));
     next.authority_highwater.retain(|key, _| {
@@ -251,8 +308,7 @@ pub(super) fn retire(state: &State, earliest_ms: u64) -> (State, usize) {
             Some(("delegation", id)) => next.delegation_intents.contains_key(id),
             _ => true,
         });
-    let removed = records(state) - records(&next);
-    (next, removed)
+    before - records(next)
 }
 
 fn records(state: &State) -> usize {

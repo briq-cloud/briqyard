@@ -326,97 +326,101 @@ impl Coordinator<'_> {
             allocations: installed.request.allocations.clone(),
             permit: String::new(),
         };
-        // The immutable intent is fsynced before the first permit is signed or
-        // capacity is debited. A crash here burns the ID conservatively.
-        journal
-            .begin_operation(
-                OperationIntent {
-                    id: control.id.clone(),
-                    delegation: control.delegation_intent,
-                    authority_epoch: reg.epoch.clone(),
-                    host: self.host_id.into(),
-                    host_instance: reg.host_instance.clone(),
+        let token = self.staged(|this| {
+            // The immutable intent is durable before the permit leaves this process or
+            // capacity is debited, in one commit with them when the journal coalesces.
+            this.issuer
+                .installation_journal()
+                .begin_operation(
+                    OperationIntent {
+                        id: control.id.clone(),
+                        delegation: control.delegation_intent,
+                        authority_epoch: reg.epoch.clone(),
+                        host: self.host_id.into(),
+                        host_instance: reg.host_instance.clone(),
+                        request_digest: digest.clone(),
+                        permit: permit.clone(),
+                        phase: OperationPhase::Intent,
+                        permit_digest: None,
+                        prepared: None,
+                        outcome_digest: None,
+                        unconfirmed: false,
+                    },
+                    clock,
+                )
+                .map_err(|_| Error::Journal)?;
+            let context = DispatchContext {
+                principal: &installed.request.principal,
+                team: &owner.team,
+                subject: &owner.subject,
+                target: &owner.primary,
+                resource_set: &owner.resource_set,
+                metadata_revision: &owner.metadata_revision,
+                authority: &reg.authority,
+                authority_epoch: &reg.epoch,
+                installed_allocations: &permit.allocations,
+                operation: Operation::Exec,
+                request_digest: &digest,
+            };
+            let issue_clock = fresh_clock()?;
+            let preflight = |token: &str| {
+                let mut bundle = bundle.clone();
+                bundle.permit = token.into();
+                let prepare = Prepare {
+                    bundle: bundle.clone(),
                     request_digest: digest.clone(),
-                    permit: permit.clone(),
-                    phase: OperationPhase::Intent,
-                    permit_digest: None,
-                    prepared: None,
-                    outcome_digest: None,
-                    unconfirmed: false,
-                },
-                clock,
-            )
-            .map_err(|_| Error::Journal)?;
-        let context = DispatchContext {
-            principal: &installed.request.principal,
-            team: &owner.team,
-            subject: &owner.subject,
-            target: &owner.primary,
-            resource_set: &owner.resource_set,
-            metadata_revision: &owner.metadata_revision,
-            authority: &reg.authority,
-            authority_epoch: &reg.epoch,
-            installed_allocations: &permit.allocations,
-            operation: Operation::Exec,
-            request_digest: &digest,
-        };
-        let issue_clock = fresh_clock()?;
-        let preflight = |token: &str| {
-            let mut bundle = bundle.clone();
-            bundle.permit = token.into();
-            let prepare = Prepare {
-                bundle: bundle.clone(),
-                request_digest: digest.clone(),
-                admission: control.id.clone(),
+                    admission: control.id.clone(),
+                };
+                let dispatch = Dispatch {
+                    bundle,
+                    admission: control.id.clone(),
+                    request: control.request.clone(),
+                };
+                if serde_json::to_vec(&prepare).map_or(true, |b| b.len() > MAX_BODY_BYTES)
+                    || serde_json::to_vec(&dispatch).map_or(true, |b| b.len() > MAX_BODY_BYTES)
+                {
+                    return Err(IssueError::Verify(
+                        briqyard_api::execution::VerifyError::Encoding,
+                    ));
+                }
+                Ok(())
             };
-            let dispatch = Dispatch {
-                bundle,
-                admission: control.id.clone(),
-                request: control.request.clone(),
-            };
-            if serde_json::to_vec(&prepare).map_or(true, |b| b.len() > MAX_BODY_BYTES)
-                || serde_json::to_vec(&dispatch).map_or(true, |b| b.len() > MAX_BODY_BYTES)
-            {
-                return Err(IssueError::Verify(
-                    briqyard_api::execution::VerifyError::Encoding,
-                ));
+            let token = if limits.execution_mode.is_some() {
+                this.issuer.issue_renewable_with_preflight(
+                    IssueCredentials {
+                        grant: &bundle.grant,
+                        allocations: &tokens,
+                    },
+                    permit.clone(),
+                    trust,
+                    issue_clock,
+                    &context,
+                    preflight,
+                )
+            } else {
+                this.issuer.issue_with_preflight(
+                    IssueCredentials {
+                        grant: &bundle.grant,
+                        allocations: &tokens,
+                    },
+                    permit.clone(),
+                    trust,
+                    issue_clock,
+                    &context,
+                    preflight,
+                )
             }
-            Ok(())
-        };
-        let token = if limits.execution_mode.is_some() {
-            self.issuer.issue_renewable_with_preflight(
-                IssueCredentials {
-                    grant: &bundle.grant,
-                    allocations: &tokens,
-                },
-                permit.clone(),
-                trust,
-                issue_clock,
-                &context,
-                preflight,
-            )
-        } else {
-            self.issuer.issue_with_preflight(
-                IssueCredentials {
-                    grant: &bundle.grant,
-                    allocations: &tokens,
-                },
-                permit.clone(),
-                trust,
-                issue_clock,
-                &context,
-                preflight,
-            )
-        }
-        .map_err(|_| Error::Binding)?;
-        self.issuer
-            .installation_journal()
-            .bind_operation_permit(
-                &control.id,
-                token_digest(&token),
-                fresh_clock().map_err(|_| Error::Unconfirmed)?,
-            )
-            .map_err(|_| Error::Journal)?;
+            .map_err(|_| Error::Binding)?;
+            this.issuer
+                .installation_journal()
+                .bind_operation_permit(
+                    &control.id,
+                    token_digest(&token),
+                    fresh_clock().map_err(|_| Error::Unconfirmed)?,
+                )
+                .map_err(|_| Error::Journal)?;
+            Ok(token)
+        })?;
         let mut bundle = bundle;
         bundle.permit = token;
         let prepare = Prepare {
@@ -431,22 +435,31 @@ impl Coordinator<'_> {
                     .unconfirmed(&control.id, fresh_clock().map_err(|_| Error::Unconfirmed)?)
             }
         };
-        if self
-            .issuer
-            .installation_journal()
-            .acknowledge_operation_prepare(
-                &control.id,
-                ack,
-                fresh_clock().map_err(|_| Error::Unconfirmed)?,
-            )
-            .is_err()
-        {
+        let acknowledged = self.staged(|this| {
+            if this
+                .issuer
+                .installation_journal()
+                .acknowledge_operation_prepare(
+                    &control.id,
+                    ack,
+                    fresh_clock().map_err(|_| Error::Unconfirmed)?,
+                )
+                .is_err()
+            {
+                return Ok(false);
+            }
+            this.issuer
+                .installation_journal()
+                .mark_operation_dispatch(
+                    &control.id,
+                    fresh_clock().map_err(|_| Error::Unconfirmed)?,
+                )
+                .map_err(|_| Error::Journal)?;
+            Ok(true)
+        })?;
+        if !acknowledged {
             return self.unconfirmed(&control.id, fresh_clock().map_err(|_| Error::Unconfirmed)?);
         }
-        self.issuer
-            .installation_journal()
-            .mark_operation_dispatch(&control.id, fresh_clock().map_err(|_| Error::Unconfirmed)?)
-            .map_err(|_| Error::Journal)?;
         let dispatch = Dispatch {
             bundle,
             admission: control.id.clone(),
@@ -457,6 +470,22 @@ impl Coordinator<'_> {
             limits,
             initial_expiry: exp,
         })))
+    }
+
+    /// Runs `work` with the journal's commits coalesced into one write (a no-op unless
+    /// `coalesce` is on). Whatever `work` committed is durable before this returns, and
+    /// before the caller makes any call outside the journal.
+    fn staged<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        self.issuer.installation_journal().defer_commits();
+        let done = work(self);
+        let flushed = self
+            .issuer
+            .installation_journal()
+            .flush_deferred()
+            .map_err(|_| Error::Journal);
+        let value = done?;
+        flushed?;
+        Ok(value)
     }
 
     pub fn finish_dispatch(

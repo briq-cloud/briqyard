@@ -90,7 +90,7 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.operation_intents.insert(intent.id.clone(), intent);
         next.clock_floor = clock.now;
         self.commit(next, Some(clock))
@@ -110,7 +110,7 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         let op = next.operation_intents.get_mut(id).ok_or(Error::Binding)?;
         op.permit_digest = Some(permit_digest);
         op.phase = OperationPhase::Reserved;
@@ -149,7 +149,7 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         let op = next.operation_intents.get_mut(id).ok_or(Error::Binding)?;
         op.prepared = Some(ack);
         op.phase = OperationPhase::Prepared;
@@ -166,7 +166,7 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.operation_intents
             .get_mut(id)
             .ok_or(Error::Binding)?
@@ -193,7 +193,7 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         let op = next.operation_intents.get_mut(id).ok_or(Error::Binding)?;
         op.phase = phase;
         op.outcome_digest = outcome_digest;
@@ -203,7 +203,7 @@ impl Journal {
 
     pub fn mark_operation_unconfirmed(&mut self, id: &str, clock: Clock) -> Result<(), Error> {
         self.check(clock)?;
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.operation_intents
             .get_mut(id)
             .ok_or(Error::Binding)?

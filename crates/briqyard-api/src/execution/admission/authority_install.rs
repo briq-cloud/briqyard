@@ -199,7 +199,7 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.authority_highwater.insert(key, generation);
         let qualified = matches!(
             intended.payload,
@@ -259,7 +259,7 @@ impl Journal {
         if intent.acknowledgement.is_some() {
             return Err(Error::Binding);
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.authority_intents
             .get_mut(id)
             .ok_or(Error::Binding)?
@@ -289,7 +289,7 @@ impl Journal {
         if intent.instance_confirmed {
             return Ok(());
         }
-        let mut next = State::clone(&self.state);
+        let mut next = self.working_copy();
         next.authority_intents
             .get_mut(id)
             .ok_or(Error::Binding)?

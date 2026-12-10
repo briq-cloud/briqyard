@@ -788,3 +788,134 @@ fn a_legacy_ownership_retires_once_its_host_registered_again() {
     register(&mut journal, 2, later);
     assert!(!journal.state.authority_intents.contains_key("ownership-0"));
 }
+
+fn open_as(path: &Path, proto: JournalProto) -> Journal {
+    let mut journal = open(path);
+    journal.set_proto(proto);
+    Arc::make_mut(&mut journal.view.state).instance = "fixed-instance".into();
+    journal.persist(State::clone(&journal.state)).unwrap();
+    journal
+}
+
+/// The journal file after every step of installs and removals that retire records.
+fn files_after_cycles(proto: JournalProto, coalesce: bool) -> (Vec<Vec<u8>>, u64) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority");
+    let mut journal = open_as(&path, proto);
+    let mut files = Vec::new();
+    for i in 0..6 {
+        let now = 10_000 + i * (RETENTION_SECONDS + 100);
+        if i % 2 == 0 {
+            register(&mut journal, i / 2 + 1, now);
+            files.push(std::fs::read(path.join("journal.json")).unwrap());
+        }
+        if coalesce {
+            journal.defer_commits();
+        }
+        install(&mut journal, i / 2 + 1, i, now, i % 3 != 0);
+        journal.flush_deferred().unwrap();
+        files.push(std::fs::read(path.join("journal.json")).unwrap());
+        remove(&mut journal, i / 2 + 1, i, now + 60);
+        files.push(std::fs::read(path.join("journal.json")).unwrap());
+    }
+    (files, journal.commit_stats().count)
+}
+
+#[test]
+fn lean_writes_the_bytes_the_production_path_writes() {
+    let (off, off_commits) = files_after_cycles(JournalProto::OFF, false);
+    let (lean, lean_commits) = files_after_cycles(JournalProto::LEAN, false);
+    assert_eq!(off_commits, lean_commits);
+    assert_eq!(off.len(), lean.len());
+    for (step, (a, b)) in off.iter().zip(&lean).enumerate() {
+        assert!(a == b, "journal.json differs at step {step}");
+    }
+    assert!(
+        off.windows(2).any(|w| w[0].len() > w[1].len()),
+        "the sequence never retires anything"
+    );
+}
+
+#[test]
+fn coalescing_ends_in_the_state_the_separate_commits_reach() {
+    let (off, off_commits) = files_after_cycles(JournalProto::OFF, false);
+    let (coalesced, coalesced_commits) = files_after_cycles(JournalProto::LEAN_COALESCE, true);
+    assert_eq!(off.len(), coalesced.len());
+    for (step, (a, b)) in off.iter().zip(&coalesced).enumerate() {
+        assert!(a == b, "journal.json differs after action {step}");
+    }
+    assert!(
+        coalesced_commits < off_commits,
+        "{coalesced_commits} commits against {off_commits}"
+    );
+}
+
+#[test]
+fn deferred_commits_reach_the_disk_only_at_the_flush() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority");
+    let mut journal = open_as(&path, JournalProto::LEAN_COALESCE);
+    register(&mut journal, 1, 10_000);
+    let before = std::fs::read(path.join("journal.json")).unwrap();
+    let count = journal.commit_stats().count;
+    journal.defer_commits();
+    journal.prune(at(10_050)).unwrap();
+    assert_eq!(journal.state.clock_floor, 10_050);
+    assert_eq!(std::fs::read(path.join("journal.json")).unwrap(), before);
+    assert_eq!(journal.commit_stats().count, count);
+    journal.flush_deferred().unwrap();
+    assert_eq!(journal.commit_stats().count, count + 1);
+    drop(journal);
+    assert_eq!(open(&path).state.clock_floor, 10_050);
+}
+
+#[test]
+fn commits_are_not_deferred_unless_the_journal_coalesces() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority");
+    let mut journal = open_as(&path, JournalProto::LEAN);
+    journal.defer_commits();
+    register(&mut journal, 1, 10_000);
+    assert!(journal.deferred.is_none());
+    assert!(std::fs::read(path.join("journal.json"))
+        .unwrap()
+        .windows(14)
+        .any(|w| w == b"registration-1"));
+}
+
+#[test]
+fn retiring_in_place_removes_what_the_copying_retirement_removes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority");
+    let mut journal = open(&path);
+    run_cycles(&path, &mut journal, 8, RETENTION_SECONDS / 2, 4);
+    let state = State::clone(&journal.state);
+    for later in [10_000, 20_000, 30_000, 60_000, 90_000] {
+        let (copied, removed) = retire(&state, later * 1000);
+        let mut in_place = state.clone();
+        assert_eq!(retire_in_place(&mut in_place, later * 1000), removed);
+        assert_eq!(
+            serde_json::to_vec(&copied).unwrap(),
+            serde_json::to_vec(&in_place).unwrap()
+        );
+    }
+}
+
+#[test]
+fn every_durability_boundary_poisons_the_writer_on_the_lean_path() {
+    for proto in [JournalProto::OFF, JournalProto::LEAN] {
+        for failure in ["create", "write", "file_fsync", "rename", "directory_fsync"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("authority");
+            let mut journal = open_as(&path, proto);
+            register(&mut journal, 1, 10_000);
+            let next = State::clone(&journal.state);
+            let bytes = serde_json::to_vec(&next).unwrap();
+            assert!(matches!(
+                journal.persist_serialised(next, Some(bytes), &mut |stage| stage == failure),
+                Err(Error::Persistence)
+            ));
+            assert!(matches!(journal.owned(), Err(Error::Persistence)));
+        }
+    }
+}
