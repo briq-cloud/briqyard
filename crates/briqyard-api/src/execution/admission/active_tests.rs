@@ -1,6 +1,6 @@
 use super::*;
 
-fn setup(
+pub(super) fn setup(
     path: &Path,
 ) -> (
     Journal,
@@ -135,7 +135,10 @@ fn setup(
     j.record_protection(protection.clone(), clock()).unwrap();
     (j, f, b, protection)
 }
-fn continuation(b: &ActiveOperationBinding, p: &InstalledProtection) -> OperationContinuation {
+pub(super) fn continuation(
+    b: &ActiveOperationBinding,
+    p: &InstalledProtection,
+) -> OperationContinuation {
     OperationContinuation {
         v: 1,
         iss: "central".into(),
@@ -150,13 +153,13 @@ fn continuation(b: &ActiveOperationBinding, p: &InstalledProtection) -> Operatio
         protection: p.clone(),
     }
 }
-fn later() -> Clock {
+pub(super) fn later() -> Clock {
     Clock {
         now: 1035,
         uncertainty: 1,
     }
 }
-fn verify(
+pub(super) fn verify(
     f: &Fixture,
     c: &OperationContinuation,
     b: &ActiveOperationBinding,
@@ -168,14 +171,19 @@ fn verify(
         b,
     )
 }
-fn active(j: &mut Journal, f: &Fixture, b: &ActiveOperationBinding, p: &InstalledProtection) {
+pub(super) fn active(
+    j: &mut Journal,
+    f: &Fixture,
+    b: &ActiveOperationBinding,
+    p: &InstalledProtection,
+) {
     j.consume(&f.bundle(), clock()).unwrap();
     j.record_consumed_operation(&f.bundle(), b.clone(), p.clone(), clock())
         .unwrap();
     j.acknowledge_active_operation(&b.admission, clock())
         .unwrap();
 }
-fn extended(j: &mut Journal, p: &InstalledProtection) -> InstalledProtection {
+pub(super) fn extended(j: &mut Journal, p: &InstalledProtection) -> InstalledProtection {
     let p = InstalledProtection {
         installation: "owner".into(),
         admission: "idle-extension".into(),
