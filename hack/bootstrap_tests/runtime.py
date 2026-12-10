@@ -475,6 +475,10 @@ fetch() { [ "${NO_ARTIFACT_NETWORK:-0}" != 1 ] || exit 99; cp "$KERNEL_URL" "$3"
                               (f"templates:\n  sandbox_recipes:\n{recipe}{old}\n      init_sha256: {old}\n", "duplicate init_sha256"),
                               (f"templates:\n  sandbox_recipes:\n{recipe}>-\n        {old}\n", "cannot be edited safely"),
                               (f"templates:\n  sandbox_recipes:\n{recipe}\"\\x{old[0].encode().hex()}{old[1:]}\"\n", "cannot be edited safely"),
+                              (f"x: &t\n  init_ready_init_sha256: {old}\ntemplates: *t\n", "through an alias"),
+                              (f"x: &s\n  - init_sha256: {old}\ntemplates:\n  sandbox_recipes: *s\n", "through an alias"),
+                              (f"x: &m\n  init_sha256: {old}\ntemplates:\n  sandbox_recipes:\n    - *m\n", "through an alias"),
+                              (f"x: &d {old}\ntemplates:\n  init_ready_init_sha256: *d\n", "anchor or an alias"),
                               ("templates:\n  sandbox_recipes: 3\n", "must be a list"),
                               (f"templates:\n  sandbox_recipes:\n    - [{old}]\n", "must be a mapping"),
                               (f"templates:\n  init_ready_init_sha256: [{old}]\n", "must be an unaliased scalar")):

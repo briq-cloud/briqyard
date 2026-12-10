@@ -1232,6 +1232,13 @@ def entries(node, names, what):
     return found
 
 
+def unaliased(after, node):
+    # A node that starts before the key or the list it sits under is an alias of an earlier one.
+    if node.start_mark.index < after:
+        raise SystemExit("an init digest is reached through an alias: edit the init digests by hand")
+    return node
+
+
 def mapping(value, what):
     if isinstance(value, yaml.MappingNode):
         return value
@@ -1246,18 +1253,18 @@ if "templates" in root:
     key, templates = root["templates"]
     if not (isinstance(templates, yaml.ScalarNode) and templates.tag == NULL):
         span = (key.start_mark.index, templates.end_mark.index)
-        found = entries(mapping(templates, "templates"), ("init_ready_init_sha256", "sandbox_recipes"), "templates")
+        found = entries(mapping(unaliased(key.end_mark.index, templates), "templates"), ("init_ready_init_sha256", "sandbox_recipes"), "templates")
         if "init_ready_init_sha256" in found:
             targets.append(found["init_ready_init_sha256"])
         if "sandbox_recipes" in found:
-            recipes = found["sandbox_recipes"][1]
+            recipes = unaliased(found["sandbox_recipes"][0].end_mark.index, found["sandbox_recipes"][1])
             if not (isinstance(recipes, yaml.ScalarNode) and recipes.tag == NULL):
                 if not isinstance(recipes, yaml.SequenceNode):
                     raise SystemExit("sandbox_recipes must be a list")
                 for recipe in recipes.value:
                     if id(recipe) in seen:
                         raise SystemExit("a sandbox recipe is aliased: edit the init digests by hand")
-                    seen.add(id(recipe))
+                    seen.add(id(unaliased(recipes.start_mark.index, recipe)))
                     inner = entries(mapping(recipe, "a sandbox recipe"), ("init_sha256",), "a sandbox recipe")
                     if "init_sha256" in inner:
                         targets.append(inner["init_sha256"])
@@ -1267,7 +1274,7 @@ if targets and any(isinstance(t, (yaml.AnchorToken, yaml.AliasToken)) and span[0
     raise SystemExit("templates holds an anchor or an alias: edit the init digests by hand")
 scalars = []
 for key, value in targets:
-    if not isinstance(value, yaml.ScalarNode) or id(value) in seen:
+    if not isinstance(value, yaml.ScalarNode) or id(value) in seen or value.start_mark.index < key.end_mark.index:
         raise SystemExit("an init digest must be an unaliased scalar: edit it by hand")
     seen.add(id(value))
     scalars.append((key, value))
