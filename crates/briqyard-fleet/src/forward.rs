@@ -216,16 +216,17 @@ async fn send_bounded(
     }
 }
 
-/// Whether a failed send is the host's doing: its connection failed or broke, a certificate was
-/// refused, it timed out. Not the caller's (a body stream that failed: an upload cut short), not
-/// our own cap on a long call (`FORWARD_TIMEOUT`, a transfer's), not a request we could not build.
+/// Whether a failed send is the host's doing: its connection failed, broke or was closed by the
+/// kernel after unacknowledged data (`TCP_USER_TIMEOUT`, keep-alive: reqwest calls that a timeout
+/// too), a certificate was refused. Not the caller's (a body stream that failed: an upload cut
+/// short), not our own cap on a long call (`FORWARD_TIMEOUT`, a transfer's: a reqwest timeout with
+/// no socket error under it), not a request we could not build.
 pub(super) fn host_fault(e: &reqwest::Error) -> bool {
+    use std::io::ErrorKind::*;
     if e.is_builder() || e.is_redirect() {
         return false;
     }
-    if e.is_timeout() && !e.is_connect() {
-        return false;
-    }
+    let mut socket = false;
     let mut source = std::error::Error::source(e);
     while let Some(cause) = source {
         if cause
@@ -234,9 +235,20 @@ pub(super) fn host_fault(e: &reqwest::Error) -> bool {
         {
             return false;
         }
+        socket |= cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                TimedOut
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | BrokenPipe
+                    | HostUnreachable
+                    | NetworkUnreachable
+            )
+        });
         source = cause.source();
     }
-    true
+    socket || e.is_connect() || !e.is_timeout()
 }
 
 /// Records what a send to `host` came to: `None` is no answer within its bound. A host that

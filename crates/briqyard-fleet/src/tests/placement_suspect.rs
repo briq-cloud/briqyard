@@ -498,7 +498,7 @@ async fn a_stream_survives_a_peer_that_stops_reading_and_a_control_call_does_not
     let control_send = tokio::spawn(async move {
         let started = Instant::now();
         let sent = control.put(a).body(endless_upload()).send().await;
-        (sent.is_err(), started.elapsed())
+        (sent.err(), started.elapsed())
     });
     let stream_send = tokio::time::timeout(
         Wait::from_secs(15),
@@ -510,8 +510,16 @@ async fn a_stream_survives_a_peer_that_stops_reading_and_a_control_call_does_not
         "the stream is still waiting on its peer after 15 s"
     );
     let (failed, took) = control_send.await.unwrap();
-    assert!(failed, "written data unacknowledged for 10 s ends it");
+    let e = failed.expect("written data unacknowledged for 10 s ends it");
     assert!(took < Wait::from_secs(14), "{took:?}");
+    // reqwest calls that a timeout; it is the host's fault all the same, and marks it.
+    assert!(e.is_timeout() || e.is_request(), "{e:?}");
+    assert!(crate::forward::host_fault(&e), "{e:?}");
+    let f = fleet(config());
+    two_hosts(&f);
+    let host = f.st.reg.lock().unwrap().hosts["h1"].clone();
+    crate::forward::note_reached(&f.st, &host, Some(&Err(e)));
+    assert!(suspect(&f, "h1"));
 }
 
 #[tokio::test]
