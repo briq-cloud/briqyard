@@ -1,0 +1,329 @@
+//! A host the fleet could not reach is a suspect (ADR 0169): a new namespace prefers another
+//! host, and a call to it fails fast instead of waiting on a connection that is gone.
+
+use super::placement_admission::{admit, both, cfg, put_host};
+use super::*;
+use std::time::{Duration as Wait, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// A host that accepts connections and never answers: what a host behind a cut network looks
+/// like once its connection is open. With `answer_first`, it answers the first request of each
+/// connection and then goes silent, as a pooled keep-alive connection does once its peer is gone.
+async fn silent_host(answer_first: bool) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut conn, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut answered = !answer_first;
+                let mut buf = [0u8; 4096];
+                loop {
+                    match conn.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                    if !answered && seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        answered = true;
+                        let reply = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}";
+                        if conn.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        seen.clear();
+                    }
+                }
+            });
+        }
+    });
+    url
+}
+
+/// An address nothing listens on: a connection to it is refused at once.
+async fn refused_host() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+fn config() -> config::Config {
+    let mut c = cfg();
+    c.placement.busy_read_ms = 100;
+    c
+}
+
+/// `h1` (the emptier) and `h2` in `bhs`, both last heard of five seconds ago, so an admission
+/// reads the host it picks.
+fn two_hosts(f: &Fleet) {
+    put_host(f, "h1", "bhs", 10_000, 1_000);
+    put_host(f, "h2", "bhs", 10_000, 5_000);
+    let mut reg = f.st.reg.lock().unwrap();
+    for id in ["h1", "h2"] {
+        reg.hosts.get_mut(id).unwrap().last_seen = Utc::now() - chrono::Duration::seconds(5);
+    }
+}
+fn at(f: &Fleet, id: &str, url: String) {
+    f.st.reg.lock().unwrap().hosts.get_mut(id).unwrap().url = url;
+}
+fn suspect(f: &Fleet, id: &str) -> bool {
+    f.st.reg.lock().unwrap().hosts[id].suspect
+}
+
+#[tokio::test]
+async fn a_host_that_does_not_answer_the_liveness_read_is_passed_over() {
+    let f = fleet(config());
+    two_hosts(&f);
+    at(&f, "h1", silent_host(false).await);
+    let started = Instant::now();
+    let (s, b) = admit(&f, "ns", "r1", both(&["bhs"])).await;
+    let took = started.elapsed();
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["host"], "h2", "{b}");
+    assert!(suspect(&f, "h1"));
+    assert!(!suspect(&f, "h2"));
+    assert_eq!(pinned(&f.st, "ns").as_deref(), Some("h2"));
+    assert!(
+        took >= Wait::from_millis(100) && took < Wait::from_millis(900),
+        "bounded by placement.busy_read_ms: {took:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_host_that_refuses_the_liveness_read_is_passed_over() {
+    let f = fleet(config());
+    two_hosts(&f);
+    at(&f, "h1", refused_host().await);
+    let (s, b) = admit(&f, "ns", "r1", both(&["bhs"])).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["host"], "h2", "{b}");
+    assert!(suspect(&f, "h1"));
+}
+
+#[tokio::test]
+async fn every_host_suspect_still_places() {
+    let f = fleet(config());
+    two_hosts(&f);
+    {
+        let mut reg = f.st.reg.lock().unwrap();
+        reg.mark_suspect("h1");
+        reg.mark_suspect("h2");
+    }
+    at(&f, "h1", silent_host(false).await);
+    at(&f, "h2", silent_host(false).await);
+    let (s, b) = admit(&f, "ns", "r1", both(&["bhs"])).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["region"], "bhs");
+    assert_eq!(b["host"], "h1", "the share decides again: {b}");
+}
+
+#[tokio::test]
+async fn a_suspect_is_placed_in_when_the_other_host_is_full() {
+    let f = fleet(config());
+    two_hosts(&f);
+    super::placement_admission::fill(&f, "h2");
+    f.st.reg.lock().unwrap().mark_suspect("h1");
+    let (s, b) = admit(&f, "ns", "r1", both(&["bhs"])).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["host"], "h1");
+}
+
+#[tokio::test]
+async fn a_namespace_already_pinned_is_not_read_for_and_stays() {
+    let f = fleet(config());
+    two_hosts(&f);
+    at(&f, "h1", silent_host(false).await);
+    f.st.reg.lock().unwrap().pin("ns", "h1");
+    let started = Instant::now();
+    let (s, b) = admit(&f, "ns", "r1", both(&["bhs"])).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["host"], "h1", "{b}");
+    assert!(
+        started.elapsed() < Wait::from_millis(100),
+        "no read: {:?}",
+        started.elapsed()
+    );
+    assert!(f.st.busy_reads.lock().unwrap().is_empty());
+    assert!(!suspect(&f, "h1"));
+}
+
+#[tokio::test]
+async fn a_host_heard_within_the_second_is_not_read() {
+    let f = fleet(config());
+    two_hosts(&f);
+    at(&f, "h1", silent_host(false).await);
+    f.st.reg
+        .lock()
+        .unwrap()
+        .hosts
+        .get_mut("h1")
+        .unwrap()
+        .last_seen = Utc::now();
+    let (s, b) = admit(&f, "ns", "r1", both(&["bhs"])).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["host"], "h1", "{b}");
+    assert!(f.st.busy_reads.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_burst_reads_a_host_once_a_second() {
+    let f = fleet(config());
+    two_hosts(&f);
+    at(&f, "h1", silent_host(false).await);
+    f.st.reg
+        .lock()
+        .unwrap()
+        .hosts
+        .get_mut("h2")
+        .unwrap()
+        .last_seen = Utc::now();
+    for i in 0..3 {
+        let (s, _) = admit(&f, &format!("ns{i}"), "r1", both(&["bhs"])).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    assert_eq!(f.st.busy_reads.lock().unwrap().len(), 1);
+}
+
+/// The time a liveness read adds to the admission of a new namespace on a live host.
+#[tokio::test]
+async fn the_liveness_read_of_a_live_host_adds_little() {
+    let (f, _daemons) = fleet_with_daemons(1).await;
+    f.st.reg
+        .lock()
+        .unwrap()
+        .hosts
+        .get_mut("d1")
+        .unwrap()
+        .capacity
+        .memory_mb = 1_000_000;
+    let mut with = Wait::ZERO;
+    let mut without = Wait::ZERO;
+    const N: u32 = 5;
+    for i in 0..N {
+        for (read, total) in [(true, &mut with), (false, &mut without)] {
+            f.st.busy_reads.lock().unwrap().clear();
+            f.st.reg
+                .lock()
+                .unwrap()
+                .hosts
+                .get_mut("d1")
+                .unwrap()
+                .last_seen = Utc::now() - chrono::Duration::seconds(if read { 5 } else { 0 });
+            let started = Instant::now();
+            let (s, b) = admit(&f, &format!("ns{i}{read}"), "r", both(&["fsn"])).await;
+            *total += started.elapsed();
+            assert_eq!(s, StatusCode::OK, "{b}");
+            assert_eq!(f.st.busy_reads.lock().unwrap().len(), usize::from(read));
+        }
+    }
+    eprintln!(
+        "admission: {:?} with a liveness read, {:?} without (mean of {N})",
+        with / N,
+        without / N
+    );
+    assert!(with / N < Wait::from_millis(100), "{:?}", with / N);
+}
+
+fn index_machine(f: &Fleet, host: &str) {
+    f.st.reg
+        .lock()
+        .unwrap()
+        .machines
+        .insert("m1".into(), host.into());
+}
+async fn get_machine(f: &Fleet) -> (StatusCode, Value) {
+    let (s, _, text) = call(&f.st, "GET", "/v1/machines/m1", "api", None).await;
+    (s, json(&text))
+}
+use serde_json::Value;
+
+#[tokio::test]
+async fn a_forward_that_cannot_connect_marks_the_host_suspect() {
+    let f = fleet(config());
+    two_hosts(&f);
+    at(&f, "h1", refused_host().await);
+    index_machine(&f, "h1");
+    let (s, b) = get_machine(&f).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
+    assert_eq!(b["code"], "host_unreachable");
+    assert!(suspect(&f, "h1"));
+}
+
+#[tokio::test]
+async fn a_forward_with_no_answer_in_its_bound_fails_fast_and_marks_the_host_suspect() {
+    let mut f = fleet(config());
+    two_hosts(&f);
+    at(&f, "h1", silent_host(false).await);
+    index_machine(&f, "h1");
+    Arc::get_mut(&mut f.st).unwrap().answer_timeout = Wait::from_millis(200);
+    let started = Instant::now();
+    let (s, b) = get_machine(&f).await;
+    let took = started.elapsed();
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
+    assert_eq!(b["code"], "host_unreachable");
+    assert!(
+        b["error"].as_str().unwrap().contains("no answer within"),
+        "{b}"
+    );
+    assert!(took < Wait::from_secs(2), "{took:?}");
+    assert!(suspect(&f, "h1"));
+}
+
+#[tokio::test]
+async fn a_dead_pooled_connection_fails_within_the_bound_and_an_answer_clears_the_suspicion() {
+    let mut f = fleet(config());
+    two_hosts(&f);
+    at(&f, "h1", silent_host(true).await);
+    index_machine(&f, "h1");
+    Arc::get_mut(&mut f.st).unwrap().answer_timeout = Wait::from_millis(200);
+    f.st.reg.lock().unwrap().mark_suspect("h1");
+    // The first call is answered on a connection the pool then keeps.
+    let (s, b) = get_machine(&f).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(!suspect(&f, "h1"), "an answer clears the suspicion");
+    // The second reuses it; its host no longer answers on it.
+    let started = Instant::now();
+    let (s, b) = get_machine(&f).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
+    assert_eq!(b["code"], "host_unreachable");
+    assert!(started.elapsed() < Wait::from_secs(2));
+    assert!(suspect(&f, "h1"));
+}
+
+#[test]
+fn what_a_host_is_given_to_start_answering_follows_what_the_call_declares() {
+    use crate::forward::answer_bound as bound;
+    let prompt = Wait::from_secs(30);
+    let long = Wait::from_secs(900);
+    let no = &[][..];
+    let post = Method::POST;
+    // A create and a read are answered promptly.
+    assert_eq!(bound(prompt, &post, "/v1/machines", no), prompt);
+    assert_eq!(bound(prompt, &Method::GET, "/v1/machines/m1", no), prompt);
+    assert_eq!(bound(prompt, &Method::GET, "/v1/status", no), prompt);
+    // A wait and an exec declare their own deadline, and a margin.
+    let wait = |q: &str| bound(prompt, &post, &format!("/v1/machines/m1/wait{q}"), no);
+    assert_eq!(wait("?for=ready&timeout=120"), Wait::from_secs(180));
+    assert_eq!(wait("?for=ready"), Wait::from_secs(120));
+    let exec = |b: &str| bound(prompt, &post, "/v1/machines/m1/exec", b.as_bytes());
+    assert_eq!(
+        exec(r#"{"cmd":["x"],"timeout_ms":10000}"#),
+        Wait::from_secs(70)
+    );
+    assert_eq!(exec(r#"{"cmd":["x"]}"#), Wait::from_secs(360));
+    assert_eq!(exec(r#"{"cmd":["x"],"timeout_ms":3600000}"#), long);
+    assert_eq!(exec(r#"{"cmd":["x"],"timeout_ms":0}"#), long);
+    assert_eq!(exec("not json"), long);
+    // What may run long keeps the long bound.
+    for (m, p) in [
+        (Method::GET, "/v1/machines/m1/files/content?path=/a"),
+        (Method::GET, "/v1/machines/m1/logs"),
+        (Method::POST, "/v1/machines/m1/stop"),
+        (Method::POST, "/v1/machines/m1/snapshots"),
+        (Method::POST, "/v1/machines/m1/backups"),
+        (Method::PUT, "/v1/machines/m1/files"),
+        (Method::DELETE, "/v1/machines/m1"),
+    ] {
+        assert_eq!(bound(prompt, &m, p, no), long, "{m} {p}");
+    }
+}

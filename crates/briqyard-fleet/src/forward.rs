@@ -167,13 +167,95 @@ pub(super) async fn forward_with(
             return refusal.into_response();
         }
     }
+    let bound = answer_bound(st.answer_timeout, &method, path, &body);
     let req = match to_host(st, host, method, path, headers) {
         Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
         Err(refused) => return refused.into_response(),
     };
-    match req.send().await {
-        Ok(resp) => relay(resp, host).await,
-        Err(e) => unreachable_host(host, e),
+    send_bounded(st, host, req, bound).await
+}
+
+/// Sends `req`, giving the host `bound` to start answering. A host that cannot be connected to or
+/// stays silent past the bound is unreachable, and a suspect for placement (ADR 0169); any
+/// answer clears the suspicion.
+async fn send_bounded(
+    st: &AppState,
+    host: &HostRec,
+    req: reqwest::RequestBuilder,
+    bound: std::time::Duration,
+) -> Response {
+    let sent = tokio::time::timeout(bound, req.send()).await;
+    note_reached(st, host, sent.as_ref().ok());
+    match sent {
+        Ok(Ok(resp)) => relay(resp, host).await,
+        Ok(Err(e)) => unreachable_host(host, e),
+        Err(_) => unanswered(host, bound),
+    }
+}
+
+/// Records what a send to `host` came to: `None` is no answer within its bound. A host that
+/// answers, with any status, is reachable; one that cannot be connected to or timed out is not.
+pub(super) fn note_reached(
+    st: &AppState,
+    host: &HostRec,
+    sent: Option<&Result<reqwest::Response, reqwest::Error>>,
+) {
+    let reachable = match sent {
+        Some(Ok(_)) => Some(true),
+        Some(Err(e)) if e.is_connect() || e.is_timeout() => Some(false),
+        Some(Err(_)) => None,
+        None => Some(false),
+    };
+    let mut reg = st.reg.lock().unwrap();
+    match reachable {
+        Some(true) => reg.mark_heard(&host.id),
+        Some(false) => reg.mark_suspect(&host.id),
+        None => {}
+    }
+}
+
+/// How long a host is given to start answering a forwarded call (its response headers). A call
+/// the host answers promptly gets `prompt` (`AppState::answer_timeout`): a create, which answers once the machine is
+/// recorded (ADR 0048), and a read. A call that waits on purpose gets its own declared deadline
+/// and a margin (an exec's `timeout_ms`, a wait's `timeout`), never more than `FORWARD_TIMEOUT`.
+/// Any other call (a start, a stop, a snapshot, a transfer) may run as long as `FORWARD_TIMEOUT`.
+pub(super) fn answer_bound(
+    prompt: std::time::Duration,
+    method: &Method,
+    path: &str,
+    body: &[u8],
+) -> std::time::Duration {
+    const MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
+    const EXEC_DEFAULT_MS: u64 = 300_000;
+    const WAIT_DEFAULT_SEC: u64 = 60;
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let parts: Vec<&str> = route.split('/').collect();
+    let declared = |d: std::time::Duration| (d + MARGIN).min(FORWARD_TIMEOUT);
+    match (method.as_str(), parts.as_slice()) {
+        ("POST", ["", "v1", "machines"]) => prompt,
+        ("POST", ["", "v1", "machines", _, "wait"]) => {
+            let sec = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("timeout="))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(WAIT_DEFAULT_SEC);
+            declared(std::time::Duration::from_secs(sec))
+        }
+        ("POST", ["", "v1", "machines", _, "exec"]) => {
+            let ms = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .map(|v| {
+                    v.get("timeout_ms")
+                        .map_or(Some(EXEC_DEFAULT_MS), |t| t.as_u64())
+                });
+            match ms.flatten() {
+                Some(ms) if ms > 0 => declared(std::time::Duration::from_millis(ms)),
+                _ => FORWARD_TIMEOUT,
+            }
+        }
+        ("GET", [.., "files" | "content" | "logs" | "exec"]) => FORWARD_TIMEOUT,
+        ("GET", _) => prompt,
+        _ => FORWARD_TIMEOUT,
     }
 }
 
@@ -215,10 +297,7 @@ pub(super) async fn forward_quota_at(
         Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
         Err(refused) => return refused.into_response(),
     };
-    match req.send().await {
-        Ok(resp) => relay(resp, host).await,
-        Err(e) => unreachable_host(host, e),
-    }
+    send_bounded(st, host, req, st.answer_timeout).await
 }
 
 /// What a host's answer to the conditional route says about the route.
@@ -336,6 +415,20 @@ pub(super) fn host_header(host: &HostRec) -> HeaderValue {
     HeaderValue::from_str(&host.id).unwrap_or(HeaderValue::from_static("?"))
 }
 
+/// A host that stayed silent past the time it is given to start answering.
+pub(super) fn unanswered(host: &HostRec, bound: std::time::Duration) -> Response {
+    err(
+        StatusCode::BAD_GATEWAY,
+        "host_unreachable",
+        format!(
+            "host {}: no answer within {} s",
+            host.id,
+            bound.as_secs_f64().ceil()
+        ),
+    )
+    .into_response()
+}
+
 /// A host that did not answer: its id and why, never the URL (a session's query holds its env).
 pub(super) fn unreachable_host(host: &HostRec, e: reqwest::Error) -> Response {
     err(
@@ -392,7 +485,9 @@ pub(super) async fn exec_session(
             to = to.header(h, v);
         }
     }
-    let resp = match to.send().await {
+    let sent = to.send().await;
+    note_reached(&st, &host, Some(&sent));
+    let resp = match sent {
         Ok(r) => r,
         Err(e) => return Ok(unreachable_host(&host, e)),
     };
@@ -443,7 +538,9 @@ pub(super) async fn forward_watch(
         Ok(r) => r,
         Err(refused) => return refused.into_response(),
     };
-    match req.send().await {
+    let sent = req.send().await;
+    note_reached(st, host, Some(&sent));
+    match sent {
         Ok(resp) => {
             let status = resp.status();
             let ct = resp.headers().get(header::CONTENT_TYPE).cloned();
@@ -544,7 +641,9 @@ pub(super) async fn file_stream(
             req.into_body().into_data_stream(),
         ))
         .timeout(std::time::Duration::from_secs(wire::TRANSFER_SEC));
-    let resp = match to.send().await {
+    let sent = to.send().await;
+    note_reached(&st, &host, Some(&sent));
+    let resp = match sent {
         Ok(r) => r,
         Err(e) => return Ok(unreachable_host(&host, e)),
     };

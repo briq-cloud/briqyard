@@ -157,6 +157,11 @@ pub struct HostRec {
     /// only: the next report after a restart is the truth.
     #[serde(skip)]
     pub holds: Vec<Hold>,
+    /// The fleet could not reach the host lately (a read or a forward that got no answer): a
+    /// preference against placing a new namespace there, never a refusal (ADR 0169). In memory
+    /// only; the host's next heartbeat or answered read clears it.
+    #[serde(skip)]
+    pub suspect: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -249,7 +254,8 @@ impl HostRec {
     }
 
     /// Which of two hosts a new namespace prefers once the other keys tie (ADR
-    /// 0132, 0133): `Greater` is the host to pick. The host that is not avoided, then the lower share of memory
+    /// 0132, 0133, 0169): `Greater` is the host to pick. The host that is not suspect, then the one
+    /// that is not avoided, then the lower share of memory
     /// used, compared exactly by cross-multiplication (holds are in `used`), then the more free
     /// memory, then the lower id. A host without memory capacity counts as full.
     pub fn load_order(&self, other: &HostRec) -> std::cmp::Ordering {
@@ -259,8 +265,9 @@ impl HostRec {
         };
         let ((used_a, cap_a), (used_b, cap_b)) = (share(self), share(other));
         // used_a / cap_a < used_b / cap_b: self is the emptier.
-        (!self.avoided())
-            .cmp(&!other.avoided())
+        (!self.suspect)
+            .cmp(&!other.suspect)
+            .then_with(|| (!self.avoided()).cmp(&!other.avoided()))
             .then_with(|| {
                 (u128::from(used_b) * u128::from(cap_a))
                     .cmp(&(u128::from(used_a) * u128::from(cap_b)))
@@ -667,6 +674,7 @@ impl Registry {
         entry.conditions = h.conditions.clone();
         entry.started = h.started;
         entry.last_seen = now;
+        entry.suspect = false;
         if let Some(observation) = h.retirement_observation {
             entry.observe_retirement(observation);
         }
@@ -828,6 +836,21 @@ impl Registry {
             .collect()
     }
 
+    /// Notes that the fleet could not reach `host`: new namespaces prefer another host until it
+    /// answers (ADR 0169).
+    pub fn mark_suspect(&mut self, host: &str) {
+        if let Some(h) = self.hosts.get_mut(host) {
+            h.suspect = true;
+        }
+    }
+
+    /// Notes that `host` answered the fleet.
+    pub fn mark_heard(&mut self, host: &str) {
+        if let Some(h) = self.hosts.get_mut(host) {
+            h.suspect = false;
+        }
+    }
+
     /// Marks silent hosts down.
     pub fn sweep(&mut self, policy: &Policy, now: DateTime<Utc>) {
         for h in self.hosts.values_mut() {
@@ -877,7 +900,7 @@ impl Registry {
                     // (ADR 0132).
                     .max_by(|a, b| {
                         let default = api::class_name(&policy.runtime_class) == api::DEFAULT_CLASS;
-                        let key = |h: &HostRec| !(default && h.serves_nested());
+                        let key = |h: &HostRec| (!h.suspect, !(default && h.serves_nested()));
                         key(a).cmp(&key(b)).then_with(|| a.load_order(b))
                     })?;
                 let id = best.id.clone();

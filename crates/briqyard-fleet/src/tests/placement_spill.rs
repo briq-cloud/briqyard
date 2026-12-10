@@ -15,6 +15,13 @@ fn queue(f: &Fleet, id: &str, at_once: u32, queued: u32) {
     h.boot_queue = Some(queued);
     h.last_seen = Utc::now() - chrono::Duration::seconds(5);
 }
+/// Every host heard of just now: an admission reads none of them, neither for a busy region nor
+/// for the host it lands on (ADR 0169).
+fn heard(f: &Fleet) {
+    for h in f.st.reg.lock().unwrap().hosts.values_mut() {
+        h.last_seen = Utc::now();
+    }
+}
 fn spilling(mut b: Value) -> Value {
     b["spill_when_busy"] = true.into();
     b
@@ -212,7 +219,12 @@ async fn nothing_is_read_when_nothing_is_busy() {
     let before = ds[0].stub.calls().len();
     let (_, b) = admit(&f, "ns", "r1", spilling(both(&["bhs", "gra"]))).await;
     assert_eq!(b["region"], "bhs");
-    assert_eq!(ds[0].stub.calls().len(), before);
+    // The one read is of the host the namespace lands on (ADR 0169), none for a busy region.
+    assert_eq!(ds[0].stub.calls().len(), before + 1);
+    assert_eq!(
+        ds[0].stub.calls().last().map(String::as_str),
+        Some("GET /v1/status")
+    );
 }
 
 #[tokio::test]
@@ -227,6 +239,7 @@ async fn without_the_flag_nothing_changes() {
     }] {
         let f = world3();
         busy_both(&f, 40);
+        heard(&f);
         let (s, b) = admit(&f, "ns", "r1", body).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(b["region"], "bhs");
@@ -240,6 +253,7 @@ async fn without_the_flag_nothing_changes() {
 async fn one_region_or_no_spill_waves_is_the_walk_of_adr_0128() {
     let f = world3();
     busy_both(&f, 40);
+    heard(&f);
     let (_, b) = admit(&f, "ns", "r1", spilling(both(&["bhs"]))).await;
     assert_eq!(outcomes(&b), vec![pair("bhs", "placed")]);
     assert!(f.st.busy_reads.lock().unwrap().is_empty());
@@ -255,6 +269,7 @@ async fn one_region_or_no_spill_waves_is_the_walk_of_adr_0128() {
         put_host(&f, id, region, 10_000, 1_000);
     }
     queue(&f, "h1", 4, 40);
+    heard(&f);
     // The field is accepted, and the walk is ADR 0128.
     let (s, b) = admit(&f, "ns", "r1", spilling(both(&["bhs", "gra"]))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -318,6 +333,7 @@ async fn within_a_region_fewer_waves_come_before_free_memory_only_when_spilling(
         put_host(&f, "h3", "gra", 10_000, 1_000);
         queue(&f, "h1", 4, 12);
         queue(&f, "h2", 4, 0);
+        heard(&f);
         f
     };
     let f = build();

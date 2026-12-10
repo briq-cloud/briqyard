@@ -144,20 +144,35 @@ pub(super) async fn refresh(st: &AppState, host: &HostRec) {
     refresh_within(st, host, std::time::Duration::from_secs(5)).await;
 }
 
-/// `refresh`, giving the host `within` to answer.
-pub(crate) async fn refresh_within(st: &AppState, host: &HostRec, within: std::time::Duration) {
+/// `refresh`, giving the host `within` to answer. Whether it did: an answer clears the host's
+/// suspicion, none makes it a suspect (ADR 0169).
+pub(crate) async fn refresh_within(
+    st: &AppState,
+    host: &HostRec,
+    within: std::time::Duration,
+) -> bool {
     let asked = Utc::now();
     let status = get_json::<api::Status>(st, host, "/v1/status");
-    if let Ok(Some(s)) = tokio::time::timeout(within, status).await {
-        if let Some(h) = st.reg.lock().unwrap().hosts.get_mut(&host.id) {
-            h.egress_siblings_v1 = s.egress_siblings_v1;
-            h.named_memory_fork_v1 = s.named_memory_fork_v1;
-            h.volume_lineage_v1 = s.volume_lineage_v1;
-            h.named_memory_profiles = s.named_memory_profiles;
-            h.report(s.used, s.disk_free_mb, asked);
-            h.boots_at_once = s.boots_at_once;
-            h.boot_queue = s.boot_queue;
-            h.memory_policy = s.memory_policy;
+    let answered = tokio::time::timeout(within, status).await;
+    let mut reg = st.reg.lock().unwrap();
+    match answered {
+        Ok(Some(s)) => {
+            if let Some(h) = reg.hosts.get_mut(&host.id) {
+                h.egress_siblings_v1 = s.egress_siblings_v1;
+                h.named_memory_fork_v1 = s.named_memory_fork_v1;
+                h.volume_lineage_v1 = s.volume_lineage_v1;
+                h.named_memory_profiles = s.named_memory_profiles;
+                h.report(s.used, s.disk_free_mb, asked);
+                h.boots_at_once = s.boots_at_once;
+                h.boot_queue = s.boot_queue;
+                h.memory_policy = s.memory_policy;
+            }
+            reg.mark_heard(&host.id);
+            true
+        }
+        _ => {
+            reg.mark_suspect(&host.id);
+            false
         }
     }
 }

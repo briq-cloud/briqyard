@@ -130,6 +130,8 @@ struct AppState {
     key_turn: tokio::sync::Mutex<()>,
     /// How long a host has to answer a list built from several (`LIST_TIMEOUT`).
     list_timeout: std::time::Duration,
+    /// What a host is given to start answering a call it answers promptly (`forward::answer_bound`).
+    answer_timeout: std::time::Duration,
     /// Restores forwarded and not over: what a backup's key is served for (ADR 0035).
     restores: restores::Restores,
     /// Creates refused for want of room, for an external scaler (ADR 0042).
@@ -186,9 +188,16 @@ fn write_registry_with_sync(
 }
 
 /// A host that does not even accept the connection is given five seconds. No deadline for
-/// the whole call here: each call sets its own (`FORWARD_TIMEOUT`), a watch none.
+/// the whole call here: each call sets its own (`FORWARD_TIMEOUT`), a watch none. A connection
+/// idle for ten seconds is not kept (a host that vanished leaves none to be reused, ADR 0169), and
+/// one that stops answering probes is closed after about twenty-five.
 fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5))
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .pool_idle_timeout(std::time::Duration::from_secs(10))
+        .tcp_keepalive(std::time::Duration::from_secs(10))
+        .tcp_keepalive_interval(std::time::Duration::from_secs(5))
+        .tcp_keepalive_retries(3)
 }
 
 impl AppState {
@@ -309,6 +318,9 @@ const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900)
 /// What a host is given to answer a list the fleet puts together from several hosts: one that
 /// takes longer is listed as unreachable, so a single host never holds the list.
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// What a host is given to start answering a call it answers promptly: a create (answered once
+/// the machine is recorded, ADR 0048) and a read. One that stays silent longer is unreachable.
+const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn authority_projection(args: &Args) -> Option<(&std::path::Path, u64)> {
     if let Some(Cmd::Authority {
@@ -390,6 +402,7 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         unknown: Default::default(),
         enrollment: None,
         holds: Vec::new(),
+        suspect: false,
     }
 }
 
@@ -460,6 +473,7 @@ async fn run(args: Args) -> Result<()> {
         backup: published.map(|b| b.with_acks(acks_file)),
         key_turn: Default::default(),
         list_timeout: LIST_TIMEOUT,
+        answer_timeout: ANSWER_TIMEOUT,
         restores: Default::default(),
         refusals: Default::default(),
         spills: Default::default(),

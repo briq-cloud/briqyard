@@ -479,6 +479,7 @@ pub(super) async fn register_host(
                 unknown: Default::default(),
                 enrollment: None,
                 holds: Vec::new(),
+                suspect: false,
             },
             now,
         );
@@ -680,6 +681,7 @@ pub(super) fn new_added_host(
         unknown: Default::default(),
         enrollment: None,
         holds: Vec::new(),
+        suspect: false,
     })
 }
 

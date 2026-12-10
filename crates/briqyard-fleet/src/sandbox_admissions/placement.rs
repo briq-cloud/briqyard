@@ -307,7 +307,8 @@ fn region_class(classes: &[HostClass]) -> Class {
 /// A seed checked on its host before the walk.
 type Checked = (Selector, String);
 
-/// The host a region's pick chooses among its `candidates`: a host with a validated seed first,
+/// The host a region's pick chooses among its `candidates`: a host the fleet could reach lately
+/// first (ADR 0169), then a host with a validated seed,
 /// then a default machine away from a host with a hypervisor of its own, then (with `spill`,
 /// the waves from which a host is deep) fewer whole waves, then the lowest share of memory used (ADR 0132). A deep
 /// host loses the seed and the hypervisor preference (ADR 0130).
@@ -320,6 +321,7 @@ fn pick<'a>(
     let key = |h: &HostRec| {
         let deep = spill.is_some_and(|n| h.waves() >= n);
         (
+            !h.suspect,
             seeded(h) && !deep,
             !(all_default && h.serves_nested()) && !deep,
             std::cmp::Reverse(spill.map_or(0, |_| h.waves())),
@@ -745,10 +747,11 @@ fn replay(
     }
 }
 
-/// Reads the `hosts` of the regions found busy afresh, in parallel (ADR 0130). A host read, or
-/// heard from, less than a second ago keeps its figures, so a burst of creates costs each host
-/// one read a second; one that does not answer within `placement.busy_read_ms` keeps them too.
-async fn read_busy(st: &AppState, hosts: Vec<HostRec>) {
+/// Reads `hosts` afresh, in parallel: the candidates of the regions found busy (ADR 0130) and the
+/// host a new namespace is about to be pinned to (ADR 0169). A host read, or heard from, less
+/// than a second ago keeps its figures, so a burst of creates costs each host one read a second;
+/// one that does not answer within `placement.busy_read_ms` keeps them too, and is a suspect.
+async fn read_fresh(st: &AppState, hosts: Vec<HostRec>) {
     let fresh = std::time::Duration::from_secs(1);
     let within = std::time::Duration::from_millis(st.cfg.placement.busy_read_ms);
     let now = std::time::Instant::now();
@@ -834,16 +837,26 @@ pub(crate) async fn admit(
         .flatten()
         .collect();
     // The decision from the figures in memory. A region found busy is confirmed by a fresh read
-    // of its hosts, outside the lock, and decided once more; that decision is final (ADR 0130).
-    let busy = {
+    // of its hosts, and the host a new namespace lands on is read too, so one that cannot be
+    // reached is passed over (ADR 0169). Outside the lock, then decided once more; that decision
+    // is final (ADR 0130). A namespace already pinned stays on its host and is not read for.
+    let reads = {
         let reg = st.reg.lock().unwrap();
         match replay(&reg, &namespace, &id, &fingerprint)? {
             Some(_) => Vec::new(),
-            None => decide(&st, &reg, &namespace, &request, &seeds, Utc::now())?.busy_hosts,
+            None => {
+                let plan = decide(&st, &reg, &namespace, &request, &seeds, Utc::now())?;
+                let mut reads = plan.busy_hosts;
+                let landing = reg.hosts.get(&plan.host).filter(|h| {
+                    plan.binding == Binding::New && !reads.iter().any(|r| r.id == h.id)
+                });
+                reads.extend(landing.cloned());
+                reads
+            }
         }
     };
-    if !busy.is_empty() {
-        read_busy(&st, busy).await;
+    if !reads.is_empty() {
+        read_fresh(&st, reads).await;
     }
     let decision = {
         let mut reg = st.reg.lock().unwrap();
@@ -1144,6 +1157,26 @@ mod tests {
         assert_eq!(pick(hosts.iter(), false, |_| false, None).id, "fuller");
         let all = [host("empty", 0, true), host("fuller", 90_000, true)];
         assert_eq!(pick(all.iter(), false, |_| false, None).id, "empty");
+    }
+
+    /// A host the fleet could not reach loses to one it could, even with the seed (ADR 0169); with
+    /// no other, it is still picked.
+    #[test]
+    fn a_suspect_host_loses_even_with_the_seed_but_is_still_picked_alone() {
+        let host = |id: &str, suspect: bool| {
+            let mut h = HostRec {
+                id: id.into(),
+                suspect,
+                ..Default::default()
+            };
+            h.capacity.memory_mb = 100_000;
+            h
+        };
+        let hosts = [host("seeded", true), host("reachable", false)];
+        let seeded = |h: &HostRec| h.id == "seeded";
+        assert_eq!(pick(hosts.iter(), false, seeded, None).id, "reachable");
+        let all = [host("seeded", true), host("other", true)];
+        assert_eq!(pick(all.iter(), false, seeded, None).id, "seeded");
     }
 
     fn admitted(volume_from: Option<VolumeSource>, hit: bool) -> (Registry, Admission) {
