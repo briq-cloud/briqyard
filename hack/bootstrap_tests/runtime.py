@@ -378,6 +378,111 @@ fetch() { [ "${NO_ARTIFACT_NETWORK:-0}" != 1 ] || exit 99; cp "$KERNEL_URL" "$3"
                 self.assert_untouched(result)
                 self.assertIn(reason, result.stderr)
 
+    def digests(self):
+        return sha(self.old_paths["init"]), sha(self.release / "briqyard-init-linux-x86_64")
+
+    def recipes(self, init_ready, *values):
+        return ("templates:\n  enabled: true\n  init_ready_init_sha256: " + init_ready + "\n  sandbox_recipes:\n" + "".join(
+            "    - image: registry.example/public@sha256:" + "a" * 64 + "\n      init_sha256: " + v + "\n      volume_gb: 0\n" for v in values))
+
+    def test_recipe_digests_equal_to_the_running_init_follow_the_installed_init(self):
+        old, new = self.digests()
+        self.assertNotEqual(old, new)
+        extra = self.recipes(old + " # bound", f"'{old}'", f'"{old}" # keep', old)
+        result = self.upgrade_with(extra)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = yaml.safe_load(self.config.read_text())
+        self.assertEqual(written["templates"]["init_ready_init_sha256"], new)
+        self.assertEqual([r["init_sha256"] for r in written["templates"]["sandbox_recipes"]], [new] * 3)
+        text = self.config.read_text()
+        self.assertIn(f"init_ready_init_sha256: {new} # bound\n", text)
+        self.assertIn(f"init_sha256: '{new}'\n", text)
+        self.assertIn(f'init_sha256: "{new}" # keep\n', text)
+        self.assertEqual(yaml.safe_load((self.root / "validated").read_text())["templates"], written["templates"])
+        self.assertNotIn(old, text)
+        self.assertTrue((self.root / "handover").exists())
+
+    def test_only_the_digest_values_change(self):
+        old, new = self.digests()
+        extra = self.recipes(old, old)
+        result = self.upgrade_with(extra)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(extra.replace(old, new), self.config.read_text())
+
+    def test_a_digest_that_is_not_the_running_inits_stays(self):
+        old, new = self.digests()
+        stale, other = "b" * 64, "c" * 64
+        extra = self.recipes(stale, other, stale, old)
+        result = self.upgrade_with(extra)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = yaml.safe_load(self.config.read_text())
+        self.assertEqual(written["templates"]["init_ready_init_sha256"], stale)
+        self.assertEqual([r["init_sha256"] for r in written["templates"]["sandbox_recipes"]], [other, stale, new])
+
+    def test_a_second_upgrade_changes_no_digest_and_a_same_init_release_changes_none(self):
+        old, new = self.digests()
+        result = self.upgrade_with(self.recipes(old, old))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        first = self.config.read_bytes()
+        self.old_config.write_bytes(first)
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.config.read_bytes(), first)
+        (self.release / "briqyard-init-linux-x86_64").write_text("init old\n")
+        self.sums()
+        self.original = self.pristine + self.recipes(old, old).encode()
+        self.config.write_bytes(self.original)
+        self.old_config.write_bytes(self.original)
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(yaml.safe_load(self.config.read_text())["templates"]["init_ready_init_sha256"], old)
+
+    def test_a_downgrade_points_the_digests_back_at_the_older_init(self):
+        old, new = self.digests()
+        self.old_paths["init"].write_text("briqyard-init new\n")
+        (self.release / "briqyard-init-linux-x86_64").write_text("init old\n")
+        self.sums()
+        result = self.upgrade_with(self.recipes(new, new))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = yaml.safe_load(self.config.read_text())
+        self.assertEqual(written["templates"]["init_ready_init_sha256"], old)
+        self.assertEqual(written["templates"]["sandbox_recipes"][0]["init_sha256"], old)
+
+    def test_no_recipes_means_no_read_of_the_init(self):
+        self.old_paths["init"].unlink()
+        for extra in ("", "templates:\n", "templates:\n  enabled: true\n  sandbox_recipes:\n", "templates:\n  sandbox_recipes: []\n"):
+            with self.subTest(extra=extra):
+                result = self.upgrade_with(extra)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_digests_that_cannot_be_matched_to_the_running_init_are_refused_untouched(self):
+        old, _ = self.digests()
+        self.old_paths["init"].unlink()
+        result = self.upgrade_with(self.recipes(old, old))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertFalse((self.root / "handover").exists())
+        self.assertIn("cannot read the init the host runs", result.stderr)
+
+    def test_shapes_that_cannot_be_edited_safely_keep_the_init_digests_untouched(self):
+        old, _ = self.digests()
+        recipe = "    - image: registry.example/public@sha256:" + "a" * 64 + "\n      init_sha256: "
+        for extra, reason in ((f"templates:\n  init_ready_init_sha256: &d {old}\n  sandbox_recipes: []\n", "anchor or an alias"),
+                              (f"templates:\n  sandbox_recipes:\n{recipe}&d {old}\n      volume_gb: 0\n", "anchor or an alias"),
+                              (f"templates:\n  sandbox_recipes:\n    - &r\n      init_sha256: {old}\n    - *r\n", "is aliased"),
+                              (f"x: &d {old}\ntemplates:\n  sandbox_recipes:\n{recipe}*d\n", "anchor or an alias"),
+                              (f"templates:\n  sandbox_recipes:\n    - <<: {{init_sha256: '{old}'}}\n", "merge"),
+                              (f"templates:\n  sandbox_recipes:\n{recipe}{old}\n      init_sha256: {old}\n", "duplicate init_sha256"),
+                              (f"templates:\n  sandbox_recipes:\n{recipe}>-\n        {old}\n", "cannot be edited safely"),
+                              (f"templates:\n  sandbox_recipes:\n{recipe}\"\\x{old[0].encode().hex()}{old[1:]}\"\n", "cannot be edited safely"),
+                              ("templates:\n  sandbox_recipes: 3\n", "must be a list"),
+                              (f"templates:\n  sandbox_recipes:\n    - [{old}]\n", "must be a mapping"),
+                              (f"templates:\n  init_ready_init_sha256: [{old}]\n", "must be an unaliased scalar")):
+            with self.subTest(extra=extra):
+                result = self.upgrade_with(extra)
+                self.assert_untouched(result)
+                self.assertIn(reason, result.stderr)
+
     def test_floor_can_advance_after_probes_before_copy_with_full_candidate(self):
         floor = self.root / "data/state/meta/required-assignment-protocol.json"
         self.config.write_text(yaml.safe_dump(yaml.safe_load(self.config.read_text()) | {"data_dir": str(self.root / "data")}))

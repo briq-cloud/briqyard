@@ -1190,6 +1190,122 @@ path.write_bytes(text.encode("utf-8"))
 PYDISK
 }
 
+# One-time migration of the init digests (ADR 0172) in a candidate configuration: a value of
+# `templates.init_ready_init_sha256` or of a `templates.sandbox_recipes[*].init_sha256` that equals the
+# digest of the init the host runs now (the file at the candidate's `init:` path, read before
+# runtime_config rewrites it) becomes <new init sha256>. Any other value is not bound to the host's init
+# and stays. The caller passes the digest of the init it installs; equal digests change nothing.
+runtime_init_digests() {
+  python3 - "$1" "$2" <<'PYINIT'
+import hashlib
+from pathlib import Path
+import re
+import sys
+import yaml
+
+path = Path(sys.argv[1])
+new = sys.argv[2]
+if not re.fullmatch(r"[0-9a-f]{64}", new):
+    raise SystemExit("invalid init digest")
+text = path.read_bytes().decode("utf-8")
+try:
+    config = yaml.compose(text)
+    tokens = list(yaml.scan(text))
+except yaml.YAMLError:
+    raise SystemExit("cannot parse runtime configuration") from None
+if not isinstance(config, yaml.MappingNode) or config.flow_style:
+    raise SystemExit("init digests require a block configuration mapping")
+NULL = "tag:yaml.org,2002:null"
+
+
+def entries(node, names, what):
+    found = {}
+    for key, value in node.value:
+        if not isinstance(key, yaml.ScalarNode):
+            raise SystemExit(what + " has a complex mapping key")
+        if key.value == "<<":
+            raise SystemExit("init digests cannot be updated through a merge in " + what)
+        if key.value in names:
+            if key.value in found:
+                raise SystemExit("duplicate " + key.value + " in configuration")
+            found[key.value] = (key, value)
+    return found
+
+
+def mapping(value, what):
+    if isinstance(value, yaml.MappingNode):
+        return value
+    raise SystemExit(what + " must be a mapping")
+
+
+root = entries(config, ("init", "templates"), "runtime configuration")
+targets = []
+seen = set()
+span = (0, 0)
+if "templates" in root:
+    key, templates = root["templates"]
+    if not (isinstance(templates, yaml.ScalarNode) and templates.tag == NULL):
+        span = (key.start_mark.index, templates.end_mark.index)
+        found = entries(mapping(templates, "templates"), ("init_ready_init_sha256", "sandbox_recipes"), "templates")
+        if "init_ready_init_sha256" in found:
+            targets.append(found["init_ready_init_sha256"])
+        if "sandbox_recipes" in found:
+            recipes = found["sandbox_recipes"][1]
+            if not (isinstance(recipes, yaml.ScalarNode) and recipes.tag == NULL):
+                if not isinstance(recipes, yaml.SequenceNode):
+                    raise SystemExit("sandbox_recipes must be a list")
+                for recipe in recipes.value:
+                    if id(recipe) in seen:
+                        raise SystemExit("a sandbox recipe is aliased: edit the init digests by hand")
+                    seen.add(id(recipe))
+                    inner = entries(mapping(recipe, "a sandbox recipe"), ("init_sha256",), "a sandbox recipe")
+                    if "init_sha256" in inner:
+                        targets.append(inner["init_sha256"])
+if targets and any(isinstance(t, (yaml.AnchorToken, yaml.AliasToken)) and span[0] <= t.start_mark.index < span[1]
+                   for t in tokens):
+    # An edit would change every place that shares the anchored text.
+    raise SystemExit("templates holds an anchor or an alias: edit the init digests by hand")
+scalars = []
+for key, value in targets:
+    if not isinstance(value, yaml.ScalarNode) or id(value) in seen:
+        raise SystemExit("an init digest must be an unaliased scalar: edit it by hand")
+    seen.add(id(value))
+    scalars.append((key, value))
+if not scalars:
+    sys.exit(0)
+init = root.get("init")
+try:
+    if init is None or not isinstance(init[1], yaml.ScalarNode):
+        raise ValueError
+    binary = Path(init[1].value)
+    if not binary.is_absolute() or binary.is_symlink() or not binary.is_file():
+        raise ValueError
+    old = hashlib.sha256(binary.read_bytes()).hexdigest()
+except (OSError, ValueError):
+    raise SystemExit("cannot read the init the host runs, so its recipe digests cannot be migrated") from None
+if old == new:
+    sys.exit(0)
+edits = []
+for key, value in scalars:
+    if value.value != old:
+        continue
+    start, end = value.start_mark.index, value.end_mark.index
+    shown = text[start:end]
+    if shown not in (old, "'" + old + "'", '"' + old + '"'):
+        raise SystemExit("an init digest is written in a style that cannot be edited safely: edit it by hand")
+    edits.append((start, end, shown.replace(old, new)))
+if not edits:
+    sys.exit(0)
+for start, end, replacement in sorted(edits, reverse=True):
+    text = text[:start] + replacement + text[end:]
+try:
+    yaml.compose(text)
+except yaml.YAMLError:
+    raise SystemExit("cannot preserve runtime configuration syntax") from None
+path.write_bytes(text.encode("utf-8"))
+PYINIT
+}
+
 runtime_kernel() {
   python3 - "$1" <<'PYKERNEL'
 from pathlib import Path
@@ -1611,6 +1727,9 @@ EOF
   fi
 fi
 # One candidate contains all changed launch paths. Validate it with the staged daemon.
+init_sha256=$(sha256sum "$init" | awk '{print $1}') || fail "cannot hash the init"
+# Before runtime_config: it reads the init the host runs now from the candidate's `init:` path (ADR 0172).
+runtime_init_digests "$candidate" "$init_sha256" || fail "the init digests of the configuration cannot be migrated: nothing activated"
 runtime_config "$candidate" "$firecracker" "$jailer" "$kernel" "$init"
 runtime_disk_defaults "$candidate"
 [ "$NESTED" = 0 ] || runtime_class "$candidate" nested "$class_kernel" "$class_modules" "$class_release" "$class_versions"

@@ -170,6 +170,9 @@ EOF
   fi
 fi
 # One candidate contains all changed launch paths. Validate it with the staged daemon.
+init_sha256=$(sha256sum "$init" | awk '{print $1}') || fail "cannot hash the init"
+# Before runtime_config: it reads the init the host runs now from the candidate's `init:` path (ADR 0172).
+runtime_init_digests "$candidate" "$init_sha256" || fail "the init digests of the configuration cannot be migrated: nothing activated"
 runtime_config "$candidate" "$firecracker" "$jailer" "$kernel" "$init"
 runtime_disk_defaults "$candidate"
 [ "$NESTED" = 0 ] || runtime_class "$candidate" nested "$class_kernel" "$class_modules" "$class_release" "$class_versions"
