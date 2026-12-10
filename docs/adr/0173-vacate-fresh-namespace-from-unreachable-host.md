@@ -25,36 +25,52 @@ At the monitor's cadence (a create every 5 s, about 0.8 s each), a drill has abo
 
 ### 1. Every host is probed once a second
 
-A fleet task reads `/v1/status` on every host that is not `down`, every `placement.probe_ms` (1000 ms by default, 0 turns it off), bounded by `placement.suspect_read_ms`. The reads use the control client. A failed read, or no answer within the bound, makes the host a suspect (cause `probe`). An answer clears the suspicion and refreshes the figures, as `refresh_within` does. A silent host is a suspect within about `probe_ms + suspect_read_ms` (2 s). That covers creates with and without an admission. Suspect stays a preference, never a refusal (ADR 0169). The probes are counted: `briqyard_fleet_host_probes_total{result="answered|failed"}`.
+A fleet task reads `/v1/status` on every host that is not `down`, every `placement.probe_ms` (1000 ms by default, 0 turns it off), bounded by `placement.suspect_read_ms`. A host whose last probe is still in flight is skipped. Each probe is registered in `busy_reads`, so ADR 0169's read of the same host within the second is not repeated. A failed read, or no answer within the bound, makes the host a suspect (cause `probe`). An answer clears the suspicion and refreshes the figures, as `refresh_within` does. A silent host is a suspect within about `probe_ms + suspect_read_ms` (2 s), for creates with and without an admission. Suspect stays a preference (ADR 0169). Probes are counted in `briqyard_fleet_host_probes_total{result="answered|failed"}`. The probe reduces how many creates need vacating; it does not decide the zero.
 
 ### 2. A fresh namespace can be vacated from a host that cannot be reached
 
-`POST /v1/namespaces/{ns}/vacate` takes `{ "host": H, "machines": [ids] }`. `machines` lists the machine ids the caller was answered, and may be empty. The fleet answers `200 { "vacated": true, "host": H }` only when all of these hold. Otherwise it answers `409` with a code, and nothing changes:
+**First-create record.** A plain first create (`create.rs`: no admission, seed, lineage, enrollment, gateway, source or move) writes a durable `first_creates[ns] = { host, version, at, machine }`. `machine` is filled from the host's answer. The record goes when a later create, move or gateway touches `ns`, or after `placement.vacate_window_sec` (600 s). `pinned_at` is not used: gateway and quota placement write it too.
+
+`POST /v1/namespaces/{ns}/vacate` takes `{ "host": H }`. It answers `200 { "vacated": true, "host": H }` only when all of these hold; otherwise `409` with a code, and nothing changes:
 
 | Condition | Refusal code |
 |---|---|
-| `ns` is pinned to `H` | `other_host` |
-| A fresh read of `H` (`suspect_read_ms`) fails now. The fleet's own proof, never the caller's word | `host_reachable` |
-| The pin was made by the namespace's first create less than `placement.vacate_window_sec` ago (600 s, the fresh-pin window). No later create bumped its version, and no other request on `ns` is in flight | `not_fresh` |
-| `ns` has no gateway, sandbox seed route, volume lineage, enrollment dispatch, sandbox admission or move fence | `not_vacatable` |
+| `ns` is pinned to `H` and `first_creates[ns]` names `H` at the pin's current version, with no other request on `ns` in flight | `not_vacatable` |
+| `H` is already a suspect from an earlier failure, and a **new** TCP connection to it fails now: refused, unreachable, or no SYN-ACK within `placement.vacate_connect_ms` (3000 ms, two SYNs). This is a kernel-level proof that does not depend on load. A slow or unanswered read is not proof (`locate.rs:149`) | `host_reachable` |
+| No tombstone for `ns` names another host | `vacated_elsewhere` |
 
-Vacating writes a tombstone `vacated[ns] = { host: H, at, machines }` and removes the pin. It also removes the `machines` index entries that point to `H`. The change is saved before the answer.
+A repeat call while the tombstone for `(ns, H)` stands answers `vacated` again, so a caller that crashed after the answer can retry.
 
-From then on:
-- Nothing for `ns` or for those machine ids is sent to `H`. The next create places `ns` afresh. `H` is a suspect, so another host of the region is preferred.
-- A report from `H` that lists `ns` does not pin `ns` to `H`, and fan-out lists leave `H`'s copy out.
-- When `H` answers again, the fleet reclaims its copy. It lists `H`'s machines in `ns`, deletes them, then deletes `ns` on `H`, then drops the tombstone. A host that is forgotten or retired drops its tombstones.
-- This needs no daemon change, so every supported daemon version works (ADR 0048). The fleet advertises `namespace_vacate_v1`.
+**Vacating** writes a tombstone `vacated[(ns, H)] = { at, machines }`, taking `machines` from the fleet's own index and first-create record, never from the caller. It removes the pin, the index entries and the first-create record. The change is saved before the answer.
+
+**The tombstone is a refusal, not a preference.** Every path that could put `ns` back on `H` refuses:
+- placement (`reg.place`, `create.rs`, `namespaces.rs` gateway and quota placement);
+- moves (`moves.rs`);
+- sandbox admissions (`sandbox_admissions.rs`, the commit in `placement.rs`);
+- the report's insert loop (`registry/mod.rs:722`; the retain loop is moot once the pin is gone);
+- index re-learning (`locate.rs:53`, `lists.rs:79`).
+
+If no other host of the region has room, the create fails as today. Every fan-out (`lists.rs`: machines, endpoints, backups, usage, top, signals, events, lineages) leaves out `H`'s entries for `ns`. A namespace-scoped call never asks `H` about `ns`. A tombstoned machine id answers `410 vacated`, never a 404.
+
+**Reclaim.** When a call from the fleet to `H` succeeds (a probe answer, not a heartbeat, which can arrive under a one-way cut), the fleet lists `H`'s machines in `ns`, deletes them, then deletes `ns` on `H`. The tombstone is dropped only once a later report from `H` omits `ns`, or when `H` is forgotten or retired.
+
+No daemon change is needed, so every supported daemon version works (ADR 0048). The fleet advertises `namespace_vacate_v1`.
 
 ### 3. The API re-places an unanswered create once its host is proven unreachable (up-lab/briq)
 
-**Eligible rows:** a `briq` row in `creating`, never answered ready, in its own namespace (the default stack). It has no `volumeFrom`, fork, template or restore source, no sandbox seed, no gateway policy or gateway egress, and no placement admission record.
+**Eligible rows:** a `briq` row in `creating`, never answered ready, in its own namespace (the default stack). It has no `volumeFrom`, fork, template or restore source, no sandbox seed, no gateway policy or gateway egress, no `publish` port, no placement admission record, and has not been vacated before. The flag is persisted on the row: one vacate per row.
 
 **Trigger:** the provider's create or its readiness wait throws `HostUnreachableError`, meaning the fleet answered `host_unreachable` or `host_down` (#1183's error).
 
-**Action:** the create job calls `provider.vacate(namespace, host, machines)` once. If the answer is `vacated`, it clears `providerRef` and the host fields in a transaction guarded on `creating` and the old `providerRef`. It then dispatches again in the same attempt, without adopting an earlier attempt by name and without the 5 s retry delay. A row is vacated at most twice. Any refusal keeps today's path.
+**Action:** the create job calls `provider.vacate(namespace, host)`. If the answer is `vacated`, then in one transaction guarded on `creating` and the reloaded `providerRef`, it marks the row vacated and clears every field the first attempt wrote:
+- `providerRef`;
+- the host fields (`placementHost`, `placedAt`);
+- `endpoints.deliveryAddress`;
+- `creationEvidence`.
 
-The fleet adds `host` to its `host_unreachable` answers. The API records it on the row as the host the create was sent to, so a create that is still unanswered can be attributed: the monitor reads it when it finds the briq by name.
+It then reloads the row and dispatches again in the same attempt. It skips adopting an earlier attempt by name and the 5 s retry delay. A daemon `409` for that name is an error, not an adoption. Any refusal keeps today's path. `410 vacated` from the fleet is never read as `gone`.
+
+The fleet adds `host` to its `host_unreachable` answers, and the API records it on the row as the host the create was sent to, for attribution.
 
 `vacate` is a provider primitive: it goes in `MockProvider` and in the briqyard adapter, and is gated on `namespace_vacate_v1`.
 
@@ -67,7 +83,7 @@ The fleet adds `host` to its `host_unreachable` answers. The API records it on t
 | Forward in flight, or waiting for readiness, at the cut (request acknowledged) | ≈ 17 s (keep-alive ≈ 15 s) |
 | Started after the host is a suspect | as before, on the other host |
 
-All of these are under the monitor's 30 s and the API's 120 s default wait.
+Add up to 3 s for the vacate's connect proof. The worst case, a create waiting for readiness at the cut, answers about 21 s after it started: under the monitor's 30 s, with a 9 s margin that a cold image pull on the second host would eat. The API's default wait is 120 s.
 
 ## What a customer sees
 
@@ -81,10 +97,15 @@ All of these are under the monitor's 30 s and the API's 120 s default wait.
 
 - **The fleet re-places on its own when a first create's forward fails.** This can't cover the readiness wait: the machine was answered and the API holds its id. It also needs an admission re-decision. One mechanism, driven by the API, covers both.
 - **A fresh connection per first create, re-placing only when the connect fails (no fence).** This proves nothing was delivered, but it adds a TCP and TLS handshake to every first create: about 170 ms from the fleet to us-east. It also leaves the in-flight and readiness windows open.
+- **A new namespace per attempt** (a per-row salt in `stackId ?? briqId`, the old namespace left pinned to H and reclaimed by #1183). This leaves the fleet untouched, but the namespace is derived from the briq id at 33 call sites in 10 API files (gateways, egress, moves, network release, placement), and it needs a persisted salt plus attempt-aware orphan handling. Costed larger than this ADR.
 - **A liveness read before every create.** It adds a round trip on every create of a host not heard from in the last second, and still leaves a window of about 1 s. The probe costs one read per host per second instead.
 - **Failing fast on a suspect host.** A blip would become errors. A suspect stays a preference.
 
 ## What remains
+
+- **Duplicate first boot** when the host was cut off rather than dead: the image's command runs on both until the host rejoins, both with egress. A worker with `onExit: destroy` does its work twice. This needs a product sign-off before the build.
+- A fleet rollback or a registry restore that loses tombstones makes `H`'s copy visible again when it returns.
+- Two hosts lost in one region: one vacate per row.
 
 - Creates with a placement admission (teams with region fallback), stack members, seeded, lineage, fork, template and restore creates, and creates with a gateway keep today's path. Re-deciding an admission is a follow-up.
 - A host that stays connected and goes silent (a stuck daemon) is still bounded by `FORWARD_TIMEOUT`.
