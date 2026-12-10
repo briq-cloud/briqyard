@@ -788,3 +788,84 @@ fn a_legacy_ownership_retires_once_its_host_registered_again() {
     register(&mut journal, 2, later);
     assert!(!journal.state.authority_intents.contains_key("ownership-0"));
 }
+
+fn open_as(path: &Path, commit_path: CommitPath) -> Journal {
+    let mut journal = open(path);
+    journal.set_commit_path(commit_path);
+    Arc::make_mut(&mut journal.view.state).instance = "fixed-instance".into();
+    journal.persist(State::clone(&journal.state)).unwrap();
+    journal
+}
+
+/// The journal file after every step of installs and removals that retire records.
+fn files_after_cycles(commit_path: CommitPath) -> (Vec<Vec<u8>>, u64) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority");
+    let mut journal = open_as(&path, commit_path);
+    let mut files = Vec::new();
+    for i in 0..6 {
+        let now = 10_000 + i * (RETENTION_SECONDS + 100);
+        if i % 2 == 0 {
+            register(&mut journal, i / 2 + 1, now);
+            files.push(std::fs::read(path.join("journal.json")).unwrap());
+        }
+        install(&mut journal, i / 2 + 1, i, now, i % 3 != 0);
+        files.push(std::fs::read(path.join("journal.json")).unwrap());
+        remove(&mut journal, i / 2 + 1, i, now + 60);
+        files.push(std::fs::read(path.join("journal.json")).unwrap());
+    }
+    (files, journal.commit_stats().count)
+}
+
+#[test]
+fn both_commit_paths_write_the_same_authority_journal() {
+    let (lean, lean_commits) = files_after_cycles(CommitPath::Lean);
+    let (legacy, legacy_commits) = files_after_cycles(CommitPath::Legacy);
+    assert_eq!(lean_commits, legacy_commits);
+    assert_eq!(lean.len(), legacy.len());
+    for (step, (a, b)) in lean.iter().zip(&legacy).enumerate() {
+        assert!(a == b, "journal.json differs at step {step}");
+    }
+    assert!(
+        lean.windows(2).any(|w| w[0].len() > w[1].len()),
+        "the sequence never retires anything"
+    );
+}
+
+#[test]
+fn retiring_in_place_removes_what_the_copying_retirement_removes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority");
+    let mut journal = open(&path);
+    run_cycles(&path, &mut journal, 8, RETENTION_SECONDS / 2, 4);
+    let state = State::clone(&journal.state);
+    for later in [10_000, 20_000, 30_000, 60_000, 90_000] {
+        let (copied, removed) = retire(&state, later * 1000);
+        let mut in_place = state.clone();
+        assert_eq!(retire_in_place(&mut in_place, later * 1000), removed);
+        assert_eq!(
+            serde_json::to_vec(&copied).unwrap(),
+            serde_json::to_vec(&in_place).unwrap()
+        );
+    }
+}
+
+#[test]
+fn every_durability_boundary_poisons_the_writer_on_both_commit_paths() {
+    for path in [CommitPath::Lean, CommitPath::Legacy] {
+        for failure in ["create", "write", "file_fsync", "rename", "directory_fsync"] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut journal = open_as(&directory.path().join("authority"), path);
+            register(&mut journal, 1, 10_000);
+            let next = State::clone(&journal.state);
+            let bytes = serde_json::to_vec(&next).unwrap();
+            assert!(matches!(
+                journal
+                    .persist_serialised(next, bytes, std::time::Instant::now(), &mut |stage| stage
+                        == failure),
+                Err(Error::Persistence)
+            ));
+            assert!(matches!(journal.owned(), Err(Error::Persistence)));
+        }
+    }
+}

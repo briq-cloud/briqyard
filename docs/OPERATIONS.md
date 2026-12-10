@@ -1588,6 +1588,16 @@ generation moved past theirs. Within one generation each installation still leav
 | WARN `execution journal near capacity after retirement` (`percent`) | the fullest cap is at 75 % or more after the sweep |
 | ERROR `execution journal full` | an installation was refused with `Full` |
 
+A commit copies and serialises the state once, and `journal.json` is byte-identical to the previous path ([ADR 0174](adr/0174-lean-journal-commit.md)). The authority and the daemon each read `BRIQYARD_JOURNAL_COMMIT` once at startup and log the mode they hold, `execution authority journal commit` and `execution host journal commit`, with `commit = "lean"` or `"legacy"`.
+
+| Value | Path |
+| --- | --- |
+| unset, `lean` | the default: one copy and one serialisation per commit |
+| `legacy` | the previous path, for one release, to roll the change back without a new release. The daemon reads it from `/etc/briqyard/briqyardd.env` at its next start, by a hand-over (ADR 0041) |
+| anything else | a WARN `unknown BRIQYARD_JOURNAL_COMMIT, using the lean journal commit`, and the default |
+
+The switch and the legacy path are removed in the release after the first one that ships this.
+
 Every operation of the regional authority listener that takes the issuer lock logs one INFO line, `diagnostic = "execution_authority_timing"`, to split queueing, holding, journal commits and host calls. It carries no grant, token, key, id or payload.
 
 | Field | Meaning |

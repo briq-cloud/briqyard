@@ -1,11 +1,18 @@
 use super::*;
-use briqyard_api::execution::admission::Role;
+use briqyard_api::execution::admission::{CommitPath, Role};
 use briqyard_api::execution::{
     KeyRole, PublicResource, PublicSeed, ResourceSet, Target, VerificationKey, ALLOCATION_TYPE,
     GRANT_TYPE,
 };
 use ring::signature::KeyPair;
 use std::time::Duration;
+
+/// `BRIQYARD_JOURNAL_COMMIT=legacy cargo test` runs the suite on the legacy commit path.
+fn open_journal(path: &std::path::Path) -> Journal {
+    let mut journal = Journal::open(path, Role::Authority("region".into())).unwrap();
+    journal.set_commit_path(CommitPath::from_env().unwrap_or_default());
+    journal
+}
 
 fn projection() -> briqyard_api::execution::admission::Projection {
     briqyard_api::execution::admission::Projection::new(b"opaque snapshot".to_vec()).unwrap()
@@ -227,8 +234,7 @@ async fn installation_case(renewable: bool) {
     let transport =
         HostTransport::new(&host, "installer", "execution", Duration::from_secs(5)).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let journal =
-        Journal::open(&dir.path().join("issuer"), Role::Authority("region".into())).unwrap();
+    let journal = open_journal(&dir.path().join("issuer"));
     let authority = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[2; 32]).unwrap();
     let mut issuer =
         briqyard_api::execution::DurableIssuer::new(journal, authority, "authority-test".into())
@@ -1106,8 +1112,7 @@ async fn installation_case(renewable: bool) {
         .delegation_intent_ready("pending")
         .unwrap());
     drop(issuer);
-    let reopened =
-        Journal::open(&dir.path().join("issuer"), Role::Authority("region".into())).unwrap();
+    let reopened = open_journal(&dir.path().join("issuer"));
     assert!(!reopened.delegation_intent_ready("signed").unwrap());
     assert!(!reopened.delegation_intent_ready("pending").unwrap());
     assert_eq!(
@@ -1130,8 +1135,7 @@ async fn unavailable_host_does_not_prevent_local_invalidation_or_revocation() {
     let transport =
         HostTransport::new(&host, "installer", "execution", Duration::from_secs(1)).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let mut journal =
-        Journal::open(&dir.path().join("issuer"), Role::Authority("region".into())).unwrap();
+    let mut journal = open_journal(&dir.path().join("issuer"));
     let clock = Clock {
         now: 100,
         uncertainty: 0,

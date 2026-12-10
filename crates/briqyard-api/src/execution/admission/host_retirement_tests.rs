@@ -2,7 +2,7 @@
 //! operation's protection at 1,050 s, its deadline at 1,090 s, the delegation at 1,050 s and
 //! the allocations at 1,060 s. With one second of uncertainty, a record anchored at `A`
 //! seconds goes at the first action whose clock is `A + 3,601`.
-use super::active_tests::{active, continuation, extended, later, setup, verify};
+use super::active_tests::{active, continuation, extended, later, setup, setup_as, verify};
 use super::*;
 use crate::execution::admission::host_retirement::retire;
 
@@ -422,4 +422,52 @@ fn a_journal_full_of_live_records_still_refuses_and_changes_nothing() {
     assert!(matches!(j.consume(&f.bundle(), clock()), Err(Error::Full)));
     assert_eq!(j.state.admissions.len(), MAX_RECORDS);
     assert_eq!(j.status(&f.permit.admission).unwrap(), None);
+}
+
+/// The journal file of a host exec that finishes and retires, with its instance masked, and
+/// the commits it took. The path is chosen before the first commit.
+fn host_file(path: CommitPath) -> (String, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = host_path(&dir);
+    let (mut j, f, b, p) = setup_as(&directory, path);
+    active(&mut j, &f, &b, &p);
+    j.finish(&f.permit, later()).unwrap();
+    let live = std::fs::metadata(directory.join("journal.json"))
+        .unwrap()
+        .len();
+    assert_eq!(units(&j), (1, 1, 1));
+    advance(&mut j, ALL_ANCHORS_PAST);
+    assert_eq!(units(&j), (0, 0, 0), "nothing retired");
+    let file = String::from_utf8(std::fs::read(directory.join("journal.json")).unwrap()).unwrap();
+    assert!(
+        (file.len() as u64) < live,
+        "retirement did not shrink the file"
+    );
+    (
+        file.replace(j.instance(), "INSTANCE"),
+        j.commit_stats().count,
+    )
+}
+
+#[test]
+fn both_commit_paths_write_the_same_host_journal() {
+    let (lean, lean_commits) = host_file(CommitPath::Lean);
+    let (legacy, legacy_commits) = host_file(CommitPath::Legacy);
+    assert_eq!(lean_commits, legacy_commits);
+    assert!(lean == legacy, "the host journal differs");
+}
+
+#[test]
+fn a_full_host_journal_refuses_alike_on_both_commit_paths() {
+    for path in [CommitPath::Lean, CommitPath::Legacy] {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = host_path(&dir);
+        let (mut j, f, ..) = setup_as(&directory, path);
+        bulk(&mut j, &f, MAX_RECORDS, 2_000);
+        let file = std::fs::read(directory.join("journal.json")).unwrap();
+        assert!(matches!(j.consume(&f.bundle(), clock()), Err(Error::Full)));
+        assert_eq!(j.state.admissions.len(), MAX_RECORDS);
+        assert_eq!(std::fs::read(directory.join("journal.json")).unwrap(), file);
+        assert!(j.owned().is_ok());
+    }
 }

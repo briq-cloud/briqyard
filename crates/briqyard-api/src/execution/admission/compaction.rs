@@ -183,6 +183,24 @@ pub(super) fn collection_lengths(state: &State) -> [usize; 21] {
     ]
 }
 
+/// `(near_capacity, over_capacity)` of `state` whose serialisation is `bytes` long.
+pub(super) fn capacity_at(state: &State, bytes: usize) -> (bool, bool) {
+    let lengths = collection_lengths(state);
+    let near = lengths
+        .into_iter()
+        .any(|length| length >= MAX_RECORDS * COMPACTION_PERCENT / 100)
+        || bytes >= MAX_BYTES as usize * COMPACTION_PERCENT / 100;
+    let over = lengths.into_iter().any(|len| len > MAX_RECORDS) || bytes as u64 > MAX_BYTES;
+    (near, over)
+}
+
+/// Whether a collection alone is past its record cap.
+pub(super) fn over_records(state: &State) -> bool {
+    collection_lengths(state)
+        .into_iter()
+        .any(|len| len > MAX_RECORDS)
+}
+
 pub fn over_capacity(state: &State) -> bool {
     collection_lengths(state)
         .into_iter()
@@ -735,6 +753,57 @@ mod tests {
             .acknowledgement
             .is_none());
         assert!(journal.owned().is_ok());
+    }
+
+    /// What a journal at the edge of its cap writes when it compacts, and what it leaves on
+    /// disk when a commit is refused as full, with the instance masked.
+    fn near_full_files(path: CommitPath) -> (String, String) {
+        let (directory, mut journal, _) = boundary_fixture(MAX_BYTES as usize - 812);
+        journal.set_commit_path(path);
+        let file = directory.path().join("authority/journal.json");
+        journal.persist(State::clone(&journal.state)).unwrap();
+        let near = String::from_utf8(std::fs::read(&file).unwrap()).unwrap();
+        assert!(near.len() >= MAX_BYTES as usize * COMPACTION_PERCENT / 100);
+        journal.prune(at(200)).unwrap();
+        let compacted = String::from_utf8(std::fs::read(&file).unwrap()).unwrap();
+        assert!(compacted.len() < near.len(), "nothing compacted");
+        let instance = journal.instance().to_owned();
+
+        let (directory, mut full, _) = boundary_fixture(MAX_BYTES as usize - 20);
+        full.set_commit_path(path);
+        Arc::make_mut(&mut full.view.state)
+            .delegation_intents
+            .get_mut("old")
+            .unwrap()
+            .acknowledgement = None;
+        let file = directory.path().join("authority/journal.json");
+        let before = std::fs::read(&file).unwrap();
+        let next = State::clone(&full.state);
+        assert!(matches!(
+            full.commit_install(next.clone(), at(200), next),
+            Err(Error::Full)
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), before, "a refusal wrote");
+        assert!(!directory.path().join("authority/journal.next").exists());
+        assert!(!full.state.delegation_intents["old"]
+            .request
+            .grant
+            .is_empty());
+        assert!(full.owned().is_ok());
+        (
+            compacted.replace(&instance, "INSTANCE"),
+            String::from_utf8(before)
+                .unwrap()
+                .replace(full.instance(), "INSTANCE"),
+        )
+    }
+
+    #[test]
+    fn both_commit_paths_compact_and_refuse_alike_near_the_cap() {
+        let lean = near_full_files(CommitPath::Lean);
+        let legacy = near_full_files(CommitPath::Legacy);
+        assert!(lean.0 == legacy.0, "the compacted journals differ");
+        assert!(lean.1 == legacy.1, "the refused journals differ");
     }
 
     #[test]
