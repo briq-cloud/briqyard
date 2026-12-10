@@ -420,3 +420,75 @@ fn what_a_host_is_given_to_start_answering_follows_what_the_call_declares() {
         assert_eq!(bound(prompt, &m, p, no), long, "{m} {p}");
     }
 }
+
+/// A host that accepts connections and never reads them: its window closes once its buffers fill.
+async fn deaf_host() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((conn, _)) = listener.accept().await {
+            held.push(conn);
+        }
+    });
+    url
+}
+
+/// An upload that never ends, in 1 MiB chunks.
+fn endless_upload() -> reqwest::Body {
+    use futures::StreamExt as _;
+    let chunk = Bytes::from(vec![0u8; 1 << 20]);
+    reqwest::Body::wrap_stream(futures::stream::repeat(chunk).map(Ok::<_, std::io::Error>))
+}
+
+#[tokio::test]
+async fn a_stream_survives_a_peer_that_stops_reading_and_a_control_call_does_not() {
+    let control = crate::control_client_builder().build().unwrap();
+    let stream = crate::client_builder().build().unwrap();
+    let (a, b) = (deaf_host().await, deaf_host().await);
+    let control_send = tokio::spawn(async move {
+        let started = Instant::now();
+        let sent = control.put(a).body(endless_upload()).send().await;
+        (sent.is_err(), started.elapsed())
+    });
+    let stream_send = tokio::time::timeout(
+        Wait::from_secs(15),
+        stream.put(b).body(endless_upload()).send(),
+    )
+    .await;
+    assert!(
+        stream_send.is_err(),
+        "the stream is still waiting on its peer after 15 s"
+    );
+    let (failed, took) = control_send.await.unwrap();
+    assert!(failed, "written data unacknowledged for 10 s ends it");
+    assert!(took < Wait::from_secs(14), "{took:?}");
+}
+
+#[tokio::test]
+async fn only_what_the_host_did_is_its_fault() {
+    use crate::forward::host_fault;
+    let client = crate::control_client_builder().build().unwrap();
+    // A host that refuses the connection.
+    let e = client.get(refused_host().await).send().await.unwrap_err();
+    assert!(host_fault(&e), "{e:?}");
+    // A caller whose upload failed under a healthy host.
+    let body = reqwest::Body::wrap_stream(futures::stream::once(async {
+        Err::<Bytes, _>(std::io::Error::other("the caller went away"))
+    }));
+    let e = client
+        .put(slow_host(Wait::ZERO).await)
+        .body(body)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(!host_fault(&e), "{e:?}");
+    // A call cut by the fleet's own cap on it.
+    let e = client
+        .get(silent_host(false).await)
+        .timeout(Wait::from_millis(100))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(e.is_timeout() && !host_fault(&e), "{e:?}");
+}

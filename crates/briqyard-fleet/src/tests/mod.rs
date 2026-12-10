@@ -48,6 +48,7 @@ fn fleet_at(mut cfg: config::Config, dir: tempfile::TempDir, state_path: PathBuf
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap(),
+        http_stream: reqwest::Client::new(),
         pinned: Mutex::new(HashMap::new()),
         upgrade: Default::default(),
         backup,

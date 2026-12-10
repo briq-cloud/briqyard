@@ -117,9 +117,11 @@ struct AppState {
     policy: Policy,
     /// The client to hosts on plain HTTP.
     http: reqwest::Client,
+    /// The same for streams, with no `TCP_USER_TIMEOUT` (`Link::Stream`).
+    http_stream: reqwest::Client,
     /// A client per pinned certificate (fingerprint → client), each accepting that one
     /// certificate and nothing else (ADR 0020).
-    pinned: Mutex<HashMap<String, reqwest::Client>>,
+    pinned: Mutex<HashMap<(String, Link), reqwest::Client>>,
     state_path: PathBuf,
     /// Held by the host upgrade under way: one at a time (ADR 0027).
     upgrade: Arc<tokio::sync::Mutex<()>>,
@@ -189,10 +191,8 @@ fn write_registry_with_sync(
 
 /// A host that does not even accept the connection is given five seconds. No deadline for
 /// the whole call here: each call sets its own (`FORWARD_TIMEOUT`), a watch none. A connection
-/// idle for ten seconds is not kept (a host that vanished leaves none to be reused, ADR 0169); one
-/// that stops answering probes is closed after about twenty-five, and one whose written data goes
-/// unacknowledged for ten seconds at once (Linux's `TCP_USER_TIMEOUT`, which keep-alive does not
-/// cover: it probes only a connection with nothing in flight).
+/// idle for ten seconds is not kept (a host that vanished leaves none to be reused, ADR 0169), and
+/// an idle one that stops answering keep-alive probes is closed after about fifteen.
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -200,31 +200,76 @@ fn client_builder() -> reqwest::ClientBuilder {
         .tcp_keepalive(std::time::Duration::from_secs(10))
         .tcp_keepalive_interval(std::time::Duration::from_secs(5))
         .tcp_keepalive_retries(3)
-        .tcp_user_timeout(std::time::Duration::from_secs(10))
+}
+
+/// `client_builder` for calls that send little and wait for an answer: written data left
+/// unacknowledged for ten seconds closes the connection (Linux's `TCP_USER_TIMEOUT`, which
+/// keep-alive does not cover: it probes only a connection with nothing in flight). Not for a
+/// stream, which a peer may stop reading for longer without being gone (a guest that stalls
+/// a file's writes): the peer's zero window would end it.
+fn control_client_builder() -> reqwest::ClientBuilder {
+    let builder = client_builder();
+    #[cfg(target_os = "linux")]
+    let builder = builder.tcp_user_timeout(std::time::Duration::from_secs(10));
+    builder
+}
+
+/// Which clients a call goes through: the one of `control_client_builder`, or the one of a
+/// stream (a file transfer, a session, a watch).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Link {
+    Control,
+    Stream,
+}
+
+impl Link {
+    fn builder(self) -> reqwest::ClientBuilder {
+        match self {
+            Link::Control => control_client_builder(),
+            Link::Stream => client_builder(),
+        }
+    }
 }
 
 impl AppState {
     /// The client for a host: the one of its pinned certificate, or the plain one when it has
     /// none. A pinned client speaks https only, so a pin never goes out in clear.
     fn client(&self, h: &HostRec) -> reqwest::Result<reqwest::Client> {
+        self.client_over(h, Link::Control)
+    }
+
+    fn client_over(&self, h: &HostRec, link: Link) -> reqwest::Result<reqwest::Client> {
         if h.tls_fingerprint.is_empty() {
-            return Ok(self.http.clone());
+            return Ok(match link {
+                Link::Control => self.http.clone(),
+                Link::Stream => self.http_stream.clone(),
+            });
         }
         let mut pinned = self.pinned.lock().unwrap();
-        if let Some(c) = pinned.get(&h.tls_fingerprint) {
+        let key = (h.tls_fingerprint.clone(), link);
+        if let Some(c) = pinned.get(&key) {
             return Ok(c.clone());
         }
-        let c = client_builder()
+        let c = link
+            .builder()
             .use_preconfigured_tls(api::tls::pinned_client(&h.tls_fingerprint))
             .https_only(true)
             .build()?;
-        pinned.insert(h.tls_fingerprint.clone(), c.clone());
+        pinned.insert(key, c.clone());
         Ok(c)
     }
 
     /// A client for a host that follows no redirect, for a write that must go where it was sent.
     fn client_without_redirects(&self, h: &HostRec) -> reqwest::Result<reqwest::Client> {
-        let mut b = client_builder().redirect(reqwest::redirect::Policy::none());
+        self.client_without_redirects_over(h, Link::Control)
+    }
+
+    fn client_without_redirects_over(
+        &self,
+        h: &HostRec,
+        link: Link,
+    ) -> reqwest::Result<reqwest::Client> {
+        let mut b = link.builder().redirect(reqwest::redirect::Policy::none());
         if h.withdrawn() {
             b = b.no_proxy().retry(reqwest::retry::never());
         }
@@ -469,7 +514,8 @@ async fn run(args: Args) -> Result<()> {
         policy,
         // A host that does not even accept the connection is given five seconds; each call
         // has its own deadline (`FORWARD_TIMEOUT`, none for a watch).
-        http: client_builder().build()?,
+        http: control_client_builder().build()?,
+        http_stream: client_builder().build()?,
         pinned: Mutex::new(HashMap::new()),
         state_path,
         upgrade: Default::default(),

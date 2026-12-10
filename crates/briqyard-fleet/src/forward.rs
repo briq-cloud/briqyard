@@ -28,10 +28,33 @@ pub(super) fn to_host(
     path: &str,
     headers: &HeaderMap,
 ) -> Result<reqwest::RequestBuilder, Refusal> {
+    to_host_over(st, host, Link::Control, method, path, headers)
+}
+
+/// `to_host` for a stream (a session, a watch, a file transfer): a connection whose peer may
+/// stop reading for a while without being gone.
+pub(super) fn to_host_streaming(
+    st: &AppState,
+    host: &HostRec,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<reqwest::RequestBuilder, Refusal> {
+    to_host_over(st, host, Link::Stream, method, path, headers)
+}
+
+fn to_host_over(
+    st: &AppState,
+    host: &HostRec,
+    link: Link,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<reqwest::RequestBuilder, Refusal> {
     let client = if host.withdrawn() {
-        st.client_without_redirects(host)
+        st.client_without_redirects_over(host, link)
     } else {
-        st.client(host)
+        st.client_over(host, link)
     };
     request_on(client, host, method, HostRoute::Forward(path), headers)
 }
@@ -193,8 +216,31 @@ async fn send_bounded(
     }
 }
 
+/// Whether a failed send is the host's doing: its connection failed or broke, a certificate was
+/// refused, it timed out. Not the caller's (a body stream that failed: an upload cut short), not
+/// our own cap on a long call (`FORWARD_TIMEOUT`, a transfer's), not a request we could not build.
+pub(super) fn host_fault(e: &reqwest::Error) -> bool {
+    if e.is_builder() || e.is_redirect() {
+        return false;
+    }
+    if e.is_timeout() && !e.is_connect() {
+        return false;
+    }
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        if cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(|h| h.is_user())
+        {
+            return false;
+        }
+        source = cause.source();
+    }
+    true
+}
+
 /// Records what a send to `host` came to: `None` is no answer within its bound. A host that
-/// answers, with any status, is reachable; one whose connection failed, broke or timed out is not.
+/// answers, with any status, is reachable; one that is at fault in a failed send is not.
 pub(super) fn note_reached(
     st: &AppState,
     host: &HostRec,
@@ -202,8 +248,8 @@ pub(super) fn note_reached(
 ) {
     let reachable = match sent {
         Some(Ok(_)) => Some(true),
-        Some(Err(e)) if e.is_builder() || e.is_redirect() => None,
-        Some(Err(_)) | None => Some(false),
+        Some(Err(e)) => host_fault(e).then_some(false),
+        None => Some(false),
     };
     let mut reg = st.reg.lock().unwrap();
     match reachable {
@@ -484,7 +530,7 @@ pub(super) async fn exec_session(
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_default();
-    let mut to = to_host(&st, &host, Method::GET, &path, req.headers())?;
+    let mut to = to_host_streaming(&st, &host, Method::GET, &path, req.headers())?;
     for h in &UPGRADE_HEADERS {
         if let Some(v) = req.headers().get(h) {
             to = to.header(h, v);
@@ -539,7 +585,7 @@ pub(super) async fn forward_watch(
     if let Some(refused) = down(host) {
         return refused;
     }
-    let req = match to_host(st, host, Method::GET, path, headers) {
+    let req = match to_host_streaming(st, host, Method::GET, path, headers) {
         Ok(r) => r,
         Err(refused) => return refused.into_response(),
     };
@@ -629,7 +675,7 @@ pub(super) async fn file_stream(
         .path_and_query()
         .map(|p| p.as_str())
         .unwrap_or_default();
-    let mut to = to_host(&st, &host, req.method().clone(), path, req.headers())?;
+    let mut to = to_host_streaming(&st, &host, req.method().clone(), path, req.headers())?;
     if req.method() == Method::PUT {
         if let Some(value) = req.headers().get(header::CONTENT_LENGTH) {
             let length = value
