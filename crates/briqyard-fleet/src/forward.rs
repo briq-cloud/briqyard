@@ -190,7 +190,7 @@ pub(super) async fn forward_with(
             return refusal.into_response();
         }
     }
-    let bound = answer_bound(st.answer_timeout, &method, path, &body);
+    let bound = answer_bound(st.answer_timeout, &method, path);
     let req = match to_host(st, host, method, path, headers) {
         Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
         Err(refused) => return refused.into_response(),
@@ -259,28 +259,23 @@ pub(super) fn note_reached(
     }
 }
 
-/// How long a host is given to start answering a forwarded call (its response headers). A call
-/// the host answers promptly gets `prompt` (`AppState::answer_timeout`): a create, which answers once the machine is
-/// recorded (ADR 0048), and a read. A call that waits on purpose gets its own declared deadline
-/// and a margin (an exec's `timeout_ms`, a wait's `timeout`), never more than `FORWARD_TIMEOUT`.
-/// Any other call (a start, a stop, a snapshot, a transfer) may run as long as `FORWARD_TIMEOUT`.
+/// How long a host is given to start answering a forwarded call (its response headers). A read
+/// every supported daemon answers from memory gets `prompt` (`AppState::answer_timeout`). A wait
+/// declares its own deadline (`timeout`, 600 s at most) and gets it with a margin. Any other call
+/// may run as long as `FORWARD_TIMEOUT`: a create answers at once on a host of ADR 0048 but blocks
+/// for the pull, the disks and the boot on an older one, and an exec first wakes the machine, as
+/// long as the host's `boot_timeout_sec` and its boot queue allow. A host that vanished under
+/// those is found by the connection (`client_builder`), not by waiting for headers.
 pub(super) fn answer_bound(
     prompt: std::time::Duration,
     method: &Method,
     path: &str,
-    body: &[u8],
 ) -> std::time::Duration {
-    // A wait answers at its timeout; an exec first wakes the machine (up to the host's
-    // `boot_timeout_sec`, 120 s, and a dispatch of 20 s), then runs its command, which the
-    // host cuts 10 s after `timeout_ms`.
     const WAIT_MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
-    const EXEC_MARGIN: std::time::Duration = std::time::Duration::from_secs(160);
-    const EXEC_DEFAULT_MS: u64 = 300_000;
     const WAIT_DEFAULT_SEC: u64 = 60;
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
     let parts: Vec<&str> = route.split('/').collect();
     match (method.as_str(), parts.as_slice()) {
-        ("POST", ["", "v1", "machines"]) => prompt,
         ("POST", ["", "v1", "machines", _, "wait"]) => {
             let sec = query
                 .split('&')
@@ -288,21 +283,6 @@ pub(super) fn answer_bound(
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(WAIT_DEFAULT_SEC);
             (std::time::Duration::from_secs(sec) + WAIT_MARGIN).min(FORWARD_TIMEOUT)
-        }
-        ("POST", ["", "v1", "machines", _, "exec"]) => {
-            #[derive(serde::Deserialize)]
-            struct Declared {
-                timeout_ms: Option<u64>,
-            }
-            let ms = request_body::object::<Declared>(body)
-                .ok()
-                .map(|d| d.timeout_ms.unwrap_or(EXEC_DEFAULT_MS));
-            match ms {
-                Some(ms) if ms > 0 => {
-                    (std::time::Duration::from_millis(ms) + EXEC_MARGIN).min(FORWARD_TIMEOUT)
-                }
-                _ => FORWARD_TIMEOUT,
-            }
         }
         ("GET", [.., "files" | "content" | "logs" | "exec"]) => FORWARD_TIMEOUT,
         ("GET", _) => prompt,
@@ -348,7 +328,7 @@ pub(super) async fn forward_quota_at(
         Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
         Err(refused) => return refused.into_response(),
     };
-    send_bounded(st, host, req, st.answer_timeout).await
+    send_bounded(st, host, req, FORWARD_TIMEOUT).await
 }
 
 /// What a host's answer to the conditional route says about the route.

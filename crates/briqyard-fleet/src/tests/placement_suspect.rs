@@ -383,32 +383,23 @@ async fn a_dead_pooled_connection_fails_within_the_bound_and_an_answer_clears_th
 }
 
 #[test]
-fn what_a_host_is_given_to_start_answering_follows_what_the_call_declares() {
+fn only_a_read_and_a_wait_are_given_a_short_time_to_start_answering() {
     use crate::forward::answer_bound as bound;
     let prompt = Wait::from_secs(30);
     let long = Wait::from_secs(900);
-    let no = &[][..];
     let post = Method::POST;
-    // A create and a read are answered promptly.
-    assert_eq!(bound(prompt, &post, "/v1/machines", no), prompt);
-    assert_eq!(bound(prompt, &Method::GET, "/v1/machines/m1", no), prompt);
-    assert_eq!(bound(prompt, &Method::GET, "/v1/status", no), prompt);
-    // A wait and an exec declare their own deadline, and a margin.
-    let wait = |q: &str| bound(prompt, &post, &format!("/v1/machines/m1/wait{q}"), no);
+    // A read every supported daemon answers from memory.
+    assert_eq!(bound(prompt, &Method::GET, "/v1/machines/m1"), prompt);
+    assert_eq!(bound(prompt, &Method::GET, "/v1/status"), prompt);
+    // A wait declares its own deadline, and gets a margin.
+    let wait = |q: &str| bound(prompt, &post, &format!("/v1/machines/m1/wait{q}"));
     assert_eq!(wait("?for=ready&timeout=120"), Wait::from_secs(180));
     assert_eq!(wait("?for=ready"), Wait::from_secs(120));
-    // An exec first wakes the machine (up to 120 s and a dispatch of 20 s), then runs.
-    let exec = |b: &str| bound(prompt, &post, "/v1/machines/m1/exec", b.as_bytes());
-    assert_eq!(
-        exec(r#"{"cmd":["x"],"timeout_ms":10000}"#),
-        Wait::from_secs(170)
-    );
-    assert_eq!(exec(r#"{"cmd":["x"]}"#), Wait::from_secs(460));
-    assert_eq!(exec(r#"{"cmd":["x"],"timeout_ms":3600000}"#), long);
-    assert_eq!(exec(r#"{"cmd":["x"],"timeout_ms":0}"#), long);
-    assert_eq!(exec("not json"), long);
-    // What may run long keeps the long bound.
+    // What may run long keeps the long bound: a create (it blocks for the pull and the boot on a
+    // host older than ADR 0048), an exec (it first wakes the machine), the rest.
     for (m, p) in [
+        (Method::POST, "/v1/machines"),
+        (Method::POST, "/v1/machines/m1/exec"),
         (Method::GET, "/v1/machines/m1/files/content?path=/a"),
         (Method::GET, "/v1/machines/m1/logs"),
         (Method::POST, "/v1/machines/m1/stop"),
@@ -417,8 +408,66 @@ fn what_a_host_is_given_to_start_answering_follows_what_the_call_declares() {
         (Method::PUT, "/v1/machines/m1/files"),
         (Method::DELETE, "/v1/machines/m1"),
     ] {
-        assert_eq!(bound(prompt, &m, p, no), long, "{m} {p}");
+        assert_eq!(bound(prompt, &m, p), long, "{m} {p}");
     }
+}
+
+/// A host that reads a request and drops the connection without answering: what a connection
+/// the host's side of which is gone looks like.
+async fn dropping_host() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf).await;
+            });
+        }
+    });
+    url
+}
+
+async fn create_on(f: &Fleet, host: &str) -> (StatusCode, Value) {
+    let host = f.st.reg.lock().unwrap().hosts[host].clone();
+    let body = serde_json::to_vec(&create_body("ns", "sandbox", 256)).unwrap();
+    let resp = crate::forward::forward(
+        &f.st,
+        &host,
+        Method::POST,
+        "/v1/machines",
+        &HeaderMap::new(),
+        Bytes::from(body),
+    )
+    .await;
+    let (parts, body) = resp.into_parts();
+    let data = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+    (parts.status, json(&String::from_utf8_lossy(&data)))
+}
+
+#[tokio::test]
+async fn a_create_that_takes_longer_than_a_read_is_given_is_answered_and_the_host_is_no_suspect() {
+    let mut f = fleet(config());
+    two_hosts(&f);
+    // A host older than ADR 0048 answers a create when the machine runs.
+    at(&f, "h1", slow_host(Wait::from_secs(1)).await);
+    Arc::get_mut(&mut f.st).unwrap().answer_timeout = Wait::from_millis(200);
+    let (s, b) = create_on(&f, "h1").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(!suspect(&f, "h1"));
+}
+
+#[tokio::test]
+async fn a_create_on_a_dead_connection_fails_fast_and_marks_the_host_suspect() {
+    let f = fleet(config());
+    two_hosts(&f);
+    at(&f, "h1", dropping_host().await);
+    let started = Instant::now();
+    let (s, b) = create_on(&f, "h1").await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
+    assert_eq!(b["code"], "host_unreachable");
+    assert!(started.elapsed() < Wait::from_secs(2));
+    assert!(suspect(&f, "h1"));
 }
 
 /// A host that accepts connections and never reads them: its window closes once its buffers fill.
