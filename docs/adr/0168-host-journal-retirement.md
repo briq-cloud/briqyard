@@ -81,8 +81,10 @@ in seconds is multiplied by 1000, one beyond `MAX_SAFE_INTEGER` never retires.
   `Recovered` phase is three bytes longer than `active`). Tolerating an over-cap rotation
   would add an opened but never written state, and its trigger (hundreds of live operations
   at a crash on a file within that many bytes of 16 MiB) is not reachable in practice.
-- **No downgrade barrier.** The sweep only removes map entries: the journal stays v1 and every
-  earlier runtime opens it.
+- **No downgrade barrier of its own.** The sweep only removes map entries: the journal stays v1.
+  [ADR 0175](0175-append-only-execution-journals.md) changes the rollback rule: every runtime
+  from its release opens every journal; an earlier runtime opens a journal that was stopped
+  cleanly or folded, and refuses a live one rather than misreading it.
 
 ## Signals
 

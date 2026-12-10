@@ -97,7 +97,7 @@ impl Drop for Held<'_> {
     }
 }
 
-struct Service {
+pub(super) struct Service {
     /// Every durable write, one at a time. Reads that need no write go through
     /// `reader`, which never waits for this lock.
     issuer: Issuer,
@@ -190,6 +190,38 @@ pub(super) fn router_with_continuation(
     clock: Arc<dyn ClockSource>,
     continuation: Option<Arc<dyn renewal::ContinuationProvider>>,
 ) -> Result<Router, &'static str> {
+    service(
+        issuer,
+        host,
+        host_id,
+        credentials,
+        administrator,
+        trust,
+        clock,
+        continuation,
+    )
+    .map(routes)
+}
+
+/// The routes of a service. The service stays with whoever keeps a handle to it, which can
+/// `close` its journal when the process stops.
+pub(super) fn routes(state: Arc<Service>) -> Router {
+    Router::new()
+        .route("/internal/authority/v1/:action", post(handle))
+        .with_state(state)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn service(
+    issuer: briqyard_api::execution::DurableIssuer,
+    host: HostTransport,
+    host_id: String,
+    credentials: Credentials,
+    administrator: provision::Digest,
+    trust: TrustConfig,
+    clock: Arc<dyn ClockSource>,
+    continuation: Option<Arc<dyn renewal::ContinuationProvider>>,
+) -> Result<Arc<Service>, &'static str> {
     // Only explicitly provisioned callbacks negotiate renewable operation authority.
     let renewable = continuation.is_some();
     // The authority name and epoch are fixed when the journal opens.
@@ -227,9 +259,15 @@ pub(super) fn router_with_continuation(
         renewable,
         live: Arc::new(LiveOperations::default()),
     });
-    Ok(Router::new()
-        .route("/internal/authority/v1/:action", post(handle))
-        .with_state(state))
+    Ok(state)
+}
+
+impl Service {
+    /// Stops the issuer's journal for good, once the issuer lock is free (ADR 0175). Every
+    /// request after it fails closed.
+    pub(super) async fn close(&self) -> Result<(), briqyard_api::execution::admission::Error> {
+        self.issuer.0.lock().await.close()
+    }
 }
 
 #[derive(Deserialize)]

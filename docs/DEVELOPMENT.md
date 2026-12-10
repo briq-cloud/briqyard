@@ -656,6 +656,14 @@ Every test and suite ends what it starts, however it ends (ADR 0049):
   The bounded post-crash journal summary contains only fixed predicate hints, trusted source
   positions, errno enums, counts and explicit unknown/truncated fields. Hints do not prove
   an initiating predicate. What it covers and what needs real hardware: ADR 0095.
+- `hack/older-runtime-journal-check.sh <ref>`: builds the source of an older runtime in a throwaway
+  worktree and runs `hack/older-runtime/journal_v2_refused.rs` there: a v2 journal (the frozen
+  `crates/briqyard-api/tests/fixtures/journal-log-v1`) is refused and left untouched (ADR 0175).
+  Run it against the last release before the one that reads logs; the frozen fixture is rewritten
+  only on purpose (`cargo test -p briqyard-api --features execution-admission --lib
+  regenerate_the_journal_log_fixture -- --ignored`) and a new frame format is a new `f`. The
+  journal log's kill tests (a child aborted mid-append at a page boundary, a child killed at random)
+  are unit tests of `briqyard-api`: `cargo test -p briqyard-api --features execution-admission --lib log_kill`.
 - `hack/stress.py` with `hack/stress-invariants.sh`: N namespaces through every feature in parallel,
   a daemon SIGKILL, then the races (a client that hangs up mid-create, a start and a
   snapshot's delete against a destroy, more starts at once than the host has memory for), host

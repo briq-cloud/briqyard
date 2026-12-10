@@ -279,6 +279,11 @@ impl DurableIssuer {
     pub fn publish(&self) {
         self.journal.publish();
     }
+    /// Stops the journal behind this issuer for good (ADR 0175): every commit and read after
+    /// it fails with `Closed`. Call it when the process is stopped, with the issuer lock held.
+    pub fn close(&mut self) -> Result<(), admission::Error> {
+        self.journal.close()
+    }
     /// Durable write timings of the journal behind this issuer since it opened.
     pub fn commit_stats(&self) -> admission::CommitStats {
         self.journal.commit_stats()

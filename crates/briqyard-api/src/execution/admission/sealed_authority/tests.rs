@@ -538,3 +538,56 @@ fn ack_bytes_and_original_are_preserved_when_readiness_is_permanently_refused() 
         Err(Error::Binding)
     ));
 }
+
+/// ADR 0175: the sealed path accepts only today's v1 file with no frames, and never appends.
+#[test]
+fn guarded_open_requires_a_v1_journal_with_no_frames_and_never_writes_a_log() {
+    let f = Fixture::new();
+    let file = f.path.join("journal.json");
+    let mut logged = Journal::open_logged(&f.path, Role::Authority("authority".into())).unwrap();
+    logged
+        .refuse_installation_readiness("authority", "late")
+        .unwrap();
+    drop(logged);
+    let (snapshot, log) = (
+        std::fs::read(&file).unwrap(),
+        std::fs::read(f.path.join("journal.log")).unwrap(),
+    );
+    assert!(matches!(f.journal(), Err(Error::Log(LogRefusal::Guarded))));
+    assert_eq!(std::fs::read(&file).unwrap(), snapshot);
+    assert_eq!(std::fs::read(f.path.join("journal.log")).unwrap(), log);
+    // What a clean stop leaves: v1, and no log.
+    drop(Journal::open(&f.path, Role::Authority("authority".into())).unwrap());
+    let v1 = std::fs::read(&file).unwrap();
+    assert!(v1.starts_with(b"{\"v\":1,"));
+    assert!(!f.path.join("journal.log").exists());
+    // Frames beside a v1 file are refused as well.
+    std::fs::write(f.path.join("journal.log"), b"frame").unwrap();
+    std::fs::set_permissions(
+        f.path.join("journal.log"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(matches!(
+        f.journal(),
+        Err(Error::Log(LogRefusal::V1WithLog))
+    ));
+    assert_eq!(std::fs::read(&file).unwrap(), v1);
+    let fresh = Fixture::new();
+    assert!(!fresh.path.join("journal.log").exists());
+    let journal = fresh.journal().unwrap();
+    assert!(!journal.writes_log());
+    drop(journal);
+    assert!(!fresh.path.join("journal.log").exists());
+    let empty = Fixture::new();
+    std::fs::write(empty.path.join("journal.log"), b"").unwrap();
+    std::fs::set_permissions(
+        empty.path.join("journal.log"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(empty.journal().is_ok());
+    assert!(std::fs::read(empty.path.join("journal.log"))
+        .unwrap()
+        .is_empty());
+}

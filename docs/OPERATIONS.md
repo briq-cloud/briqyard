@@ -1598,6 +1598,100 @@ A commit copies and serialises the state once, and `journal.json` is byte-identi
 
 The switch and the legacy path are removed once a release that carries the lean path has served production hosts.
 
+### Journal files, refused opens and rollbacks (ADR 0175)
+
+Each execution journal is a directory: `journal.json` (the snapshot), `journal.next` (only while a
+write is in progress or went wrong), `writer.lock`, and from the release that writes logs
+`journal.log`. This release reads a log and writes none: a journal it stops cleanly is today's v1
+file. A `journal.json` that starts `{"v":2,` is a v2 snapshot with a log beside it; every runtime
+older than this one refuses it.
+
+A refused open stops the whole daemon (or the authority). Nothing below is run while the unit
+runs, and none of it is guessed: **read the refusal first** (`journalctl -u briqyardd` or
+`-u briq-execution-authority`), then find it here.
+
+| Refusal | Meaning | Do |
+| --- | --- | --- |
+| `execution journal persistence unavailable` with a `journal.next` in the directory | A write went wrong: the file is retained as uncertain evidence. It is never removed or retried, today or with a log | [A retained `journal.next`](#a-retained-journalnext) |
+| `journal.log ends in an incomplete frame` | A crash inside one append | [A torn tail](#a-torn-tail) |
+| `journal.json is v1 but journal.log holds frames`, `journal.json is v2 but journal.log is missing`, `journal.log is present without journal.json` | Files of different moments: a restore of one file, or an archive that moved only one | Do not repair. Restore both files from the same copy, or keep the files for the owner |
+| `a journal.log frame before the last is damaged`, `… do not follow the snapshot one by one`, `… belongs to another instance`, `… holds frames at or below the snapshot mixed with frames above it`, `… has a format this runtime does not know` | The log is not what a writer produces | Do not repair and do not run `repair-tail` (it refuses). Keep the directory for the owner |
+| `a guarded open needs a v1 journal.json and no frames` | A sealed start found a live log | Stop the predecessor with SIGTERM if it runs, or `journal fold` its directory, then start again |
+
+#### A retained `journal.next`
+
+A write goes through `journal.next`: created, written, fsynced, then renamed over `journal.json`.
+A write that fails before the rename leaves `journal.next` behind, and the runtime refuses to open
+until an operator moves it: it is uncertain evidence, never removed or retried by the service. So
+`journal.json` holds every commit that was acknowledged, and `journal.next` at most the one commit
+that failed, whose caller got an error and made no external effect. This holds with a log too.
+
+1. Stop the unit, if it runs.
+2. Keep the evidence: `cp -a <dir> <dir>.evidence-<date>` on the same host, with the failure's
+   log lines (`journalctl -u <unit>`, `execution journal persistence unavailable`).
+3. Find why the write failed (a full disk, a read-only mount, an IO error in `dmesg`) and fix it,
+   or the next write fails the same way.
+4. Move the file out of the directory: `mv <dir>/journal.next <dir>.evidence-<date>/`. Start the
+   unit.
+
+#### A torn tail
+
+Release N and later refuse a log whose last frame is incomplete. It is a crash inside one `write`,
+or a disk that lost data it had acknowledged; open cannot tell which, so it never truncates.
+
+```sh
+sudo -u <owner> briqyard-fleet journal read <dir>      # incomplete_tail: true, and the seq it holds
+sudo -u <owner> briqyard-fleet journal repair-tail <dir>
+```
+
+With the unit stopped, `repair-tail` takes `writer.lock`, copies the bytes after the last complete
+frame into `journal.tail-<seq>-<unix time>` (mode `0600`, fsynced), then truncates the log to its
+last complete frame. It prints the archive, its size and the last `seq`. It refuses a running unit,
+a log with no torn tail, and a log damaged anywhere but its end. Start the unit. Keep the archive
+with the incident: an acknowledged commit lost to a lying disk shows as a complete payload in it.
+
+`hack/qualify.sh` and `hack/chaos.py` kill processes thousands of times: a torn-tail refusal after
+a kill is an expected outcome there, and `repair-tail` is its recovery step.
+
+#### Reading a journal from a script
+
+```sh
+briqyard-fleet journal read <dir>
+```
+
+Prints one JSON object: `format`, `seq`, `log_bytes`, `bytes` (the size of the v1 state, grants
+and tokens included), `incomplete_tail`, and `state`, the folded v1 state with every grant and
+allocation token of a delegation intent replaced by its digest. It never takes `writer.lock` and
+changes nothing, so it can run beside a running unit; there it can report `incomplete_tail: true`
+(a writer in the middle of an append) or fail with `journal_changed` (a snapshot replaced
+`journal.json` under the read: run it again). Run it as root or as the owner of the directory. Fail
+closed on an incomplete tail of a stopped unit. `briqyard-fleet authority journal-project`
+accepts the directory as well as `journal.json`.
+
+#### Before a rollback below this release, and before a guarded open
+
+A rollback to a runtime older than the first release that reads logs is refused by the installer
+once a release writes them. By hand, fold first, with **both units stopped**:
+
+```sh
+sudo -u <owner> briqyard-fleet journal fold <journal-dir>   # each of the two journals
+```
+
+It writes the v2 journal back as v1 as a clean stop does, keeping its instance, and prints
+`{"folded":true}`; `false` means the journal was already v1. It refuses a torn tail
+([above](#a-torn-tail)) and a running unit. A journal stopped with SIGTERM is already folded.
+One stopped with SIGKILL, or after `TimeoutStopSec`, or killed by a crash, or left by a hand-over,
+is v2 plus a log until it opens or is folded.
+
+The sealed (guarded) authority start accepts only a v1 `journal.json` and no frames. Stop its
+predecessor with SIGTERM, or fold its directory, before it.
+
+#### Probe
+
+`briqyardd execution-journal-capabilities` and `briqyard-fleet execution-journal-capabilities`
+print `execution-journal-log-v1`. An older binary fails the command: that failure is how a caller
+tells a runtime that cannot read a log. `scoped-execution-capabilities` is unchanged.
+
 Every operation of the regional authority listener that takes the issuer lock logs one INFO line, `diagnostic = "execution_authority_timing"`, to split queueing, holding, journal commits and host calls. It carries no grant, token, key, id or payload.
 
 | Field | Meaning |

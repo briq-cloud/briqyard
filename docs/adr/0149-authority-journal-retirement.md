@@ -16,7 +16,9 @@ Before every authority commit that carries a qualified clock, one pure sweep rem
 records no reader can use again. A record is removed only when every reader of it already
 refuses through an expiry, a superseded registration or the host's own fence. Every record
 a retained record references is retained. Removal only deletes map entries: the journal stays
-v1, and every earlier runtime opens it (runtime rollback stays possible).
+v1. Every runtime from the release of [ADR 0175](0175-append-only-execution-journals.md) opens
+every journal. An earlier runtime opens a journal that was stopped cleanly or folded, and
+refuses a live one rather than misreading it.
 
 | Class | Records | Retired when |
 | --- | --- | --- |

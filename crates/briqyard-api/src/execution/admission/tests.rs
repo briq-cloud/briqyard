@@ -870,3 +870,15 @@ mod active_tests;
 
 #[path = "host_retirement_tests.rs"]
 mod host_retirement_tests;
+
+#[path = "tests/log_cases.rs"]
+mod log_cases;
+
+#[path = "tests/log_failures.rs"]
+mod log_failures;
+
+#[path = "tests/log_tools.rs"]
+mod log_tools;
+
+#[path = "tests/log_kill.rs"]
+mod log_kill;

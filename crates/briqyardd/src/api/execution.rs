@@ -74,6 +74,13 @@ impl HostExecutionChannel {
         self.admission.write().await
     }
 
+    /// Stops the host journal for good once its lock is free (ADR 0175): every commit and read
+    /// after it fails closed. Call it when the daemon is stopped by SIGTERM, never on a
+    /// hand-over.
+    pub async fn close_journal(&self) -> Result<(), briqyard_api::execution::admission::Error> {
+        self.journal.lock().await.close()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         manager: Manager,

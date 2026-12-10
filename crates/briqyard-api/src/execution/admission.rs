@@ -7,6 +7,9 @@ mod active;
 mod capacity;
 mod commit_path;
 mod commit_stats;
+mod log;
+mod log_tool;
+mod log_writer;
 mod storage;
 pub use capacity::{project as project_capacity, CapacityProjection, CollectionProjection};
 pub use commit_path::CommitPath;
@@ -14,6 +17,8 @@ pub use commit_stats::CommitStats;
 use compaction::{
     capacity_at, compact_authority, near_capacity, over_capacity, over_records, serialise,
 };
+pub use log::{LogRefusal, JOURNAL_LOG_CAPABILITY};
+pub use log_tool::{fold_directory, read_directory, repair_tail, ReadReport, RepairReport};
 #[cfg(test)]
 use storage::read_state;
 use storage::read_state_size;
@@ -76,13 +81,13 @@ pub enum Status {
     Consumed,
     Finished,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Admission {
     permit: Permit,
     status: Status,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Installed {
     allocation: Allocation,
@@ -234,6 +239,10 @@ pub enum Error {
     AlreadyAdmitted,
     #[error("execution journal capacity reached")]
     Full,
+    #[error("execution journal log refused: {0}")]
+    Log(LogRefusal),
+    #[error("execution journal is closed")]
+    Closed,
 }
 
 /// One exclusive writer for a bounded private journal. Keep this alive for the service
@@ -255,8 +264,14 @@ pub struct Journal {
     stored_bytes: usize,
     commits: CommitStats,
     commit_path: CommitPath,
+    /// `Some` only for the journals this release's tests open (ADR 0175).
+    log: Option<log_writer::LogWriter>,
+    /// The `seq` of the last commit, which a snapshot carries.
+    seq: u64,
     #[cfg(test)]
     fail_at: Option<&'static str>,
+    #[cfg(test)]
+    hooks: log_writer::Hooks,
 }
 
 /// What proves this process still owns the journal directory. Shared by the writer and
@@ -266,6 +281,7 @@ struct Fence {
     directory: File,
     lock: File,
     poisoned: AtomicBool,
+    closed: AtomicBool,
 }
 
 /// An immutable committed state with the read-only half of the journal's methods. A
@@ -1029,6 +1045,9 @@ impl JournalView {
 
     fn ownership(&self) -> Result<(), Error> {
         let fence = &self.fence;
+        if fence.closed.load(Ordering::SeqCst) {
+            return Err(Error::Closed);
+        }
         if fence.poisoned.load(Ordering::SeqCst) {
             return Err(Error::Persistence);
         }
