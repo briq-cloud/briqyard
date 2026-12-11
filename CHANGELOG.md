@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.28 — 2026-12-11
+
+### Upgrade notes
+
+- No config field is added, and `journal.json` stays byte-identical to v0.2.27: no migration, and a rollback to v0.2.27 needs no fold. Every daemon and fleet version that supports v0.2.27 works with this release.
+- The lean journal commit is the default (ADR 0174, #338): one copy and one serialisation per commit, with the same durability sequence. `BRIQYARD_JOURNAL_COMMIT=legacy` restores the previous path in the authority and the daemon; unset or `lean` is the default, and any other value takes the default with a warning. Each service reads it once at startup and logs the mode it holds (`execution authority journal commit`, `execution host journal commit`). The switch and the legacy path go once a release carrying the lean path has served production hosts.
+- This release reads append-only execution journal logs (ADR 0175, release N, #339) and writes none: the log writer is tested but unreachable in production, and journals stay v1. `briqyardd` and `briqyard-fleet` answer the new `execution-journal-capabilities` probe with `execution-journal-log-v1`; nothing requires it yet, and `scoped-execution-capabilities` is unchanged. New operator verbs: `briqyard-fleet journal read <dir>` (never takes `writer.lock`), `journal repair-tail <dir>` and `journal fold <dir>` (both take the lock; fold writes a stopped v2 journal as v1).
+- `briqyard-api` changed, which the guest init uses. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.27 `SHA256SUMS`; reseal seeds only for an architecture whose digest differs (ADR 0101).
+
+### Features
+
+- read append-only journal logs (ADR 0175, release N) (#339) ([1557bf99](https://github.com/briq-cloud/briqyard/commit/1557bf9995ab87c08d82f07c53f74e4b709d3bf2))
+
+
+### Performance
+
+- one copy and one serialisation per journal commit (ADR 0174) (#338) ([c00416fc](https://github.com/briq-cloud/briqyard/commit/c00416fc817317865229065925e55c27f5728f78))
+
 ## 0.2.27 — 2026-12-10
 
 ### Upgrade notes
