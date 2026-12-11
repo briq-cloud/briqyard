@@ -5,14 +5,13 @@
 ### Upgrade notes
 
 - No config field is added, and `journal.json` stays byte-identical to v0.2.27: no migration, and a rollback to v0.2.27 needs no fold. Every daemon and fleet version that supports v0.2.27 works with this release.
-- The lean journal commit is the default (ADR 0174, #338): one copy and one serialisation per commit, with the same durability sequence. `BRIQYARD_JOURNAL_COMMIT=legacy` restores the previous path in the authority and the daemon; unset or `lean` is the default, and any other value takes the default with a warning. Each service reads it once at startup and logs the mode it holds (`execution authority journal commit`, `execution host journal commit`). The switch and the legacy path go once a release carrying the lean path has served production hosts.
+- The lean journal commit is the default (ADR 0174, #338): one copy and one serialisation per ordinary commit (installation and compaction commits differ), with the same durability sequence. `BRIQYARD_JOURNAL_COMMIT=legacy` restores the previous path in the authority and the daemon; unset or `lean` is the default, and any other value takes the default with a warning. Each service reads it once at startup and logs the mode it holds (`execution authority journal commit`, `execution host journal commit`). The switch and the legacy path go once a release carrying the lean path has served production hosts.
 - This release reads append-only execution journal logs (ADR 0175, release N, #339) and writes none: the log writer is tested but unreachable in production, and journals stay v1. `briqyardd` and `briqyard-fleet` answer the new `execution-journal-capabilities` probe with `execution-journal-log-v1`; nothing requires it yet, and `scoped-execution-capabilities` is unchanged. New operator verbs: `briqyard-fleet journal read <dir>` (never takes `writer.lock`), `journal repair-tail <dir>` and `journal fold <dir>` (both take the lock; fold writes a stopped v2 journal as v1).
-- `briqyard-api` changed, which the guest init uses. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.27 `SHA256SUMS`; reseal seeds only for an architecture whose digest differs (ADR 0101).
+- The init is unchanged by this release: nothing #338 or #339 changed is compiled into it (the changed `briqyard-api` files sit behind its `execution-admission` feature, which the init does not enable). Compare each architecture's `briqyard-init` digest in the candidate and v0.2.27 `SHA256SUMS`; they are expected to match, and seeds are not sealed again (ADR 0101).
 
 ### Features
 
 - read append-only journal logs (ADR 0175, release N) (#339) ([1557bf99](https://github.com/briq-cloud/briqyard/commit/1557bf9995ab87c08d82f07c53f74e4b709d3bf2))
-
 
 ### Performance
 
@@ -172,7 +171,6 @@
 
 - throttle VMM page cache before the hard ceiling (#299) ([ad73fbc6](https://github.com/briq-cloud/briqyard/commit/ad73fbc65aa2632820fc703cd1d83b3b8ea97180))
 
-
 ### Performance
 
 - time each start phase and verify templates after the listeners open (#295) ([2e99e850](https://github.com/briq-cloud/briqyard/commit/2e99e85088506a8ccc5a3e151795858d41fd5e0f))
@@ -243,7 +241,6 @@
 ### Fixes
 
 - write the churn of creates and deletes to the registry backup every ten minutes (#282) ([f01bbd1a](https://github.com/briq-cloud/briqyard/commit/f01bbd1ae65cb66f4e835602ce30f6b5909451c9))
-
 
 ### Performance
 
@@ -336,7 +333,6 @@
 ### Fixes
 
 - keep the clock lower bound monotonic within a second (#256) ([9b2271c8](https://github.com/briq-cloud/briqyard/commit/9b2271c8bae72d3bdc8e18ce3df7cb9f74e9d834))
-
 
 ### Performance
 
@@ -487,7 +483,6 @@
 
 - placement admission across an ordered list of regions (ADR 0128) (#224) ([74865581](https://github.com/briq-cloud/briqyard/commit/7486558163303a97403f6a281e9d81a598093968))
 
-
 ### Performance
 
 - boot 1.5 × the hardware threads at once by default (#223) ([f4380409](https://github.com/briq-cloud/briqyard/commit/f4380409b5f59482f466e562d178b2afa74f12b5))
@@ -613,7 +608,6 @@
 
 - log the cause of every 5xx the fleet answers (#189) ([4763719b](https://github.com/briq-cloud/briqyard/commit/4763719bf6b82dd95e642a0541b796666fadc38e))
 
-
 ### Performance
 
 - make namespaces in parallel (#190) ([6c20d10b](https://github.com/briq-cloud/briqyard/commit/6c20d10bb1e653c4bcd21f5a7192199ab40ab25c))
@@ -628,7 +622,6 @@
 ### Documentation
 
 - cover a hung daemon and name the monitoring units (#186) ([acfe42ff](https://github.com/briq-cloud/briqyard/commit/acfe42ff6723aefd7208add7aed9d4ee2dce75c9))
-
 
 ### Performance
 
@@ -658,7 +651,6 @@
 - separate app and runtime console output at capture (#179) ([ce421728](https://github.com/briq-cloud/briqyard/commit/ce421728ecfbb0608d1e3c8a46ac7d643217494e))
 
 - keep sealed seeds usable after a reboot (#185) ([34d42fc2](https://github.com/briq-cloud/briqyard/commit/34d42fc2bbde7719ca79f852e5c5e5be7ebe9f36))
-
 
 ### Performance
 
@@ -692,7 +684,6 @@
 - check the files the configuration names (#174) ([d1fbe120](https://github.com/briq-cloud/briqyard/commit/d1fbe1202c9eaf066503450fc8be95e81fbfea16))
 
 - a pool key the store acknowledged survives a fleet restart (#175) ([2a0fd24e](https://github.com/briq-cloud/briqyard/commit/2a0fd24e1f35c7ce188190e149f11f34511055d3))
-
 
 ### Performance
 
@@ -959,7 +950,6 @@ Read these before rolling the release. The procedure is [Upgrade](https://github
 - config_drive takes the class's modules mount ([4bbfe8a2](https://github.com/briq-cloud/briqyard/commit/4bbfe8a2d7dc862677195c66c642b50c594a68c1))
 
 - wait for the second host's own daemon before probing it (#124) ([9b947f82](https://github.com/briq-cloud/briqyard/commit/9b947f82f87461f4ec3002fbea4653111a8deb27))
-
 
 ### Performance
 
