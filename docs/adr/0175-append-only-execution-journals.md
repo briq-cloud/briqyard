@@ -113,7 +113,7 @@ own snapshot with the new instance, so frames above a snapshot always carry its 
   kill tests cover small frames that cross a page boundary.
 - **First log after a v1 file or an empty directory:** the v1 file is written first when there is
   none, the empty log is created and fsynced with its directory, then the v2 snapshot is renamed
-  in. A crash before that rename is row 1 (v1 with no log, or an empty one); after it, row 4.
+  in. A crash before that rename leaves the fresh or v1 state (no log, or an empty one), or row 9 when `journal.next` is retained; after it, row 4.
 
 ### Close
 
