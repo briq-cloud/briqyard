@@ -25,6 +25,7 @@ mod execution_timing;
 mod forward;
 mod hosts;
 mod join;
+mod journal;
 mod lists;
 mod locate;
 mod moves;
@@ -87,7 +88,28 @@ enum AuthorityCmd {
 }
 
 #[derive(Subcommand)]
+enum JournalCmd {
+    /// Print a journal directory as its folded v1 state, credentials digested, with `seq`,
+    /// `log_bytes`, `bytes` and `incomplete_tail`. Never takes `writer.lock`; run it as root or
+    /// as the owner of the directory.
+    Read { directory: PathBuf },
+    /// Archive the incomplete last frame of a stopped journal's log into
+    /// `journal.tail-<seq>-<unix time>` and truncate it. Run it as the owner of the directory.
+    RepairTail { directory: PathBuf },
+    /// Write a stopped v2 journal back as v1, as a clean stop does: the step before a rollback
+    /// to a runtime older than this one. Run it as the owner of the directory.
+    Fold { directory: PathBuf },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Read or repair an execution journal directory (ADR 0175).
+    Journal {
+        #[command(subcommand)]
+        command: JournalCmd,
+    },
+    /// Print the journal log format this build reads; an older build does not know the command.
+    ExecutionJournalCapabilities,
     /// Serve only the scoped authority listener, using a separate strict configuration.
     Authority {
         #[command(subcommand)]
@@ -363,6 +385,8 @@ type S = State<Arc<AppState>>;
 /// What a stop gives the calls in flight (ADR 0051): what arrives meanwhile waits in the
 /// kernel's queue for the next process.
 const DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a stop waits for an action that holds the execution journal, to fold it (ADR 0175).
+const JOURNAL_CLOSE: std::time::Duration = std::time::Duration::from_secs(5);
 const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 /// What a host is given to answer a list the fleet puts together from several hosts: one that
 /// takes longer is listed as unreachable, so a single host never holds the list.
@@ -394,7 +418,12 @@ fn main() {
         .json()
         .with_env_filter(filter)
         .with_target(false);
-    if authority_projection(&args).is_some() {
+    if authority_projection(&args).is_some()
+        || matches!(
+            args.cmd,
+            Some(Cmd::Journal { .. } | Cmd::ExecutionJournalCapabilities)
+        )
+    {
         diagnostics.with_writer(std::io::stderr).init();
     } else {
         diagnostics.init();
@@ -456,6 +485,13 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
 }
 
 async fn run(args: Args) -> Result<()> {
+    if matches!(args.cmd, Some(Cmd::ExecutionJournalCapabilities)) {
+        println!("{}", api::execution::admission::JOURNAL_LOG_CAPABILITY);
+        return Ok(());
+    }
+    if let Some(Cmd::Journal { command }) = &args.cmd {
+        return journal::run(command);
+    }
     if let Some((journal, lower_bound_ms)) = authority_projection(&args) {
         return authority::project(journal, lower_bound_ms);
     }
@@ -481,6 +517,9 @@ async fn run(args: Args) -> Result<()> {
         }
         Some(Cmd::Authority { .. }) => {
             unreachable!("authority dispatched before fleet configuration")
+        }
+        Some(Cmd::Journal { .. } | Cmd::ExecutionJournalCapabilities) => {
+            unreachable!("journal commands dispatched before fleet configuration")
         }
         None => {}
     }
@@ -570,7 +609,7 @@ async fn run(args: Args) -> Result<()> {
         .with_context(|| format!("listen {}", cfg.listen))?;
     listener.set_nonblocking(true)?;
     let execution = execution
-        .map(|(tls, router)| -> Result<_> {
+        .map(|(tls, router, service)| -> Result<_> {
             let listener = listeners.tcp(
                 "execution",
                 cfg.execution
@@ -580,7 +619,7 @@ async fn run(args: Args) -> Result<()> {
                     .listen,
             )?;
             listener.set_nonblocking(true)?;
-            Ok((listener, tls, router))
+            Ok((listener, tls, router, service))
         })
         .transpose()?;
     if let Err(e) = listeners.release_unused() {
@@ -630,7 +669,7 @@ async fn run(args: Args) -> Result<()> {
         }
         Ok::<(), anyhow::Error>(())
     };
-    if let Some((listener, tls, router)) = execution {
+    if let Some((listener, tls, router, service)) = execution {
         let scoped = async {
             axum_server::from_tcp_rustls(listener, tls)
                 .handle(handle)
@@ -639,6 +678,8 @@ async fn run(args: Args) -> Result<()> {
                 .map_err(anyhow::Error::from)
         };
         tokio::try_join!(admin, scoped)?;
+        // Stopped by SIGTERM or Ctrl-C: the journal ends as a v1 file (ADR 0175).
+        close_journal(&service).await;
     } else {
         admin.await?;
     }
@@ -646,10 +687,25 @@ async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
+/// Folds the execution journal of a service that is stopping, as far as the bound allows.
+async fn close_journal(service: &execution_service::Service) {
+    match tokio::time::timeout(JOURNAL_CLOSE, service.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the execution journal was not folded at stop")
+        }
+        Err(_) => tracing::warn!("the execution journal was busy at stop: left as it is"),
+    }
+}
+
 fn provision_execution(
     state: &Arc<AppState>,
     execution: &config::Execution,
-) -> Result<(axum_server::tls_rustls::RustlsConfig, Router)> {
+) -> Result<(
+    axum_server::tls_rustls::RustlsConfig,
+    Router,
+    Arc<execution_service::Service>,
+)> {
     let host = state
         .reg
         .lock()

@@ -29,6 +29,8 @@ const SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The exit status of a hand-over: the unit restarts on it (`RestartForceExitStatus=`) and
 /// counts it a success (`SuccessExitStatus=`), and systemd keeps its store across a restart.
 const HANDED_OVER: i32 = 75;
+/// How long a stop waits for an action that holds the host execution journal.
+const JOURNAL_CLOSE: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Parser)]
 #[command(
@@ -54,6 +56,9 @@ enum Cmd {
     CheckConfig,
     /// Print retained scoped execution protection support without opening host state.
     ScopedExecutionCapabilities,
+    /// Print the journal log format this build reads (ADR 0175); an older build does not know
+    /// the command, which is how a caller tells it apart.
+    ExecutionJournalCapabilities,
     /// Print the SHA-256 of the API's certificate, making the certificate if there is none
     /// yet; nothing when the API is plain HTTP. What the fleet pins (ADR 0020).
     TlsFingerprint,
@@ -138,6 +143,13 @@ fn config_path(path: &std::path::Path) -> Result<Option<&std::path::Path>> {
 async fn run(args: Args) -> Result<()> {
     if matches!(args.cmd, Some(Cmd::ScopedExecutionCapabilities)) {
         println!("scoped-execution-v2");
+        return Ok(());
+    }
+    if matches!(args.cmd, Some(Cmd::ExecutionJournalCapabilities)) {
+        println!(
+            "{}",
+            briqyard_api::execution::admission::JOURNAL_LOG_CAPABILITY
+        );
         return Ok(());
     }
     if matches!(args.cmd, Some(Cmd::StateCapabilities)) {
@@ -293,6 +305,7 @@ async fn run(args: Args) -> Result<()> {
         .tcp("api", addr)
         .with_context(|| format!("listen {}", cfg.listen))?;
     listener.set_nonblocking(true)?;
+    let mut execution_channel = None;
     let execution = if let Some(execution) = &cfg.execution {
         let (credentials, keys, tls) = execution.load().map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
@@ -329,7 +342,9 @@ async fn run(args: Args) -> Result<()> {
         .map_err(|_| anyhow!("invalid execution channel"))?;
         let listener = listeners.tcp("execution", execution.listen)?;
         listener.set_nonblocking(true)?;
-        Some((listener, tls, api::execution::router(Arc::new(channel))))
+        let channel = Arc::new(channel);
+        execution_channel = Some(channel.clone());
+        Some((listener, tls, api::execution::router(channel)))
     } else {
         None
     };
@@ -529,6 +544,17 @@ async fn run(args: Args) -> Result<()> {
             tracing::info!("handed over");
         }
         std::process::exit(HANDED_OVER);
+    }
+    // Stopped by SIGTERM or Ctrl-C: the host journal ends as a v1 file. A hand-over never gets
+    // here, and a journal killed mid-way is replayed by the next open.
+    if let Some(channel) = execution_channel {
+        match tokio::time::timeout(JOURNAL_CLOSE, channel.close_journal()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the host execution journal was not folded at stop")
+            }
+            Err(_) => tracing::warn!("the host execution journal was busy at stop: left as it is"),
+        }
     }
     Ok(())
 }

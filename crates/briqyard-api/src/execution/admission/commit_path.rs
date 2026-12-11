@@ -1,8 +1,8 @@
 //! How a journal commit is built (ADR 0174). Both paths write the same bytes.
 
 /// `Lean` retires the state in place and serialises it once, for the capacity checks and for
-/// the write. `Legacy` is the path of v0.2.27, kept for one release behind
-/// `BRIQYARD_JOURNAL_COMMIT=legacy`.
+/// the write. `Legacy` is the path of v0.2.27, kept behind `BRIQYARD_JOURNAL_COMMIT=legacy`
+/// until a release that carries the lean path has served production hosts (ADR 0174).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CommitPath {
     #[default]

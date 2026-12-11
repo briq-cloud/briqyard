@@ -625,6 +625,42 @@ mod tests {
         .await
         .is_err());
     }
+    /// ADR 0175, the rolls of release N: a candidate is checked by the five probes it always was, and
+    /// the journal-log probe is required of none. The hand-over from an older daemon
+    /// (which does not know the probe), to N and to the build before N, pass.
+    #[tokio::test]
+    async fn the_journal_log_probe_is_required_of_no_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("candidate");
+        for (journal_probe, label) in [
+            ("exit 2", "a build before the journal log: N to N-1"),
+            (
+                "printf 'execution-journal-log-v1\\n'",
+                "N, or a later build",
+            ),
+            ("printf 'execution-journal-log-v9\\n'", "a later format"),
+        ] {
+            std::fs::write(&executable, format!("#!/bin/sh\ncase $1 in\nassignment-capabilities) printf 'destination-assignment-v1\\n';;\nassigned-run-capabilities) printf 'assigned-run-v1\\n';;\nassigned-run-lifecycle-capabilities) printf 'assigned-run-lifecycle-v1\\n';;\nassigned-update-capabilities) printf 'assigned-update-v3\\n';;\nscoped-execution-capabilities) printf 'scoped-execution-v2\\n';;\nexecution-journal-capabilities) {journal_probe};;\n*) exit 2;;\nesac\n")).unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let result = check_required_candidate(
+                dir.path(),
+                &executable,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+            )
+            .await;
+            assert!(result.is_ok(), "{label}: {result:?}");
+        }
+        // The probe that is required stays what it was: N answering anything else refuses.
+        std::fs::write(&executable, "#!/bin/sh\ncase $1 in\nscoped-execution-capabilities) printf 'scoped-execution-v3\\n';;\n*) exit 2;;\nesac\n").unwrap();
+        assert!(check_required_candidate(
+            dir.path(),
+            &executable,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1)
+        )
+        .await
+        .is_err());
+    }
     #[test]
     fn corrupt_floor_prevents_any_run_publication() {
         let dir = tempfile::tempdir().unwrap();

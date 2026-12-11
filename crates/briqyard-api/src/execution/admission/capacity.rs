@@ -82,7 +82,11 @@ pub struct CapacityProjection {
 }
 
 pub fn project(path: &Path, qualified_lower_bound_ms: u64) -> Result<CapacityProjection, Error> {
-    let (state, bytes_before) = read_state_size(path)?.ok_or(Error::Binding)?;
+    let (state, bytes_before) = if path.is_dir() {
+        log_tool::read_folded(path)?
+    } else {
+        read_state_size(path)?.ok_or(Error::Binding)?
+    };
     if qualified_lower_bound_ms > MAX_SAFE_INTEGER {
         return Err(Error::Binding);
     }

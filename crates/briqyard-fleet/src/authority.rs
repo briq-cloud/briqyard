@@ -95,7 +95,11 @@ pub(super) fn provision(
     execution: &Execution,
     host: TrustedHost<'_>,
     administrator: Digest,
-) -> Result<(axum_server::tls_rustls::RustlsConfig, Router)> {
+) -> Result<(
+    axum_server::tls_rustls::RustlsConfig,
+    Router,
+    Arc<execution_service::Service>,
+)> {
     let channel = &execution.channel;
     let (credentials, keys, tls) = channel.load().map_err(anyhow::Error::msg)?;
     let (bundle_host, bundle_fleet) = credentials.administrators().map_err(anyhow::Error::msg)?;
@@ -152,7 +156,7 @@ pub(super) fn provision(
                 && key.public_key.as_slice() == issuer.public_key()),
         "execution signing identity mismatch"
     );
-    let router = execution_service::router_with_continuation(
+    let service = execution_service::service(
         issuer,
         transport,
         execution.host_id.clone(),
@@ -173,9 +177,11 @@ pub(super) fn provision(
         continuation,
     )
     .map_err(anyhow::Error::msg)?;
+    let router = execution_service::routes(service.clone());
     Ok((
         axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls)),
         router,
+        service,
     ))
 }
 
@@ -188,7 +194,7 @@ pub(super) fn project(journal: &Path, lower_bound_ms: u64) -> Result<()> {
 pub(super) async fn run(path: &Path) -> Result<()> {
     let config = AuthorityConfig::load(path)?;
     let (host_admin, fleet_admin) = config.administrators()?;
-    let (tls, router) = provision(
+    let (tls, router, service) = provision(
         &config.execution,
         TrustedHost {
             id: &config.execution.host_id,
@@ -216,6 +222,9 @@ pub(super) async fn run(path: &Path) -> Result<()> {
         _ = async { tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} } } => {
             handle.graceful_shutdown(Some(crate::DRAIN));
             server.await?;
+            // Stopped by SIGTERM or Ctrl-C: the journal ends as a v1 file. A hand-over of the
+            // daemon never reaches here, and a journal killed mid-way is replayed by the next open.
+            crate::close_journal(&service).await;
         }
     }
     Ok(())
@@ -526,7 +535,7 @@ mod tests {
         digests("host-admin");
         assert!(provision(&execution, host("host-admin"), d("fleet-admin")).is_err());
         digests("gateway");
-        let (_, app) = provision(&execution, host("host-admin"), d("fleet-admin")).unwrap();
+        let (_, app, _) = provision(&execution, host("host-admin"), d("fleet-admin")).unwrap();
         for route in ["/v1/machines", "/v1/hosts", "/metrics", "/healthz"] {
             let response = app
                 .clone()
