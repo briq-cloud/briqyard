@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.29 — 2026-12-14
+
+### Upgrade notes
+
+- Version-only release: the code is identical to v0.2.28 (no commit since its tag besides this version change). It exists to run one more forward roll of an already-qualified runtime.
+- No config field is added and `journal.json` stays byte-identical to v0.2.28: no migration, and a rollback to v0.2.28 needs no fold. Every daemon and fleet version that supports v0.2.28 works with this release. The `execution-journal-capabilities` probe still answers `execution-journal-log-v1` only: this release reads append-only journal logs and writes none, like v0.2.28.
+- The init is unchanged by this release (ADR 0101): its crates keep their own version. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.28 `SHA256SUMS`; they are expected to match, and seeds are not sealed again.
+
 ## 0.2.28 — 2026-12-11
 
 ### Upgrade notes
