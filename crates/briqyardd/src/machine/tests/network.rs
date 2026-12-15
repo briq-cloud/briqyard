@@ -372,7 +372,9 @@ async fn a_gateway_destroyed_under_a_via_machine_leaves_it_reaching_nothing() {
 
 /// The start registers the machines its tables render, and only those: a machine the new
 /// tables omit (its `via` target is gone, or it is stopped) stays unregistered, so the
-/// resolver drops its queries however the old tables treated it (ADR 0015).
+/// resolver drops its queries however the old tables treated it. A machine kept inside is
+/// registered as the tables render, before they apply; an open one only once they did, so a
+/// refused apply leaves it dropped (ADR 0015).
 #[tokio::test]
 async fn the_start_registers_what_its_tables_render_and_nothing_else() {
     let h = harness("10.64.0.0/22", 4096).await;
@@ -395,10 +397,14 @@ async fn the_start_registers_what_its_tables_render_and_nothing_else() {
             "closed at first"
         );
     }
-    h.m.rules().unwrap();
-    assert_eq!(h.dns_source("10.64.1.2"), Some(Source::Open));
+    let (_, open) = h.m.render_rules().unwrap();
     assert_eq!(h.dns_source("10.64.1.3"), Some(Source::Inside));
     assert_eq!(h.dns_source("10.64.1.4"), Some(Source::Inside));
+    assert_eq!(h.dns_source("10.64.1.2"), None, "open waits for the tables");
+    assert_eq!(
+        open,
+        [(Ipv4Addr::new(10, 64, 1, 1), "10.64.1.2".to_string())]
+    );
     assert_eq!(h.dns_source("10.64.1.5"), None, "its target is gone");
     assert_eq!(h.dns_source("10.64.1.6"), None, "stopped");
 }

@@ -109,9 +109,21 @@ impl Manager {
         Ok(t)
     }
 
-    /// Installs the host's nftables tables, once at start.
+    /// Installs the host's nftables tables, once at start, then lets the machines they leave
+    /// open out of the resolver: a machine kept inside is registered while the tables render,
+    /// before they apply, and an open one only after they did (ADR 0015).
     pub(super) async fn apply_rules(&self) -> Result<()> {
-        self.rules()?.apply().await
+        let (rules, open) = self.render_rules()?;
+        rules.apply().await?;
+        for (gateway, ip) in open {
+            self.dns_settle(gateway, &ip, Source::Open);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn rules(&self) -> Result<Ruleset> {
+        Ok(self.render_rules()?.0)
     }
 
     /// The tables as the daemon starts. A running record may be adopted with its TAP, so it
@@ -119,7 +131,7 @@ impl Manager {
     /// everything else pins and sets its policy as it goes. A `via` machine whose gateway
     /// machine is gone (destroyed while it ran, then the daemon crashed) gets no pin: nothing
     /// it sends leaves its TAP. Every machine's internet traffic is counted, from zero.
-    pub(super) fn rules(&self) -> Result<Ruleset> {
+    pub(super) fn render_rules(&self) -> Result<(Ruleset, Vec<(Ipv4Addr, String)>)> {
         let cfg = &self.inner.cfg;
         let all: Vec<Record> = self
             .inner
@@ -160,6 +172,7 @@ impl Manager {
         let unsupported = self.unsupported_policy_records();
         let mut pins = Vec::new();
         let mut members = Vec::new();
+        let mut open = Vec::new();
         for r in running {
             if unsupported.contains(&r.id) {
                 continue;
@@ -178,13 +191,18 @@ impl Manager {
             };
             pins.push((netw::tap_name(&r.id), r.ip.clone()));
             members.push((netw::bridge_name(r.subnet_index), r.ip.clone()));
-            match policy {
-                Some((gateway, p)) => self.hold_policy(&r.id, gateway, p),
-                None => {
-                    if let Some(t) = self.namespace_of(&r.namespace) {
-                        self.dns_settle(t.subnet.gateway(), &r.ip, Source::Open);
-                    }
+            let gateway = match &policy {
+                Some((gateway, _)) => Some(*gateway),
+                None => self.namespace_of(&r.namespace).map(|t| t.subnet.gateway()),
+            };
+            if let Some(gateway) = gateway {
+                match Self::source_for(policy.as_ref().map(|(_, p)| p)) {
+                    Source::Inside => self.dns_settle(gateway, &r.ip, Source::Inside),
+                    Source::Open => open.push((gateway, r.ip.clone())),
                 }
+            }
+            if let Some((gateway, p)) = policy {
+                self.hold_policy(&r.id, gateway, p);
             }
         }
         pins.sort();
@@ -198,7 +216,7 @@ impl Manager {
             .map(|(_, p)| p.clone())
             .collect();
         policies.sort_by(|a, b| a.ip().cmp(b.ip()));
-        Ok(Ruleset {
+        let rules = Ruleset {
             egress: self.inner.egress.clone(),
             range: self.inner.range.to_string(),
             allowed_clients: cfg
@@ -215,7 +233,8 @@ impl Manager {
             counted,
             egress_tags,
             gated,
-        })
+        };
+        Ok((rules, open))
     }
 
     // --- egress (ADR 0015) ---
@@ -379,9 +398,8 @@ impl Manager {
         }
     }
 
-    /// Records a policy the tables hold already (rendered at start).
+    /// Records a policy the tables hold already, or are about to hold (rendered at start).
     fn hold_policy(&self, id: &str, gateway: Ipv4Addr, p: nft::Policy) {
-        self.dns_settle(gateway, p.ip(), Self::source_for(Some(&p)));
         self.inner
             .policies
             .lock()
