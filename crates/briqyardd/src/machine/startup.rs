@@ -224,6 +224,9 @@ impl Manager {
             m.refresh_dns(t);
         }
         m.apply_rules().await?;
+        // Every policy is held, so the resolver now knows the sources kept inside; until here
+        // it answered internal names only (ADR 0015).
+        m.inner.dns.restore();
         for publication in publications {
             m.finish_execution_mutation(&publication)?;
         }

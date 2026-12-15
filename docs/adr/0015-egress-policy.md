@@ -20,6 +20,8 @@ A credential gateway puts a placeholder in the sandbox and swaps the real value 
 
 **DNS follows the policy.** The tenant resolver keeps a set of addresses that get internal answers only; an outside name from them is answered NXDOMAIN, not forwarded. Not REFUSED: glibc and Go fail at once on it, musl ignores it and waits out its 5 s timeout (`res_msend.c`); NXDOMAIN is final for all three.
 
+**The resolver starts closed** (amended 2026-12-15). A daemon that starts serves every gateway's DNS before the policies are re-registered from the records, and the machines it adopts keep running meanwhile. In that window the set above is empty, so an outside name from a machine kept inside would be forwarded. Until startup has held every policy, the resolver answers `<name>.internal` only and drops every other query: no answer, no forward. Dropped, not NXDOMAIN, so a machine that is not kept inside retries instead of caching a negative answer. A start that fails before that point leaves it closed.
+
 **A machine's policy is applied at every start and withdrawn at every stop**, like its pin, and re-applied from the records at daemon start. Changing `via` to a gateway that does not exist in the tenant is refused.
 
 **The injector is never the daemon.** Credentials are terminated and swapped in a process that holds one team's secrets, not in the root process every tenant shares. That rules out a proxy inside `briqyardd`; it does not decide who starts the gateway machine.

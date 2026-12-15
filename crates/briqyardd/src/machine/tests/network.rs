@@ -361,6 +361,32 @@ async fn a_gateway_destroyed_under_a_via_machine_leaves_it_reaching_nothing() {
     );
 }
 
+/// The sources kept inside are registered by the tables' rendering, which runs before the
+/// resolver is opened to forwarding: until startup restores it, a restricted machine's lookup
+/// of an outside name is dropped, not forwarded (ADR 0015).
+#[tokio::test]
+async fn the_resolver_stays_closed_until_the_policies_are_held() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let add = |id: &str, n: u8, eg: api::Egress| {
+        let e = h.add(id, state::RUNNING, 256);
+        let mut r = e.rec.lock().unwrap();
+        r.name = id.trim_start_matches("m_").into();
+        (r.host_num, r.ip, r.egress) = (n, format!("10.64.1.{n}"), eg);
+    };
+    add("m_gw", 2, api::Egress::default());
+    add("m_via", 3, egress("via", Some("m_gw")));
+    assert!(!h.m.inner.dns.is_restored());
+    assert!(!h.dns_kept("10.64.1.3"));
+    h.m.rules().unwrap();
+    assert!(h.dns_kept("10.64.1.3"), "held by the rendering");
+    assert!(!h.dns_kept("10.64.1.2"));
+    assert!(
+        !h.m.inner.dns.is_restored(),
+        "opened by startup, after the tables"
+    );
+}
+
 #[tokio::test]
 async fn the_tables_at_start_hold_the_running_policies() {
     let h = harness("10.64.0.0/22", 4096).await;

@@ -8,6 +8,7 @@ use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::{rdata::A, RData, Record, RecordType};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -20,6 +21,9 @@ pub struct Resolver {
     /// gateway → the sources answered from `names` alone
     internal_only: Arc<RwLock<HashMap<Ipv4Addr, HashSet<Ipv4Addr>>>>,
     listeners: Arc<RwLock<HashMap<Ipv4Addr, tokio::task::JoinHandle<()>>>>,
+    /// Whether `internal_only` holds every source the policies keep inside. A resolver starts
+    /// without it, and forwards nothing until `restore`.
+    restored: Arc<AtomicBool>,
 }
 
 impl Resolver {
@@ -48,7 +52,13 @@ impl Resolver {
             names: Default::default(),
             internal_only: Default::default(),
             listeners: Default::default(),
+            restored: Default::default(),
         }
+    }
+
+    /// Opens the resolver to forwarding: every source kept inside has been registered.
+    pub fn restore(&self) {
+        self.restored.store(true, Ordering::Release);
     }
 
     /// Replaces the names served on a gateway.
@@ -72,6 +82,11 @@ impl Resolver {
                 all.remove(&gateway);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn is_restored(&self) -> bool {
+        self.restored.load(Ordering::Acquire)
     }
 
     /// Whether `internal_only` holds `source` on `gateway`.
@@ -137,6 +152,12 @@ impl Resolver {
     async fn answer(&self, gateway: Ipv4Addr, source: Ipv4Addr, q: &[u8]) -> Option<Vec<u8>> {
         let query = parse_query(q)?;
         let name = query_name(&query);
+        // Before `restore` nothing is forwarded, and nothing else is answered: the sources
+        // kept inside are not all registered yet. Dropped, not NXDOMAIN, so a source that is
+        // not kept inside retries and no negative answer is cached.
+        if !self.restored.load(Ordering::Acquire) && !name.ends_with(".internal") {
+            return None;
+        }
         // A source kept inside gets NXDOMAIN for every name the namespace does not have, never
         // a forward. Not REFUSED: glibc and Go fail at once on it, but musl ignores it and
         // waits out its timeout (5 s; res_msend.c: "ignore all other codes such as
@@ -415,6 +436,7 @@ mod tests {
         let (kept, open) = (Ipv4Addr::new(10, 64, 1, 3), Ipv4Addr::new(10, 64, 1, 4));
         let db = Ipv4Addr::new(10, 64, 1, 2);
         r.set(gw, HashMap::from([("db.internal".to_string(), db)]));
+        r.restore();
         r.internal_only(gw, kept, true);
         let outside = query("example.com", 1);
         let from_open = r.answer(gw, open, &outside).await.unwrap();
@@ -441,5 +463,62 @@ mod tests {
             .unwrap()
             .ends_with(b"upstream"));
         assert!(r.internal_only.read().unwrap().is_empty());
+    }
+
+    /// A daemon that starts serves every gateway before its policies have re-registered the
+    /// sources kept inside: until `restore`, a name outside the namespace is dropped, never
+    /// forwarded and never answered, whoever asks.
+    #[tokio::test]
+    async fn an_unrestored_resolver_never_forwards() {
+        let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let r = Resolver::new(&[up.local_addr().unwrap().to_string()]);
+        let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = forwarded.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = up.recv_from(&mut buf).await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut resp = buf[..n].to_vec();
+                resp[2] |= 0x80;
+                resp.extend_from_slice(b"upstream");
+                let _ = up.send_to(&resp, from).await;
+            }
+        });
+        let gw = Ipv4Addr::new(10, 64, 1, 1);
+        let (kept, open) = (Ipv4Addr::new(10, 64, 1, 3), Ipv4Addr::new(10, 64, 1, 4));
+        let db = Ipv4Addr::new(10, 64, 1, 2);
+        r.set(gw, HashMap::from([("db.internal".to_string(), db)]));
+        let outside = query("example.com", 1);
+        for source in [kept, open] {
+            assert!(r.answer(gw, source, &outside).await.is_none(), "{source}");
+            let inside = r
+                .answer(gw, source, &query("db.internal", 1))
+                .await
+                .unwrap();
+            assert_eq!(&inside[inside.len() - 4..], &db.octets());
+            let unknown = r
+                .answer(gw, source, &query("no.internal", 1))
+                .await
+                .unwrap();
+            assert_eq!(unknown[3] & 0x0F, 3, "NXDOMAIN");
+        }
+        assert_eq!(
+            forwarded.load(Ordering::SeqCst),
+            0,
+            "nothing reached upstream"
+        );
+        r.internal_only(gw, kept, true);
+        r.restore();
+        assert_eq!(
+            r.answer(gw, kept, &outside).await.unwrap()[3] & 0x0F,
+            3,
+            "a source kept inside is answered NXDOMAIN"
+        );
+        assert!(r
+            .answer(gw, open, &outside)
+            .await
+            .unwrap()
+            .ends_with(b"upstream"));
+        assert_eq!(forwarded.load(Ordering::SeqCst), 1);
     }
 }
