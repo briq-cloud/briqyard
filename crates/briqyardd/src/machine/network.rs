@@ -1,6 +1,7 @@
 //! A namespace's bridge and rules, and the egress policy of each machine.
 
 use super::*;
+use crate::netw::dns::Source;
 
 impl Manager {
     // --- namespaces ---
@@ -108,9 +109,21 @@ impl Manager {
         Ok(t)
     }
 
-    /// Installs the host's nftables tables, once at start.
+    /// Installs the host's nftables tables, once at start, then lets the machines they leave
+    /// open out of the resolver: a machine kept inside is registered while the tables render,
+    /// before they apply, and an open one only after they did (ADR 0015).
     pub(super) async fn apply_rules(&self) -> Result<()> {
-        self.rules()?.apply().await
+        let (rules, open) = self.render_rules()?;
+        rules.apply().await?;
+        for (gateway, ip) in open {
+            self.dns_settle(gateway, &ip, Source::Open);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn rules(&self) -> Result<Ruleset> {
+        Ok(self.render_rules()?.0)
     }
 
     /// The tables as the daemon starts. A running record may be adopted with its TAP, so it
@@ -118,7 +131,7 @@ impl Manager {
     /// everything else pins and sets its policy as it goes. A `via` machine whose gateway
     /// machine is gone (destroyed while it ran, then the daemon crashed) gets no pin: nothing
     /// it sends leaves its TAP. Every machine's internet traffic is counted, from zero.
-    pub(super) fn rules(&self) -> Result<Ruleset> {
+    pub(super) fn render_rules(&self) -> Result<(Ruleset, Vec<(Ipv4Addr, String)>)> {
         let cfg = &self.inner.cfg;
         let all: Vec<Record> = self
             .inner
@@ -159,6 +172,7 @@ impl Manager {
         let unsupported = self.unsupported_policy_records();
         let mut pins = Vec::new();
         let mut members = Vec::new();
+        let mut open = Vec::new();
         for r in running {
             if unsupported.contains(&r.id) {
                 continue;
@@ -177,6 +191,16 @@ impl Manager {
             };
             pins.push((netw::tap_name(&r.id), r.ip.clone()));
             members.push((netw::bridge_name(r.subnet_index), r.ip.clone()));
+            let gateway = match &policy {
+                Some((gateway, _)) => Some(*gateway),
+                None => self.namespace_of(&r.namespace).map(|t| t.subnet.gateway()),
+            };
+            if let Some(gateway) = gateway {
+                match Self::source_for(policy.as_ref().map(|(_, p)| p)) {
+                    Source::Inside => self.dns_settle(gateway, &r.ip, Source::Inside),
+                    Source::Open => open.push((gateway, r.ip.clone())),
+                }
+            }
             if let Some((gateway, p)) = policy {
                 self.hold_policy(&r.id, gateway, p);
             }
@@ -192,7 +216,7 @@ impl Manager {
             .map(|(_, p)| p.clone())
             .collect();
         policies.sort_by(|a, b| a.ip().cmp(b.ip()));
-        Ok(Ruleset {
+        let rules = Ruleset {
             egress: self.inner.egress.clone(),
             range: self.inner.range.to_string(),
             allowed_clients: cfg
@@ -209,7 +233,8 @@ impl Manager {
             counted,
             egress_tags,
             gated,
-        })
+        };
+        Ok((rules, open))
     }
 
     // --- egress (ADR 0015) ---
@@ -339,63 +364,47 @@ impl Manager {
         Ok(Some((gateway, p)))
     }
 
-    /// Tells the resolver to answer a machine internal names only, or no longer, when its
-    /// policy says so.
-    fn internal_dns(&self, gateway: Ipv4Addr, p: &nft::Policy, on: bool) {
-        if !p.internal_only() {
-            return;
-        }
-        if let Ok(ip) = p.ip().parse() {
-            self.inner.dns.internal_only(gateway, ip, on);
+    /// How the resolver answers a machine under `policy`: internal names only when the policy
+    /// keeps it inside, forwarded otherwise; no policy is open with nothing to limit. A machine
+    /// the resolver has no registration for is dropped (ADR 0015).
+    fn source_for(policy: Option<&nft::Policy>) -> Source {
+        match policy {
+            Some(p) if p.internal_only() => Source::Inside,
+            _ => Source::Open,
         }
     }
 
-    /// Puts a machine's policy in the tables and the resolver, in place of what they held
-    /// for it; open with no limits leaves nothing. The resolver keeps the machine in from
-    /// before the tables do until after they stop.
-    async fn set_policy_unfenced(
-        &self,
-        id: &str,
-        policy: Option<(Ipv4Addr, nft::Policy)>,
-    ) -> Result<()> {
-        self.unset_policy_unfenced(id).await?;
-        let Some((gateway, p)) = policy else {
-            return Ok(());
-        };
-        self.internal_dns(gateway, &p, true);
-        if let Err(err) = self.inner.net.set_policy(&p).await {
-            self.internal_dns(gateway, &p, false);
-            return Err(err);
+    /// Registers the machine at `ip` as `how` before its tables or its link change, unless
+    /// that lifts a restriction the tables still hold (open over inside): that waits for
+    /// `dns_settle`. Returns what it held, for `dns_undo` when the change is refused.
+    fn dns_enter(&self, gateway: Ipv4Addr, ip: &str, how: Source) -> Option<Source> {
+        let ip = ip.parse().ok()?;
+        let before = self.inner.dns.source_of(gateway, ip);
+        if !(before == Some(Source::Inside) && how == Source::Open) {
+            self.inner.dns.source(gateway, ip, Some(how));
         }
-        self.inner
-            .policies
-            .lock()
-            .unwrap()
-            .insert(id.into(), (gateway, p));
-        Ok(())
+        before
     }
 
-    /// Records a policy the tables hold already (rendered at start).
+    fn dns_settle(&self, gateway: Ipv4Addr, ip: &str, how: Source) {
+        if let Ok(ip) = ip.parse() {
+            self.inner.dns.source(gateway, ip, Some(how));
+        }
+    }
+
+    fn dns_undo(&self, gateway: Ipv4Addr, ip: &str, before: Option<Source>) {
+        if let Ok(ip) = ip.parse() {
+            self.inner.dns.source(gateway, ip, before);
+        }
+    }
+
+    /// Records a policy the tables hold already, or are about to hold (rendered at start).
     fn hold_policy(&self, id: &str, gateway: Ipv4Addr, p: nft::Policy) {
-        self.internal_dns(gateway, &p, true);
         self.inner
             .policies
             .lock()
             .unwrap()
             .insert(id.into(), (gateway, p));
-    }
-
-    /// Takes a machine's policy out of the tables, then out of the resolver. None held is
-    /// success.
-    async fn unset_policy_unfenced(&self, id: &str) -> Result<()> {
-        let held = self.inner.policies.lock().unwrap().get(id).cloned();
-        let Some((gateway, p)) = held else {
-            return Ok(());
-        };
-        self.inner.net.unset_policy(&p).await?;
-        self.internal_dns(gateway, &p, false);
-        self.inner.policies.lock().unwrap().remove(id);
-        Ok(())
     }
 
     pub(super) async fn replace_policy(
@@ -445,49 +454,50 @@ impl Manager {
 
     /// Changes a running machine's policy. From one policy to another is one transaction,
     /// so there is no moment with neither, and a refusal leaves the old one; the resolver
-    /// takes the machine in before the tables change and lets it go after.
+    /// takes a machine kept inside before the tables change and lets it out after.
     async fn replace_policy_unfenced(
         &self,
         id: &str,
         new: Option<(Ipv4Addr, nft::Policy)>,
     ) -> Result<()> {
         let held = self.inner.policies.lock().unwrap().get(id).cloned();
-        match (held, new) {
-            (Some((_, old)), Some((gateway, p))) => {
-                if old != p {
-                    let (taken, let_go) = (
-                        p.internal_only() && !old.internal_only(),
-                        old.internal_only() && !p.internal_only(),
-                    );
-                    if taken {
-                        self.internal_dns(gateway, &p, true);
-                    }
-                    if let Err(err) = self.inner.net.swap_policy(&old, &p).await {
-                        if taken {
-                            self.internal_dns(gateway, &p, false);
-                        }
-                        return Err(err);
-                    }
-                    if let_go {
-                        self.internal_dns(gateway, &old, false);
-                    }
-                }
-                self.inner
-                    .policies
-                    .lock()
-                    .unwrap()
-                    .insert(id.into(), (gateway, p));
-                Ok(())
-            }
-            (None, new) => self.set_policy_unfenced(id, new).await,
-            (Some(_), None) => self.unset_policy_unfenced(id).await,
+        let Some((gateway, p)) = new.as_ref().or(held.as_ref()) else {
+            return Ok(());
+        };
+        let (gateway, ip) = (*gateway, p.ip().to_string());
+        let how = Self::source_for(new.as_ref().map(|(_, p)| p));
+        let before = self.dns_enter(gateway, &ip, how);
+        let tables = match (&held, &new) {
+            (Some((_, old)), Some((_, p))) if old != p => self.inner.net.swap_policy(old, p).await,
+            (None, Some((_, p))) => self.inner.net.set_policy(p).await,
+            (Some((_, old)), None) => self.inner.net.unset_policy(old).await,
+            _ => Ok(()),
+        };
+        if let Err(err) = tables {
+            self.dns_undo(gateway, &ip, before);
+            return Err(err);
         }
+        self.dns_settle(gateway, &ip, how);
+        let mut policies = self.inner.policies.lock().unwrap();
+        match new {
+            Some((gateway, p)) => policies.insert(id.into(), (gateway, p)),
+            None => policies.remove(id),
+        };
+        Ok(())
     }
 
-    /// Atomic network admission. DNS is restricted before the bridge policy becomes visible.
+    /// Atomic network admission. The resolver registers the machine before its link goes up,
+    /// and puts it back as it was when the activation is refused.
     async fn activate_clone_network_unfenced(&self, r: &Record, tag: Option<u32>) -> Result<()> {
         let policy = self.policy_for(r)?;
-        self.inner
+        let gateway = self
+            .namespace_of(&r.namespace)
+            .map(|t| t.subnet.gateway())
+            .or(policy.as_ref().map(|(gateway, _)| *gateway));
+        let how = Self::source_for(policy.as_ref().map(|(_, p)| p));
+        let before = gateway.and_then(|gateway| self.dns_enter(gateway, &r.ip, how));
+        let result = self
+            .inner
             .net
             .activate_quarantined(
                 &r.id,
@@ -496,12 +506,24 @@ impl Manager {
                 policy.as_ref().map(|(_, p)| p),
                 tag,
             )
-            .await?;
-        if let Some((gateway, policy)) = policy {
-            self.internal_dns(gateway, &policy, true);
-            self.hold_policy(&r.id, gateway, policy);
+            .await;
+        match (result, gateway) {
+            (Ok(()), gateway) => {
+                if let Some(gateway) = gateway {
+                    self.dns_settle(gateway, &r.ip, how);
+                }
+                if let Some((gateway, policy)) = policy {
+                    self.hold_policy(&r.id, gateway, policy);
+                }
+                Ok(())
+            }
+            (Err(err), gateway) => {
+                if let Some(gateway) = gateway {
+                    self.dns_undo(gateway, &r.ip, before);
+                }
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     async fn attach_network_unfenced(
@@ -512,9 +534,9 @@ impl Manager {
         tag: Option<u32>,
     ) -> Result<String> {
         let held = self.inner.policies.lock().unwrap().get(&r.id).cloned();
-        if let Some((gateway, policy)) = &new {
-            self.internal_dns(*gateway, policy, true);
-        }
+        let gateway = namespace.subnet.gateway();
+        let how = Self::source_for(new.as_ref().map(|(_, p)| p));
+        let before = self.dns_enter(gateway, &r.ip, how);
         let result = self
             .inner
             .net
@@ -529,25 +551,13 @@ impl Manager {
             )
             .await;
         if result.is_ok() {
-            if let Some((gateway, old)) = &held {
-                let remains_internal = new.as_ref().is_some_and(|(next_gateway, next)| {
-                    next_gateway == gateway && next.internal_only()
-                });
-                if !remains_internal {
-                    self.internal_dns(*gateway, old, false);
-                }
-            }
+            self.dns_settle(gateway, &r.ip, how);
             self.inner.policies.lock().unwrap().remove(&r.id);
             if let Some((gateway, policy)) = new {
                 self.hold_policy(&r.id, gateway, policy);
             }
-        } else if let Some((gateway, attempted)) = &new {
-            let was_internal = held
-                .as_ref()
-                .is_some_and(|(old_gateway, old)| old_gateway == gateway && old.internal_only());
-            if !was_internal {
-                self.internal_dns(*gateway, attempted, false);
-            }
+        } else {
+            self.dns_undo(gateway, &r.ip, before);
         }
         result
     }
@@ -578,8 +588,12 @@ impl Manager {
             self.inner.net.gateway_gate(ip, false).await?;
             *entry.gateway_proof.lock().unwrap() = None;
         }
-        if let Some((gateway, policy)) = held {
-            self.internal_dns(gateway, &policy, false);
+        let gateway = held.as_ref().map(|(gateway, _)| *gateway).or_else(|| {
+            self.namespace_of(&rec.namespace)
+                .map(|t| t.subnet.gateway())
+        });
+        if let Some(gateway) = gateway {
+            self.dns_undo(gateway, ip, None);
         }
         self.inner.policies.lock().unwrap().remove(id);
         if let Some(tag) = tag {
