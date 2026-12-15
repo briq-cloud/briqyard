@@ -8,10 +8,11 @@ use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::{rdata::A, RData, Record, RecordType};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::fd::AsFd;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
+use tokio::sync::watch;
 
 #[derive(Clone)]
 pub struct Resolver {
@@ -23,7 +24,7 @@ pub struct Resolver {
     listeners: Arc<RwLock<HashMap<Ipv4Addr, tokio::task::JoinHandle<()>>>>,
     /// Whether `internal_only` holds every source the policies keep inside. A resolver starts
     /// without it, and forwards nothing until `restore`.
-    restored: Arc<AtomicBool>,
+    restored: Arc<watch::Sender<bool>>,
 }
 
 impl Resolver {
@@ -52,13 +53,15 @@ impl Resolver {
             names: Default::default(),
             internal_only: Default::default(),
             listeners: Default::default(),
-            restored: Default::default(),
+            restored: Arc::new(watch::channel(false).0),
         }
     }
 
-    /// Opens the resolver to forwarding: every source kept inside has been registered.
+    /// Opens the resolver to forwarding: every source kept inside has been registered, and
+    /// the tables that hold them are applied. Each socket first discards what reached it
+    /// before (see `serve`).
     pub fn restore(&self) {
-        self.restored.store(true, Ordering::Release);
+        self.restored.send_replace(true);
     }
 
     /// Replaces the names served on a gateway.
@@ -86,7 +89,7 @@ impl Resolver {
 
     #[cfg(test)]
     pub fn is_restored(&self) -> bool {
-        self.restored.load(Ordering::Acquire)
+        *self.restored.borrow()
     }
 
     /// Whether `internal_only` holds `source` on `gateway`.
@@ -127,13 +130,27 @@ impl Resolver {
         Ok(())
     }
 
+    /// A datagram is answered as open only if it reached the socket after `restore`: one that
+    /// was sent before, under the tables the start replaces, may come from a source whose
+    /// policy those tables held and the new ones do not. So the loop discards what the socket
+    /// holds when it first sees the resolver restored (a real read, not tokio's cached
+    /// readiness), and stamps every datagram it reads with whether it has done so.
     async fn serve(self, gateway: Ipv4Addr, sock: UdpSocket) {
         let sock = Arc::new(sock);
         let mut buf = vec![0u8; 4096];
+        let mut restored = self.restored.subscribe();
+        let mut open = false;
         loop {
-            let (n, from) = match sock.recv_from(&mut buf).await {
-                Ok(v) => v,
-                Err(_) => continue,
+            if !open && *restored.borrow_and_update() {
+                discard_queued(&sock);
+                open = true;
+            }
+            let (n, from) = tokio::select! {
+                v = sock.recv_from(&mut buf) => match v {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                },
+                _ = restored.changed(), if !open => continue,
             };
             let q = buf[..n].to_vec();
             let me = self.clone();
@@ -142,20 +159,33 @@ impl Resolver {
                 let std::net::IpAddr::V4(source) = from.ip() else {
                     return;
                 };
-                if let Some(resp) = me.answer(gateway, source, &q).await {
+                if let Some(resp) = me.answer_as(gateway, source, &q, open).await {
                     let _ = sock.send_to(&resp, from).await;
                 }
             });
         }
     }
 
+    /// `answer_as` as of now, for tests that call it without a socket.
+    #[cfg(test)]
     async fn answer(&self, gateway: Ipv4Addr, source: Ipv4Addr, q: &[u8]) -> Option<Vec<u8>> {
+        self.answer_as(gateway, source, q, self.is_restored()).await
+    }
+
+    /// `open`: whether the resolver was restored when the query reached the socket.
+    async fn answer_as(
+        &self,
+        gateway: Ipv4Addr,
+        source: Ipv4Addr,
+        q: &[u8],
+        open: bool,
+    ) -> Option<Vec<u8>> {
         let query = parse_query(q)?;
         let name = query_name(&query);
         // Before `restore` nothing is forwarded, and nothing else is answered: the sources
         // kept inside are not all registered yet. Dropped, not NXDOMAIN, so a source that is
         // not kept inside retries and no negative answer is cached.
-        if !self.restored.load(Ordering::Acquire) && !name.ends_with(".internal") {
+        if !open && !name.ends_with(".internal") {
             return None;
         }
         // A source kept inside gets NXDOMAIN for every name the namespace does not have, never
@@ -201,6 +231,18 @@ impl Resolver {
         }
         None
     }
+}
+
+/// Reads and drops every datagram the socket holds. A second descriptor of the same socket, so
+/// the read is a system call whatever readiness tokio has cached; the socket is already
+/// non-blocking, so it ends when the queue is empty.
+fn discard_queued(sock: &UdpSocket) {
+    let Ok(fd) = sock.as_fd().try_clone_to_owned() else {
+        return;
+    };
+    let sock = std::net::UdpSocket::from(fd);
+    let mut buf = [0u8; 4096];
+    while sock.recv_from(&mut buf).is_ok() {}
 }
 
 fn system_upstreams() -> Vec<String> {
@@ -477,7 +519,7 @@ mod tests {
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             while let Ok((n, from)) = up.recv_from(&mut buf).await {
-                seen.fetch_add(1, Ordering::SeqCst);
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut resp = buf[..n].to_vec();
                 resp[2] |= 0x80;
                 resp.extend_from_slice(b"upstream");
@@ -503,7 +545,7 @@ mod tests {
             assert_eq!(unknown[3] & 0x0F, 3, "NXDOMAIN");
         }
         assert_eq!(
-            forwarded.load(Ordering::SeqCst),
+            forwarded.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "nothing reached upstream"
         );
@@ -519,6 +561,59 @@ mod tests {
             .await
             .unwrap()
             .ends_with(b"upstream"));
-        assert_eq!(forwarded.load(Ordering::SeqCst), 1);
+        assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A datagram that reached the socket while the resolver was closed was sent under the
+    /// rules the start replaces: it is dropped when the resolver opens, never forwarded.
+    #[tokio::test]
+    async fn a_query_queued_before_restore_is_never_forwarded() {
+        let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let r = Resolver::new(&[up.local_addr().unwrap().to_string()]);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let heard = seen.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = up.recv_from(&mut buf).await {
+                heard.lock().unwrap().push(buf[..n].to_vec());
+                let mut resp = buf[..n].to_vec();
+                resp[2] |= 0x80;
+                resp.extend_from_slice(b"upstream");
+                let _ = up.send_to(&resp, from).await;
+            }
+        });
+        let gw = Ipv4Addr::new(127, 0, 0, 1);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = sock.local_addr().unwrap();
+        let guest = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Queued while nothing reads and the resolver is closed, as a guest's query is while
+        // the daemon replaces the tables.
+        let queued = query("queued.example.com", 1);
+        guest.send_to(&queued, at).await.unwrap();
+        r.restore();
+        tokio::spawn(r.clone().serve(gw, sock));
+        // A guest retries: the first copies may land before the loop has opened, and are
+        // dropped like the queued one.
+        let later = query("later.example.com", 1);
+        let mut buf = [0u8; 512];
+        let reply = async {
+            loop {
+                guest.send_to(&later, at).await.unwrap();
+                let wait = guest.recv_from(&mut buf);
+                if let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_millis(100), wait).await
+                {
+                    return n;
+                }
+            }
+        };
+        let n = tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .expect("a query sent after restore is answered");
+        assert!(buf[..n].ends_with(b"upstream"));
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen.is_empty() && seen.iter().all(|q| *q == later),
+            "{seen:?}"
+        );
     }
 }
