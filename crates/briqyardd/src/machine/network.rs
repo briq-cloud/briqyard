@@ -484,10 +484,16 @@ impl Manager {
         }
     }
 
-    /// Atomic network admission. DNS is restricted before the bridge policy becomes visible.
+    /// Atomic network admission. DNS is restricted before the link goes up, and let go again
+    /// when the activation is refused.
     async fn activate_clone_network_unfenced(&self, r: &Record, tag: Option<u32>) -> Result<()> {
         let policy = self.policy_for(r)?;
-        self.inner
+        let held = self.inner.policies.lock().unwrap().contains_key(&r.id);
+        if let Some((gateway, policy)) = &policy {
+            self.internal_dns(*gateway, policy, true);
+        }
+        let result = self
+            .inner
             .net
             .activate_quarantined(
                 &r.id,
@@ -496,12 +502,20 @@ impl Manager {
                 policy.as_ref().map(|(_, p)| p),
                 tag,
             )
-            .await?;
-        if let Some((gateway, policy)) = policy {
-            self.internal_dns(gateway, &policy, true);
-            self.hold_policy(&r.id, gateway, policy);
+            .await;
+        match (result, policy) {
+            (Ok(()), Some((gateway, policy))) => {
+                self.hold_policy(&r.id, gateway, policy);
+                Ok(())
+            }
+            (Err(err), Some((gateway, policy))) => {
+                if !held {
+                    self.internal_dns(gateway, &policy, false);
+                }
+                Err(err)
+            }
+            (result, None) => result,
         }
-        Ok(())
     }
 
     async fn attach_network_unfenced(

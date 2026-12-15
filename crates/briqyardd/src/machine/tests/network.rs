@@ -387,6 +387,57 @@ async fn the_resolver_stays_closed_until_the_policies_are_held() {
     );
 }
 
+/// An assigned or adopted `via` machine is activated after the daemon started, when its TAP
+/// goes live: the resolver keeps it inside before that, and lets it go again when the
+/// activation is refused (ADR 0015).
+#[tokio::test]
+async fn a_late_activation_keeps_the_machine_inside_before_its_link_is_live() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    h.m.inner.dns.restore();
+    let add = |id: &str, n: u8, eg: api::Egress| {
+        let e = h.add(id, state::RUNNING, 256);
+        let mut r = e.rec.lock().unwrap();
+        r.name = id.trim_start_matches("m_").into();
+        (r.host_num, r.ip, r.egress) = (n, format!("10.64.1.{n}"), eg);
+        drop(r);
+        e
+    };
+    add("m_gw", 2, api::Egress::default());
+    let via = add("m_via", 3, egress("via", Some("m_gw")));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (dns, probed) = (h.m.inner.dns.clone(), seen.clone());
+    *h.host.activation_probe.lock().unwrap() = Some(Box::new(move || {
+        probed
+            .lock()
+            .unwrap()
+            .push(dns.is_internal_only(Ipv4Addr::new(10, 64, 1, 1), Ipv4Addr::new(10, 64, 1, 3)));
+    }));
+    h.m.activate_clone_network(&via.snapshot()).await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [true],
+        "kept inside when the link goes up"
+    );
+    assert!(h.dns_kept("10.64.1.3"));
+    h.m.inner.dns.internal_only(
+        Ipv4Addr::new(10, 64, 1, 1),
+        "10.64.1.3".parse().unwrap(),
+        false,
+    );
+    h.m.inner.policies.lock().unwrap().clear();
+    h.host.refuse_activation.store(true, Relaxed);
+    h.m.activate_clone_network(&via.snapshot())
+        .await
+        .unwrap_err();
+    assert_eq!(*seen.lock().unwrap(), [true, true]);
+    assert!(
+        !h.dns_kept("10.64.1.3"),
+        "a refused activation leaves nothing registered"
+    );
+    assert!(h.m.inner.policies.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn the_tables_at_start_hold_the_running_policies() {
     let h = harness("10.64.0.0/22", 4096).await;

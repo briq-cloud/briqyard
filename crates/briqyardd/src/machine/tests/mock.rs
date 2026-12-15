@@ -89,6 +89,10 @@ pub(super) struct Mock {
     pub(super) calls: Mutex<Vec<String>>,
     /// Policy calls fail, as an `nft` that refuses its input.
     pub(super) refuse_policies: AtomicBool,
+    /// Refuses `activate_quarantined`.
+    pub(super) refuse_activation: AtomicBool,
+    /// Runs as `activate_quarantined` brings a TAP up, to read what the daemon holds then.
+    pub(super) activation_probe: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub(super) refuse_clear: AtomicBool,
     pub(super) refuse_clear_ip: Mutex<Option<String>>,
     pub(super) refuse_count_ip: Mutex<Option<String>>,
@@ -210,6 +214,8 @@ impl Mock {
             taps: Mutex::new(Default::default()),
             calls: Mutex::new(Vec::new()),
             refuse_policies: AtomicBool::new(false),
+            refuse_activation: AtomicBool::new(false),
+            activation_probe: Mutex::new(None),
             refuse_clear: AtomicBool::new(false),
             refuse_clear_ip: Mutex::new(None),
             refuse_count_ip: Mutex::new(None),
@@ -1022,6 +1028,12 @@ impl host::Net for Mock {
         egress_tag: Option<u32>,
     ) -> Result<()> {
         self.record(format!("activate_quarantined {machine} {bridge} {ip}"));
+        if let Some(probe) = self.activation_probe.lock().unwrap().as_ref() {
+            probe();
+        }
+        if self.refuse_activation.load(Relaxed) {
+            anyhow::bail!("synthetic activation refusal");
+        }
         if let Some(tag) = egress_tag {
             self.egress_counters.lock().unwrap().insert(tag, (0, 0));
         }

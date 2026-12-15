@@ -224,8 +224,9 @@ impl Manager {
             m.refresh_dns(t);
         }
         m.apply_rules().await?;
-        // Every policy is held, so the resolver now knows the sources kept inside; until here
-        // it answered internal names only (ADR 0015).
+        // The tables hold every policy of the machines trusted at start, so the resolver knows
+        // their sources kept inside; until here it answered internal names only (ADR 0015).
+        // A machine adopted later registers its source as it activates.
         m.inner.dns.restore();
         for publication in publications {
             m.finish_execution_mutation(&publication)?;
