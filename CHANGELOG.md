@@ -5,7 +5,10 @@
 ### Upgrade notes
 
 - Daemon only: the change is in `briqyardd`'s gateway resolver and machine networking (#342). The fleet is unchanged. No config field is added, and `journal.json` stays byte-identical to v0.2.29, so there is no migration and a rollback to v0.2.29 needs no fold. Every daemon and fleet version that supports v0.2.29 works with this release.
-- The gateway resolver forwards a non-`.internal` lookup only for a source registered open, and a source is registered open only after its rules apply. At daemon start or hand-over, open machines register once the tables are applied. Until then, their outside lookups are dropped and retried, while `.internal` names still answer. A restricted (`via`/`none`) source never forwards, including queries queued during the start window (ADR 0015).
+- The gateway resolver admits a non-`.internal` lookup upstream only for a source registered open (ADR 0015). Unregistered sources are dropped. Restricted (`via`/`none`) sources get NXDOMAIN, including queries queued during the start window.
+  - At daemon start or hand-over, open machines register once the tables are applied. Until then their outside lookups are dropped and retried, while `.internal` names still answer.
+  - A fresh attach or clone activation registers the machine before its link goes live, and undoes that registration if the host refuses it.
+  - The cutoff applies to new admissions. A lookup admitted before a policy tightens may still finish or retry its upstream send.
 - The init is unchanged by this release: nothing #342 changed is compiled into it. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.29 `SHA256SUMS`. They are expected to match, and seeds are not sealed again (ADR 0101).
 
 ### Fixes
