@@ -1,6 +1,7 @@
 //! Tests of egress policies and limits, and disk limits.
 
 use super::*;
+use crate::netw::dns::Source;
 
 #[tokio::test]
 async fn revocation_survives_a_poisoned_fence_but_preserves_real_network_errors() {
@@ -106,13 +107,15 @@ impl Harness {
         }
     }
 
+    /// How namespace `t1`'s resolver answers `ip`; `None` if it is not registered.
+    fn dns_source(&self, ip: &str) -> Option<Source> {
+        let gateway = Ipv4Addr::new(10, 64, 1, 1);
+        self.m.inner.dns.source_of(gateway, ip.parse().unwrap())
+    }
+
     /// Whether namespace `t1`'s resolver answers `ip` from the namespace's names alone.
     fn dns_kept(&self, ip: &str) -> bool {
-        let gateway = Ipv4Addr::new(10, 64, 1, 1);
-        self.m
-            .inner
-            .dns
-            .is_internal_only(gateway, ip.parse().unwrap())
+        self.dns_source(ip) == Some(Source::Inside)
     }
 }
 
@@ -143,6 +146,7 @@ async fn a_via_machine_is_kept_to_its_gateway_while_it_runs() {
     );
     assert!(h.dns_kept("10.64.1.3"));
     assert!(!h.dns_kept("10.64.1.2"), "the gateway machine is open");
+    assert_eq!(h.dns_source("10.64.1.2"), Some(Source::Open));
     // A stop takes it out right after the pin.
     h.m.stop(&m.id, Duration::from_secs(3), false, None)
         .await
@@ -155,7 +159,11 @@ async fn a_via_machine_is_kept_to_its_gateway_while_it_runs() {
         Some(unpinned + 1),
         "{calls:?}"
     );
-    assert!(!h.dns_kept("10.64.1.3"));
+    assert_eq!(
+        h.dns_source("10.64.1.3"),
+        None,
+        "a stopped machine is dropped"
+    );
     assert!(h.m.inner.policies.lock().unwrap().is_empty());
     // Every start sets it again.
     h.m.start(&m.id, None).await.unwrap();
@@ -194,6 +202,7 @@ async fn a_policy_changes_at_once_on_a_running_machine() {
         .unwrap();
     assert_eq!(h.host.calls(), ["unset_policy none 10.64.1.3"]);
     assert!(!h.dns_kept("10.64.1.3"));
+    assert_eq!(h.dns_source("10.64.1.3"), Some(Source::Open));
     // Stopped: the record changes, the next start applies it.
     h.m.stop(&m.id, Duration::from_secs(3), false, None)
         .await
@@ -361,40 +370,46 @@ async fn a_gateway_destroyed_under_a_via_machine_leaves_it_reaching_nothing() {
     );
 }
 
-/// The sources kept inside are registered by the tables' rendering, which runs before the
-/// resolver is opened to forwarding: until startup restores it, a restricted machine's lookup
-/// of an outside name is dropped, not forwarded (ADR 0015).
+/// The start registers the machines its tables render, and only those: a machine the new
+/// tables omit (its `via` target is gone, or it is stopped) stays unregistered, so the
+/// resolver drops its queries however the old tables treated it (ADR 0015).
 #[tokio::test]
-async fn the_resolver_stays_closed_until_the_policies_are_held() {
+async fn the_start_registers_what_its_tables_render_and_nothing_else() {
     let h = harness("10.64.0.0/22", 4096).await;
     h.namespace("t1");
-    let add = |id: &str, n: u8, eg: api::Egress| {
-        let e = h.add(id, state::RUNNING, 256);
+    let add = |id: &str, st: &str, n: u8, eg: api::Egress| {
+        let e = h.add(id, st, 256);
         let mut r = e.rec.lock().unwrap();
         r.name = id.trim_start_matches("m_").into();
         (r.host_num, r.ip, r.egress) = (n, format!("10.64.1.{n}"), eg);
     };
-    add("m_gw", 2, api::Egress::default());
-    add("m_via", 3, egress("via", Some("m_gw")));
-    assert!(!h.m.inner.dns.is_restored());
-    assert!(!h.dns_kept("10.64.1.3"));
+    add("m_gw", state::RUNNING, 2, api::Egress::default());
+    add("m_via", state::RUNNING, 3, egress("via", Some("m_gw")));
+    add("m_none", state::RUNNING, 4, egress("none", None));
+    add("m_lost", state::RUNNING, 5, egress("via", Some("m_gone")));
+    add("m_off", state::STOPPED, 6, api::Egress::default());
+    for n in 2..=6 {
+        assert_eq!(
+            h.dns_source(&format!("10.64.1.{n}")),
+            None,
+            "closed at first"
+        );
+    }
     h.m.rules().unwrap();
-    assert!(h.dns_kept("10.64.1.3"), "held by the rendering");
-    assert!(!h.dns_kept("10.64.1.2"));
-    assert!(
-        !h.m.inner.dns.is_restored(),
-        "opened by startup, after the tables"
-    );
+    assert_eq!(h.dns_source("10.64.1.2"), Some(Source::Open));
+    assert_eq!(h.dns_source("10.64.1.3"), Some(Source::Inside));
+    assert_eq!(h.dns_source("10.64.1.4"), Some(Source::Inside));
+    assert_eq!(h.dns_source("10.64.1.5"), None, "its target is gone");
+    assert_eq!(h.dns_source("10.64.1.6"), None, "stopped");
 }
 
-/// An assigned or adopted `via` machine is activated after the daemon started, when its TAP
-/// goes live: the resolver keeps it inside before that, and lets it go again when the
-/// activation is refused (ADR 0015).
+/// An assigned or adopted machine is activated after the daemon started, when its TAP goes
+/// live: the resolver has it registered before that, as the policy says, and puts it back as
+/// it was when the activation is refused (ADR 0015).
 #[tokio::test]
-async fn a_late_activation_keeps_the_machine_inside_before_its_link_is_live() {
+async fn a_late_activation_registers_the_machine_before_its_link_is_live() {
     let h = harness("10.64.0.0/22", 4096).await;
     h.namespace("t1");
-    h.m.inner.dns.restore();
     let add = |id: &str, n: u8, eg: api::Egress| {
         let e = h.add(id, state::RUNNING, 256);
         let mut r = e.rec.lock().unwrap();
@@ -405,36 +420,42 @@ async fn a_late_activation_keeps_the_machine_inside_before_its_link_is_live() {
     };
     add("m_gw", 2, api::Egress::default());
     let via = add("m_via", 3, egress("via", Some("m_gw")));
+    let free = add("m_free", 4, api::Egress::default());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (dns, probed) = (h.m.inner.dns.clone(), seen.clone());
     *h.host.activation_probe.lock().unwrap() = Some(Box::new(move || {
-        probed
-            .lock()
-            .unwrap()
-            .push(dns.is_internal_only(Ipv4Addr::new(10, 64, 1, 1), Ipv4Addr::new(10, 64, 1, 3)));
+        let gateway = Ipv4Addr::new(10, 64, 1, 1);
+        let at = |n: u8| dns.source_of(gateway, Ipv4Addr::new(10, 64, 1, n));
+        probed.lock().unwrap().push((at(3), at(4)));
     }));
     h.m.activate_clone_network(&via.snapshot()).await.unwrap();
+    h.m.activate_clone_network(&free.snapshot()).await.unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
-        [true],
-        "kept inside when the link goes up"
+        [
+            (Some(Source::Inside), None),
+            (Some(Source::Inside), Some(Source::Open))
+        ],
+        "registered when the link goes up"
     );
-    assert!(h.dns_kept("10.64.1.3"));
-    h.m.inner.dns.internal_only(
-        Ipv4Addr::new(10, 64, 1, 1),
-        "10.64.1.3".parse().unwrap(),
-        false,
-    );
-    h.m.inner.policies.lock().unwrap().clear();
+    assert_eq!(h.dns_source("10.64.1.4"), Some(Source::Open));
+    h.m.unplug("m_via", "10.64.1.3").await.unwrap();
+    h.m.unplug("m_free", "10.64.1.4").await.unwrap();
+    assert_eq!(h.dns_source("10.64.1.3"), None);
+    assert_eq!(h.dns_source("10.64.1.4"), None);
     h.host.refuse_activation.store(true, Relaxed);
     h.m.activate_clone_network(&via.snapshot())
         .await
         .unwrap_err();
-    assert_eq!(*seen.lock().unwrap(), [true, true]);
-    assert!(
-        !h.dns_kept("10.64.1.3"),
-        "a refused activation leaves nothing registered"
+    h.m.activate_clone_network(&free.snapshot())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        h.dns_source("10.64.1.3"),
+        None,
+        "a refusal registers nothing"
     );
+    assert_eq!(h.dns_source("10.64.1.4"), None);
     assert!(h.m.inner.policies.lock().unwrap().is_empty());
 }
 
@@ -538,6 +559,11 @@ async fn a_refused_swap_keeps_the_old_policy_and_the_record() {
         matches!(held, Some((_, nft::Policy::Via { .. }))),
         "{held:?}"
     );
+    assert!(h.dns_kept("10.64.1.3"));
+    // Open is refused too, and the resolver does not let the machine out before the tables.
+    h.m.update(&m.id, set_egress("open", None), None)
+        .await
+        .unwrap_err();
     assert!(h.dns_kept("10.64.1.3"));
     // Accepted, it lands.
     h.host.refuse_policies.store(false, Relaxed);
