@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.30 — 2026-12-15
+
+### Upgrade notes
+
+- Daemon only: the change is in `briqyardd`'s gateway resolver and machine networking (#342). The fleet is unchanged. No config field is added, and `journal.json` stays byte-identical to v0.2.29, so there is no migration and a rollback to v0.2.29 needs no fold. Every daemon and fleet version that supports v0.2.29 works with this release.
+- The gateway resolver forwards a non-`.internal` lookup only for a source registered open, and a source is registered open only after its rules apply. At daemon start or hand-over, open machines register once the tables are applied. Until then, their outside lookups are dropped and retried, while `.internal` names still answer. A restricted (`via`/`none`) source never forwards, including queries queued during the start window (ADR 0015).
+- The init is unchanged by this release: nothing #342 changed is compiled into it. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.29 `SHA256SUMS`. They are expected to match, and seeds are not sealed again (ADR 0101).
+
+### Fixes
+
+- forward only for sources registered open, after their rules apply (#342) ([33779997](https://github.com/briq-cloud/briqyard/commit/337799973416abd4134449be5dae8080de8e1577))
+
 ## 0.2.29 — 2026-12-14
 
 ### Upgrade notes
