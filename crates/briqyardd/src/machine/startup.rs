@@ -58,16 +58,21 @@ impl Manager {
         let backups = Backups::open(&cfg.backup, &store)?;
         let (endpoint_events, _) = broadcast::channel(64);
         let ledger = Ledger::load(&store, Utc::now()).context("usage")?;
-        let idle_protection =
+        let mut idle_protection =
             idle_protection::Protection::load(&store).context("execution idle protection")?;
-        let execution_fence =
+        let mut execution_fence =
             execution_fence::ExecutionFence::load(&store).context("execution namespace fences")?;
         // Keep native startup ownership, existing VMMs and kernel networking intact.
         // Backing recovery can reconcile processes, so the barrier precedes it too.
-        execution_fence
-            .drain_at_start(idle_protection.recovery_millis())
-            .await?;
+        handover_witness::drain_at_start(
+            &cfg.run_dir(),
+            &store,
+            &mut execution_fence,
+            &mut idle_protection,
+        )
+        .await?;
         let events = Events::open(&store.dir("events")).context("events")?;
+        let egress_tags = egress::Tags::load(&store).context("egress tags")?;
         images.events = Some(events.clone());
         let advertise = advertise_address(
             &cfg.ingress.advertise,
@@ -92,6 +97,13 @@ impl Manager {
             #[cfg(test)]
             warm_probe_override: Mutex::new(None),
             verified_templates: Mutex::new(std::collections::HashSet::new()),
+            template_verification: Default::default(),
+            template_flights: Default::default(),
+            #[cfg(test)]
+            template_hashes: Default::default(),
+            template_verification_stop: Default::default(),
+            #[cfg(test)]
+            template_verification_hold: Default::default(),
             vmm: Arc::new({
                 cfg.check_runtime_classes(&crate::config::ClassHost::read())?;
                 let cpu_template = fc::host_template();
@@ -121,10 +133,11 @@ impl Manager {
                 host::HostNet::new().await?
             }),
             cfg,
-            store,
+            store: store.clone(),
             idle_protection: Mutex::new(idle_protection),
             execution_fence: Mutex::new(execution_fence),
             zfs,
+            lineages: std::sync::Mutex::new(lineages::Lineages::load(&store)),
             images,
             dns,
             range,
@@ -134,14 +147,20 @@ impl Manager {
             machines: Mutex::new(HashMap::new()),
             address_holds: Mutex::new(std::collections::HashSet::new()),
             launch_holds: Mutex::new(BTreeMap::new()),
+            left_at_close: Mutex::new(BTreeMap::new()),
             namespaces: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
             endpoint_events,
             policies: Mutex::new(HashMap::new()),
+            egress_tags: Mutex::new(egress_tags),
+            egress_observation: Mutex::new(egress::Observation::default()),
             namespace_create: tokio::sync::Mutex::new(()),
             namespace_reserved: Mutex::new(HashMap::new()),
             namespace_turns: Default::default(),
             namespace_lifecycle: tokio::sync::RwLock::new(()),
+            quota_writes: tokio::sync::Mutex::new(()),
+            quota_unsynced: Mutex::new(Default::default()),
+            rename_unresolved: Mutex::new(Default::default()),
             backups,
             boot_gate: tokio::sync::Semaphore::new(boots_at_once as usize),
             boots_at_once,
@@ -161,9 +180,11 @@ impl Manager {
         let m = Self { inner };
         if unresolved {
             m.load_records(true)?;
+            let phase = std::time::Instant::now();
             if let Err(err) = m.inner.vmm.initialize_recovery(&[]).await {
                 m.recovery_failed("native recovery barrier", err);
             }
+            startup_phase("initialize_recovery", phase);
             return Ok(m);
         }
         if m.inner.cfg.templates.warm_pools {
@@ -175,8 +196,12 @@ impl Manager {
         }
         m.load_backing_at_start().await?;
         if m.recovery_fault().is_some() {
+            if !m.unsupported_policy_records().is_empty() {
+                m.apply_rules().await?;
+            }
             return Ok(m);
         }
+        m.restore_egress_tags()?;
         let phase = std::time::Instant::now();
         let namespaces: Vec<Namespace> = m
             .inner
@@ -202,11 +227,7 @@ impl Manager {
         for publication in publications {
             m.finish_execution_mutation(&publication)?;
         }
-        tracing::info!(
-            phase = "network recovery",
-            elapsed_ms = phase.elapsed().as_millis() as u64,
-            "startup phase"
-        );
+        startup_phase("network recovery", phase);
         let (adopted, stopped, gone, swept) = m.recover_and_sweep_at_start().await?;
         let machines = m.inner.machines.lock().unwrap().len();
         *m.inner.started.lock().unwrap() = api::DaemonStart {
@@ -215,6 +236,9 @@ impl Manager {
             stopped,
             gone,
         };
+        // After adoption, so the hashing does not compete with it for the disks; before the
+        // sleeper, so the first tick already sees it running.
+        drop(m.verify_clone_artifacts_in_background());
         m.inner.events.emit(
             Ev::normal(
                 reason::HOST_STARTED,
@@ -243,6 +267,7 @@ impl Manager {
             // Nothing is reconciled against records that recovery could not settle.
             return Ok(m);
         }
+        tokio::spawn(egress::run(m.clone()));
         m.resume_recovery_workers().await;
         m.start_stopped_by_host();
         let sleeper = m.clone();
@@ -254,11 +279,7 @@ impl Manager {
     pub(super) async fn load_backing_at_start(&self) -> Result<()> {
         let phase = std::time::Instant::now();
         self.load()?;
-        tracing::info!(
-            phase = "load",
-            elapsed_ms = phase.elapsed().as_millis() as u64,
-            "startup phase"
-        );
+        startup_phase("load", phase);
         let recovered: Vec<_> = self
             .inner
             .machines
@@ -273,23 +294,38 @@ impl Manager {
                 }
             })
             .collect();
+        let phase = std::time::Instant::now();
         if let Err(err) = self.inner.vmm.initialize_recovery(&recovered).await {
             self.recovery_failed("native recovery barrier", err);
+        }
+        startup_phase("initialize_recovery", phase);
+        let unsupported = self.unsupported_policy_records();
+        if !unsupported.is_empty() {
+            self.recovery_failed(
+                "gateway policy ownership",
+                anyhow!(
+                    "machines {} are not cold-born and depend on a gateway loaded policy",
+                    unsupported.join(", ")
+                ),
+            );
         }
         if self.recovery_fault().is_some() {
             return Ok(());
         }
         let phase = std::time::Instant::now();
+        let step = std::time::Instant::now();
         self.refresh_memory_host().await;
+        startup_phase("refresh_memory_host", step);
+        let step = std::time::Instant::now();
         self.recover_assigned_update_backing().await?;
+        startup_phase("recover_assigned_update_backing", step);
+        let step = std::time::Instant::now();
         self.prepare_assigned_reboot_exits().await?;
+        startup_phase("prepare_assigned_reboot_exits", step);
+        let step = std::time::Instant::now();
         self.verify_assigned_run_backing().await?;
-        self.verify_clone_artifacts();
-        tracing::info!(
-            phase = "backing recovery",
-            elapsed_ms = phase.elapsed().as_millis() as u64,
-            "startup phase"
-        );
+        startup_phase("verify_assigned_run_backing", step);
+        startup_phase("backing recovery", phase);
         Ok(())
     }
 
@@ -301,6 +337,7 @@ impl Manager {
         let recovered = async {
             let phase = std::time::Instant::now();
             let (adopted, stopped, gone) = self.recover().await?;
+            self.recover_lineages().await;
             tracing::info!(
                 phase = "adoption",
                 adopted,
@@ -346,7 +383,13 @@ impl Manager {
 
     pub(super) fn load_records(&self, read_only: bool) -> Result<()> {
         let st = &self.inner.store;
-        for rec in st.list::<NamespaceRec>(crate::store::NAMESPACES)? {
+        for mut rec in st.list::<NamespaceRec>(crate::store::NAMESPACES)? {
+            if rec.quota_version == 0 && !read_only {
+                // A record from before quota versions: a reader can only hold a version
+                // above 0, so it gets one, written as any quota write is.
+                rec.quota_version = quotas::fresh_quota_version();
+                st.put_durable(crate::store::NAMESPACES, &rec.id, &rec)?;
+            }
             let subnet = self.inner.range.subnet(rec.subnet_index).with_context(|| {
                 format!(
                     "namespace {}: widen network.range back, or remove the namespace",
@@ -360,6 +403,20 @@ impl Manager {
                 .insert(rec.id.clone(), Namespace::new(rec, subnet));
         }
         if !read_only {
+            // A record read here may be one a crash left renamed and not synced: every
+            // namespace answers about its quota only once a sync of the directory has worked.
+            if let Err(e) = st.sync_dir(crate::store::NAMESPACES) {
+                tracing::warn!(error = %format!("{e:#}"), "namespaces directory sync failed at startup");
+                let ids: Vec<_> = self
+                    .inner
+                    .namespaces
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect();
+                self.inner.quota_unsynced.lock().unwrap().extend(ids);
+            }
             self.recover_assigned_runs()?;
             self.recover_destination_assignments()?;
             self.recover_launch_transitions()?;
@@ -591,15 +648,23 @@ impl Manager {
         for gw in self.gateways_out_of_step(false) {
             let (m, namespace) = (self.clone(), gw.snapshot().namespace);
             tokio::spawn(async move {
-                if let Err(err) = m.ensure_gateway(&namespace).await {
+                if let Err(err) = m.ensure_gateway(&namespace, None).await {
                     tracing::warn!(namespace, err = %err, "gateway an adopted machine needs");
+                }
+            });
+        }
+        for gw in self.adopted_bound_gateways() {
+            let (m, namespace) = (self.clone(), gw.snapshot().namespace);
+            tokio::spawn(async move {
+                if let Err(err) = m.ensure_gateway(&namespace, None).await {
+                    tracing::warn!(namespace, err = %err, "adopted gateway policy readback");
                 }
             });
         }
     }
 
     /// Admission precedes partial-disk cleanup; closed startup work leaves its source alone.
-    async fn recover_create(&self, e: &Arc<Entry>) {
+    pub(in crate::machine) async fn recover_create(&self, e: &Arc<Entry>) {
         let scope = match self.inner.zfs.io_scope() {
             Ok(scope) => scope,
             Err(error) => {
@@ -811,9 +876,19 @@ impl Manager {
     /// Settles the machine's state once its process is gone.
     pub(super) fn watch(&self, e: &Arc<Entry>, vm: &fc::Vm) {
         let (m, e, pid, mut exited) = (self.clone(), e.clone(), vm.pid, vm.exited.clone());
+        let gateway = e
+            .rec
+            .lock()
+            .unwrap()
+            .gateway_policy
+            .is_some()
+            .then(|| vm.clone());
         tokio::spawn(async move {
             if exited.wait_for(|gone| *gone).await.is_ok() {
-                m.settle_exit(&e, pid).await;
+                match gateway.as_ref() {
+                    Some(vm) => m.settle_exact_exit(&e, pid, Some(vm)).await,
+                    None => m.settle_exit(&e, pid).await,
+                }
                 m.retire_after_exit(&e).await;
             } else {
                 tracing::warn!(
@@ -876,6 +951,14 @@ impl Manager {
             });
         }
     }
+}
+
+fn startup_phase(phase: &str, since: std::time::Instant) {
+    tracing::info!(
+        phase,
+        elapsed_ms = since.elapsed().as_millis() as u64,
+        "startup phase"
+    );
 }
 
 /// The address TCP endpoints are reported at: `ingress.advertise`, else a bind address that

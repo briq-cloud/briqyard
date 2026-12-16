@@ -11,13 +11,14 @@ async fn host_and_namespace_memory_are_different_domains() {
             memory_mb: Some(256),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();
     let machine = h.m.create_made(h.request("one")).await.unwrap();
     assert_eq!(machine.size.memory_mb, 256);
     assert_eq!(h.m.usage().0.memory_mb, 512);
-    assert_eq!(h.m.quota("t1").unwrap().used.memory_mb, 256);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.memory_mb, 256);
     assert!(matches!(
         h.m.create_made(h.request("two")).await,
         Err(MError::Quota(_))

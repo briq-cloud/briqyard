@@ -49,11 +49,18 @@ pub(super) async fn locate(st: &AppState, what: Indexed, id: &str) -> Option<Hos
             Bytes::new(),
         )
         .await;
-        if resp.status().is_success() {
-            what.index(&mut st.reg.lock().unwrap())
-                .insert(id.to_string(), h.id.clone());
-            return Some(h);
+        if !resp.status().is_success() {
+            continue;
         }
+        // What a vacated namespace left on a host that came back is not learned (ADR 0173).
+        let (_, data) = read(resp).await;
+        let mut reg = st.reg.lock().unwrap();
+        let answered: serde_json::Value = serde_json::from_slice(&data).unwrap_or_default();
+        if reg.vacated_value(&h.id, &answered) {
+            continue;
+        }
+        what.index(&mut reg).insert(id.to_string(), h.id.clone());
+        return Some(h);
     }
     None
 }
@@ -139,19 +146,33 @@ pub(super) async fn holder(
 }
 
 /// A host's memory and disk asked of it now, as its heartbeat would report them (ADR 0044).
-/// Not answering within five seconds is nothing: the heartbeat comes.
+/// Not answering within five seconds is nothing but a suspect: the heartbeat comes.
 pub(super) async fn refresh(st: &AppState, host: &HostRec) {
-    refresh_within(st, host, std::time::Duration::from_secs(5)).await;
+    if !refresh_within(st, host, std::time::Duration::from_secs(5), "read").await {
+        st.reg.lock().unwrap().mark_suspect(&host.id, "read");
+    }
 }
 
-/// `refresh`, giving the host `within` to answer.
-pub(crate) async fn refresh_within(st: &AppState, host: &HostRec, within: std::time::Duration) {
+/// `refresh`, giving the host `within` to answer. Whether it did, with any status: an answer
+/// clears the host's suspicion, `cause` being what is counted (ADR 0169). Not answering is for
+/// the caller to judge, since a bound that is short for a far host is no proof it is gone.
+pub(crate) async fn refresh_within(
+    st: &AppState,
+    host: &HostRec,
+    within: std::time::Duration,
+    cause: &'static str,
+) -> bool {
     let asked = Utc::now();
-    let status = get_json::<api::Status>(st, host, "/v1/status");
-    if let Ok(Some(s)) = tokio::time::timeout(within, status).await {
-        if let Some(h) = st.reg.lock().unwrap().hosts.get_mut(&host.id) {
+    let read = read_json::<api::Status>(st, host, "/v1/status");
+    let Ok(Read::Answered(status)) = tokio::time::timeout(within, read).await else {
+        return false;
+    };
+    let mut reg = st.reg.lock().unwrap();
+    if let Some(s) = status {
+        if let Some(h) = reg.hosts.get_mut(&host.id) {
             h.egress_siblings_v1 = s.egress_siblings_v1;
             h.named_memory_fork_v1 = s.named_memory_fork_v1;
+            h.volume_lineage_v1 = s.volume_lineage_v1;
             h.named_memory_profiles = s.named_memory_profiles;
             h.report(s.used, s.disk_free_mb, asked);
             h.boots_at_once = s.boots_at_once;
@@ -159,6 +180,8 @@ pub(crate) async fn refresh_within(st: &AppState, host: &HostRec, within: std::t
             h.memory_policy = s.memory_policy;
         }
     }
+    reg.mark_heard(&host.id, cause);
+    true
 }
 
 pub(super) async fn by_machine(
@@ -318,4 +341,34 @@ pub(super) async fn by_endpoint(
         st.save_after_host().await;
     }
     Ok(resp)
+}
+
+/// A lineage is a host resource, never indexed: the caller names its host on every call.
+pub(super) async fn by_lineage(
+    State(st): S,
+    Path(id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if !api::valid_id(&id) {
+        return err(StatusCode::BAD_REQUEST, "invalid", "invalid lineage id").into_response();
+    }
+    let host = uri
+        .query()
+        .and_then(|query| query.split('&').find_map(|part| part.strip_prefix("host=")));
+    let Some(host) = host.and_then(|id| st.reg.lock().unwrap().hosts.get(id).cloned()) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "lineage calls require a known host",
+        )
+        .into_response();
+    };
+    let path = match uri.query() {
+        Some(query) => format!("/v1/lineages/{id}?{query}"),
+        None => format!("/v1/lineages/{id}?host={}", host.id),
+    };
+    forward(&st, &host, method, &path, &headers, body).await
 }

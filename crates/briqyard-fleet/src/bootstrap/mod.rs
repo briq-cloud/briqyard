@@ -144,7 +144,7 @@ pub async fn run(st: Arc<AppState>) {
 pub fn to_install(reg: &crate::registry::Registry) -> Vec<crate::registry::HostRec> {
     reg.hosts
         .values()
-        .filter(|h| h.state == "provisioning" && !h.url.is_empty())
+        .filter(|h| h.state == "provisioning" && !h.url.is_empty() && h.enrollment_committed())
         .cloned()
         .collect()
 }

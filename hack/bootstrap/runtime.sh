@@ -170,6 +170,199 @@ Path(path).write_bytes(text.encode("utf-8"))
 PYCLASS
 }
 
+# One-time migration of the disk defaults (ADR 0155) in a candidate configuration: `root_disk_gb`
+# becomes 20 when absent or 8, and `conditions.disk_free_pct` 20 when absent. Any other value is the
+# operator's and stays. Nothing else changes; a shape it cannot edit safely is refused.
+runtime_disk_defaults() {
+  python3 - "$1" <<'PYDISK'
+from pathlib import Path
+import sys
+import yaml
+
+path = Path(sys.argv[1])
+text = path.read_bytes().decode("utf-8")
+try:
+    config = yaml.compose(text)
+    tokens = list(yaml.scan(text))
+except yaml.YAMLError:
+    raise SystemExit("cannot parse runtime configuration") from None
+if not isinstance(config, yaml.MappingNode) or config.flow_style:
+    raise SystemExit("disk defaults require a block configuration mapping")
+found = {}
+for key, value in config.value:
+    if not isinstance(key, yaml.ScalarNode):
+        raise SystemExit("runtime configuration has a complex mapping key")
+    if key.value == "<<":
+        raise SystemExit("disk defaults cannot be applied through a root merge")
+    if key.value in ("root_disk_gb", "conditions"):
+        if key.value in found:
+            raise SystemExit("duplicate " + key.value + " in configuration")
+        found[key.value] = (key, value)
+edits = []
+appended = ""
+if "root_disk_gb" not in found:
+    appended += "root_disk_gb: 20\n"
+else:
+    key, value = found["root_disk_gb"]
+    start, end = value.start_mark.index, value.end_mark.index
+    if isinstance(value, yaml.ScalarNode) and value.style is None and value.value == "8":
+        if start <= key.end_mark.index or text[start:end] != "8":
+            raise SystemExit("root_disk_gb is anchored or aliased: edit it by hand")
+        edits.append((start, end, "20"))
+if "conditions" not in found:
+    appended += "conditions:\n  disk_free_pct: 20\n"
+else:
+    key, value = found["conditions"]
+    if not isinstance(value, yaml.MappingNode) or value.flow_style or value.start_mark.index <= key.end_mark.index:
+        raise SystemExit("conditions must be a block mapping to receive disk_free_pct: edit it by hand")
+    names = []
+    for name, _ in value.value:
+        if not isinstance(name, yaml.ScalarNode) or name.value == "<<":
+            raise SystemExit("conditions has a merge or a complex key: edit disk_free_pct by hand")
+        names.append(name.value)
+    first = value.value[0][0].start_mark
+    if any(isinstance(t, (yaml.AnchorToken, yaml.AliasToken)) and key.end_mark.index <= t.start_mark.index < first.index
+           for t in tokens):
+        raise SystemExit("conditions is anchored or aliased: edit disk_free_pct by hand")
+    if "disk_free_pct" not in names:
+        line = first.index - first.column
+        edits.append((line, line, " " * first.column + "disk_free_pct: 20\n"))
+if appended:
+    end = next((t.start_mark.index for t in tokens if isinstance(t, yaml.DocumentEndToken)), len(text))
+    edits.append((end, end, ("" if end == 0 or text[end - 1] == "\n" else "\n") + appended))
+for start, end, replacement in sorted(edits, reverse=True):
+    text = text[:start] + replacement + text[end:]
+try:
+    yaml.compose(text)
+except yaml.YAMLError:
+    raise SystemExit("cannot preserve runtime configuration syntax") from None
+path.write_bytes(text.encode("utf-8"))
+PYDISK
+}
+
+# One-time migration of the init digests (ADR 0172) in a candidate configuration: a value of
+# `templates.init_ready_init_sha256` or of a `templates.sandbox_recipes[*].init_sha256` that equals the
+# digest of the init the host runs now (the file at the candidate's `init:` path, read before
+# runtime_config rewrites it) becomes <new init sha256>. Any other value is not bound to the host's init
+# and stays. The caller passes the digest of the init it installs; equal digests change nothing.
+runtime_init_digests() {
+  python3 - "$1" "$2" <<'PYINIT'
+import hashlib
+from pathlib import Path
+import re
+import sys
+import yaml
+
+path = Path(sys.argv[1])
+new = sys.argv[2]
+if not re.fullmatch(r"[0-9a-f]{64}", new):
+    raise SystemExit("invalid init digest")
+text = path.read_bytes().decode("utf-8")
+try:
+    config = yaml.compose(text)
+    tokens = list(yaml.scan(text))
+except yaml.YAMLError:
+    raise SystemExit("cannot parse runtime configuration") from None
+if not isinstance(config, yaml.MappingNode) or config.flow_style:
+    raise SystemExit("init digests require a block configuration mapping")
+NULL = "tag:yaml.org,2002:null"
+
+
+def entries(node, names, what):
+    found = {}
+    for key, value in node.value:
+        if not isinstance(key, yaml.ScalarNode):
+            raise SystemExit(what + " has a complex mapping key")
+        if key.value == "<<":
+            raise SystemExit("init digests cannot be updated through a merge in " + what)
+        if key.value in names:
+            if key.value in found:
+                raise SystemExit("duplicate " + key.value + " in configuration")
+            found[key.value] = (key, value)
+    return found
+
+
+def unaliased(after, node):
+    # A node that starts before the key or the list it sits under is an alias of an earlier one.
+    if node.start_mark.index < after:
+        raise SystemExit("an init digest is reached through an alias: edit the init digests by hand")
+    return node
+
+
+def mapping(value, what):
+    if isinstance(value, yaml.MappingNode):
+        return value
+    raise SystemExit(what + " must be a mapping")
+
+
+root = entries(config, ("init", "templates"), "runtime configuration")
+targets = []
+seen = set()
+span = (0, 0)
+if "templates" in root:
+    key, templates = root["templates"]
+    if not (isinstance(templates, yaml.ScalarNode) and templates.tag == NULL):
+        span = (key.start_mark.index, templates.end_mark.index)
+        found = entries(mapping(unaliased(key.end_mark.index, templates), "templates"), ("init_ready_init_sha256", "sandbox_recipes"), "templates")
+        if "init_ready_init_sha256" in found:
+            targets.append(found["init_ready_init_sha256"])
+        if "sandbox_recipes" in found:
+            recipes = unaliased(found["sandbox_recipes"][0].end_mark.index, found["sandbox_recipes"][1])
+            if not (isinstance(recipes, yaml.ScalarNode) and recipes.tag == NULL):
+                if not isinstance(recipes, yaml.SequenceNode):
+                    raise SystemExit("sandbox_recipes must be a list")
+                for recipe in recipes.value:
+                    if id(recipe) in seen:
+                        raise SystemExit("a sandbox recipe is aliased: edit the init digests by hand")
+                    seen.add(id(unaliased(recipes.start_mark.index, recipe)))
+                    inner = entries(mapping(recipe, "a sandbox recipe"), ("init_sha256",), "a sandbox recipe")
+                    if "init_sha256" in inner:
+                        targets.append(inner["init_sha256"])
+if targets and any(isinstance(t, (yaml.AnchorToken, yaml.AliasToken)) and span[0] <= t.start_mark.index < span[1]
+                   for t in tokens):
+    # An edit would change every place that shares the anchored text.
+    raise SystemExit("templates holds an anchor or an alias: edit the init digests by hand")
+scalars = []
+for key, value in targets:
+    if not isinstance(value, yaml.ScalarNode) or id(value) in seen or value.start_mark.index < key.end_mark.index:
+        raise SystemExit("an init digest must be an unaliased scalar: edit it by hand")
+    seen.add(id(value))
+    scalars.append((key, value))
+if not scalars:
+    sys.exit(0)
+init = root.get("init")
+try:
+    if init is None or not isinstance(init[1], yaml.ScalarNode):
+        raise ValueError
+    binary = Path(init[1].value)
+    if not binary.is_absolute() or binary.is_symlink() or not binary.is_file():
+        raise ValueError
+    old = hashlib.sha256(binary.read_bytes()).hexdigest()
+except (OSError, ValueError):
+    raise SystemExit("cannot read the init the host runs, so its recipe digests cannot be migrated") from None
+if old == new:
+    sys.exit(0)
+edits = []
+for key, value in scalars:
+    if value.value != old:
+        continue
+    start, end = value.start_mark.index, value.end_mark.index
+    shown = text[start:end]
+    if shown not in (old, "'" + old + "'", '"' + old + '"'):
+        raise SystemExit("an init digest is written in a style that cannot be edited safely: edit it by hand")
+    edits.append((start, end, shown.replace(old, new)))
+if not edits:
+    sys.exit(0)
+for start, end, replacement in sorted(edits, reverse=True):
+    text = text[:start] + replacement + text[end:]
+try:
+    yaml.compose(text)
+except yaml.YAMLError:
+    raise SystemExit("cannot preserve runtime configuration syntax") from None
+path.write_bytes(text.encode("utf-8"))
+PYINIT
+}
+
 runtime_kernel() {
   python3 - "$1" <<'PYKERNEL'
 from pathlib import Path

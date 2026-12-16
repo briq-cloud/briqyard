@@ -4,6 +4,23 @@ use super::*;
 use api::execution::{admission::Journal, ResourceSet, Target, MAX_RESOURCES};
 use std::collections::BTreeSet;
 
+/// The refusal of an exec's admission. A full journal is the operator's to act on, so it is
+/// the one cause that is logged (ADR 0168).
+pub(super) fn admission_refused(error: api::execution::admission::Error) -> MError {
+    if matches!(error, api::execution::admission::Error::Full) {
+        tracing::error!(target: "execution_journal", diagnostic = "execution_journal", stage = "admission", "execution journal full");
+    }
+    MError::Conflict("execution admission refused; query status".into())
+}
+
+/// Warns, after an exec's commits, while the journal is at or above 75 % of a cap even after
+/// retirement (ADR 0168).
+pub(super) fn warn_journal_capacity(journal: &Journal) {
+    if let Some(percent) = journal.capacity_warning() {
+        tracing::warn!(target: "execution_journal", diagnostic = "execution_journal", percent, "execution journal near capacity after retirement");
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ExecutionResourceScope<'a> {
     pub primary: &'a Target,

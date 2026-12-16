@@ -48,6 +48,29 @@ pub(super) struct Proc {
 
 type Attachment = (String, String, Option<nft::Policy>);
 
+/// What the mock gateway's helper does with one challenge: its output, how it exits, and the
+/// signals a test uses to hold the answer while the world changes under it.
+#[derive(Clone, Default)]
+pub(super) struct PolicyReply {
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+    pub(super) code: i32,
+    pub(super) timed_out: bool,
+    /// Notified when the command is received.
+    pub(super) arrived: Option<Arc<tokio::sync::Notify>>,
+    /// The answer waits for this before it is sent.
+    pub(super) wait: Option<Arc<tokio::sync::Notify>>,
+}
+
+pub(super) type PolicyHook = Arc<dyn Fn(&str, u32) -> PolicyReply + Send + Sync>;
+
+#[derive(Clone, Copy)]
+pub(super) enum CheckedKill {
+    Exit,
+    Refuse,
+    CloseWithoutExit,
+}
+
 /// The host behind the manager, running nothing: a boot makes a `Proc` under a fresh
 /// pid, the guest answers as `boots` says, TAPs are a set of names, and every call is
 /// recorded, one line each, the way the fake `zfs` records its own. Cgroups and the
@@ -66,6 +89,10 @@ pub(super) struct Mock {
     pub(super) calls: Mutex<Vec<String>>,
     /// Policy calls fail, as an `nft` that refuses its input.
     pub(super) refuse_policies: AtomicBool,
+    /// Refuses `activate_quarantined`.
+    pub(super) refuse_activation: AtomicBool,
+    /// Runs as `activate_quarantined` brings a TAP up, to read what the daemon holds then.
+    pub(super) activation_probe: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub(super) refuse_clear: AtomicBool,
     pub(super) refuse_clear_ip: Mutex<Option<String>>,
     pub(super) refuse_count_ip: Mutex<Option<String>>,
@@ -76,6 +103,8 @@ pub(super) struct Mock {
     pub(super) network_arrived: std::sync::atomic::AtomicUsize,
     pub(super) cleared_ips: Mutex<Vec<String>>,
     pub(super) attachments: Mutex<HashMap<String, Attachment>>,
+    pub(super) egress_counters: Mutex<BTreeMap<u32, (u64, u64)>>,
+    pub(super) refuse_detach: AtomicBool,
     /// No guest port accepts: `wait_port` answers only at its deadline.
     pub(super) silent_ports: AtomicBool,
     /// Each machine's cgroup; none without an entry.
@@ -99,6 +128,15 @@ pub(super) struct Mock {
     pub(super) exec_takes: Mutex<Duration>,
     pub(super) execs_now: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) execs_most: std::sync::atomic::AtomicUsize,
+    /// What a gateway's loaded-policy helper answers a challenge (ADR 0143); none: the image has
+    /// no such helper and the command fails as a missing program does.
+    pub(super) policy_reply: Mutex<Option<PolicyHook>>,
+    /// The gateway addresses whose bridge gate is closed.
+    pub(super) gates: Mutex<std::collections::BTreeSet<String>>,
+    pub(super) refuse_gate: AtomicBool,
+    pub(super) refuse_open_gate: AtomicBool,
+    pub(super) refuse_close_gate: AtomicBool,
+    pub(super) checked_kill: Mutex<CheckedKill>,
     /// The ports of an address a TCP probe finds closed; every other one accepts.
     pub(super) closed: Mutex<std::collections::HashSet<(Ipv4Addr, u16)>>,
     /// When each TCP probe and exec began, on the runtime's clock.
@@ -176,6 +214,8 @@ impl Mock {
             taps: Mutex::new(Default::default()),
             calls: Mutex::new(Vec::new()),
             refuse_policies: AtomicBool::new(false),
+            refuse_activation: AtomicBool::new(false),
+            activation_probe: Mutex::new(None),
             refuse_clear: AtomicBool::new(false),
             refuse_clear_ip: Mutex::new(None),
             refuse_count_ip: Mutex::new(None),
@@ -185,6 +225,8 @@ impl Mock {
             network_arrived: std::sync::atomic::AtomicUsize::new(0),
             cleared_ips: Mutex::new(Vec::new()),
             attachments: Mutex::new(HashMap::new()),
+            egress_counters: Default::default(),
+            refuse_detach: AtomicBool::new(false),
             silent_ports: AtomicBool::new(false),
             orphans: Default::default(),
             cgroups: Mutex::new(HashMap::new()),
@@ -201,6 +243,12 @@ impl Mock {
             exec_takes: Mutex::new(Duration::ZERO),
             execs_now: Default::default(),
             execs_most: Default::default(),
+            policy_reply: Mutex::new(None),
+            gates: Mutex::new(Default::default()),
+            refuse_gate: AtomicBool::new(false),
+            refuse_open_gate: AtomicBool::new(false),
+            refuse_close_gate: AtomicBool::new(false),
+            checked_kill: Mutex::new(CheckedKill::Exit),
             closed: Mutex::new(Default::default()),
             probed: Mutex::new(Vec::new()),
             http_codes: Mutex::new(HashMap::new()),
@@ -847,8 +895,23 @@ impl fc::Vmm for Mock {
     }
 
     fn kill_checked(&self, vm: &fc::Vm) -> Result<()> {
-        // The synthetic factory's unreused PID is its explicit incarnation handle.
-        self.kill(vm.pid);
+        let mode = *self.checked_kill.lock().unwrap();
+        let mut procs = self.procs.lock().unwrap();
+        let process = procs
+            .iter_mut()
+            .find(|p| p.pid == vm.pid && Some(&p.incarnation) == vm.incarnation.as_ref())
+            .context("mock exact VMM ownership not found")?;
+        match mode {
+            CheckedKill::Exit => {
+                self.record(format!("kill {}", vm.pid));
+                process.exit = None;
+                process.exited.send_replace(true);
+            }
+            CheckedKill::Refuse => anyhow::bail!("mock exact kill refused"),
+            CheckedKill::CloseWithoutExit => {
+                process.exited = tokio::sync::watch::channel(false).0;
+            }
+        }
         Ok(())
     }
 
@@ -962,8 +1025,18 @@ impl host::Net for Mock {
         bridge: &str,
         ip: &str,
         _policy: Option<&nft::Policy>,
+        egress_tag: Option<u32>,
     ) -> Result<()> {
         self.record(format!("activate_quarantined {machine} {bridge} {ip}"));
+        if let Some(probe) = self.activation_probe.lock().unwrap().as_ref() {
+            probe();
+        }
+        if self.refuse_activation.load(Relaxed) {
+            anyhow::bail!("synthetic activation refusal");
+        }
+        if let Some(tag) = egress_tag {
+            self.egress_counters.lock().unwrap().insert(tag, (0, 0));
+        }
         Ok(())
     }
     async fn ensure_bridge(&self, s: &Subnet) -> Result<String> {
@@ -996,6 +1069,7 @@ impl host::Net for Mock {
         old: Option<&nft::Policy>,
         new: Option<&nft::Policy>,
         new_owner: bool,
+        egress_tag: Option<u32>,
     ) -> Result<String> {
         let tap = self.ensure_tap(machine, bridge, ip).await?;
         self.attachments.lock().unwrap().remove(machine);
@@ -1012,6 +1086,10 @@ impl host::Net for Mock {
             .lock()
             .unwrap()
             .insert(machine.into(), (bridge.into(), ip.into(), new.cloned()));
+        if let Some(tag) = egress_tag {
+            self.egress_counters.lock().unwrap().insert(tag, (0, 0));
+        }
+        self.wait_network("attached", ip).await;
         Ok(tap)
     }
     async fn detach(
@@ -1020,12 +1098,47 @@ impl host::Net for Mock {
         _bridge: &str,
         ip: &str,
         policy: Option<&nft::Policy>,
+        egress_tag: Option<u32>,
     ) -> Result<()> {
         self.delete_tap(machine, ip).await?;
+        anyhow::ensure!(
+            !self.refuse_detach.load(Relaxed),
+            "synthetic network revocation refusal"
+        );
         if let Some(policy) = policy {
             self.unset_policy(policy).await?;
         }
         self.attachments.lock().unwrap().remove(machine);
+        if let Some(tag) = egress_tag {
+            self.egress_counters.lock().unwrap().remove(&tag);
+        }
+        Ok(())
+    }
+    async fn gateway_gate(&self, ip: &str, closed: bool) -> Result<()> {
+        self.record(format!(
+            "gateway_gate {ip} {}",
+            if closed { "closed" } else { "open" }
+        ));
+        let (before, after) = if closed {
+            ("gate_close_before", "gate_close_after")
+        } else {
+            ("gate_open_before", "gate_open_after")
+        };
+        self.wait_network(before, ip).await;
+        if self.refuse_gate.load(Relaxed)
+            || (closed && self.refuse_close_gate.load(Relaxed))
+            || (!closed && self.refuse_open_gate.load(Relaxed))
+        {
+            anyhow::bail!("gateway gate refused");
+        }
+        {
+            let mut gates = self.gates.lock().unwrap();
+            match closed {
+                true => gates.insert(ip.into()),
+                false => gates.remove(ip),
+            };
+        }
+        self.wait_network(after, ip).await;
         Ok(())
     }
     async fn clear_connections(&self, ip: &str) -> Result<()> {
@@ -1049,6 +1162,7 @@ impl host::Net for Mock {
     }
 
     async fn set_policy(&self, p: &nft::Policy) -> Result<()> {
+        self.wait_network("set_policy", p.ip()).await;
         self.policy_call(format!("set_policy {}", policy_line(p)))
     }
 
@@ -1057,6 +1171,7 @@ impl host::Net for Mock {
     }
 
     async fn swap_policy(&self, old: &nft::Policy, new: &nft::Policy) -> Result<()> {
+        self.wait_network("swap_policy", new.ip()).await;
         let (old, new) = (policy_line(old), policy_line(new));
         self.policy_call(format!("swap_policy {old} -> {new}"))
     }
@@ -1083,6 +1198,7 @@ impl host::Net for Mock {
     }
 
     async fn counters(&self) -> Result<HashMap<String, nft::Counters>> {
+        self.wait_network("counters", "*").await;
         Ok(self.counted.lock().unwrap().clone().into_iter().collect())
     }
 

@@ -132,6 +132,8 @@ briqyard host add <ssh address> --address <API address> --region <region>
 briqyard host upgrade <id> --release <version or URL>   # its machines keep running
 ```
 
+To bootstrap without ordinary placement, see [initially withdrawn host enrollment](docs/FLEET-OPERATIONS.md#enroll-a-host-with-placement-withdrawn-adr-0166).
+
 Or let a server join on its own: `briqyard host token create --address <server IP>`, then on the server `curl -fsSL --proto '=https' --proto-redir '=https' https://<fleet>/install.sh | FLEET_URL=https://<fleet> JOIN_TOKEN=<token> sh`.
 
 Step by step, with every option, a fleet and a Mac for development: [docs/INSTALL.md](docs/INSTALL.md).

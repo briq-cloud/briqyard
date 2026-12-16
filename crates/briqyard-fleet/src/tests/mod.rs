@@ -33,12 +33,14 @@ fn fleet_at(mut cfg: config::Config, dir: tempfile::TempDir, state_path: PathBuf
         policy: Policy {
             require_egress_siblings: false,
             require_named_memory: false,
+            require_volume_lineage: false,
             named_memory_profile: "init-ready-v1".into(),
             runtime_class: String::new(),
             fill_ceiling: cfg.placement.fill_ceiling,
             down_after: Duration::seconds(cfg.placement.down_after_sec as i64),
             admission_hold: Duration::seconds(cfg.placement.admission_hold_sec as i64),
             spill_waves: cfg.placement.spill_waves,
+            vacate_window: Duration::seconds(cfg.placement.vacate_window_sec as i64),
         },
         cfg,
         reg: RegLock::new(reg),
@@ -47,11 +49,13 @@ fn fleet_at(mut cfg: config::Config, dir: tempfile::TempDir, state_path: PathBuf
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap(),
+        http_stream: reqwest::Client::new(),
         pinned: Mutex::new(HashMap::new()),
         upgrade: Default::default(),
         backup,
         key_turn: Default::default(),
         list_timeout: LIST_TIMEOUT,
+        answer_timeout: ANSWER_TIMEOUT,
         restores: Default::default(),
         refusals: Default::default(),
         spills: Default::default(),
@@ -87,6 +91,10 @@ fn seed(st: &AppState, id: &str, cap: u32, used: u32, machines: usize, namespace
     };
     h.machines = machines;
     h.namespaces = namespaces.iter().map(|t| t.to_string()).collect();
+    h.retirement_observation = Some(registry::RetirementObservation {
+        started: std::time::Instant::now(),
+        empty: machines == 0 && namespaces.is_empty(),
+    });
     let mut reg = st.reg.lock().unwrap();
     reg.heartbeat(h, now);
 }
@@ -242,8 +250,12 @@ mod backups;
 mod classes;
 mod daemon;
 mod endpoints;
+mod enrollment;
+mod enrollment_create;
+mod enrollment_guest;
 mod events;
 mod files;
+mod gateway_policy;
 mod hosts;
 mod join;
 mod join_trust;
@@ -253,14 +265,18 @@ mod metrics;
 mod observation;
 mod placement;
 mod placement_admission;
+mod placement_lineage;
 mod placement_seed_spill;
 mod placement_spill;
+mod placement_suspect;
 mod regions;
 mod retention;
+mod retirement;
 mod sessions;
 mod siblings;
 mod templates;
 mod tls;
+mod vacate;
 mod warm;
 
 use daemon::*;

@@ -47,6 +47,24 @@ impl Manager {
         }
     }
 
+    pub(in crate::machine) async fn retry_lineage_tidies(&self) {
+        let work: Vec<String> = self
+            .inner
+            .lineages
+            .lock()
+            .unwrap()
+            .pending_tidy
+            .iter()
+            .cloned()
+            .collect();
+        for id in work {
+            self.inner.lineages.lock().unwrap().pending_tidy.remove(&id);
+            if let Err(error) = self.tidy_lineage(&id).await {
+                self.defer_lineage_tidy(&id, &error);
+            }
+        }
+    }
+
     pub(super) async fn tick(&self) {
         let now = Utc::now();
         let pending: Vec<_> = self
@@ -143,6 +161,7 @@ impl Manager {
                 tracing::warn!(machine = id, err = %err, "resume destroy");
             }
         }
+        self.retry_lineage_tidies().await;
         self.warm_step().await;
         // Detached: they run past this tick.
         drop(self.backup_step(now));

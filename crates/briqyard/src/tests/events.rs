@@ -42,6 +42,7 @@ fn events_and_describe_parse() {
             machine,
             since,
             watch,
+            ..
         } => {
             assert_eq!(
                 (namespace.as_deref(), machine.as_deref(), since.as_deref()),
@@ -51,10 +52,21 @@ fn events_and_describe_parse() {
         }
         _ => panic!("not events"),
     }
+    match parse(&["events", "--reason", "started,stopped", "--host", "h1"]).cmd {
+        Cmd::Events { reason, host, .. } => {
+            assert_eq!(
+                (reason.as_deref(), host.as_deref()),
+                (Some("started,stopped"), Some("h1"))
+            );
+        }
+        _ => panic!("not events"),
+    }
     match parse(&["events"]).cmd {
         Cmd::Events {
             namespace: None,
             machine: None,
+            reason: None,
+            host: None,
             since: None,
             watch: false,
         } => {}
@@ -69,10 +81,19 @@ fn events_and_describe_parse() {
         ErrorKind::MissingRequiredArgument
     );
     // The paths, and a cursor added to either.
-    assert_eq!(events_path(None, None, false), "/v1/events");
+    assert_eq!(events_path(None, None, None, None, false), "/v1/events");
     assert_eq!(
-        events_path(Some("t1"), Some("m1"), true),
+        events_path(Some("t1"), Some("m1"), None, None, true),
         "/v1/events?namespace=t1&machine=m1&watch=true"
+    );
+    assert_eq!(
+        events_path(None, None, Some("egress_signal,started"), Some("h1"), false),
+        "/v1/events?reason=egress_signal%2Cstarted&host=h1"
+    );
+    // A value is a value, whatever it holds.
+    assert_eq!(
+        events_path(None, None, Some("a&host=x#y"), Some("h 1"), false),
+        "/v1/events?reason=a%26host%3Dx%23y&host=h+1"
     );
     assert_eq!(with_since("/v1/events", "4"), "/v1/events?since=4");
     assert_eq!(
@@ -164,6 +185,7 @@ fn describe_shows_the_machine_then_its_events() {
         volume: Some(api::VolumeSpec {
             size_gb: 2,
             mount: "/data".into(),
+            from: None,
         }),
         sleep: "30m".into(),
         backup: Some(api::BackupPolicy {
@@ -176,6 +198,7 @@ fn describe_shows_the_machine_then_its_events() {
             mode: "via".into(),
             via: Some("gateway".into()),
             siblings: false,
+            gateway_policy: None,
         },
         endpoints: vec![
             api::Endpoint {
@@ -279,7 +302,7 @@ fn describe_shows_the_machine_then_its_events() {
             "               liveness exec test -f /tmp/alive, every 10 s: not run yet",
             "IP:            10.64.1.2",
             "Size:          1 vCPU, 256 MB",
-            "CPU limit:     1000m",
+            "CPU reserved:  1000m",
             "Volume:        2 GB at /data",
             "Disk limits:   32MB/s 4000io each, 10s burst",
             "Egress:        via:gateway",

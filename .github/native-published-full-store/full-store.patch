@@ -1,0 +1,78 @@
+--- a/hack/scoped-execution-native.sh
++++ b/hack/scoped-execution-native.sh
+@@ -5,7 +5,7 @@
+ set -euo pipefail
+ MODE=${1:-full}
+ AUTHORITY_BINARY=${2:-/usr/local/bin/briqyard-fleet}
+-case "$MODE" in full|standalone) ;; *) echo 'invalid scoped fixture mode' >&2; exit 2 ;; esac
++case "$MODE" in full) ;; *) echo 'invalid scoped fixture mode' >&2; exit 2 ;; esac
+ [ -x "$AUTHORITY_BINARY" ] || { echo 'authority binary unavailable' >&2; exit 2; }
+ [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || { echo 'requires a disposable GitHub-hosted runner' >&2; exit 2; }
+ [ "$(uname -s)" = Linux ] && [ -c /dev/kvm ] || { echo 'requires Linux KVM' >&2; exit 2; }
+@@ -13,12 +13,6 @@
+ cd "$ROOT"
+ TARGET=${CARGO_TARGET_DIR:-$ROOT/target}
+ DRIVER=$TARGET/release/scoped-execution-native
+-FLEET_TEST_PATH=$TARGET/scoped-native-fleet-test
+-if [ "$MODE" = full ]; then
+-  [ -f "$FLEET_TEST_PATH" ] || { echo 'build the native fleet test receipt first' >&2; exit 2; }
+-  FLEET_TEST=$(cat "$FLEET_TEST_PATH")
+-  [ -x "$FLEET_TEST" ] || { echo 'native fleet test binary unavailable' >&2; exit 2; }
+-fi
+ [ -x "$DRIVER" ] || { echo 'build scoped-execution-native first' >&2; exit 2; }
+ export BRIQYARD_URL=http://127.0.0.1:7420
+ # No arbitrary endpoint overrides: this fixture owns the disposable local host.
+@@ -109,6 +103,8 @@
+         admission = 'idle-2' if i == 0 else f'legacy-{i}'
+         target = dict(host=host_id, machine=f'm_gone_{i}', namespace='gone', run='old', placement='old')
+         record = dict(admission=admission, targets=[target], expires_at_ms=1)
++        if i == 4094:
++            record['expires_at_ms'] = int(__import__('time').time() * 1000) + 1800000
+         if i == 4095:
+             record['operation_envelope_ms'] = 80000
+         with (receipts / f'{admission}.json').open('x') as f:
+@@ -139,33 +135,16 @@
+ M=$(briqyard machine run --namespace "$T" --name primary --image alpine:3.20 --memory 128 --egress via:gateway+siblings -l briq_id=native-primary -l "team=$T" -- sleep 3600 | jq -er .id)
+ PHASE=sibling
+ S=$(briqyard machine run --namespace "$T" --name sibling --image alpine:3.20 --memory 128 -l briq_id=native-sibling -l "team=$T" -- sleep 3600 | jq -er .id)
++PHASE=verify_published_execution
++AUTHORITY_CHILD=$(sudo cat "$D/authority.pid")
++bash "${QUAL_VERIFY_EXEC:?}" "$AUTHORITY_CHILD" "$M" "$S"
++STORE=/var/lib/briqyard/state/execution-idle-protection
++sudo python3 "${QUAL_VERIFY:?}" snapshot "$STORE" > "${QUAL_WORK:?}/before.json"
++python3 "$QUAL_VERIFY" full "$QUAL_WORK/before.json"
+ PHASE=scoped_dispatch
+ sudo "$DRIVER" run "$D" "$T" "$M" "$S"
+-if [ "$MODE" = standalone ]; then
+-  PHASE=authority_binding
+-  # The safe projection is intentionally written by the runner, not by sudo.
+-  # shellcheck disable=SC2024
+-  sudo python3 hack/native-mixed-authority.py authority "${3:?binding input}" "$D" "$DRIVER" > "${4:?binding output}"
+-  printf 'scoped native: standalone authority contract passed; callback service not exercised\n'
+-  exit 0
+-fi
+-
+-# The fixture uses the production Service constructor with its explicitly configured
+-# callback. The preceding standalone authority has no callback and remains legacy.
+-PHASE=legacy_authority_stop
+-AUTHORITY_CHILD=$(sudo cat "$D/authority.pid")
+-[[ "$AUTHORITY_CHILD" =~ ^[0-9]+$ ]] || exit 1
+-sudo kill -TERM "$AUTHORITY_CHILD"
+-wait "$AUTHORITY_PID"
+-AUTHORITY_PID=
+-PHASE=renewable_service_callback_guest
+-sudo env RUNNER_ENVIRONMENT=github-hosted BRIQYARD_NATIVE_DIRECTORY="$D" \
+-  BRIQYARD_NATIVE_DRIVER="$DRIVER" BRIQYARD_NATIVE_NAMESPACE="$T" \
+-  BRIQYARD_NATIVE_MACHINE="$M" BRIQYARD_NATIVE_SIBLING="$S" \
+-  bash -c 'umask 077; exec timeout 210 "$1" --ignored --exact execution_service::native::renewable_service_callback_host_guest --nocapture 2> "$2/callback-diagnostics.jsonl"' _ "$FLEET_TEST" "$D"
+-PHASE=renewable_side_effects
+-[ "$(briqyard machine exec "$M" -- wc -l /tmp/scoped-renewable-counter | awk '{print $1}')" = 3 ]
+-PHASE=host_regressions
+-cargo test --release --locked -p briqyardd active_commit_cannot_reconstruct_expired_initial_monotonic_authority -- --exact guestc::active_lease::tests::active_commit_cannot_reconstruct_expired_initial_monotonic_authority
+-cargo test --release --locked -p briqyardd terminal_owner_remains_distinct_from_abandoned_until_finish_fsync -- --exact guestc::active_operations::tests::terminal_owner_remains_distinct_from_abandoned_until_finish_fsync
+-printf 'scoped native: renewable Service callback/guest and host regression qualification passed\n'
++PHASE=verify_retirement
++bash "$QUAL_VERIFY_EXEC" "$AUTHORITY_CHILD" "$M" "$S"
++sudo python3 "$QUAL_VERIFY" snapshot "$STORE" > "$QUAL_WORK/after.json"
++python3 "$QUAL_VERIFY" retirement "$QUAL_WORK/before.json" "$QUAL_WORK/after.json" > "$QUAL_WORK/retirement.json"
++printf 'scoped native: published authority completed; rebuilt callback not exercised\n'

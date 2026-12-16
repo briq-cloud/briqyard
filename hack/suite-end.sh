@@ -8,6 +8,12 @@
 #                                       suite_summary says so, with a status that is not 0
 SKIPPED=
 SUITE_DONE=
+require_enrollment_cleanup() {
+  if [[ ${RUNNER_ENVIRONMENT:-} = github-hosted && ! ${BRIQYARD_NATIVE_ENROLLMENT_QUALIFIED:-} =~ ^owned-v1:[0-9a-f]{32}$ ]]; then
+    echo "The disposable two-host harness must qualify and clean up its enrollment guests before this suite" >&2
+    exit 2
+  fi
+}
 skip() { SKIPPED="${SKIPPED:+$SKIPPED; }$1"; echo "  skipped: $1"; }
 suite_summary() {
   SUITE_DONE=1

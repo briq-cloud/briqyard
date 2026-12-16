@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(crate) mod request_body;
+
 /// A host that stopped answering is not asked: its machines are unreachable until it is back.
 pub(super) fn down(host: &HostRec) -> Option<Response> {
     (host.state == "down").then(|| {
@@ -13,6 +15,7 @@ pub(super) fn down(host: &HostRec) -> Option<Response> {
                 host.id
             ),
         )
+        .with_fields(serde_json::json!({ "host": host.id }))
         .into_response()
     })
 }
@@ -26,13 +29,116 @@ pub(super) fn to_host(
     path: &str,
     headers: &HeaderMap,
 ) -> Result<reqwest::RequestBuilder, Refusal> {
+    to_host_over(st, host, Link::Control, method, path, headers)
+}
+
+/// `to_host` for a stream (a session, a watch, a file transfer): a connection whose peer may
+/// stop reading for a while without being gone.
+pub(super) fn to_host_streaming(
+    st: &AppState,
+    host: &HostRec,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<reqwest::RequestBuilder, Refusal> {
+    to_host_over(st, host, Link::Stream, method, path, headers)
+}
+
+fn to_host_over(
+    st: &AppState,
+    host: &HostRec,
+    link: Link,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<reqwest::RequestBuilder, Refusal> {
+    let client = if host.withdrawn() {
+        st.client_without_redirects_over(host, link)
+    } else {
+        st.client_over(host, link)
+    };
+    request_on(client, host, method, HostRoute::Forward(path), headers)
+}
+
+pub(super) enum HostRoute<'a> {
+    Forward(&'a str),
+    EnrollmentCreate,
+}
+
+fn existing_operation(method: &Method, route: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return true;
+    }
+    let parts: Vec<_> = route.split('/').collect();
+    match parts.as_slice() {
+        ["", "v1", "machines", id, tail @ ..] if api::valid_id(id) => match method.as_str() {
+            "PATCH" => tail.is_empty(),
+            "DELETE" => matches!(tail, [] | ["snapshots" | "backups", _]),
+            "PUT" => matches!(tail, ["files"] | ["files", "content"]),
+            "POST" => matches!(
+                tail,
+                ["start"
+                    | "stop"
+                    | "wake"
+                    | "restart"
+                    | "move"
+                    | "touch"
+                    | "wait"
+                    | "exec"
+                    | "stopped-update"
+                    | "backups"
+                    | "snapshots"
+                    | "endpoints"]
+                    | ["snapshots", _, "restore"]
+            ),
+            _ => false,
+        },
+        ["", "v1", "endpoints", id] => method == Method::DELETE && api::valid_id(id),
+        ["", "v1", "namespaces" | "tenants", id, tail @ ..] if api::valid_id(id) => {
+            (method == Method::DELETE && matches!(tail, [] | ["gateway"] | ["warm-pools", _]))
+                || (method == Method::POST && tail == ["gateway", "policy-status"])
+        }
+        ["", "v1", "sandbox-requests", "lookup"] => method == Method::POST,
+        _ => false,
+    }
+}
+
+pub(super) fn request_on(
+    client: reqwest::Result<reqwest::Client>,
+    host: &HostRec,
+    method: Method,
+    route: HostRoute<'_>,
+    headers: &HeaderMap,
+) -> Result<reqwest::RequestBuilder, Refusal> {
+    let path = match route {
+        HostRoute::Forward(path) => path,
+        HostRoute::EnrollmentCreate => "/v1/machines",
+    };
     let url = format!("{}{}", host.url.trim_end_matches('/'), path);
-    let client = st.client(host).map_err(|e| {
+    if host.withdrawn() {
+        let raw = path.split_once('?').map_or(path, |(route, _)| route);
+        let target = reqwest::Url::parse(&url).ok();
+        if target
+            .as_ref()
+            .is_none_or(|u| u.path() != raw || u.fragment().is_some())
+        {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "noncanonical host route",
+            ));
+        }
+        if matches!(route, HostRoute::Forward(_)) && !existing_operation(&method, raw) {
+            return Err(enrollment::held());
+        }
+    }
+    let client = client.map_err(|e| {
         err(
             StatusCode::BAD_GATEWAY,
             "host_unreachable",
             format!("host {}: a client for its certificate: {e}", host.id),
         )
+        .with_fields(serde_json::json!({ "host": host.id }))
     })?;
     let mut req = client.request(method, &url);
     for h in [header::CONTENT_TYPE, header::IF_MATCH] {
@@ -54,26 +160,271 @@ pub(super) async fn forward(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    forward_with(st, host, method, path, headers, body, None).await
+}
+
+pub(super) async fn forward_with(
+    st: &AppState,
+    host: &HostRec,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    needs: Option<request_body::Capabilities>,
+) -> Response {
     if let Some(refused) = down(host) {
         return refused;
     }
-    if matches!(method, Method::POST | Method::PATCH)
-        && path.starts_with("/v1/machines")
-        && serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .is_some_and(|doc| doc["egress"]["siblings"] == true)
+    let needs = match needs
+        .map(Ok)
+        .unwrap_or_else(|| request_body::capabilities(&method, path, &body))
     {
+        Ok(needs) => needs,
+        Err(refused) => return refused.into_response(),
+    };
+    if needs.siblings {
         if let Err(refusal) = require_siblings(host) {
             return refusal.into_response();
         }
     }
+    if needs.gateway_policy {
+        if let Err(refusal) = require_gateway_policy(st, host).await {
+            return refusal.into_response();
+        }
+    }
+    let bound = answer_bound(st.answer_timeout, &method, path);
     let req = match to_host(st, host, method, path, headers) {
         Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
         Err(refused) => return refused.into_response(),
     };
-    match req.send().await {
-        Ok(resp) => relay(resp, host).await,
-        Err(e) => unreachable_host(host, e),
+    send_bounded(st, host, req, bound).await
+}
+
+/// Sends `req`, giving the host `bound` to start answering. A host that cannot be connected to or
+/// stays silent past the bound is unreachable, and a suspect for placement (ADR 0169); any
+/// answer clears the suspicion.
+async fn send_bounded(
+    st: &AppState,
+    host: &HostRec,
+    req: reqwest::RequestBuilder,
+    bound: std::time::Duration,
+) -> Response {
+    let sent = tokio::time::timeout(bound, req.send()).await;
+    note_reached(st, host, sent.as_ref().ok());
+    match sent {
+        Ok(Ok(resp)) => relay(resp, host).await,
+        Ok(Err(e)) => unreachable_host(host, e),
+        Err(_) => unanswered(host, bound),
+    }
+}
+
+/// Whether a failed send is the host's doing: its connection failed, broke or was closed by the
+/// kernel after unacknowledged data (`TCP_USER_TIMEOUT`, keep-alive: reqwest calls that a timeout
+/// too), a certificate was refused. Not the caller's (a body stream that failed: an upload cut
+/// short), not our own cap on a long call (`FORWARD_TIMEOUT`, a transfer's: a reqwest timeout with
+/// no socket error under it), not a request we could not build.
+pub(super) fn host_fault(e: &reqwest::Error) -> bool {
+    use std::io::ErrorKind::*;
+    if e.is_builder() || e.is_redirect() {
+        return false;
+    }
+    let mut socket = false;
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        if cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(|h| h.is_user())
+        {
+            return false;
+        }
+        socket |= cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                TimedOut
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | BrokenPipe
+                    | HostUnreachable
+                    | NetworkUnreachable
+            )
+        });
+        source = cause.source();
+    }
+    socket || e.is_connect() || !e.is_timeout()
+}
+
+/// Records what a send to `host` came to: `None` is no answer within its bound. A host that
+/// answers, with any status, is reachable; one that is at fault in a failed send is not.
+pub(super) fn note_reached(
+    st: &AppState,
+    host: &HostRec,
+    sent: Option<&Result<reqwest::Response, reqwest::Error>>,
+) {
+    let reachable = match sent {
+        Some(Ok(_)) => Some(true),
+        Some(Err(e)) => host_fault(e).then_some(false),
+        None => Some(false),
+    };
+    let mut reg = st.reg.lock().unwrap();
+    match reachable {
+        Some(true) => reg.mark_heard(&host.id, "forward"),
+        Some(false) => reg.mark_suspect(&host.id, "forward"),
+        None => {}
+    }
+}
+
+/// How long a host is given to start answering a forwarded call (its response headers). A read
+/// every supported daemon answers from memory gets `prompt` (`AppState::answer_timeout`). A wait
+/// declares its own deadline (`timeout`, 600 s at most) and gets it with a margin. Any other call
+/// may run as long as `FORWARD_TIMEOUT`: a create answers at once on a host of ADR 0048 but blocks
+/// for the pull, the disks and the boot on an older one, and an exec first wakes the machine, as
+/// long as the host's `boot_timeout_sec` and its boot queue allow. A host that vanished under
+/// those is found by the connection (`client_builder`), not by waiting for headers.
+pub(super) fn answer_bound(
+    prompt: std::time::Duration,
+    method: &Method,
+    path: &str,
+) -> std::time::Duration {
+    const WAIT_MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
+    const WAIT_DEFAULT_SEC: u64 = 60;
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let parts: Vec<&str> = route.split('/').collect();
+    match (method.as_str(), parts.as_slice()) {
+        ("POST", ["", "v1", "machines", _, "wait"]) => {
+            let sec = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("timeout="))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(WAIT_DEFAULT_SEC);
+            (std::time::Duration::from_secs(sec) + WAIT_MARGIN).min(FORWARD_TIMEOUT)
+        }
+        ("GET", [.., "files" | "content" | "logs" | "exec"]) => FORWARD_TIMEOUT,
+        ("GET", _) => prompt,
+        _ => FORWARD_TIMEOUT,
+    }
+}
+
+/// What a namespace PUT sends the host: the caller's bytes as they came (a gateway's, read by
+/// `forward` for the fields that need a capability), or the body of a conditional quota write,
+/// which the host validates and which meets none of that sniffing.
+pub(super) enum Outgoing {
+    Raw(Bytes),
+    QuotaAt(u64, Bytes),
+}
+
+/// A conditional quota `PUT` to a host (ADR 0161): the caller's body as it came, as JSON, to the
+/// route of its version, after the host's own word that it takes versions.
+pub(super) async fn forward_quota_at(
+    st: &AppState,
+    host: &HostRec,
+    path: &str,
+    body: Bytes,
+) -> Response {
+    if let Some(refused) = down(host) {
+        return refused;
+    }
+    if let Err(refusal) = require_quota_version(st, host).await {
+        return refusal.into_response();
+    }
+    let client = st.client_without_redirects(host);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    let req = match request_on(
+        client,
+        host,
+        Method::PUT,
+        HostRoute::Forward(path),
+        &headers,
+    ) {
+        Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
+        Err(refused) => return refused.into_response(),
+    };
+    send_bounded(st, host, req, FORWARD_TIMEOUT).await
+}
+
+/// What a host's answer to the conditional route says about the route.
+#[derive(Debug, PartialEq)]
+pub(super) enum QuotaRoute {
+    /// An answer of the API: the route is there, whatever it refused.
+    Known,
+    /// An unknown route: a 404 or 405 that is empty or is no JSON (a router's own answer, a
+    /// proxy's page). Nothing was written.
+    Missing,
+    /// A 404 or 405 that says JSON and is not an API error: no telling what answered, so no
+    /// telling whether the route is there.
+    Unclear,
+}
+
+pub(super) fn quota_route(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> QuotaRoute {
+    if !matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    ) || serde_json::from_slice::<api::ApiError>(body).is_ok()
+    {
+        return QuotaRoute::Known;
+    }
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("json"));
+    if body.trim_ascii().is_empty() || !json {
+        return QuotaRoute::Missing;
+    }
+    QuotaRoute::Unclear
+}
+
+pub(super) async fn require_quota_version(st: &AppState, host: &HostRec) -> Result<(), Refusal> {
+    require_status_flag(
+        st,
+        host,
+        "quota_version_v1",
+        "conditional quota writes (If-Match)",
+    )
+    .await
+}
+
+/// The host's own word, asked now: a status that says `gateway_policy_v1: true`.
+pub(super) async fn require_gateway_policy(st: &AppState, host: &HostRec) -> Result<(), Refusal> {
+    require_status_flag(st, host, "gateway_policy_v1", "gateway loaded policies").await
+}
+
+/// The host's own word, asked now: a status that says `<flag>: true`. Missing, false,
+/// unreadable or unanswered is unsupported, never inferred from a version or a stale
+/// heartbeat, and only the namespace's pinned host is asked.
+async fn require_status_flag(
+    st: &AppState,
+    host: &HostRec,
+    flag: &str,
+    what: &str,
+) -> Result<(), Refusal> {
+    let unsupported = || {
+        err(
+            StatusCode::CONFLICT,
+            "capability_unsupported",
+            format!("host {} does not support {what}", host.id),
+        )
+    };
+    let asked = to_host(st, host, Method::GET, "/v1/status", &HeaderMap::new())?
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await;
+    let Ok(resp) = asked else {
+        return Err(unsupported());
+    };
+    if !resp.status().is_success() {
+        return Err(unsupported());
+    }
+    let status = resp
+        .bytes()
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    match status.is_some_and(|doc| doc[flag] == true) {
+        true => Ok(()),
+        false => Err(unsupported()),
     }
 }
 
@@ -83,6 +434,7 @@ pub(super) async fn relay(resp: reqwest::Response, host: &HostRec) -> Response {
     let status = resp.status();
     let ct = resp.headers().get(header::CONTENT_TYPE).cloned();
     let rid = resp.headers().get("x-request-id").cloned();
+    let log = resp.headers().get(api::LOG_HEADER).cloned();
     // A body cut short is a host that did not answer, never its status with half a body.
     let data = match resp.bytes().await {
         Ok(data) => data,
@@ -96,6 +448,9 @@ pub(super) async fn relay(resp: reqwest::Response, host: &HostRec) -> Response {
     if let Some(rid) = rid {
         out.headers_mut().insert("x-request-id", rid);
     }
+    if let Some(log) = log {
+        out.headers_mut().insert(api::LOG_HEADER, log);
+    }
     out.headers_mut()
         .insert("x-briqyard-host", host_header(host));
     out
@@ -105,6 +460,21 @@ pub(super) fn host_header(host: &HostRec) -> HeaderValue {
     HeaderValue::from_str(&host.id).unwrap_or(HeaderValue::from_static("?"))
 }
 
+/// A host that stayed silent past the time it is given to start answering.
+pub(super) fn unanswered(host: &HostRec, bound: std::time::Duration) -> Response {
+    err(
+        StatusCode::BAD_GATEWAY,
+        "host_unreachable",
+        format!(
+            "host {}: no answer within {} s",
+            host.id,
+            bound.as_secs_f64().ceil()
+        ),
+    )
+    .with_fields(serde_json::json!({ "host": host.id }))
+    .into_response()
+}
+
 /// A host that did not answer: its id and why, never the URL (a session's query holds its env).
 pub(super) fn unreachable_host(host: &HostRec, e: reqwest::Error) -> Response {
     err(
@@ -112,6 +482,7 @@ pub(super) fn unreachable_host(host: &HostRec, e: reqwest::Error) -> Response {
         "host_unreachable",
         format!("host {}: {}", host.id, causes(&e.without_url())),
     )
+    .with_fields(serde_json::json!({ "host": host.id }))
     .into_response()
 }
 
@@ -155,13 +526,15 @@ pub(super) async fn exec_session(
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_default();
-    let mut to = to_host(&st, &host, Method::GET, &path, req.headers())?;
+    let mut to = to_host_streaming(&st, &host, Method::GET, &path, req.headers())?;
     for h in &UPGRADE_HEADERS {
         if let Some(v) = req.headers().get(h) {
             to = to.header(h, v);
         }
     }
-    let resp = match to.send().await {
+    let sent = to.send().await;
+    note_reached(&st, &host, Some(&sent));
+    let resp = match sent {
         Ok(r) => r,
         Err(e) => return Ok(unreachable_host(&host, e)),
     };
@@ -208,18 +581,24 @@ pub(super) async fn forward_watch(
     if let Some(refused) = down(host) {
         return refused;
     }
-    let req = match to_host(st, host, Method::GET, path, headers) {
+    let req = match to_host_streaming(st, host, Method::GET, path, headers) {
         Ok(r) => r,
         Err(refused) => return refused.into_response(),
     };
-    match req.send().await {
+    let sent = req.send().await;
+    note_reached(st, host, Some(&sent));
+    match sent {
         Ok(resp) => {
             let status = resp.status();
             let ct = resp.headers().get(header::CONTENT_TYPE).cloned();
+            let log = resp.headers().get(api::LOG_HEADER).cloned();
             let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
             *out.status_mut() = status;
             if let Some(ct) = ct {
                 out.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            if let Some(log) = log {
+                out.headers_mut().insert(api::LOG_HEADER, log);
             }
             out.headers_mut()
                 .insert("x-briqyard-host", host_header(host));
@@ -292,7 +671,7 @@ pub(super) async fn file_stream(
         .path_and_query()
         .map(|p| p.as_str())
         .unwrap_or_default();
-    let mut to = to_host(&st, &host, req.method().clone(), path, req.headers())?;
+    let mut to = to_host_streaming(&st, &host, req.method().clone(), path, req.headers())?;
     if req.method() == Method::PUT {
         if let Some(value) = req.headers().get(header::CONTENT_LENGTH) {
             let length = value
@@ -309,7 +688,9 @@ pub(super) async fn file_stream(
             req.into_body().into_data_stream(),
         ))
         .timeout(std::time::Duration::from_secs(wire::TRANSFER_SEC));
-    let resp = match to.send().await {
+    let sent = to.send().await;
+    note_reached(&st, &host, Some(&sent));
+    let resp = match sent {
         Ok(r) => r,
         Err(e) => return Ok(unreachable_host(&host, e)),
     };

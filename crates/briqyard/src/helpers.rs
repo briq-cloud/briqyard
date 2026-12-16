@@ -95,6 +95,22 @@ pub(super) fn sleep_arg(s: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
+pub(super) fn enrollment_id_arg(s: &str) -> Result<String, String> {
+    if api::valid_host_operation_id(s) {
+        Ok(s.into())
+    } else {
+        Err("expected 32 lower-case hex digits".into())
+    }
+}
+
+pub(super) fn enrollment_host_id_arg(s: &str) -> Result<String, String> {
+    if api::valid_id(s) {
+        Ok(s.into())
+    } else {
+        Err("invalid stable host ID".into())
+    }
+}
+
 /// A probe with the API's timings: `http:PORT[/PATH]`, `tcp:PORT` or `exec:CMD ARGS` (the
 /// command split on spaces), checked as the daemon checks it.
 pub(super) fn probe_arg(s: &str) -> Result<api::Probe, String> {
@@ -121,8 +137,22 @@ pub(super) fn probe_arg(s: &str) -> Result<api::Probe, String> {
 }
 
 /// An egress policy, `open`, `none` or `via:MACHINE_ID` (`via:gateway`), checked as the daemon
-/// checks it.
+/// checks it. `via:gateway+policy=sha256:HEX` binds the machine to the gateway's loaded policy.
 pub(super) fn egress_arg(s: &str) -> Result<api::Egress, String> {
+    let (s, gateway_policy) = match s.split_once("+policy=") {
+        Some((s, digest)) => (
+            s,
+            Some(api::GatewayPolicyBinding {
+                policy_format: api::GATEWAY_POLICY_FORMAT,
+                policy_digest: digest.into(),
+                enforcement_version: api::GATEWAY_POLICY_ENFORCEMENT,
+            }),
+        ),
+        None => (s, None),
+    };
+    if let Some(binding) = &gateway_policy {
+        binding.check()?;
+    }
     let (s, siblings) = s
         .strip_suffix("+siblings")
         .map_or((s, false), |s| (s, true));
@@ -131,11 +161,13 @@ pub(super) fn egress_arg(s: &str) -> Result<api::Egress, String> {
             mode: api::egress::VIA.into(),
             via: Some(id.into()),
             siblings,
+            gateway_policy,
         },
         _ => api::Egress {
             mode: s.into(),
             via: None,
             siblings,
+            gateway_policy,
         },
     };
     e.check()?;
@@ -176,13 +208,27 @@ pub(super) fn backups_path(namespace: Option<&str>, machine: Option<&str>) -> St
     }
 }
 
-pub(super) fn events_path(namespace: Option<&str>, machine: Option<&str>, watch: bool) -> String {
+pub(super) fn events_path(
+    namespace: Option<&str>,
+    machine: Option<&str>,
+    reason: Option<&str>,
+    host: Option<&str>,
+    watch: bool,
+) -> String {
     let mut q = Vec::new();
-    if let Some(t) = namespace {
-        q.push(format!("namespace={t}"));
-    }
-    if let Some(m) = machine {
-        q.push(format!("machine={m}"));
+    for (key, value) in [
+        ("namespace", namespace),
+        ("machine", machine),
+        ("reason", reason),
+        ("host", host),
+    ] {
+        if let Some(v) = value {
+            q.push(
+                url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair(key, v)
+                    .finish(),
+            );
+        }
     }
     if watch {
         q.push("watch=true".into());

@@ -33,6 +33,7 @@ mod boot_queue;
 mod classes;
 mod consistency;
 mod create;
+mod egress;
 mod endpoints;
 mod exec;
 mod execution_fence;
@@ -40,9 +41,15 @@ pub(crate) use execution_fence::NamespaceProtected;
 mod execution_mutations;
 mod execution_resources;
 mod gateway;
+mod gateway_policy;
+mod handover_witness;
+pub use handover_witness::HandoverFence;
 mod idle_protection;
 mod launch_identity;
 mod leaves;
+mod lineage_publish;
+mod lineage_tidy;
+mod lineages;
 mod logpage;
 mod maintenance;
 mod memory;
@@ -68,7 +75,7 @@ mod startup;
 mod stopped_update;
 mod templates;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tick;
 mod update;
 mod views;
@@ -115,6 +122,8 @@ pub enum MError {
     PathRefused(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("{0}")]
+    Unclean(String),
     /// A create of a name the namespace has: the machine of that name, for a caller sending the
     /// same create again to find the one it made (ADR 0048).
     #[error("a machine with that name exists in the namespace: {}", .0.id)]
@@ -132,10 +141,21 @@ pub enum MError {
     /// Past a limit of the namespace's quota (ADR 0025).
     #[error("{0}")]
     Quota(String),
+    /// A quota `PUT` whose `If-Match` is not the quota's version: the quota as it is.
+    #[error("the quota is at version {}, not the one asked", .0.version)]
+    QuotaMoved(Box<api::NamespaceQuota>),
+    /// A quota revision whose directory sync did not succeed (yet): it is not certified, to a
+    /// reader or a writer, until a later sync does. Retry.
+    #[error("the quota's last revision is not durable yet: {0}")]
+    QuotaUnsynced(String),
     #[error("the namespace still has machines")]
     NamespaceInUse,
     #[error("a machine of the namespace runs through its gateway")]
     GatewayInUse,
+    /// The gateway's loaded policy was not proven for its current process (ADR 0143): the
+    /// message names the reason and never carries what the guest said.
+    #[error("{0}")]
+    GatewayPolicy(String),
     /// A call that would change or run something in a namespace's gateway through the machine
     /// routes: the namespace's route owns it.
     #[error("the namespace's gateway: use /v1/namespaces/{0}/gateway")]
@@ -169,8 +189,23 @@ pub enum MError {
     Other(anyhow::Error),
 }
 
+/// A name a failed rename left unresolved, refused until a restart: 503 `quota_unsynced`.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct UnresolvedRename(String);
+
+impl From<UnresolvedRename> for MError {
+    fn from(fenced: UnresolvedRename) -> Self {
+        MError::QuotaUnsynced(fenced.0)
+    }
+}
+
 impl From<anyhow::Error> for MError {
     fn from(e: anyhow::Error) -> Self {
+        let e = match e.downcast::<UnresolvedRename>() {
+            Ok(fenced) => return fenced.into(),
+            Err(e) => e,
+        };
         match e.downcast::<NamespaceProtected>() {
             Ok(p) => MError::NamespaceProtected(p),
             Err(e) => MError::Other(e),
@@ -248,6 +283,10 @@ pub struct Record {
     pub runtime_class: String,
     #[serde(default)]
     pub volume: Option<api::VolumeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_from: Option<Box<api::VolumeFrom>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publishing: Option<String>,
     #[serde(default)]
     pub ports: Vec<u16>,
     #[serde(default)]
@@ -259,9 +298,15 @@ pub struct Record {
     /// Where its traffic may go (ADR 0015); a record from before has none: open.
     #[serde(default)]
     pub egress: api::Egress,
+    /// A gateway's loaded policy (ADR 0143), fixed for its life; absent: a legacy gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_policy: Option<api::GatewayPolicyBinding>,
     /// Its own limits on its internet traffic, over the host's (ADR 0018).
     #[serde(default)]
     pub limits: api::EgressLimits,
+    /// The conntrack tag of this start (ADR 0161); retired when the machine stops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_tag: Option<u32>,
     /// Its own limits on each of its disks, over the host's for its size (ADR 0030).
     #[serde(default)]
     pub disk_limits: api::DiskLimits,
@@ -555,6 +600,11 @@ pub struct NamespaceRec {
     /// What the namespace may hold (ADR 0025); none set: no limit.
     #[serde(default)]
     pub quota: api::Quota,
+    /// What a quota `PUT`'s `If-Match` compares: it starts at a random number when the
+    /// namespace is made, so a version read before a delete never matches the namespace made
+    /// again, and goes one up with every write. 0 on a record that had none.
+    #[serde(default)]
+    pub quota_version: u64,
 }
 
 /// A namespace as the manager holds it: its record and the subnet its index names, checked
@@ -568,6 +618,8 @@ struct Namespace {
     /// sleeper never stops a gateway a start is about to use.
     lock: Arc<tokio::sync::Mutex<()>>,
 }
+
+type GatewayTurn = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
 impl Namespace {
     fn new(rec: NamespaceRec, subnet: Subnet) -> Self {
@@ -641,6 +693,8 @@ struct Entry {
     disk_io: Arc<fc::DiskIo>,
     /// The host's event log: what an event about it goes to.
     events: Events,
+    /// One mark per entry. Only an owned attachment authorizes revocation.
+    egress_attachment: Mutex<egress::Attachment>,
     /// Held by each backup and deletion of its backups.
     backup_turn: Turn,
     /// While a stop that released the lock is under way: by when it has settled (ADR 0031).
@@ -652,6 +706,10 @@ struct Entry {
     /// Out of the manager: its record deleted by its destroy, or never written (a create that
     /// failed). Every write of the record checks it under this lock, which the deletion holds.
     removed: Mutex<bool>,
+    /// A gateway's loaded policy as read back from its current process (ADR 0143); cleared
+    /// whenever a new process is booted for it.
+    gateway_proof: Mutex<Option<gateway_policy::GatewayProof>>,
+    gateway_isolating: AtomicBool,
 }
 
 impl Entry {
@@ -678,11 +736,14 @@ impl Entry {
             traffic: Arc::default(),
             disk_io: Arc::default(),
             events,
+            egress_attachment: Mutex::default(),
             backup_turn: Turn::default(),
             stop_deadline: Mutex::new(None),
             probe: Mutex::default(),
             prober: Mutex::new(None),
             removed: Mutex::new(false),
+            gateway_proof: Mutex::new(None),
+            gateway_isolating: AtomicBool::new(false),
         })
     }
 
@@ -802,7 +863,7 @@ impl Entry {
         admit: impl FnOnce(&Record) -> bool,
         f: impl FnOnce(&mut Record) -> Option<Ev>,
     ) -> bool {
-        {
+        let (id, terminal, retired_tag) = {
             let mut r = self.rec.lock().unwrap();
             if !admit(&r) {
                 return false;
@@ -822,8 +883,24 @@ impl Entry {
             if let Some(ev) = f(&mut r) {
                 self.note_locked(&mut r, ev);
             }
-        }
+            let retired_tag = r.egress_tag;
+            if matches!(state, state::STOPPED | state::ERROR) {
+                r.egress_tag = None;
+                let mut attachment = self.egress_attachment.lock().unwrap();
+                if matches!(*attachment, egress::Attachment::Restorable(_)) {
+                    *attachment = egress::Attachment::None;
+                }
+            }
+            (
+                r.id.clone(),
+                matches!(state, state::STOPPED | state::ERROR | state::DESTROYING),
+                retired_tag,
+            )
+        };
         self.changed.notify_waiters();
+        if terminal {
+            self.events.clear_egress_machine(&id, retired_tag);
+        }
         true
     }
 
@@ -904,11 +981,22 @@ struct Inner {
     #[cfg(test)]
     warm_probe_override: Mutex<Option<Option<warm::Sample>>>,
     verified_templates: Mutex<std::collections::HashSet<(String, String, String)>>,
+    /// True while the startup hashing of the memory templates runs (templates.rs): until it
+    /// ends, a template missing from `verified_templates` is unverified, not corrupt.
+    template_verification: AtomicBool,
+    template_flights: Mutex<HashMap<templates::TemplateKey, templates::TemplateFlight>>,
+    #[cfg(test)]
+    template_hashes: AtomicUsize,
+    /// Set when the process starts to stop: the hashing ends at its next chunk (ADR 0157).
+    template_verification_stop: AtomicBool,
+    #[cfg(test)]
+    template_verification_hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     cfg: Config,
     store: Store,
     idle_protection: Mutex<idle_protection::Protection>,
     execution_fence: Mutex<execution_fence::ExecutionFence>,
     zfs: Zfs,
+    lineages: std::sync::Mutex<lineages::Lineages>,
     images: Builder,
     dns: Resolver,
     /// The host behind the manager: its VMM, the guests, its network. Mocks in tests.
@@ -924,12 +1012,18 @@ struct Inner {
     /// Destination slots reserved by moves before their record commits. Allocated under machines.
     address_holds: Mutex<std::collections::HashSet<(u32, u8)>>,
     launch_holds: Mutex<BTreeMap<String, launch_identity::LaunchIdentity>>,
+    /// Why a stop of the daemon left a machine running, by machine (see `close`).
+    left_at_close: Mutex<BTreeMap<String, String>>,
     namespaces: Mutex<HashMap<String, Namespace>>,
     endpoints: Mutex<HashMap<String, EndpointRec>>,
     endpoint_events: broadcast::Sender<(EndpointRec, bool)>,
     /// The egress policy the tables hold for each machine, with its namespace's gateway: what a
     /// stop takes out, even once the gateway machine it names is gone.
     policies: Mutex<HashMap<String, (Ipv4Addr, nft::Policy)>>,
+    /// The never-recycled conntrack tags handed to starts (ADR 0161).
+    egress_tags: Mutex<egress::Tags>,
+    /// Completed egress detector windows and their sustain state.
+    egress_observation: Mutex<egress::Observation>,
     /// Held while a namespace is looked up, given its subnet index and reserved, or renamed, see
     /// `ensure_namespace`. Never held over the bridge or the durable record.
     namespace_create: tokio::sync::Mutex<()>,
@@ -940,6 +1034,16 @@ struct Inner {
     namespace_turns: templates::sandbox::Turns,
     /// Readers admit machines or change namespaces; deletion owns the write guard through teardown.
     namespace_lifecycle: tokio::sync::RwLock<()>,
+    /// One quota write at a time: its version is compared, the record written and the version
+    /// returned under it, so two writers of one version never both succeed.
+    quota_writes: tokio::sync::Mutex<()>,
+    /// The namespaces whose last quota revision was published before its directory sync
+    /// succeeded: they answer QuotaUnsynced until one does.
+    quota_unsynced: Mutex<std::collections::HashSet<String>>,
+    /// The two names of a rename whose records could not all be written: they answer
+    /// QuotaUnsynced until the daemon restarts, which resolves which one holds the quota.
+    /// Never cleared by a sync.
+    rename_unresolved: Mutex<std::collections::HashSet<String>>,
     /// The backup store, the gate of scheduled backups, the holders (ADR 0023).
     backups: Backups,
     /// Boots run at once; see `boots_at_once`.
@@ -985,6 +1089,8 @@ enum Make {
     Existing,
     /// Its image, pulled when the host has not seen it.
     Image,
+    /// A fresh image root and a clone of a lineage generation, already reserved.
+    Lineage,
     /// Snapshots of another machine's disks, taken now.
     Fork(Arc<Entry>, api::ForkSpec),
     /// A backup, and the key its streams are under.
@@ -1014,3 +1120,6 @@ where
         Err(err) => Err(MError::Other(anyhow!("transition task: {err}"))),
     }
 }
+
+/// Guarded execution coordinator. It is not part of the ordinary host HTTP dispatch path.
+pub mod guarded_exec;

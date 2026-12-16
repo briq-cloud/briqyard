@@ -28,21 +28,12 @@ impl Manager {
         if r.start {
             return Ok(self.view(e));
         }
-        let quota = self
-            .namespace_of(&r.namespace)
-            .map(|t| t.rec.quota)
-            .unwrap_or_default();
-        // The machine and its volume are counted already: its size is what it adds.
-        let need = api::QuotaUse {
-            memory_mb: r.size.memory_mb,
-            vcpus: r.size.vcpus,
-            cpu_millis: Some(r.size.cpu_millis()),
-            ..Default::default()
-        };
         {
             let machines = self.inner.machines.lock().unwrap();
-            let held = self.namespace_use(&machines, &r.namespace);
-            if let Some(x) = over_quota(&r.namespace, &quota, &held, &need) {
+            // The machine and its volume are counted already: its size is what it adds.
+            if let Some(x) =
+                self.quota_refusal(&machines, &r.namespace, &api::Size::default(), &r.size)
+            {
                 drop(machines);
                 e.note(x.event(format!("start refused: {x}")));
                 return Err(MError::Quota(x.to_string()));
@@ -109,6 +100,7 @@ impl Manager {
     /// `asked`: a caller asked for this run (a create, a start, a wake), not the restart
     /// policy; its startup probe failing is a failed boot (ADR 0022).
     pub(super) async fn start_entry(&self, e: &Arc<Entry>, asked: bool) -> Result<(), MError> {
+        self.check_gateway_isolation(e)?;
         // In the host's boot queue from here to the gate, a create's place included.
         let _queued = self.boot_queued(e);
         self.settle_stopped_update(e)?;
@@ -167,6 +159,11 @@ impl Manager {
         };
         // Resolved before anything moves: a `via` whose machine is gone refuses the start.
         let policy = self.policy_for(&rec)?;
+        if e.egress_attachment.lock().unwrap().owned().is_some() {
+            self.unplug(&rec.id, &rec.ip)
+                .await
+                .context("revoke previous start's network attachment")?;
+        }
         // Cover the whole boot publication, not only its network attachment. A scoped
         // resource snapshot must not observe a trusted run before its record is durable.
         let publication = self.begin_execution_mutation(
@@ -175,12 +172,18 @@ impl Manager {
         )?;
         // Through the namespace's gateway: it runs first, and the namespace's lock is kept until
         // this machine is `starting`, which is what the sleeper looks for.
-        let gateway_turn = match rec.egress.via_gateway() {
-            true => Some(
-                self.ensure_gateway(&rec.namespace)
+        let gateway_turn = match self.uses_gateway(&rec.namespace, &rec.egress) {
+            true => {
+                let required = rec.egress.gateway_policy.as_ref();
+                let turn = self
+                    .ensure_gateway(&rec.namespace, required)
                     .await
-                    .map_err(|err| self.gateway_failed(e, err))?,
-            ),
+                    .map_err(|err| self.gateway_failed(e, err))?;
+                // The proof must still be of the process that runs now, as the machine is reserved.
+                self.gateway_still_verified(&rec.namespace, required)
+                    .map_err(|err| self.gateway_failed(e, err))?;
+                Some(turn)
+            }
             false => None,
         };
         self.reserve(e, image)?;
@@ -240,6 +243,9 @@ impl Manager {
         self.validate_launch_record(&rec).map_err(fail)?;
         let quarantined = rec.template_birth.as_ref().is_some_and(|b| !b.is_service())
             || self.initial_memory_clone(&rec);
+        // A bound gateway is closed to the namespace's machines before its TAP exists and stays
+        // so until a readback of the process this boot makes (ADR 0143).
+        self.close_gateway_gate(e).await.map_err(fail)?;
         let tap = if quarantined {
             self.inner.net.quarantine(&rec.id).await
         } else {

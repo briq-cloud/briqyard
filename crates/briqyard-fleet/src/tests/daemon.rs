@@ -18,6 +18,7 @@ pub(super) struct Daemon {
     pub(super) keep_namespace: String,
     /// When set, the machine list answers this status and body instead of the machines.
     pub(super) list_answer: Mutex<Option<(StatusCode, String)>>,
+    pub(super) lineage_answer: Mutex<Option<(StatusCode, String)>>,
     /// Its event log, and the `If-Match` of each request that had one.
     pub(super) events: Mutex<Vec<api::Event>>,
     pub(super) if_match: Mutex<Vec<String>>,
@@ -38,8 +39,23 @@ pub(super) struct Daemon {
     pub(super) move_finished: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(super) create_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     pub(super) on_create: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// The egress signals its status read says are raised.
+    pub(super) raised: Mutex<Vec<api::RaisedEgressSignal>>,
     pub(super) creates: Mutex<Vec<api::CreateMachineRequest>>,
     pub(super) egress_siblings: std::sync::atomic::AtomicBool,
+    pub(super) gateway_policy: std::sync::atomic::AtomicBool,
+    /// Whether its status says it takes `If-Match` on a quota `PUT` (ADR 0161).
+    pub(super) quota_version: std::sync::atomic::AtomicBool,
+    /// A host rolled back to before versions after its status was read: its plain quota
+    /// `PUT` ignores `If-Match` and writes, and it has no route to write at a version.
+    pub(super) quota_rolled_back: std::sync::atomic::AtomicBool,
+    /// What a rolled-back host's unknown route answers when it is not a bare 404: a content
+    /// type and a body.
+    pub(super) quota_route_says: Mutex<Option<(&'static str, &'static str)>>,
+    /// Whether its route of a version answers a 307 to the plain route.
+    pub(super) quota_redirects: std::sync::atomic::AtomicBool,
+    /// An answer its quota PUT gives before it looks at the request: a status and an error code.
+    pub(super) quota_refusal: Mutex<Option<(StatusCode, &'static str)>>,
     pub(super) sandbox_lookup: Mutex<Option<(StatusCode, serde_json::Value)>>,
     pub(super) sandbox_lookups: Mutex<Vec<api::SandboxRequestLookup>>,
     pub(super) snapshots: Mutex<Vec<api::Snapshot>>,
@@ -47,6 +63,8 @@ pub(super) struct Daemon {
     pub(super) machine_get_reply: Mutex<Option<(StatusCode, serde_json::Value)>>,
     pub(super) status_body_failure: std::sync::atomic::AtomicBool,
     pub(super) status_reply: Mutex<Option<(StatusCode, serde_json::Value)>>,
+    pub(super) status_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    pub(super) namespaces_failure: std::sync::atomic::AtomicBool,
     /// The runtime classes its status lists besides `default`.
     pub(super) runtime_classes: Mutex<Vec<api::RuntimeClassInfo>>,
     pub(super) backup_records: Mutex<Vec<serde_json::Value>>,
@@ -163,6 +181,7 @@ pub(super) async fn start_daemon_on(
         next: AtomicUsize::new(0),
         keep_namespace: "kept".into(),
         list_answer: Mutex::new(None),
+        lineage_answer: Mutex::new(None),
         events: Mutex::new(vec![]),
         if_match: Mutex::new(vec![]),
         patches: Mutex::new(vec![]),
@@ -178,13 +197,22 @@ pub(super) async fn start_daemon_on(
         move_finished: Mutex::new(None),
         create_gate: Mutex::new(None),
         on_create: Mutex::new(None),
+        raised: Mutex::new(vec![]),
         creates: Mutex::new(vec![]),
         egress_siblings: std::sync::atomic::AtomicBool::new(true),
+        gateway_policy: std::sync::atomic::AtomicBool::new(true),
+        quota_version: std::sync::atomic::AtomicBool::new(true),
+        quota_rolled_back: std::sync::atomic::AtomicBool::new(false),
+        quota_route_says: Mutex::new(None),
+        quota_redirects: std::sync::atomic::AtomicBool::new(false),
+        quota_refusal: Mutex::new(None),
         sandbox_lookup: Mutex::new(None),
         sandbox_lookups: Mutex::new(vec![]),
         snapshots: Mutex::new(vec![]),
         machine_get_reply: Mutex::new(None),
         status_reply: Mutex::new(None),
+        status_gate: Mutex::new(None),
+        namespaces_failure: std::sync::atomic::AtomicBool::new(false),
         runtime_classes: Mutex::new(vec![]),
         status_body_failure: std::sync::atomic::AtomicBool::new(false),
         backup_records: Mutex::new(vec![]),
@@ -192,6 +220,16 @@ pub(super) async fn start_daemon_on(
     });
     type D = State<Arc<Daemon>>;
     async fn status(State(d): D) -> Response {
+        let gate = d.status_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            if tokio::time::timeout(std::time::Duration::from_secs(5), release.notified())
+                .await
+                .is_err()
+            {
+                return StatusCode::GATEWAY_TIMEOUT.into_response();
+            }
+        }
         if d.status_body_failure.load(Ordering::SeqCst) {
             return Response::new(Body::from_stream(futures::stream::once(async {
                 Err::<Bytes, _>(std::io::Error::other("status body interrupted"))
@@ -207,7 +245,10 @@ pub(super) async fn start_daemon_on(
             observation: None,
             memory_policy: None,
             egress_siblings_v1: d.egress_siblings.load(Ordering::SeqCst),
+            gateway_policy_v1: d.gateway_policy.load(Ordering::SeqCst),
+            quota_version_v1: d.quota_version.load(Ordering::SeqCst),
             named_memory_fork_v1: false,
+            volume_lineage_v1: false,
             named_memory_profiles: Vec::new(),
             warm_pool_profiles: Vec::new(),
             runtime_classes: d.runtime_classes.lock().unwrap().clone(),
@@ -236,14 +277,22 @@ pub(super) async fn start_daemon_on(
         })
         .into_response()
     }
-    async fn namespaces(State(d): D) -> Json<Vec<api::Namespace>> {
+    async fn namespaces(State(d): D) -> Response {
+        if d.namespaces_failure.load(Ordering::SeqCst) {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!([]))).into_response();
+        }
         let mut ids: Vec<String> = {
             let ms = d.machines.lock().unwrap();
             ms.iter().map(|m| m.namespace.clone()).collect()
         };
         ids.sort();
         ids.dedup();
-        Json(ids.iter().filter_map(|id| namespace_of(&d, id)).collect())
+        Json(
+            ids.iter()
+                .filter_map(|id| namespace_of(&d, id))
+                .collect::<Vec<_>>(),
+        )
+        .into_response()
     }
     fn namespace_of(d: &Daemon, id: &str) -> Option<api::Namespace> {
         let machines = d.machines.lock().unwrap();
@@ -266,6 +315,7 @@ pub(super) async fn start_daemon_on(
                 port: 3128,
                 machine_id: format!("m_{}_gw", d.id),
                 error: String::new(),
+                policy: None,
             }),
         })
     }
@@ -343,25 +393,88 @@ pub(super) async fn start_daemon_on(
         )
         .into_response()
     }
-    async fn put_quota(
+    /// The daemon's rule, whole under one lock: a namespace's quota is at version 100 plus its
+    /// writes; with `If-Match` the write lands on that version of a namespace that has one,
+    /// else 404 (nothing made) or 409 with the quota as it is.
+    async fn put_quota(State(d): D, Path(id): Path<String>, Json(q): Json<api::Quota>) -> Response {
+        let refusal = *d.quota_refusal.lock().unwrap();
+        if let Some((status, code)) = refusal {
+            return err(status, code, "refused").into_response();
+        }
+        quota_write(d, id, q, None)
+    }
+    /// The route a conditional write goes by: a rolled-back host has none, an unknown route.
+    async fn put_quota_at(
         State(d): D,
-        Path(id): Path<String>,
+        Path((id, version)): Path<(String, String)>,
         Json(q): Json<api::Quota>,
-    ) -> Json<api::NamespaceQuota> {
-        d.quotas.lock().unwrap().push((id.clone(), q));
+    ) -> Response {
+        if d.quota_redirects.load(Ordering::SeqCst) {
+            return (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(header::LOCATION, format!("/v1/namespaces/{id}/quota"))],
+            )
+                .into_response();
+        }
+        if d.quota_rolled_back.load(Ordering::SeqCst) {
+            let says = *d.quota_route_says.lock().unwrap();
+            return match says {
+                Some((content_type, body)) => (
+                    StatusCode::NOT_FOUND,
+                    [(header::CONTENT_TYPE, content_type)],
+                    body,
+                )
+                    .into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            };
+        }
+        quota_write(d, id, q, Some(version))
+    }
+    fn quota_write(d: Arc<Daemon>, id: String, q: api::Quota, at: Option<String>) -> Response {
+        let mut qs = d.quotas.lock().unwrap();
+        let written = qs.iter().filter(|(t, _)| *t == id).count() as u64;
+        if let Some(at) = at {
+            if written == 0 {
+                return err(StatusCode::NOT_FOUND, "not_found", "namespace not found")
+                    .into_response();
+            }
+            if at != (100 + written).to_string() {
+                let now = qs.iter().rev().find(|(t, _)| *t == id).map(|(_, q)| *q);
+                let body = serde_json::to_value(api::ApiError {
+                    error: "the quota moved".into(),
+                    code: "conflict".into(),
+                    request_id: String::new(),
+                    machine: None,
+                    oldest: None,
+                    quota: Some(Box::new(api::NamespaceQuota {
+                        namespace: id,
+                        quota: now.unwrap_or_default(),
+                        version: 100 + written,
+                        ..Default::default()
+                    })),
+                })
+                .unwrap();
+                return (StatusCode::CONFLICT, Json(body)).into_response();
+            }
+        }
+        qs.push((id.clone(), q));
         Json(api::NamespaceQuota {
             namespace: id,
             quota: q,
             used: Default::default(),
+            version: 101 + written,
         })
+        .into_response()
     }
     async fn get_quota(State(d): D, Path(id): Path<String>) -> Response {
         let qs = d.quotas.lock().unwrap();
+        let written = qs.iter().filter(|(t, _)| *t == id).count() as u64;
         match qs.iter().rev().find(|(t, _)| *t == id) {
             Some((t, q)) => Json(api::NamespaceQuota {
                 namespace: t.clone(),
                 quota: *q,
                 used: Default::default(),
+                version: 100 + written,
             })
             .into_response(),
             None => err(StatusCode::NOT_FOUND, "not_found", "namespace not found").into_response(),
@@ -487,6 +600,7 @@ pub(super) async fn start_daemon_on(
                     request_id: "d-req-1".into(),
                     machine: None,
                     oldest: None,
+                    quota: None,
                 }),
             )
                 .into_response(),
@@ -668,19 +782,29 @@ pub(super) async fn start_daemon_on(
     /// The daemon's read, with its cursor rules: the events after `since` that match, up to
     /// `limit`; `next` the last returned when the page is full, else the last seq. With
     /// `watch`, NDJSON kept open: the backlog, then what the test sends.
-    async fn events(State(d): D, Query(q): Query<EventsQuery>) -> Response {
+    async fn events(State(d): D, uri: Uri, Query(q): Query<EventsQuery>) -> Response {
+        // The `reason` filter, which the fleet does not read, and the log's identity.
+        let reasons: Vec<String> = uri
+            .query()
+            .unwrap_or("")
+            .split('&')
+            .filter_map(|kv| kv.strip_prefix("reason="))
+            .flat_map(|list| list.split(',').map(String::from))
+            .collect();
+        let log = [(api::LOG_HEADER, format!("log-{}", d.id))];
         let since: u64 = q.since.as_deref().unwrap_or("0").parse().unwrap_or(0);
         let limit = api::events_limit(q.limit);
         let evs = d.events.lock().unwrap().clone();
         let last = evs.last().map_or(0, |e| e.seq);
         if since > last {
-            return err(StatusCode::GONE, "gone", "past the last event").into_response();
+            return (log, err(StatusCode::GONE, "gone", "past the last event")).into_response();
         }
         let mut page: Vec<api::Event> = evs
             .into_iter()
             .filter(|e| e.seq > since)
             .filter(|e| q.namespace.as_deref().is_none_or(|t| t == e.namespace))
             .filter(|e| q.machine.as_deref().is_none_or(|m| m == e.machine_id))
+            .filter(|e| reasons.is_empty() || reasons.contains(&e.reason))
             .collect();
         page.truncate(limit);
         if q.watch {
@@ -696,6 +820,7 @@ pub(super) async fn start_daemon_on(
                     .map(|l| (Ok::<_, std::convert::Infallible>(l), rx))
             });
             return (
+                log,
                 [(header::CONTENT_TYPE, "application/x-ndjson")],
                 Body::from_stream(lines),
             )
@@ -705,11 +830,21 @@ pub(super) async fn start_daemon_on(
             true => page.last().map_or(last, |e| e.seq),
             false => last,
         };
-        Json(api::EventsPage {
-            events: page,
-            next: next.to_string(),
+        (
+            log,
+            Json(api::EventsPage {
+                events: page,
+                next: next.to_string(),
+            }),
+        )
+            .into_response()
+    }
+    async fn egress_signals(State(d): D) -> Json<api::EgressSignals> {
+        Json(api::EgressSignals {
+            log_id: format!("log-{}", d.id),
+            seq: 9,
+            raised: d.raised.lock().unwrap().clone(),
         })
-        .into_response()
     }
     // Every request is recorded, with its query, and checked for the daemon's token.
     async fn record(State(d): D, req: Request, next: axum::middleware::Next) -> Response {
@@ -748,12 +883,19 @@ pub(super) async fn start_daemon_on(
         machine.name = request.name;
         Json(machine.clone()).into_response()
     }
+    async fn lineages(State(d): D) -> Response {
+        if let Some((status, body)) = d.lineage_answer.lock().unwrap().clone() {
+            return (status, body).into_response();
+        }
+        Json(Vec::<api::Lineage>::new()).into_response()
+    }
     let app = Router::new()
         .route(
             "/v1/namespaces/:id/warm-pools/:pool/claims",
             post(warm_claim),
         )
         .route("/v1/status", get(status))
+        .route("/v1/lineages", get(lineages))
         .route("/v1/sandbox-requests/lookup", post(sandbox_lookup))
         .route("/v1/namespaces", get(namespaces))
         // What the fleet polls, as every daemon serves it (ADR 0055).
@@ -778,6 +920,7 @@ pub(super) async fn start_daemon_on(
         .route("/v1/machines/:id/exec", get(exec_session))
         .route("/v1/machines/:id/exec/stream/v1", get(exec_stream_v1))
         .route("/v1/namespaces/:id/quota", get(get_quota).put(put_quota))
+        .route("/v1/namespaces/:id/quota/at/:version", put(put_quota_at))
         .route("/v1/machines/:id/snapshots", get(snapshots))
         .route("/v1/machines/:id/backups", get(backups).post(make_backup))
         .route(
@@ -790,6 +933,7 @@ pub(super) async fn start_daemon_on(
         .route("/v1/usage", get(usage))
         .route("/v1/top", get(top))
         .route("/v1/events", get(events))
+        .route("/v1/egress-signals", get(egress_signals))
         .route(
             "/v1/endpoints/:id",
             get(get_endpoint).delete(delete_endpoint),

@@ -46,19 +46,54 @@ impl Events {
         let (tx, _) = broadcast::channel(WATCH_BUFFER);
         Ok(Self {
             inner: Arc::new(Shared {
+                log_id: log_id(dir, !files.is_empty())?,
                 log: Mutex::new(Log {
                     dir: dir.to_path_buf(),
                     seq,
+                    written: seq,
+                    #[cfg(test)]
+                    dir_sync_fails: false,
                     files,
                     pruned,
                     open: None,
                     emitted: BTreeMap::new(),
                     series: BTreeMap::new(),
+                    egress_raised: BTreeMap::new(),
+                    egress_active: BTreeMap::new(),
+                    egress_reset: if seq == 0 {
+                        EgressReset::Ready
+                    } else {
+                        EgressReset::AwaitingStart
+                    },
                 }),
                 tx,
                 closing: watch::channel(false).0,
             }),
         })
+    }
+
+    /// The identity of this log (ADR 0161), the same for as long as its directory lives.
+    pub fn log_id(&self) -> &str {
+        &self.inner.log_id
+    }
+
+    /// The disk refuses the lines that follow: the newest file can no longer be written.
+    #[cfg(test)]
+    pub(crate) fn refuse_lines(&self) {
+        let mut log = self.inner.log.lock().unwrap();
+        let key = log
+            .files
+            .keys()
+            .next_back()
+            .cloned()
+            .expect("a line was written");
+        let readonly = std::fs::File::open(path(&log.dir, &key)).unwrap();
+        log.open = Some((key, readonly));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_lines(&self) {
+        self.inner.log.lock().unwrap().open = None;
     }
 
     /// The seq goes on from at least `seq`: a machine's record carries the seq of its last
@@ -107,6 +142,10 @@ impl Events {
     pub(super) fn emit_at(&self, ev: Ev, now: DateTime<Utc>) -> Option<u64> {
         let tx = &self.inner.tx;
         let mut log = self.inner.log.lock().unwrap();
+        if ev.reason == reason::HOST_STARTED {
+            log.egress_reset = EgressReset::Pending(ev, now);
+            return log.commit_egress_reset(&self.inner.tx);
+        }
         *log.emitted.entry((ev.kind, ev.reason)).or_default() += 1;
         let key: Key = (ev.namespace.clone(), ev.machine_id.clone(), ev.reason);
         let folds = !(key.0.is_empty() && key.1.is_empty()) && FOLDED.contains(&key.2);
@@ -116,6 +155,8 @@ impl Events {
             if !flip {
                 return None;
             }
+            // No line by design: the machine's record carries this seq, and a cursor never
+            // goes past a line, so a seq with none leaves `written` where it is.
             log.seq += 1;
             return Some(log.seq);
         }
@@ -171,6 +212,146 @@ impl Events {
         last
     }
 
+    /// One cut of the log and every egress signal still raised at it (ADR 0161).
+    pub fn egress_signals(&self) -> Option<api::EgressSignals> {
+        let log = self.inner.log.lock().unwrap();
+        matches!(log.egress_reset, EgressReset::Ready).then(|| api::EgressSignals {
+            log_id: self.log_id().to_owned(),
+            seq: log.written,
+            raised: log
+                .egress_raised
+                .values()
+                .map(|raised| raised.snapshot.clone())
+                .collect(),
+        })
+    }
+
+    pub(crate) fn activate_egress(&self, machine: &str, tag: u32) {
+        self.inner
+            .log
+            .lock()
+            .unwrap()
+            .egress_active
+            .insert(machine.into(), tag);
+    }
+
+    /// Raises once, returning the raise event's seq. Neither this nor a clear moves the
+    /// machine's version: these are observations like `session_opened`, not machine changes.
+    pub fn raise_egress(
+        &self,
+        machine: &str,
+        namespace: &str,
+        tag: u32,
+        signal: &str,
+        data: serde_json::Value,
+    ) -> Option<u64> {
+        let mut log = self.inner.log.lock().unwrap();
+        let key = (machine.to_string(), signal.to_string());
+        if !matches!(log.egress_reset, EgressReset::Ready)
+            || log.egress_raised.contains_key(&key)
+            || log.egress_active.get(machine) != Some(&tag)
+        {
+            return None;
+        }
+        log.flush(&self.inner.tx, |key, _| key.1 == machine);
+        let value = data["value"].clone();
+        let threshold = data["threshold"].clone();
+        let ev = Ev::warning(
+            reason::EGRESS_SIGNAL,
+            format!("egress {signal} {value} over threshold {threshold}"),
+        )
+        .of(machine, namespace)
+        .data(data.clone());
+        let at = Utc::now();
+        let seq = log.observation_line(&self.inner.tx, ev, at)?;
+        *log.emitted
+            .entry((event::WARNING, reason::EGRESS_SIGNAL))
+            .or_default() += 1;
+        log.egress_raised.insert(
+            key,
+            log::EgressRaise {
+                tag,
+                snapshot: api::RaisedEgressSignal {
+                    machine_id: machine.into(),
+                    namespace: namespace.into(),
+                    signal: signal.into(),
+                    raised_seq: seq,
+                    raised_at: at,
+                    data,
+                },
+            },
+        );
+        Some(seq)
+    }
+
+    /// Clears the exact raise the detector saw; a different raise of the same measure stays.
+    pub fn clear_egress(&self, machine: &str, signal: &str, raised_seq: u64) -> bool {
+        let mut log = self.inner.log.lock().unwrap();
+        let key = (machine.to_string(), signal.to_string());
+        self.clear_egress_locked(&mut log, &key, raised_seq)
+    }
+
+    fn clear_egress_locked(&self, log: &mut Log, key: &(String, String), raised_seq: u64) -> bool {
+        let Some(raised) = log.egress_raised.get(key) else {
+            return false;
+        };
+        if raised.snapshot.raised_seq != raised_seq {
+            return false;
+        }
+        let (machine, signal) = key;
+        let ev = Ev::normal(
+            reason::EGRESS_SIGNAL_CLEARED,
+            format!("egress {signal} signal cleared"),
+        )
+        .of(machine, &raised.snapshot.namespace)
+        .data(serde_json::json!({"signal": signal, "raised_seq": raised_seq}));
+        log.flush(&self.inner.tx, |key, _| key.1 == *machine);
+        if log
+            .observation_line(&self.inner.tx, ev, Utc::now())
+            .is_none()
+        {
+            return false;
+        }
+        *log.emitted
+            .entry((event::NORMAL, reason::EGRESS_SIGNAL_CLEARED))
+            .or_default() += 1;
+        log.egress_raised.remove(key);
+        true
+    }
+
+    /// A stop clears every measure of the machine, each naming the raise it ends.
+    pub fn clear_egress_machine(&self, machine: &str, retired_tag: Option<u32>) {
+        let Some(tag) = retired_tag else {
+            return;
+        };
+        let mut log = self.inner.log.lock().unwrap();
+        if log.egress_active.get(machine) == Some(&tag) {
+            log.egress_active.remove(machine);
+        }
+        self.clear_retired_egress(&mut log, Some(machine));
+    }
+
+    pub(crate) fn retry_egress_events(&self) {
+        let mut log = self.inner.log.lock().unwrap();
+        log.commit_egress_reset(&self.inner.tx);
+        self.clear_retired_egress(&mut log, None);
+    }
+
+    fn clear_retired_egress(&self, log: &mut Log, machine: Option<&str>) {
+        let retired: Vec<_> = log
+            .egress_raised
+            .iter()
+            .filter(|((id, _), raised)| {
+                machine.is_none_or(|machine| id == machine)
+                    && log.egress_active.get(id) != Some(&raised.tag)
+            })
+            .map(|(key, raised)| (key.clone(), raised.snapshot.raised_seq))
+            .collect();
+        for (key, seq) in retired {
+            self.clear_egress_locked(log, &key, seq);
+        }
+    }
+
     /// How many events were logged since the daemon started, by type and reason.
     pub fn emitted(&self) -> BTreeMap<(&'static str, &'static str), u64> {
         self.inner.log.lock().unwrap().emitted.clone()
@@ -178,9 +359,15 @@ impl Events {
 
     /// Up to `limit` events after `since` that the filter keeps (blocking: it reads files).
     pub fn read(&self, since: u64, f: &Filter, limit: usize) -> Result<Page> {
-        let (dir, files, last, pruned) = {
+        let (dir, files, last, durable, pruned) = {
             let log = self.inner.log.lock().unwrap();
-            (log.dir.clone(), log.files.clone(), log.seq, log.pruned)
+            (
+                log.dir.clone(),
+                log.files.clone(),
+                log.seq,
+                log.written,
+                log.pruned,
+            )
         };
         let oldest = files.values().next().map_or(last + 1, |f| f.first);
         check_since(since, pruned, oldest, last)?;
@@ -221,7 +408,11 @@ impl Events {
                 }
             }
         }
-        Ok(Page { events, next: last })
+        // Never past the last line on disk: a seq spent without one can be given out again.
+        Ok(Page {
+            events,
+            next: last.min(durable),
+        })
     }
 
     /// Removes whole hours older than `keep_days`, then the oldest hours while more than `max`
@@ -427,12 +618,12 @@ mod tests {
         assert_eq!(ev.emit(Ev::normal(reason::CREATED, "")), Some(41));
         // The files are the daemon's alone.
         use std::os::unix::fs::PermissionsExt;
-        let f = std::fs::read_dir(dir.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        for f in ndjson_files(dir.path())
+            .into_iter()
+            .chain([dir.path().join("log_id")])
+        {
+            assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]
@@ -500,8 +691,7 @@ mod tests {
         assert_eq!(all(&ev, 0), [7, 8, 9]);
         // The newest file stays, however old and however many: the last seq is in it.
         assert_eq!(ev.prune(t("2027-01-01T00:00:00Z"), 7, 1).unwrap(), 0);
-        let files = std::fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(files, 1);
+        assert_eq!(ndjson_files(dir.path()).len(), 1);
         drop(ev);
         let ev = Events::open(dir.path()).unwrap();
         assert_eq!(ev.emit(Ev::normal(reason::CREATED, "")), Some(10));
@@ -569,6 +759,220 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("watch again from since="));
+    }
+
+    #[test]
+    fn egress_snapshots_and_retirement_share_the_log_sequence() {
+        let (_dir, events) = open();
+        events.activate_egress("m_a", 7);
+        let data = serde_json::json!({
+            "signal": "new_flows",
+            "value": 12,
+            "threshold": 10,
+            "window_sec": 10,
+            "reading": "exact",
+            "sample": ["192.0.2.10:443/tcp"],
+        });
+        let raised = events.raise_egress("m_a", "t1", 7, "new_flows", data.clone());
+        assert_eq!(raised, Some(1));
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "new_flows", data.clone()),
+            None
+        );
+        let cut = events.egress_signals().unwrap();
+        assert_eq!(cut.seq, 1);
+        assert_eq!(cut.raised.len(), 1);
+        assert_eq!(cut.raised[0].raised_seq, 1);
+        assert_eq!(cut.raised[0].data, data);
+        let page = events.read(0, &Filter::default(), 20).unwrap();
+        let logged_raise = &page.events[0];
+        assert_eq!(logged_raise.reason, reason::EGRESS_SIGNAL);
+        assert_eq!(
+            serde_json::to_value(&cut.raised[0]).unwrap(),
+            serde_json::json!({
+                "machine_id": "m_a",
+                "namespace": "t1",
+                "signal": "new_flows",
+                "raised_seq": logged_raise.seq,
+                "raised_at": logged_raise.at,
+                "data": data,
+            }),
+        );
+        assert!(events.clear_egress("m_a", "new_flows", 1));
+        assert!(events.egress_signals().unwrap().raised.is_empty());
+        assert_eq!(events.egress_signals().unwrap().seq, 2);
+
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "new_flows", data.clone()),
+            Some(3)
+        );
+        events.clear_egress_machine("m_a", Some(7));
+        let stopped = events.egress_signals().unwrap();
+        assert_eq!(stopped.seq, 4);
+        assert!(stopped.raised.is_empty());
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "new_flows", data.clone()),
+            None
+        );
+        events.activate_egress("m_a", 8);
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 8, "new_flows", data),
+            Some(5)
+        );
+        let page = events.read(0, &Filter::default(), 20).unwrap();
+        assert_eq!(page.events[1].reason, reason::EGRESS_SIGNAL_CLEARED);
+        assert_eq!(page.events[1].data.as_ref().unwrap()["raised_seq"], 1);
+        assert_eq!(page.events[3].data.as_ref().unwrap()["raised_seq"], 3);
+    }
+
+    #[tokio::test]
+    async fn a_watch_keeps_only_the_reasons_asked_in_its_backlog_and_after() {
+        let (_dir, ev) = open();
+        ev.emit(Ev::normal(reason::CREATED, "a"));
+        ev.emit(Ev::normal(reason::STOPPED, "b"));
+        let (tx, mut rx) = mpsc::channel(16);
+        let f = Filter {
+            reasons: vec!["stopped".into(), "destroyed".into()],
+            ..Default::default()
+        };
+        ev.watch(0, f, tx).await.unwrap();
+        ev.emit(Ev::normal(reason::STARTED, "c"));
+        ev.emit(Ev::normal(reason::DESTROYED, "d"));
+        for (seq, reason) in [(2, "stopped"), (4, "destroyed")] {
+            let e = next(&mut rx).await;
+            assert_eq!(
+                (e["seq"].as_u64(), e["reason"].as_str()),
+                (Some(seq), Some(reason))
+            );
+        }
+    }
+
+    #[test]
+    fn egress_snapshot_cursor_skips_unwritten_sequences_across_restart_and_reset() {
+        let (dir, events) = open();
+        events.activate_egress("m_a", 7);
+        let data = serde_json::json!({"signal": "packets", "value": 12, "threshold": 10});
+        events.emit_at(
+            Ev::normal(reason::HOST_STARTED, "up"),
+            Utc::now() + chrono::Duration::hours(1),
+        );
+        let mut watcher = events.inner.tx.subscribe();
+        events.refuse_lines();
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "packets", data.clone()),
+            None
+        );
+        let cut = events.egress_signals().unwrap();
+        assert_eq!(cut.seq, 1);
+        assert!(cut.raised.is_empty());
+        assert!(watcher.try_recv().is_err());
+
+        drop(events);
+        let events = Events::open(dir.path()).unwrap();
+        assert!(events.egress_signals().is_none());
+        assert_eq!(
+            events.emit(Ev::normal(reason::HOST_STARTED, "restart")),
+            Some(2)
+        );
+        events.activate_egress("m_a", 7);
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "packets", data.clone()),
+            Some(3)
+        );
+        let after = events.read(cut.seq, &Filter::default(), 20).unwrap();
+        let raised = events.egress_signals().unwrap();
+        assert_eq!((after.events.len(), after.next), (2, 3));
+        assert_eq!(after.events[0].reason, reason::HOST_STARTED);
+        assert_eq!(raised.seq, after.next);
+        assert_eq!(raised.raised[0].raised_seq, after.events[1].seq);
+        assert_eq!(raised.raised[0].raised_at, after.events[1].at);
+        assert_eq!(raised.log_id, cut.log_id);
+
+        drop(events);
+        let events = Events::open(dir.path()).unwrap();
+        events.activate_egress("m_a", 7);
+        let mut watcher = events.inner.tx.subscribe();
+        events.refuse_lines();
+        assert_eq!(
+            events.emit(Ev::normal(reason::HOST_STARTED, "up again")),
+            None
+        );
+        assert!(events.egress_signals().is_none());
+        assert_eq!(events.log_id(), raised.log_id);
+        assert!(events
+            .raise_egress("m_a", "t1", 7, "packets", data.clone())
+            .is_none());
+        let unchanged = events.read(raised.seq, &Filter::default(), 20).unwrap();
+        assert_eq!((unchanged.events.len(), unchanged.next), (0, raised.seq));
+        assert!(watcher.try_recv().is_err());
+        events.allow_lines();
+        events.retry_egress_events();
+        events.retry_egress_events();
+        let restarted = events.egress_signals().unwrap();
+        assert_eq!((restarted.log_id, restarted.seq), (raised.log_id, 5));
+        assert!(restarted.raised.is_empty());
+        let after = events.read(raised.seq, &Filter::default(), 20).unwrap();
+        assert_eq!((after.events.len(), after.next), (1, restarted.seq));
+        assert_eq!(after.events[0].reason, reason::HOST_STARTED);
+        assert_eq!(watcher.try_recv().unwrap(), after.events[0]);
+        assert!(watcher.try_recv().is_err());
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "packets", data.clone()),
+            Some(6)
+        );
+
+        let (_other_dir, reset) = open();
+        reset.activate_egress("m_a", 7);
+        assert_eq!(reset.raise_egress("m_a", "t1", 7, "packets", data), Some(1));
+        let reset = reset.egress_signals().unwrap();
+        assert_ne!(reset.log_id, cut.log_id);
+        assert_eq!(reset.seq, cut.seq);
+    }
+
+    #[test]
+    fn egress_unwritten_clear_keeps_the_raise_at_the_committed_cursor() {
+        let (_dir, events) = open();
+        events.activate_egress("m_a", 7);
+        events.emit_at(
+            Ev::normal(reason::HOST_STARTED, "up"),
+            Utc::now() + chrono::Duration::hours(1),
+        );
+        let data = serde_json::json!({"signal": "packets", "value": 12, "threshold": 10});
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "packets", data),
+            Some(2)
+        );
+        let cut = events.egress_signals().unwrap();
+        let mut watcher = events.inner.tx.subscribe();
+        events.refuse_lines();
+        assert!(!events.clear_egress("m_a", "packets", 2));
+        assert_eq!(events.egress_signals().unwrap(), cut);
+        assert!(watcher.try_recv().is_err());
+        let after = events.read(cut.seq, &Filter::default(), 20).unwrap();
+        assert!(after.events.is_empty());
+        assert_eq!(after.next, cut.seq);
+
+        events.clear_egress_machine("m_a", Some(7));
+        assert_eq!(events.egress_signals().unwrap(), cut);
+        events.inner.log.lock().unwrap().open = None;
+        events.retry_egress_events();
+        events.retry_egress_events();
+        let settled = events.egress_signals().unwrap();
+        assert!(settled.raised.is_empty());
+        let after = events.read(cut.seq, &Filter::default(), 20).unwrap();
+        assert_eq!((after.events.len(), after.next, settled.seq), (1, 5, 5));
+        assert_eq!(after.events[0].reason, reason::EGRESS_SIGNAL_CLEARED);
+        assert_eq!(after.events[0].data.as_ref().unwrap()["raised_seq"], 2);
+        let data = serde_json::json!({"signal": "packets", "value": 12, "threshold": 10});
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 7, "packets", data.clone()),
+            None
+        );
+        events.activate_egress("m_a", 8);
+        assert_eq!(
+            events.raise_egress("m_a", "t1", 8, "packets", data),
+            Some(6)
+        );
     }
 
     #[tokio::test]

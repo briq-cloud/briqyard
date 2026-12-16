@@ -60,6 +60,21 @@ fn the_description_lists_the_reasons_the_daemon_has() {
         .map(|v| v.as_str().unwrap())
         .collect();
     assert_eq!(listed, api::reason::ALL);
+    assert_eq!(
+        doc["components"]["schemas"]["EgressSignals"]["properties"]["raised"]["items"]["$ref"]
+            .as_str(),
+        Some("#/components/schemas/RaisedEgressSignal")
+    );
+    let raised = &doc["components"]["schemas"]["RaisedEgressSignal"];
+    assert!(raised["required"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .any(|field| field.as_str() == Some("raised_at")));
+    assert_eq!(
+        raised["properties"]["raised_at"]["format"].as_str(),
+        Some("date-time")
+    );
     // A probe reports under its own name (ADR 0133): the type is open, its description names
     // every built-in condition.
     let condition = &doc["components"]["schemas"]["Condition"]["properties"]["type"];
@@ -161,6 +176,23 @@ fn error_codes() {
     assert_eq!((e.status, e.code), (StatusCode::CONFLICT, "conflict"));
     assert_eq!(e.error, "machine m_1 is at version 12: read it again");
     assert_eq!(e.machine.map(|m| m.version), Some(12));
+    // A stale If-Match of a quota PUT: 409 `conflict`, with the quota as it is now.
+    let now = api::NamespaceQuota {
+        namespace: "t1".into(),
+        version: 41,
+        ..Default::default()
+    };
+    let e = AppError::from(MError::QuotaMoved(Box::new(now)));
+    assert_eq!((e.status, e.code), (StatusCode::CONFLICT, "conflict"));
+    assert_eq!(e.error, "the quota is at version 41, not the one asked");
+    assert_eq!(e.quota.map(|q| q.version), Some(41));
+    assert!(e.machine.is_none());
+    // A revision not yet durable: a retryable 503, certified by no answer.
+    let e = AppError::from(MError::QuotaUnsynced("sync failed".into()));
+    assert_eq!(
+        (e.status, e.code),
+        (StatusCode::SERVICE_UNAVAILABLE, "quota_unsynced")
+    );
     let e = AppError::from(MError::Gone {
         oldest: 40,
         message: "since 3: the events after it are gone; the oldest kept is 40".into(),
@@ -314,4 +346,18 @@ async fn sealed_create_requires_explicit_start_and_accepts_a_null_volume() {
     println!("{}", body);
     request.start = Some(true);
     assert_eq!(request.check_sandbox_seed(), Ok(()));
+}
+
+#[test]
+fn placement_lineages_are_in_the_openapi_schema() {
+    let doc: serde_yaml::Value = serde_yaml::from_str(api::OPENAPI).unwrap();
+    let schemas = &doc["components"]["schemas"];
+    assert_eq!(
+        schemas["PlacementRequirement"]["properties"]["volume_from"]["$ref"].as_str(),
+        Some("#/components/schemas/PlacementVolumeSource")
+    );
+    assert_eq!(
+        schemas["PlacementDecision"]["properties"]["volume"]["$ref"].as_str(),
+        Some("#/components/schemas/PlacementVolumeDecision")
+    );
 }

@@ -6,6 +6,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
+pub mod events;
+
 const STDERR_LIMIT: usize = 4096;
 
 pub async fn available() -> Result<()> {

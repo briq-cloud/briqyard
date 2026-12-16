@@ -38,6 +38,7 @@ async fn a_chain_goes_on_across_a_growth_and_a_restore_never_shrinks_the_volume(
         volume: Some(api::VolumeSpec {
             size_gb: gb,
             mount: "/data".into(),
+            from: None,
         }),
         ..restore_of("m_v", &b1.id, name)
     };

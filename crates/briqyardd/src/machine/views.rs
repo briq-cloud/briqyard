@@ -82,6 +82,7 @@ impl Manager {
             size: r.size,
             runtime_class: api::class_name(&r.runtime_class).into(),
             volume: r.volume.clone(),
+            volume_from: r.volume_from.as_deref().cloned(),
             ports: r.ports.clone(),
             sleep: r.sleep.clone(),
             restart: r.restart.clone(),
@@ -167,10 +168,6 @@ impl Manager {
     /// is held.
     pub(super) fn reserve(&self, e: &Entry, image: Option<image::Image>) -> Result<(), MError> {
         let namespace = e.rec.lock().unwrap().namespace.clone();
-        let quota = self
-            .namespace_of(&namespace)
-            .map(|t| t.rec.quota)
-            .unwrap_or_default();
         let mut applied = None;
         // A memory snapshot taken under another Firecracker or host kernel is not loaded
         // (ADR 0027): this start is cold.
@@ -196,17 +193,7 @@ impl Manager {
                     },
                 )
             };
-            let need = api::QuotaUse {
-                memory_mb: size.memory_mb,
-                vcpus: size.vcpus,
-                cpu_millis: Some(size.cpu_millis()),
-                ..Default::default()
-            };
-            let mut held = self.namespace_use(&machines, &namespace);
-            held.memory_mb = held.memory_mb.saturating_sub(own.memory_mb);
-            held.cpu_millis = Some(held.cpu_millis().saturating_sub(own.cpu_millis()));
-            held.vcpus = held.vcpus.saturating_sub(own.vcpus);
-            match over_quota(&namespace, &quota, &held, &need) {
+            match self.quota_refusal(&machines, &namespace, &own, &size) {
                 Some(x) => Some(x),
                 None => {
                     self.memory_admission_for(&machines, own.memory_mb > 0)?;
@@ -224,6 +211,7 @@ impl Manager {
                     )?;
                     *e.memory_protection.lock().unwrap() = None;
                     e.set_state(state::STARTING, |r| {
+                        r.egress_tag = None;
                         r.error.clear();
                         r.error_reason.clear();
                         r.start = false;

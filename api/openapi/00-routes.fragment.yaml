@@ -103,11 +103,14 @@ paths:
         "409": { $ref: "#/components/responses/Moved" }
         "503": { description: "`capacity`: the pool has less free than a volume's growth" }
     delete:
-      summary: Destroy a machine, its endpoints and its disks
-      parameters: [{ $ref: "#/components/parameters/ifMatch" }]
+      summary: Destroy a machine, its endpoints and its disks, optionally publishing its data volume into a lineage
+      parameters:
+        - { $ref: "#/components/parameters/ifMatch" }
+        - { name: publish, in: query, required: false, schema: { type: string }, description: "the lineage named by the machine's volume_from; requires a stopped filesystem-clean machine" }
       responses:
+        "200": { description: "destroy result when publish was requested; publication checks that happen later may return a null publication", content: { application/json: { schema: { $ref: "#/components/schemas/DestroyResult" } } } }
         "204": { description: destroyed (or already gone) }
-        "409": { $ref: "#/components/responses/Moved" }
+        "409": { description: "unclean: the machine is running, suspended or has no clean-stop proof; conflict: publish names another lineage; moved: If-Match is stale" }
   /v1/machines/{id}/stopped-update:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:
@@ -493,23 +496,38 @@ paths:
         "200": { description: "machines, by namespace then name", content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/TopMachine" } } } } }
   /v1/events:
     get:
-      summary: "What happened on the host, oldest first (ADR 0019): the events after `since`. With `watch=true`, those and then each new event as it is logged, kept open as NDJSON, one event per line, `{\"bookmark\": <seq>}` after 30 s of quiet (`WatchBookmark`: the last seq the watch looked at, matching or not; not an event), and a last line `{code, error}` when the watch ends (`lagged`: it fell more than 1,024 events behind; `shutdown`: the daemon goes down); watch again from the later of the last `seq` and the last `bookmark` received. Repeats of `session_opened`, `quota_exceeded`, `ready` and `not_ready` within 10 minutes of their line are folded into one later line with `count` and `first_at` (ADR 0047). Through the fleet: with `namespace`, from the namespace's host, else with `machine`, from the machine's host (`x-briqyard-host` names it, the cursor is its seq, a watch is streamed through); with neither, every host, never partial, merged by time with `host` on each event and a cursor `<host>:<seq>,…`; a watch of every host is refused (400)"
+      summary: "What happened on the host, oldest first (ADR 0019): the events after `since`. With `watch=true`, those and then each new event as it is logged, kept open as NDJSON, one event per line, `{\"bookmark\": <seq>}` after 30 s of quiet (`WatchBookmark`: the last seq the watch looked at, matching or not; not an event), and a last line `{code, error}` when the watch ends (`lagged`: it fell more than 1,024 events behind; `shutdown`: the daemon goes down); watch again from the later of the last `seq` and the last `bookmark` received. Repeats of `session_opened`, `quota_exceeded`, `ready` and `not_ready` within 10 minutes of their line are folded into one later line with `count` and `first_at` (ADR 0047). Through the fleet: with `namespace`, from the namespace's host, else with `machine`, from the machine's host (`x-briqyard-host` names it, the cursor is its seq, a watch is streamed through); with neither, every host, never partial, merged by time with `host` on each event and a cursor `<host>:<seq>,…`; a watch of every host is refused (400). `host` (fleet): that host's events alone, on its own cursor, as a read with `namespace` has it. Every answer, a watch included, names the identity of the event log in `x-briqyard-log` (ADR 0161): a seq goes up within one identity and means nothing under another, so a reader that sees a new one starts again; a fleet-wide read names each host's, `<host>:<log>,…`, and a host that predates it is left out"
       parameters:
         - { name: since, in: query, description: "a previous read's `next`; absent or 0, the oldest kept", schema: { type: string } }
         - { name: namespace, in: query, schema: { type: string } }
         - { name: machine, in: query, schema: { type: string } }
+        - { name: host, in: query, schema: { type: string }, description: "fleet: read this host alone; its own cursor, no `host` on each event. A daemon is one host and answers 400 `invalid`" }
+        - { name: reason, in: query, schema: { type: string }, description: "a comma-separated list of reasons: the events of any of them. A reason this daemon does not have is 400 `invalid`; a daemon that predates the filter ignores it, which its missing `x-briqyard-log` shows" }
         - { name: type, in: query, schema: { type: string, enum: [normal, warning] } }
         - { name: limit, in: query, schema: { type: integer, default: 500, maximum: 5000 } }
         - { name: watch, in: query, schema: { type: boolean, default: false } }
       responses:
         "200":
           description: a page, or with `watch` a stream
+          headers:
+            x-briqyard-log: { schema: { type: string }, description: "the identity of the event log the seqs belong to; fleet-wide, `<host>:<log>,…`" }
           content:
             application/json: { schema: { $ref: "#/components/schemas/EventsPage" } }
             application/x-ndjson: { schema: { oneOf: [{ $ref: "#/components/schemas/Event" }, { $ref: "#/components/schemas/WatchBookmark" }, { $ref: "#/components/schemas/ApiError" }] } }
         "400": { description: "`invalid`: a `since` that is not a cursor, a bad id or type; a fleet-wide watch" }
-        "404": { description: "`not_found` (fleet): the namespace or the machine is on no host; a destroyed machine's events are read with its namespace" }
+        "404": { description: "`not_found` (fleet): the namespace, the machine or the `host` is on no host; a destroyed machine's events are read with its namespace" }
         "410": { description: "`gone`: the events after `since` were removed, or `since` is past the host's last seq (its log began again); `oldest` is the oldest seq kept" }
+        "503": { description: "`capacity`: host recovery is unresolved; do not advance the cursor" }
+  /v1/egress-signals:
+    get:
+      summary: "All egress signals still raised at one event-log cut (ADR 0161). `seq` is the last committed event's seq: every raise at or before it is present iff still raised, and every later change is an event after it. Through the fleet, `host` is required because hosts have different log identities and seq cursors; `x-briqyard-host` names it"
+      parameters:
+        - { name: host, in: query, required: false, description: "the host to read (required through the fleet)", schema: { type: string } }
+      responses:
+        "200": { description: the snapshot, content: { application/json: { schema: { $ref: "#/components/schemas/EgressSignals" } } } }
+        "400": { description: "`invalid` (fleet): `host` is missing" }
+        "404": { description: "`not_found` (fleet): no such host" }
+        "503": { description: "`capacity`: host recovery is unresolved; `egress_snapshot_unavailable`: recovery succeeded but the start marker has not committed. Neither supplies a snapshot; keep the cursor" }
   /v1/namespaces:
     get:
       summary: Namespaces on the host (daemon), or namespace to host (fleet)
@@ -562,14 +580,28 @@ paths:
             schema: { $ref: "#/components/schemas/GatewaySpec" }
       responses:
         "200": { description: the namespace, content: { application/json: { schema: { $ref: "#/components/schemas/Namespace" } } } }
-        "400": { description: "`invalid`: no image, no port, a bad size, bad `probes`, or a change of `volume_gb`" }
+        "400": { description: "`invalid`: no image, no port, a bad size, bad `probes`, or a change of `volume_gb` or of `policy`" }
         "403": { description: "`quota`: the gateway counts as one of the namespace's machines" }
-        "409": { description: "`conflict`: a machine named `gateway` exists in the namespace; `boot_failed`: the gateway did not come up (asked with `start`, or replaced while running), the body's `machine` is it, in `error` with its console's last lines" }
+        "409": { description: "`conflict`: a machine named `gateway` exists in the namespace, or a machine bound to the gateway's loaded policy exists (any state) and the spec would change (ADR 0143); `boot_failed`: the gateway did not come up (asked with `start`, or replaced while running), the body's `machine` is it, in `error` with its console's last lines" }
     delete:
       summary: Stop and destroy the namespace's gateway; none is success
       responses:
         "204": { description: removed }
-        "409": { description: "`gateway_in_use`: a machine of the namespace with `via: gateway` is running or starting" }
+        "409": { description: "`gateway_in_use`: a machine of the namespace with `via: gateway` is running or starting; `conflict`: a machine bound to the gateway's loaded policy exists, in any state (ADR 0143)" }
+  /v1/namespaces/{id}/gateway/policy-status:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      summary: "Read back the loaded policy of the namespace's running gateway (ADR 0143). The daemon picks the gateway and asks its current process through one fixed helper command, bounded to 3 s and 4096 bytes; it never starts, wakes or creates anything. The outer namespace, machine and process incarnation are the daemon's, never the guest's. Requires the `gateway_policy_v1` capability; through the fleet, to the namespace's host only, and refused with 409 `capability_unsupported` when that host does not report it"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/GatewayPolicyStatusRequest" }
+      responses:
+        "200": { description: the report, content: { application/json: { schema: { $ref: "#/components/schemas/GatewayPolicyStatus" } } } }
+        "400": { description: "`invalid`: `challenge` is not 64 lowercase hex digits, or the body has another field, or the namespace has no gateway" }
+        "404": { description: "`not_found`: no such namespace" }
+        "409": { description: "`gateway_policy_unverified`: the gateway is not running, has no binding, or its report is missing, malformed, oversized, late, for another challenge or policy, or its process changed during the readback; the reason never carries the guest's output" }
   /v1/namespaces/{id}/warm-pools:
     parameters: [{ $ref: "#/components/parameters/id" }]
     get:
@@ -631,8 +663,9 @@ paths:
       responses:
         "200": { description: quota, content: { application/json: { schema: { $ref: "#/components/schemas/NamespaceQuota" } } } }
         "404": { description: "`not_found`: the host (through the fleet, any host) has no such namespace" }
+        "503": { description: "`quota_unsynced`: the last revision is not durable yet (its directory sync failed); retry" }
     put:
-      summary: "Put the namespace's quota, whole (the namespace too, when it has nothing yet). Checked at create, fork, restore and gateway put (machines, disk) and at each start's reservation (memory, vCPUs); a refusal is 403 `quota` and a `quota_exceeded` event. One under the use stops nothing. Through the fleet, to the namespace's host; a namespace with none is placed, in `region`"
+      summary: "Put the namespace's quota, whole (the namespace too, when it has nothing yet). Checked at create, fork, restore and gateway put (machines, disk) and at each start's reservation (memory, vCPUs); a refusal is 403 `quota` and a `quota_exceeded` event. One under the use stops nothing. Through the fleet, to the namespace's host; a namespace with none is placed, in `region`. It reads no condition: an `If-Match` on it is 400 `invalid`, and the conditional write is `PUT /v1/namespaces/{id}/quota/at/{version}` (ADR 0161). It is the only way to hold a namespace that does not exist yet"
       parameters:
         - { name: region, in: query, schema: { type: string }, description: "fleet: where to place a namespace that has no host yet" }
         - { name: placement_request_id, in: query, schema: { type: string }, description: "fleet: the id of a placement admission (ADR 0128); the request is checked against it, and ends its cancellation. A gateway `PUT` is the admission's `gateway`; a quota `PUT` consumes no requirement" }
@@ -643,13 +676,63 @@ paths:
             schema: { $ref: "#/components/schemas/Quota" }
       responses:
         "200": { description: quota, content: { application/json: { schema: { $ref: "#/components/schemas/NamespaceQuota" } } } }
-        "503": { description: "`capacity` (fleet): no host (of `region`) takes a new namespace" }
+        "400": { description: "`invalid`: an `If-Match` (the version is in the path of the conditional route); through the fleet, a body that is not a quota is the host's to refuse" }
+        "503": { description: "`capacity` (fleet): no host (of `region`) takes a new namespace; `quota_unsynced`: the write, or an earlier one, is not durable yet (its directory sync failed): nothing is certified, read or write again" }
+  /v1/namespaces/{id}/quota/at/{version}:
+    parameters:
+      - { $ref: "#/components/parameters/id" }
+      - { name: version, in: path, required: true, schema: { type: integer, minimum: 1 }, description: "the quota's `version`" }
+    put:
+      parameters:
+        - { name: region, in: query, schema: { type: string }, description: "fleet: the region of the namespace (a namespace with no host is 404, never placed)" }
+        - { name: placement_request_id, in: query, schema: { type: string }, description: "fleet: the id of a placement admission (ADR 0128); a quota `PUT` consumes no requirement" }
+      summary: "Put the namespace's quota only if it is at that version, the conditional write (ADR 0161): the comparison, the write and the version answered are one step, a write that waited its turn is judged when it runs, a version that moved is 409 `conflict` with the quota as it is in `quota`, and a namespace that does not exist is 404 and is not made, nor placed through the fleet. Served by a host and by the fleet's own ingress alike, and the form a client sends once the capability (`quota_version_v1`) is read: a server that does not have the route (older, or rolled back after its status was read) answers an unknown route (a 404 or 405 whose body is empty or not declared as JSON) and writes nothing, where a header form would be ignored and write (ADR 0027). The fleet writes a conditional quota to a host by this same route. An `If-Match` on it is not read"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Quota" }
+      responses:
+        "200": { description: quota, content: { application/json: { schema: { $ref: "#/components/schemas/NamespaceQuota" } } } }
+        "400": { description: "`invalid`: a version that is not a number above 0" }
+        "404": { description: "`not_found`: a namespace that does not exist; nothing was made" }
+        "409": { description: "`conflict`: the quota is at another version; `quota` is the quota as it is, nothing was written. Through the fleet, `capability_unsupported`: the write is not forwarded if the fleet cannot read `quota_version_v1: true` from the host's status. If the host advertised it but then answers the versioned route as unknown, the fleet returns the same code without retrying the plain route", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
+        "502": { description: "`host_unreachable` (fleet): the host answered the route 404 or 405 with a body declared as JSON that is no API error, or with a redirect (never followed), so it is not known whether the write happened; read the quota and retry. The fleet does not read the body of this route, it sends it to the host as JSON: a body that is not a quota is the host's to refuse (400, 415 or 422)" }
+        "503": { description: "`quota_unsynced`: the last revision is not durable yet; retry" }
   /v1/namespaces/{id}/unpin:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:
       summary: Release a namespace from its host without touching the host (fleet only); its next machine is placed afresh, and the host's next heartbeat pins it again if the namespace still has machines there
       responses:
         "204": { description: released }
+  /v1/namespaces/{id}/vacate:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      summary: "Take a namespace whose first create was sent to a host the fleet cannot reach off that host, so its next machine is placed afresh (fleet only, ADR 0173). Send it only to a fleet whose status says `namespace_vacate_v1`"
+      description: "Done only when the namespace is pinned to `host`, its first machine create (plain: no placement admission, seed, volume source, fork, restore, template, gateway policy or move) was the last thing that touched it, within `placement.vacate_window_sec`, with no other request on it in flight, `host` is already a suspect, and a new TCP connection to it fails now (refused, unreachable, or no SYN-ACK within `placement.vacate_connect_ms`). The fleet then records that the namespace may not be placed on that host again, drops its pin and the machine ids it knew there, and saves before it answers. A repeat for the same host answers 200 again. When the host answers the fleet again, the fleet deletes what it still holds of the namespace. Until then every call for a machine of the namespace answers 410 `vacated`"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [host]
+              properties:
+                host: { type: string, description: "the host the namespace's first create was sent to" }
+      responses:
+        "200":
+          description: vacated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vacated, host]
+                properties:
+                  vacated: { type: boolean }
+                  host: { type: string }
+        "400": { description: "`invalid`: a namespace id that is not one" }
+        "409": { description: "nothing changed. `not_vacatable`: the namespace is not a plain first create on that host that nothing touched since; `host_reachable`: the host is not a suspect, or accepts a new connection; `vacated_elsewhere`: the namespace was vacated from another host that is not cleaned yet", content: { application/json: { schema: { $ref: "#/components/schemas/ApiError" } } } }
   /v1/hosts:
     get:
       summary: Hosts (fleet only)
@@ -665,7 +748,65 @@ paths:
       responses:
         "202": { description: added, bootstrapped within two minutes, content: { application/json: { schema: { $ref: "#/components/schemas/Host" } } } }
         "400": { description: "`invalid`: an SSH address that is not one, an API address that is not an IPv4 address, or apart from the SSH address but outside `bootstrap.private_network`" }
-        "409": { description: "`conflict`: a host has that id or address; `bootstrap_off`: `bootstrap.enabled` is false" }
+        "409": { description: "`conflict`: a host has that id or address; `host_retired`: that id is permanently retired; `bootstrap_off`: `bootstrap.enabled` is false" }
+  /v1/hosts/initially-withdrawn:
+    post:
+      summary: Add an initially withdrawn host (fleet only, ADR 0166)
+      description: "Requires the configured fleet API bearer and `initially_withdrawn_hosts: true`. Uses normal SSH bootstrap but commits the withdrawal with the host record, before bootstrap and placement. An ordinary host add is not a fallback."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AddWithdrawnHostRequest" }
+      responses:
+        "202": { description: "added with withdrawal committed locally", content: { application/json: { schema: { $ref: "#/components/schemas/HostEnrollment" } } } }
+        "200": { description: "idempotent replay; returns the current committed enrollment", content: { application/json: { schema: { $ref: "#/components/schemas/HostEnrollment" } } } }
+        "400": { description: "invalid host parameters or enrollment ID" }
+        "401": { description: "configured fleet bearer required" }
+        "409": { description: "enrollment disabled or conflicting host or enrollment" }
+  /v1/hosts/{id}/enrollment:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: Read the committed enrollment without changing placement (fleet only, ADR 0166)
+      responses:
+        "200": { description: "current committed enrollment", content: { application/json: { schema: { $ref: "#/components/schemas/HostEnrollment" } } } }
+        "401": { description: "configured fleet bearer required" }
+        "404": { description: "no enrollment for the host" }
+        "503": { description: "the enrollment write is not yet confirmed on disk" }
+  /v1/hosts/{id}/machines:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      summary: Create on this exact withdrawn host (authenticated fleet operator only, ADR 0166)
+      description: "Never falls back to ordinary placement. The target must be current and eligible and agree with source, namespace, region and reservation. Ordinary creates have no destination-host parameter. The caller must separately authorize who may send a host-addressed request."
+      parameters:
+        - { name: x-briqyard-placement-request-id, in: header, required: true, schema: { type: string }, description: "Stable identity of this exact dispatch, not a credential. Never substitute another ID on a lost reply." }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateMachineRequest" }
+      responses:
+        "201": { description: "machine created on the target host", content: { application/json: { schema: { $ref: "#/components/schemas/Machine" } } } }
+        "400": { description: "invalid identity or incompatible request" }
+        "401": { description: "configured fleet bearer required" }
+        "409": { description: "conflicting or unresolved dispatch, target or withdrawal" }
+        "503": { description: "target unavailable or registry write unconfirmed" }
+  /v1/hosts/{id}/readmit:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      summary: Readmit an initially withdrawn host if its enrollment ID matches (fleet only, ADR 0166)
+      description: "Requires the configured fleet API bearer. The enrollment ID is a compare-and-set value, not a credential. The fleet does not verify external qualification evidence. On an uncertain response, read enrollment before making another write."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReadmitHostRequest" }
+      responses:
+        "200": { description: "withdrawal cleared in the local registry", content: { application/json: { schema: { $ref: "#/components/schemas/HostEnrollment" } } } }
+        "400": { description: "invalid enrollment ID" }
+        "401": { description: "configured fleet bearer required" }
+        "404": { description: "no enrollment for the host" }
+        "409": { description: "withdrawal not eligible for readmission, for example an enrollment mismatch or an unresolved dispatch" }
   /v1/hosts/tokens:
     get:
       summary: "Join tokens, newest first (fleet only, ADR 0059): active, expired or revoked, with the number of joins and the last (which host, from which address). The secret is never listed"
@@ -702,7 +843,7 @@ paths:
         "400": { description: "`invalid`: an architecture or id that is not valid, or a caller that is not an IPv4 address" }
         "401": { description: "`invalid_token`: invalid, expired, revoked or bound to another address (one answer for all)" }
         "403": { description: "`unknown_host`: the fleet cannot see where the call came from, or `address` is not it; `wrong_name`: the token is bound to another id" }
-        "409": { description: "`conflict`: a host has that id or address; `bootstrap_off`: `bootstrap.enabled` is false or `bootstrap.release` is empty" }
+        "409": { description: "`conflict`: a host has that id or address; `host_retired`: that id is permanently retired; `bootstrap_off`: `bootstrap.enabled` is false or `bootstrap.release` is empty" }
   /install.sh:
     get:
       summary: "The script a server runs to join (fleet only, ADR 0059): `curl -fsSL <fleet>/install.sh | FLEET_URL=<fleet> JOIN_TOKEN=<token> sh`. No token needed, none inside"
@@ -777,6 +918,94 @@ paths:
       responses:
         "200": { description: "`retiring`, or `retired` (forgotten) when it was already empty", content: { application/json: { schema: { $ref: "#/components/schemas/Host" } } } }
         "409": { description: the host is upgrading (`conflict`) }
+  /v1/hosts/{id}/retirement:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: Read a committed permanent retirement receipt without changing the registry (fleet only, ADR 0165)
+      responses:
+        "200": { description: "the durable receipt; not cacheable", content: { application/json: { schema: { $ref: "#/components/schemas/HostRetirement" } } } }
+        "400": { description: "invalid stable host ID" }
+        "401": { description: "fleet API token required" }
+        "404": { description: "no receipt; absence is not evidence" }
+        "409": { description: "still a member or permanent retirement is disabled" }
+        "503": { description: "the retirement has not yet been confirmed on disk" }
+    post:
+      summary: Permanently retire a recently seen, already empty host ID and revoke its fleet membership (fleet only, ADR 0165)
+      description: Requires a fleet API token and a configured retirement floor. A repeat returns only the same committed receipt, not a second retirement.
+      responses:
+        "200": { description: "the durable receipt; not cacheable", content: { application/json: { schema: { $ref: "#/components/schemas/HostRetirement" } } } }
+        "400": { description: "invalid stable host ID" }
+        "401": { description: "fleet API token required" }
+        "404": { description: "no host or prior permanent retirement" }
+        "409": { description: "host is not recently seen and empty, has invalid identity, is configured for the fleet's execution listener, an upgrade is active, or permanent retirement is disabled" }
+        "500": { description: "the registry write failed; reconcile by GET, not ordinary retire" }
+        "503": { description: "an earlier retirement has not yet been confirmed on disk" }
+  /v1/hosts/{id}/retirement/expected:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: Read a durable permanent retirement receipt for an expected predecessor (fleet only, ADR 0167)
+      description: "Read-only, including when the host is still a member. Requires a fleet API token and configured retirement floor. Only a matching committed tombstone supplies a receipt. A structured host_member response proves route support, not the live member's identity."
+      parameters:
+        - name: tls_fingerprint
+          in: query
+          required: true
+          allowEmptyValue: true
+          schema: { type: string, pattern: "^([0-9a-f]{64})?$" }
+          description: "Expected canonical certificate pin; empty requires an enrollment ID and expects no pin."
+        - name: enrollment_id
+          in: query
+          schema: { type: string, pattern: "^[0-9a-f]{32}$" }
+          description: "Expected enrollment ID; omitted expects no enrollment."
+      responses:
+        "200": { description: "the matching durable receipt; Cache-Control: no-store", content: { application/json: { schema: { $ref: "#/components/schemas/HostRetirement" } } } }
+        "400": { description: "invalid host ID, predecessor identity, or query fields" }
+        "401": { description: "fleet API token required" }
+        "404": { description: "not_found: no host or prior permanent retirement" }
+        "409": { description: "host_member: still a member; predecessor_mismatch: the recorded identity differs; predecessor_unknown: legacy tombstone cannot prove the enrollment identity; retirement_disabled: feature not configured" }
+        "503": { description: "retirement_pending: the matching retirement has not yet been confirmed on disk" }
+    post:
+      summary: Permanently retire an empty host only if its recorded predecessor identity matches (fleet only, ADR 0167)
+      description: "Requires a fleet API token and a configured retirement floor. Compares both fields atomically with retirement. A matching replay returns the same durable receipt. Never fall back to the unguarded POST if this route is unavailable."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [tls_fingerprint]
+              properties:
+                tls_fingerprint:
+                  type: string
+                  pattern: "^([0-9a-f]{64})?$"
+                  description: "Expected canonical certificate pin; empty requires an enrollment ID and expects no pin."
+                enrollment_id:
+                  type: string
+                  nullable: true
+                  pattern: "^[0-9a-f]{32}$"
+                  description: "Expected enrollment ID; omitted or null expects no enrollment."
+      responses:
+        "200": { description: "the durable receipt; not cacheable", content: { application/json: { schema: { $ref: "#/components/schemas/HostRetirement" } } } }
+        "400": { description: "invalid host ID or predecessor identity, or malformed JSON" }
+        "401": { description: "fleet API token required" }
+        "404": { description: "no host or prior permanent retirement" }
+        "409": { description: "predecessor_mismatch if a member or tombstone does not prove the expected identity; otherwise the ordinary retirement conflicts" }
+        "415": { description: "JSON content type required" }
+        "422": { description: "body does not match the request schema" }
+        "500": { description: "the registry write failed; use the guarded GET to reconcile" }
+        "503": { description: "the matching retirement has not yet been confirmed on disk" }
+  /v1/hosts/{id}/retirement/floor:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: Read a durable retirement confirmed by the serving fleet's loaded retirement floor
+      description: "Read from the authoritative fleet over its authenticated connection. Compare both IDs with the independently retained pair. A local receipt, an older fleet, and an empty floor cannot satisfy this read."
+      responses:
+        "200": { description: "the confirmed pair; Cache-Control: no-store", content: { application/json: { schema: { $ref: "#/components/schemas/HostRetirementFloor" } } } }
+        "400": { description: "invalid stable host ID" }
+        "401": { description: "fleet API token required" }
+        "404": { description: "no permanent retirement" }
+        "409": { description: "still a member, permanent retirement is disabled, or the loaded configuration does not confirm the pair" }
+        "503": { description: "the retirement has not yet been confirmed on disk" }
   /v1/hosts/{id}/drain:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:
@@ -826,6 +1055,28 @@ paths:
       responses:
         "204": { description: forgotten }
         "409": { description: "the host holds a pool key (`pool_key`): retire it, or force" }
+  /v1/lineages:
+    get:
+      summary: List volume lineages; the fleet aggregates every host and stamps each lineage's host
+      parameters: [{ name: team, in: query, schema: { type: string } }]
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Lineage" } }
+  /v1/lineages/{id}:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: A lineage on its host; a fleet request requires ?host=
+      parameters: [{ name: host, in: query, schema: { type: string }, description: fleet only }]
+      responses:
+        "200": { description: lineage, content: { application/json: { schema: { $ref: "#/components/schemas/Lineage" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      summary: Start deleting a lineage, retaining its floor as a tombstone while readers remain
+      parameters: [{ name: host, in: query, schema: { type: string }, description: fleet only }]
+      responses:
+        "200": { description: deleting with its readers, or deleted/missing, content: { application/json: { schema: { $ref: "#/components/schemas/Lineage" } } } }
 components:
   parameters:
     id:

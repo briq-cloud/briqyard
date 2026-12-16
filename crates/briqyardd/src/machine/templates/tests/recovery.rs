@@ -1,5 +1,56 @@
 use super::*;
 
+#[tokio::test]
+async fn activated_clone_egress_binding_survives_failed_revoke_until_destroy() {
+    let (h, builder) = reviewed_builder().await;
+    let mut request = h.request("other");
+    request.image = ALPINE.into();
+    let other = h.m.create_made(request).await.unwrap();
+    let other_tag = h.stored(&other.id).unwrap().egress_tag.unwrap();
+    let snapshot =
+        h.m.snapshot(
+            &builder.id,
+            api::SnapshotRequest {
+                memory: true,
+                template: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let before = h.m.inner.egress_tags.lock().unwrap().high_water;
+    let clone =
+        h.m.create_made(api::CreateMachineRequest {
+            namespace: "t1".into(),
+            name: "clone".into(),
+            fork: Some(api::ForkSpec {
+                consistency: None,
+                machine_id: builder.id,
+                copy: String::new(),
+                snapshot: Some(snapshot.id),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(clone.memory_origin.unwrap().stage, "active");
+    let tag = h.stored(&clone.id).unwrap().egress_tag.unwrap();
+    assert_eq!(tag, before + 1);
+    assert_eq!(h.m.inner.egress_tags.lock().unwrap().high_water, tag);
+    let mut expected = h.egress_counter_tags();
+    assert!(expected.contains(&other_tag));
+    assert!(expected.remove(&tag));
+    h.refuse_detach(true);
+    h.m.stop(&clone.id, std::time::Duration::from_secs(3), false, None)
+        .await
+        .unwrap();
+    assert_eq!(h.stored(&clone.id).unwrap().egress_tag, None);
+    assert!(h.egress_counter_tags().contains(&tag));
+    h.refuse_detach(false);
+    h.m.destroy(&clone.id, None).await.unwrap();
+    assert_eq!(h.egress_counter_tags(), expected);
+}
+
 async fn pending() -> (Harness, Arc<Entry>, String) {
     let (h, builder) = reviewed_builder().await;
     let snapshot =

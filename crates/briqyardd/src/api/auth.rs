@@ -48,6 +48,7 @@ pub(super) async fn auth_and_log(State(st): S, req: Request, next: Next) -> Resp
                     request_id: request_id.clone(),
                     machine: None,
                     oldest: None,
+                    quota: None,
                 }),
             )
                 .into_response();

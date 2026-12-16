@@ -37,7 +37,7 @@ fn machine_lifecycle_commands() {
             MachineCmd::Wake { id } if id == "m1" => "wake",
             MachineCmd::Touch { id } if id == "m1" => "touch",
             MachineCmd::Wait { id, until } if id == "m1" && until == "ready" => "wait",
-            MachineCmd::Rm { id } if id == "m1" => "rm",
+            MachineCmd::Rm { id, .. } if id == "m1" => "rm",
             MachineCmd::Stats { id } if id == "m1" => "stats",
             MachineCmd::Restart { id } if id == "m1" => "restart",
             _ => "?",
@@ -416,7 +416,7 @@ fn host_commands() {
     // The fleet buys no server (ADR 0042).
     assert_eq!(fails(&["host", "order"]), ErrorKind::InvalidSubcommand);
     match parse(&["host", "retire", "h_1"]).cmd {
-        Cmd::Host(HostCmd::Retire { id }) => assert_eq!(id, "h_1"),
+        Cmd::Host(HostCmd::Retire { id, permanent }) => assert!(id == "h_1" && !permanent),
         _ => panic!("not a retire"),
     }
     match parse(&["host", "drain", "h_1"]).cmd {

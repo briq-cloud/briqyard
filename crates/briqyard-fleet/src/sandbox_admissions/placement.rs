@@ -25,6 +25,20 @@ impl Role {
 
 /// What one of the namespace's first dispatches will ask for, with the fields its create or
 /// `PUT` carries.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VolumeSource {
+    lineage: String,
+    host: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct VolumeDecision {
+    hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Requirement {
@@ -32,6 +46,8 @@ pub(crate) struct Requirement {
     size: api::Size,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume_gb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_from: Option<VolumeSource>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     runtime_class: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +104,8 @@ struct Outcome {
 /// The answer, stored and replayed as it was.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Decision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<VolumeDecision>,
     region: String,
     host: String,
     binding: Binding,
@@ -155,6 +173,11 @@ fn validate(request: &Request) -> Result<(), Refusal> {
         }
         match r.role {
             Role::Gateway => {
+                if r.volume_from.is_some() {
+                    return Err(invalid(
+                        "a gateway requirement cannot name a volume lineage",
+                    ));
+                }
                 if api::class_name(&r.runtime_class) != api::DEFAULT_CLASS
                     || r.memory_profile.is_some()
                     || r.egress_siblings
@@ -164,6 +187,12 @@ fn validate(request: &Request) -> Result<(), Refusal> {
                 }
             }
             Role::Consumer => {
+                if r.volume_from
+                    .as_ref()
+                    .is_some_and(|from| !api::valid_id(&from.lineage) || from.host.is_empty())
+                {
+                    return Err(invalid("invalid volume lineage source"));
+                }
                 if r.sandbox_seeds.len() > MAX_SEEDS
                     || r.sandbox_seeds.iter().any(|s| {
                         !api::valid_id(&s.machine_id)
@@ -184,6 +213,7 @@ fn requirement_policy(base: &Policy, r: &Requirement) -> Policy {
     Policy {
         require_egress_siblings: r.egress_siblings,
         require_named_memory: r.memory_profile.is_some(),
+        require_volume_lineage: r.volume_from.is_some(),
         named_memory_profile: r
             .memory_profile
             .clone()
@@ -231,9 +261,10 @@ fn classify(
     now: DateTime<Utc>,
     new_namespace: bool,
 ) -> HostClass {
-    if !reqs
-        .iter()
-        .all(|r| host.has_capabilities(&requirement_policy(base, r)))
+    if host.withdrawn()
+        || !reqs
+            .iter()
+            .all(|r| host.has_capabilities(&requirement_policy(base, r)))
     {
         return HostClass::Ignored;
     }
@@ -276,7 +307,8 @@ fn region_class(classes: &[HostClass]) -> Class {
 /// A seed checked on its host before the walk.
 type Checked = (Selector, String);
 
-/// The host a region's pick chooses among its `candidates`: a host with a validated seed first,
+/// The host a region's pick chooses among its `candidates`: a host the fleet could reach lately
+/// first (ADR 0169), then a host with a validated seed,
 /// then a default machine away from a host with a hypervisor of its own, then (with `spill`,
 /// the waves from which a host is deep) fewer whole waves, then the lowest share of memory used (ADR 0132). A deep
 /// host loses the seed and the hypervisor preference (ADR 0130).
@@ -289,6 +321,7 @@ fn pick<'a>(
     let key = |h: &HostRec| {
         let deep = spill.is_some_and(|n| h.waves() >= n);
         (
+            !h.suspect,
             seeded(h) && !deep,
             !(all_default && h.serves_nested()) && !deep,
             std::cmp::Reverse(spill.map_or(0, |_| h.waves())),
@@ -300,6 +333,7 @@ fn pick<'a>(
 }
 
 struct Plan {
+    volume: Option<VolumeDecision>,
     host: String,
     region: String,
     binding: Binding,
@@ -368,6 +402,9 @@ fn decide(
     seeds: &[Checked],
     now: DateTime<Utc>,
 ) -> Result<Plan, Refusal> {
+    if crate::enrollment_dispatch::unresolved_namespace(reg, namespace, None) {
+        return Err(conflict("namespace has an unresolved enrollment create"));
+    }
     let reqs = &request.requirements;
     let n = needs(reqs);
     let ask = Ask {
@@ -391,12 +428,92 @@ fn decide(
             && crate::create::require_memory_profile(h, st.policy.down_after, "sandbox-ready-v1")
                 .is_ok()
     };
+    let volume_from = reqs
+        .iter()
+        .find_map(|requirement| requirement.volume_from.clone());
+    let requested_volume = volume_from.clone();
+    let volume_decision = volume_from.as_ref().map(|from| {
+        let Some(host) = reg
+            .hosts
+            .get(&from.host)
+            .filter(|h| !reg.vacated_on(namespace, &h.id))
+        else {
+            return VolumeDecision {
+                hit: false,
+                reason: Some("host_unavailable".into()),
+            };
+        };
+        if !host.volume_lineage_v1 || !request.regions.contains(&host.region) {
+            return VolumeDecision {
+                hit: false,
+                reason: Some("host_unavailable".into()),
+            };
+        }
+        if reg
+            .namespaces
+            .get(namespace)
+            .is_some_and(|pinned| pinned != &host.id)
+        {
+            return VolumeDecision {
+                hit: false,
+                reason: Some("namespace".into()),
+            };
+        }
+        match classify(
+            host,
+            reqs,
+            &st.policy,
+            now,
+            !reg.namespaces.contains_key(namespace),
+        ) {
+            HostClass::Candidate
+                if st.policy.spill_waves > 0
+                    && host.boot_queue.is_some()
+                    && host.waves() >= st.policy.spill_waves =>
+            {
+                VolumeDecision {
+                    hit: false,
+                    reason: Some("busy".into()),
+                }
+            }
+            HostClass::Candidate => VolumeDecision {
+                hit: true,
+                reason: None,
+            },
+            HostClass::Full => VolumeDecision {
+                hit: false,
+                reason: Some("capacity".into()),
+            },
+            _ => VolumeDecision {
+                hit: false,
+                reason: Some("host_unavailable".into()),
+            },
+        }
+    });
+    let direct_hit = volume_decision
+        .as_ref()
+        .is_some_and(|decision| decision.hit)
+        .then(|| {
+            volume_from
+                .as_ref()
+                .and_then(|from| reg.hosts.get(&from.host))
+                .cloned()
+        })
+        .flatten();
+    let volume_from = requested_volume;
     let finish = |h: &HostRec, binding, regions: Vec<Outcome>| {
         let seed = seeded(h)
             .then(|| seeds.iter().find(|(_, host)| *host == h.id))
             .flatten()
             .map(|(s, _)| s.clone());
         Plan {
+            volume: volume_decision.clone().map(|mut decision| {
+                if volume_from.as_ref().is_some_and(|from| from.host == h.id) {
+                    decision.hit = true;
+                    decision.reason = None;
+                }
+                decision
+            }),
             host: h.id.clone(),
             region: h.region.clone(),
             binding,
@@ -410,6 +527,19 @@ fn decide(
             busy_hosts: Vec::new(),
         }
     };
+    if let Some(host) = direct_hit {
+        let binding = if reg.namespaces.contains_key(namespace) {
+            Binding::Existing
+        } else {
+            Binding::New
+        };
+        let regions = vec![Outcome {
+            region: host.region.clone(),
+            outcome: Class::Placed,
+            depth: None,
+        }];
+        return Ok(finish(&host, binding, regions));
+    }
     // A namespace already pinned: its host, if the requirements fit there. A stack is never
     // split.
     if let Some(pinned) = reg.namespaces.get(namespace) {
@@ -453,7 +583,7 @@ fn decide(
         let hosts: Vec<(&HostRec, HostClass)> = reg
             .hosts
             .values()
-            .filter(|h| h.region == *region)
+            .filter(|h| h.region == *region && !reg.vacated_on(namespace, &h.id))
             .map(|h| (h, classify(h, reqs, &st.policy, now, true)))
             .collect();
         let classes: Vec<HostClass> = hosts.iter().map(|(_, c)| *c).collect();
@@ -569,6 +699,7 @@ fn commit(
         }
     }
     let decision = Decision {
+        volume: plan.volume,
         region: plan.region,
         host: plan.host,
         binding: plan.binding,
@@ -620,28 +751,37 @@ fn replay(
     }
 }
 
-/// Reads the `hosts` of the regions found busy afresh, in parallel (ADR 0130). A host read, or
-/// heard from, less than a second ago keeps its figures, so a burst of creates costs each host
-/// one read a second; one that does not answer within `placement.busy_read_ms` keeps them too.
-async fn read_busy(st: &AppState, hosts: Vec<HostRec>) {
+/// Reads hosts afresh, in parallel: the candidates of the regions found busy (ADR 0130), and
+/// `landing`, the host a new namespace is about to be pinned to (ADR 0169). A host read, or heard
+/// from, less than a second ago keeps its figures, so a burst of creates costs each host one read
+/// a second. A busy host that does not answer within `placement.busy_read_ms` keeps them too; the
+/// landing host is given `placement.suspect_read_ms`, and one that stays silent is a suspect.
+async fn read_fresh(st: &AppState, busy: Vec<HostRec>, landing: Option<HostRec>) {
     let fresh = std::time::Duration::from_secs(1);
-    let within = std::time::Duration::from_millis(st.cfg.placement.busy_read_ms);
+    let busy_within = std::time::Duration::from_millis(st.cfg.placement.busy_read_ms);
+    let landing_within = std::time::Duration::from_millis(st.cfg.placement.suspect_read_ms);
+    let landing_id = landing.as_ref().map(|h| h.id.clone());
     let now = std::time::Instant::now();
     let due: Vec<HostRec> = {
         let mut reads = st.busy_reads.lock().unwrap();
         reads.retain(|_, at| now.duration_since(*at) < fresh);
-        hosts
-            .into_iter()
+        busy.into_iter()
+            .chain(landing)
             .filter(|h| {
                 let heard = Utc::now() - h.last_seen < Duration::from_std(fresh).unwrap();
                 !heard && reads.insert(h.id.clone(), now).is_none()
             })
             .collect()
     };
-    futures::future::join_all(
-        due.iter()
-            .map(|h| crate::locate::refresh_within(st, h, within)),
-    )
+    futures::future::join_all(due.iter().map(|h| async {
+        if landing_id.as_deref() == Some(h.id.as_str()) {
+            if !crate::locate::refresh_within(st, h, landing_within, "read").await {
+                st.reg.lock().unwrap().mark_suspect(&h.id, "read");
+            }
+        } else {
+            crate::locate::refresh_within(st, h, busy_within, "read").await;
+        }
+    }))
     .await;
 }
 
@@ -664,6 +804,18 @@ pub(crate) async fn admit(
     }
     // A seed is asked of its host over the network, so before the lock. One that fails is
     // left out: the placement is cold, never a refusal.
+    if !st.cfg.placement.volume_lineages
+        && request
+            .requirements
+            .iter()
+            .any(|requirement| requirement.volume_from.is_some())
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "volume_from requires the fleet volume lineage capability",
+        ));
+    }
     let offered: &[Selector] = request
         .requirements
         .iter()
@@ -697,16 +849,25 @@ pub(crate) async fn admit(
         .flatten()
         .collect();
     // The decision from the figures in memory. A region found busy is confirmed by a fresh read
-    // of its hosts, outside the lock, and decided once more; that decision is final (ADR 0130).
-    let busy = {
+    // of its hosts, and the host a new namespace lands on is read too, so one that cannot be
+    // reached is passed over (ADR 0169). Outside the lock, then decided once more; that decision
+    // is final (ADR 0130). A namespace already pinned stays on its host and is not read for.
+    let (busy, landing) = {
         let reg = st.reg.lock().unwrap();
         match replay(&reg, &namespace, &id, &fingerprint)? {
-            Some(_) => Vec::new(),
-            None => decide(&st, &reg, &namespace, &request, &seeds, Utc::now())?.busy_hosts,
+            Some(_) => (Vec::new(), None),
+            None => {
+                let plan = decide(&st, &reg, &namespace, &request, &seeds, Utc::now())?;
+                let landing = reg
+                    .hosts
+                    .get(&plan.host)
+                    .filter(|_| plan.binding == Binding::New);
+                (plan.busy_hosts, landing.cloned())
+            }
         }
     };
-    if !busy.is_empty() {
-        read_busy(&st, busy).await;
+    if !busy.is_empty() || landing.is_some() {
+        read_fresh(&st, busy, landing).await;
     }
     let decision = {
         let mut reg = st.reg.lock().unwrap();
@@ -767,6 +928,22 @@ pub(super) fn check_create(
         || req.restore.is_some()
     {
         return Err(mismatch());
+    }
+    match (
+        &want.volume_from,
+        req.volume.as_ref().and_then(|volume| volume.from.as_ref()),
+    ) {
+        (None, None) => {}
+        (None, Some(from)) if from.empty => {}
+        (Some(source), Some(from))
+            if from.lineage == source.lineage
+                && if decision.volume.as_ref().is_some_and(|volume| volume.hit) {
+                    !from.empty
+                } else {
+                    from.empty
+                } => {}
+        (Some(_), None) if !decision.volume.as_ref().is_some_and(|volume| volume.hit) => {}
+        _ => return Err(mismatch()),
     }
     match (&req.sandbox_seed, &decision.seed) {
         (None, None) => {}
@@ -991,5 +1168,130 @@ mod tests {
         assert_eq!(pick(hosts.iter(), false, |_| false, None).id, "fuller");
         let all = [host("empty", 0, true), host("fuller", 90_000, true)];
         assert_eq!(pick(all.iter(), false, |_| false, None).id, "empty");
+    }
+
+    /// A host the fleet could not reach loses to one it could, even with the seed (ADR 0169); with
+    /// no other, it is still picked.
+    #[test]
+    fn a_suspect_host_loses_even_with_the_seed_but_is_still_picked_alone() {
+        let host = |id: &str, suspect: bool| {
+            let mut h = HostRec {
+                id: id.into(),
+                suspect,
+                ..Default::default()
+            };
+            h.capacity.memory_mb = 100_000;
+            h
+        };
+        let hosts = [host("seeded", true), host("reachable", false)];
+        let seeded = |h: &HostRec| h.id == "seeded";
+        assert_eq!(pick(hosts.iter(), false, seeded, None).id, "reachable");
+        let all = [host("seeded", true), host("other", true)];
+        assert_eq!(pick(all.iter(), false, seeded, None).id, "seeded");
+    }
+
+    fn admitted(volume_from: Option<VolumeSource>, hit: bool) -> (Registry, Admission) {
+        let mut registry = Registry::default();
+        registry.pin("ns", "h1");
+        let requirement = Requirement {
+            role: Role::Consumer,
+            size: api::Size {
+                vcpus: 1,
+                memory_mb: 256,
+                cpu_millis: None,
+            },
+            volume_gb: Some(1),
+            volume_from,
+            runtime_class: String::new(),
+            memory_profile: None,
+            egress_siblings: false,
+            sandbox_seeds: Vec::new(),
+        };
+        let record = Record {
+            request: Request {
+                regions: vec!["bhs".into()],
+                requirements: vec![requirement],
+                spill_when_busy: false,
+            },
+            decision: Decision {
+                volume: Some(VolumeDecision { hit, reason: None }),
+                region: "bhs".into(),
+                host: "h1".into(),
+                binding: Binding::New,
+                mode: Mode::Cold,
+                seed: None,
+                regions: Vec::new(),
+            },
+            dispatched: Vec::new(),
+        };
+        let admission = Admission {
+            namespace: "ns".into(),
+            request_id: "req_one".into(),
+            fingerprint: String::new(),
+            request: None,
+            mode: Mode::Cold,
+            host: None,
+            phase: Phase::Pending,
+            at: Some(Utc::now()),
+            kind: Kind::Placement,
+            placement: Some(record),
+        };
+        (registry, admission)
+    }
+
+    fn create_source(lineage: &str, empty: bool) -> api::CreateMachineRequest {
+        api::CreateMachineRequest {
+            namespace: "ns".into(),
+            name: "machine".into(),
+            image: "image".into(),
+            region: "bhs".into(),
+            size: api::Size {
+                vcpus: 1,
+                memory_mb: 256,
+                cpu_millis: None,
+            },
+            volume: Some(api::VolumeSpec {
+                size_gb: 1,
+                mount: "/cache".into(),
+                from: Some(Box::new(api::LineageSource {
+                    lineage: lineage.into(),
+                    empty,
+                })),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn create_matches_only_its_admitted_lineage_or_an_admitted_empty_fallback() {
+        let source = VolumeSource {
+            lineage: "cache_main".into(),
+            host: "h1".into(),
+        };
+        let (reg, miss) = admitted(None, false);
+        assert!(check_create(&reg, &miss, &create_source("cache_main", true)).is_ok());
+        assert!(check_create(&reg, &miss, &create_source("cache_main", false)).is_err());
+
+        let (reg, hit) = admitted(Some(source.clone()), true);
+        assert!(check_create(
+            &reg,
+            &hit,
+            &api::CreateMachineRequest {
+                volume: Some(api::VolumeSpec {
+                    size_gb: 1,
+                    mount: "/cache".into(),
+                    from: None
+                }),
+                ..create_source("cache_main", false)
+            }
+        )
+        .is_err());
+        assert!(check_create(&reg, &hit, &create_source("cache_main", false)).is_ok());
+        assert!(check_create(&reg, &hit, &create_source("cache_main", true)).is_err());
+        assert!(check_create(&reg, &hit, &create_source("another", false)).is_err());
+
+        let (reg, miss) = admitted(Some(source), false);
+        assert!(check_create(&reg, &miss, &create_source("cache_main", true)).is_ok());
+        assert!(check_create(&reg, &miss, &create_source("cache_main", false)).is_err());
     }
 }

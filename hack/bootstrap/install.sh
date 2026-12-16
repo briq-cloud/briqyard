@@ -145,7 +145,9 @@ firecracker: $firecracker
 jailer: $jailer
 kernel: $kernel
 init: $init
-root_disk_gb: 8
+root_disk_gb: 20
+conditions:
+  disk_free_pct: 20
 storage:
   backend: zfs
   pool: $POOL
@@ -168,7 +170,11 @@ EOF
   fi
 fi
 # One candidate contains all changed launch paths. Validate it with the staged daemon.
+init_sha256=$(sha256sum "$init" | awk '{print $1}') || fail "cannot hash the init"
+# Before runtime_config: it reads the init the host runs now from the candidate's `init:` path (ADR 0172).
+runtime_init_digests "$candidate" "$init_sha256" || fail "the init digests of the configuration cannot be migrated: nothing activated"
 runtime_config "$candidate" "$firecracker" "$jailer" "$kernel" "$init"
+runtime_disk_defaults "$candidate"
 [ "$NESTED" = 0 ] || runtime_class "$candidate" nested "$class_kernel" "$class_modules" "$class_release" "$class_versions"
 chmod 0600 "$candidate"
 daemon_sha=$(sha256sum "$new/briqyardd" | awk '{print $1}')
@@ -279,4 +285,5 @@ activation_pending=0
 systemctl start briqyardd
 sleep 1
 systemctl --no-pager --lines=2 status briqyardd | grep -E "Active|listening" || true
+kernel_pending "$(uname -r)" /boot
 echo "== done: $(/usr/local/bin/briqyardd --version)"

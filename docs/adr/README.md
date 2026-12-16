@@ -107,7 +107,7 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 | [0107](0107-test-the-upgrade-from-the-previous-release.md) | Test the upgrade from the previous release |
 | [0108](0108-ci-builds-once-per-cache.md) | CI builds once per cache: `native` jobs share one cache that only `main` saves, `check` drops its release build, a push to `main` keeps the release build, drafts skip `native`, a new push cancels the PR's older `ci` run |
 | [0109](0109-scale-on-its-own-runner.md) | `scale` runs as an entry of the `more-suites` matrix, on its own runner; the e2e hand-over check makes 200 idle cgroups, not 5000: the count past the old 4096 cap is exercised through a restart only |
-| [0110](0110-select-monitoring-suites-by-diff.md) | `alerts` and `monitoring` run on a PR only when a path they read changed (the monitoring files, the metric definitions, `native.yml`, root `Cargo.toml`/`Cargo.lock`); a dispatch and a release PR run everything; a call-site change that breaks an alert is caught by the next release PR |
+| [0110](0110-select-monitoring-suites-by-diff.md) | `alerts` and `monitoring` run on a PR only when a path they read changed (the monitoring files, the metric definitions, `native.yml`, root `Cargo.toml`/`Cargo.lock`); a dispatch and a release PR run everything, unless a dispatch names its suites with `suites_only`; a call-site change that breaks an alert is caught by the next release PR |
 | [0111](0111-helpers-spawn-through-choom.md) | Host helpers (OOM score 0) spawn through `/usr/bin/choom -n 0 --`, so std uses `posix_spawn` instead of a `pre_exec` `fork` (1,224 forks, 1.9 s of 3.3 s in a 30-create burst); machine and gateway keep `pre_exec`; the class is fixed when the command is built; a missing `choom` fails the spawn |
 | [0113](0113-host-plane-over-wireguard.md) | A host with no private network joins the host plane (`10.42.0.0/16`) over WireGuard: `briqyard0`, /32 per peer, own keys, peers by the operator; the port open to the peers' endpoints only, tunnel trusted like the vRack; per-host override `bootstrap.wireguard.hosts`; mixed fleets unchanged |
 | [0114](0114-partial-machine-listing-on-request.md) | A machine listing may be partial when the caller sends `partial=true`: a host down, unreachable or unreadable is skipped and named in `x-briqyard-unanswered-hosts`; absence is unknown, not gone; strict by default (supersedes 0006's "never partial" for machines) |
@@ -149,3 +149,37 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0140: Qualify named clones through the native fleet](0140-native-named-clone-contract.md)
 
 - [0141: Serve installer reads from committed snapshots](0141-installer-reads-from-committed-snapshots.md)
+
+- [0143: Read a gateway's loaded policy back before bound machines reach it](0143-gateway-loaded-policy-readback.md)
+
+- [0145: Private pinned transport for the protected authority](0145-protected-private-transport.md)
+
+- [0146: Read the two prior Plan commitments from root custody](0146-root-plan-pin-reader.md)
+
+- [0147: A closed, non-authorizing reader for native.inputs/v1](0147-native-inputs-reader.md)
+
+- [0148: Native asset delivery v3, the suffix and typed secret acquisition](0148-native-asset-delivery-v3.md)
+- [0149: Retire authority evidence by expiry and registration generation](0149-authority-journal-retirement.md)
+- [0150: CPU burst, no CPU ceiling; hosts boost at the performance governor](0150-cpu-burst-and-host-performance.md)
+- [0151: The churn of creates and deletes is written to the registry backup every ten minutes](0151-registry-backup-counter-throttle.md)
+- [0152: The vsock handshake waits 15 s for its `OK`, and guest dispatch is bounded at 20 s](0152-vsock-handshake-wait.md)
+- [0153: Volume lineages: a data disk that later machines start from](0153-volume-lineages.md)
+- [0154: The kernel and microcode packages are held; changing them is an operator step](0154-hold-the-host-kernel.md)
+- [0155: A host gets a 20 GB root and a pool guard at 80 %](0155-bootstrap-root-20-and-pool-guard-20.md)
+- [0156: A hand-over carries the monotonic end of every retained command to the next daemon](0156-handover-fence-witness.md)
+- [0157: The start does not hash the memory templates; clone reads wait for each template's bytes](0157-verify-templates-after-start.md)
+- [0158: Alert when a region's committed memory passes 35 % and 60 % of its capacity](0158-region-memory-alert.md)
+- [0160: Reclaim VMM page cache before its hard ceiling](0160-vmm-page-cache-reclaim-before-ceiling.md)
+- [0161: Egress flow signals per machine](0161-egress-flow-signals.md)
+- [0162: Retire idle-protection receipts after their effects end](0162-retire-idle-protection-receipts.md)
+- [0163: Report one bounded qualification failure ID](0163-qualification-failure-id.md)
+- [0164: Qualify published binaries against a full legacy receipt store](0164-qualify-published-binaries-at-full-store.md)
+- [0165: Permanent fleet host retirement and receipts](0165-permanent-host-retirement.md)
+- [0166: Initially withdrawn host enrollment](0166-initially-withdrawn-host-enrollment.md)
+- [0167: Compare predecessor on permanent retirement](0167-compare-predecessor-on-permanent-retirement.md)
+- [0168: Retire host execution evidence by expiry](0168-host-journal-retirement.md)
+- [0169: A host the fleet could not reach is a suspect; forwards to it fail fast](0169-suspect-host-and-fast-failing-forwards.md)
+- [0172: `host upgrade` moves the init digests of a host's configuration to the init it installs](0172-host-upgrade-migrates-init-digests.md)
+- [0173: A fresh namespace on a host the fleet cannot reach can be vacated and placed again](0173-vacate-fresh-namespace-from-unreachable-host.md)
+- [0174: A journal commit copies and serialises the state once](0174-lean-journal-commit.md)
+- [0175: Append-only execution journals](0175-append-only-execution-journals.md)

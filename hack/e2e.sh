@@ -66,6 +66,10 @@ cleanup() {
       sleep 2
     done
   done
+  # Lineages the run made survive their namespace by design: readers went above, now delete them.
+  for lineage in $("${CURL[@]}" -fsS "${auth[@]}" "$BRIQYARD_URL/v1/lineages" 2>/dev/null | jq -r --arg t "$T" '.[].id | select(startswith($t))'); do
+    "${CURL[@]}" -fsS -X DELETE "${auth[@]}" "$BRIQYARD_URL/v1/lineages/$lineage" >/dev/null || true
+  done
   [ -z "${STREAM_FILES:-}" ] || rm -rf "$STREAM_FILES"
   [ -z "${seal_counts:-}" ] || rm -f "$seal_counts"
   # A seals-only qualification must fail if its owned namespaces survived cleanup.
@@ -93,10 +97,17 @@ handover() {
 
 
 if [ "${BRIQYARD_TEST_SEALS_ONLY:-}" != 1 ]; then
+  if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+    check "production nft rules load and a reused address takes the new egress tag" '
+      cargo build --quiet --offline --locked --release -p briqyardd --example egress-nft-state &&
+        bash "$(dirname "${BASH_SOURCE[0]}")/egress-nft-state.sh" "${CARGO_TARGET_DIR:-target}/release/examples/egress-nft-state"
+    '
+  fi
   . "$(dirname "${BASH_SOURCE[0]}")/e2e-machines.sh"
   . "$(dirname "${BASH_SOURCE[0]}")/e2e-classes.sh"
   . "$(dirname "${BASH_SOURCE[0]}")/e2e-siblings.sh"
   . "$(dirname "${BASH_SOURCE[0]}")/e2e-storage.sh"
+  . "$(dirname "${BASH_SOURCE[0]}")/e2e-lineages.sh"
 fi
 if [ "${BRIQYARD_TEST_SEALS:-}" = 1 ] || [ "${BRIQYARD_TEST_SEALS_ONLY:-}" = 1 ]; then . "$(dirname "${BASH_SOURCE[0]}")/e2e-seals.sh"; fi
 

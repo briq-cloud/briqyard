@@ -9,7 +9,7 @@ pub struct Instance {
     pub host_instance: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct InstallationAck {
     pub host_instance: String,

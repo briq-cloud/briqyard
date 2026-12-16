@@ -29,13 +29,11 @@ pub struct ClockSample {
 }
 /// The common wall-time interval at one immutable monotonic origin. Accepted
 /// observations may narrow this evidence, but never replace or widen it.
-#[cfg(any(target_os = "linux", test))]
 struct ClockEvidence {
     origin: Instant,
     lower: Duration,
     upper: Duration,
 }
-#[cfg(any(target_os = "linux", test))]
 impl ClockEvidence {
     fn first(sample: &ClockSample) -> Option<Self> {
         Some(Self {
@@ -64,7 +62,52 @@ impl ClockEvidence {
         Some(())
     }
 }
+/// Every accepted interval must share evidence with all earlier intervals. Overlap with
+/// the first interval alone permits contradictory later samples. A refusal is remembered:
+/// ADR 0124 ends that state only at a restart.
+struct Qualifier {
+    evidence: Option<ClockEvidence>,
+    refused: bool,
+}
+impl Qualifier {
+    const fn new() -> Self {
+        Self {
+            evidence: None,
+            refused: false,
+        }
+    }
+    fn admit(&mut self, sample: &ClockSample) -> Option<()> {
+        let Some(previous) = self.evidence.as_mut() else {
+            self.evidence = Some(ClockEvidence::first(sample)?);
+            return Some(());
+        };
+        if previous.admit(sample).is_none() {
+            self.refused = true;
+            return None;
+        }
+        Some(())
+    }
+}
+static QUALIFIER: std::sync::Mutex<Qualifier> = std::sync::Mutex::new(Qualifier::new());
 impl ClockSample {
+    /// The peer's qualified UTC interval must intersect the time that could actually
+    /// have elapsed between two compatible local kernel observations.
+    pub fn bracket_peer(&self, after: &Self, peer: Clock) -> Option<Clock> {
+        self.interval()?;
+        let local = after.interval()?;
+        let elapsed = after.monotonic.checked_duration_since(self.monotonic)?;
+        if elapsed >= Duration::from_secs(5) || peer.uncertainty > 5 {
+            return None;
+        }
+        let mut evidence = ClockEvidence::first(self)?;
+        evidence.admit(after)?;
+        let earliest = evidence.lower;
+        let latest = evidence.upper.checked_add(elapsed)?;
+        let peer_earliest = Duration::from_secs(peer.now.checked_sub(peer.uncertainty)?);
+        let peer_latest = Duration::from_secs(peer.now.checked_add(peer.uncertainty)?);
+        (peer_earliest <= latest && peer_latest >= earliest).then_some(local)
+    }
+
     pub fn interval(&self) -> Option<Clock> {
         // Whole seconds: `now` is the floored wall time, so the true time is
         // within one second above it. The margin is the error rounded up plus
@@ -117,19 +160,14 @@ impl ClockSample {
             began,
             ended.checked_duration_since(began)?,
         )?;
-        // Every accepted interval must share evidence with all earlier intervals.
-        // Overlap with the first interval alone permits contradictory later samples.
-        static EVIDENCE: std::sync::Mutex<Option<ClockEvidence>> = std::sync::Mutex::new(None);
-        let mut evidence = EVIDENCE.lock().ok()?;
-        if let Some(previous) = evidence.as_mut() {
-            previous.admit(&sample)?;
-        } else {
-            *evidence = Some(ClockEvidence::first(&sample)?);
-        }
+        QUALIFIER.lock().ok()?.admit(&sample)?;
         Some(sample)
     }
-    #[cfg(test)]
-    fn follows(&self, previous: &Self) -> bool {
+    /// Whether this process ever refused a sample as contradicting the retained evidence.
+    pub fn refused_a_sample() -> bool {
+        QUALIFIER.lock().map_or(true, |q| q.refused)
+    }
+    pub(super) fn follows(&self, previous: &Self) -> bool {
         let Some(elapsed) = self.monotonic.checked_duration_since(previous.monotonic) else {
             return false;
         };
@@ -189,6 +227,50 @@ impl ClockSample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_time_must_fit_two_compatible_local_samples_in_order() {
+        let before = ClockSample {
+            wall: Duration::from_millis(100_400),
+            monotonic: Instant::now(),
+            uncertainty: Duration::from_millis(50),
+        };
+        let mut after = ClockSample {
+            wall: Duration::from_millis(100_900),
+            monotonic: before.monotonic + Duration::from_millis(500),
+            uncertainty: before.uncertainty,
+        };
+        let peer = Clock {
+            now: 100,
+            uncertainty: 1,
+        };
+        let local = after.interval().unwrap();
+        assert!(before.bracket_peer(&after, peer).is_some_and(|clock| {
+            clock.now == local.now && clock.uncertainty == local.uncertainty
+        }));
+        assert!(after.bracket_peer(&before, peer).is_none());
+        assert!(before
+            .bracket_peer(
+                &after,
+                Clock {
+                    now: 98,
+                    uncertainty: 1
+                }
+            )
+            .is_none());
+        assert!(before
+            .bracket_peer(
+                &after,
+                Clock {
+                    now: 102,
+                    uncertainty: 1
+                }
+            )
+            .is_none());
+        after.wall = Duration::from_millis(99_900);
+        assert!(before.bracket_peer(&after, peer).is_none());
+    }
+
     #[test]
     fn forward_and_backward_steps_do_not_replace_monotonic_anchor() {
         let first = ClockSample {
@@ -263,6 +345,32 @@ mod tests {
             uncertainty: dispatch.uncertainty,
         };
         assert!(evidence.admit(&consistent).is_some());
+    }
+    #[test]
+    fn a_refused_sample_is_remembered_and_a_consistent_one_is_not_a_refusal() {
+        let anchor = ClockSample {
+            wall: Duration::from_millis(100_000),
+            monotonic: Instant::now(),
+            uncertainty: Duration::from_millis(100),
+        };
+        let mut qualifier = Qualifier::new();
+        assert!(qualifier.admit(&anchor).is_some());
+        let consistent = ClockSample {
+            wall: anchor.wall + Duration::from_secs(10),
+            monotonic: anchor.monotonic + Duration::from_secs(10),
+            uncertainty: anchor.uncertainty,
+        };
+        assert!(qualifier.admit(&consistent).is_some());
+        assert!(!qualifier.refused);
+        let stepped = ClockSample {
+            wall: anchor.wall + Duration::from_secs(40),
+            monotonic: anchor.monotonic + Duration::from_secs(20),
+            uncertainty: anchor.uncertainty,
+        };
+        assert!(qualifier.admit(&stepped).is_none());
+        assert!(qualifier.refused);
+        assert!(qualifier.admit(&consistent).is_some());
+        assert!(qualifier.refused, "a later good sample does not clear it");
     }
     #[test]
     fn interval_rounds_outward_and_refuses_excess_error() {

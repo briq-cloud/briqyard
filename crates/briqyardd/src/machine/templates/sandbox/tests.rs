@@ -2,6 +2,7 @@ use super::*;
 use crate::machine::tests::{harness_config, Harness};
 
 mod concurrent;
+mod gateway_policy;
 mod recipe_evidence;
 mod unbound;
 
@@ -79,6 +80,7 @@ async fn source_shaped(
                 volume: volume.map(|size_gb| api::VolumeSpec {
                     size_gb,
                     mount: "/work".into(),
+                    from: None,
                 }),
                 ..Default::default()
             },
@@ -140,6 +142,7 @@ fn destination(seed: api::SandboxSeed) -> api::CreateMachineRequest {
         volume: Some(api::VolumeSpec {
             size_gb: 2,
             mount: "/work".into(),
+            from: None,
         }),
         cmd: Some(vec!["-ec".into(), "cd /work; sleep infinity".into()]),
         env: BTreeMap::from([("DESTINATION".into(), "installed".into())]),
@@ -192,6 +195,23 @@ async fn ordinary_record_binds_complete_create_and_replays_exactly_across_failur
         h.m.record(req, None).await,
         Err(MError::Conflict(_))
     ));
+}
+#[tokio::test]
+async fn an_accepted_seed_create_replays_during_the_pass_without_verifying_a_damaged_template() {
+    let (h, _, seed) = source().await;
+    let req = destination(seed.clone());
+    let (e, _) = h.m.record(req.clone(), None).await.unwrap();
+    let files =
+        h.m.artifact_files(&seed.machine_id, &seed.snapshot, &seed.generation)
+            .unwrap();
+    std::fs::set_permissions(&files[1], std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&files[1], b"damaged").unwrap();
+    h.m.inner.verified_templates.lock().unwrap().clear();
+    h.m.inner.template_verification.store(true, Relaxed);
+    let (same, how) = h.m.record(req, None).await.unwrap();
+    assert_eq!(same.snapshot().id, e.snapshot().id);
+    assert!(matches!(how, Make::Existing));
+    assert_eq!(h.m.inner.template_hashes.load(Relaxed), 0);
 }
 #[tokio::test]
 async fn destination_keeps_defaults_files_volume_metadata_and_exact_ack_before_activation() {
@@ -490,6 +510,7 @@ async fn volume_seed_refuses_volume_free_and_misshapen_creates() {
         *request.volume.as_mut().unwrap() = api::VolumeSpec {
             size_gb,
             mount: mount.into(),
+            from: None,
         };
         assert!(
             h.m.record(request, None).await.is_err(),
@@ -514,6 +535,7 @@ async fn builder_names_its_volume_exactly() {
         volume: volume.map(|(size_gb, mount)| api::VolumeSpec {
             size_gb,
             mount: mount.into(),
+            from: None,
         }),
         ..Default::default()
     };

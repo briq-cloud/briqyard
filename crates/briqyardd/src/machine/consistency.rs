@@ -33,7 +33,7 @@ fn fallback(error: &anyhow::Error, phase: &str) -> api::CopyConsistency {
     achieved("unsynced", Some(reason))
 }
 /// A stopped state alone does not prove the init completed its halt path.
-fn stopped_consistency(r: &Record) -> api::CopyConsistency {
+pub(super) fn stopped_consistency(r: &Record) -> api::CopyConsistency {
     if r.state == state::CREATED && r.started_at.is_none() {
         return if !r.from_source {
             achieved("filesystem", None)

@@ -130,6 +130,34 @@ mod tests {
     }
 
     #[test]
+    fn a_folded_flip_moves_no_cursor_and_a_reader_holding_one_gets_the_next_event_after_a_restart()
+    {
+        let (dir, ev) = open();
+        let t0 = t("2026-10-28T10:00:00Z");
+        let flip = |ready: bool, sec: i64| {
+            let e = match ready {
+                true => Ev::normal(reason::READY, "ready"),
+                false => Ev::warning(reason::NOT_READY, "not ready"),
+            };
+            ev.emit_at(e.of("m_a", "t1"), t0 + Duration::seconds(sec))
+        };
+        assert_eq!(flip(true, 0), Some(1));
+        assert_eq!(flip(false, 1), Some(2));
+        // Folded: seq 3 goes to the machine's record, and no line is written for it.
+        assert_eq!(flip(true, 2), Some(3));
+        let page = ev.read(0, &Filter::default(), 10).unwrap();
+        assert_eq!((page.events.len(), page.next), (2, 2));
+        // The record carrying seq 3 never landed: the next start goes on from the lines.
+        let cursor = page.next;
+        drop(ev);
+        let ev = Events::open(dir.path()).unwrap();
+        let stopped = Ev::normal(reason::STOPPED, "stopped (user)").of("m_a", "t1");
+        assert_eq!(ev.emit_at(stopped, t0 + Duration::seconds(9)), Some(3));
+        let after = ev.read(cursor, &Filter::default(), 10).unwrap();
+        assert_eq!(after.events.iter().map(|e| e.seq).collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
     fn folded_flips_take_a_seq_and_the_last_line_says_what_the_machine_is() {
         let (_dir, ev) = open();
         let t0 = t("2026-10-28T10:00:00Z");
@@ -149,7 +177,7 @@ mod tests {
         assert_eq!(lines_of(&ev).len(), 2);
         // A cursor on a seq no line has reads on from it.
         assert_eq!(all(&ev, 4), Vec::<u64>::new());
-        assert_eq!(ev.read(4, &Filter::default(), 10).unwrap().next, 5);
+        assert_eq!(ev.read(4, &Filter::default(), 10).unwrap().next, 2);
         // Due: the machine is named, its flips logged under its lock, the last seen last.
         let due = t0 + Duration::minutes(10);
         assert_eq!(ev.flush_due(due), ["m_a"]);

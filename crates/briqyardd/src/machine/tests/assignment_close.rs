@@ -82,7 +82,7 @@ async fn assigned_close_and_handover_preserve_each_stage_without_readiness_autho
             entry.identity_trusted.store(false, Relaxed);
             entry.probe.lock().unwrap().ready = true;
             let before = entry.snapshot();
-            let quota = h.m.quota("destination").unwrap().used;
+            let quota = h.m.quota("destination").await.unwrap().used;
             h.host_calls();
             if handover {
                 let held = h.m.hand_over().await;
@@ -93,7 +93,7 @@ async fn assigned_close_and_handover_preserve_each_stage_without_readiness_autho
                 h.m.close().await;
                 preserved(&h, &entry, &before, false);
             }
-            let after = h.m.quota("destination").unwrap().used;
+            let after = h.m.quota("destination").await.unwrap().used;
             assert_eq!(after, quota);
         }
     }
@@ -125,7 +125,7 @@ async fn assigned_close_keeps_missing_or_corrupt_authority_and_untrusted_process
         h.host_calls();
         h.m.close().await;
         preserved(&h, &entry, &before, false);
-        assert_eq!(h.m.quota("destination").unwrap().used.machines, 1);
+        assert_eq!(h.m.quota("destination").await.unwrap().used.machines, 1);
     }
 }
 

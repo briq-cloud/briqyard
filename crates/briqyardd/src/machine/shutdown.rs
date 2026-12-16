@@ -38,6 +38,15 @@ impl Manager {
             self.settle_current_run_exit(e, pid).await;
             return;
         }
+        self.settle_exact_exit(e, pid, None).await;
+    }
+
+    pub(super) async fn settle_exact_exit(
+        &self,
+        e: &Arc<Entry>,
+        pid: u32,
+        expected: Option<&fc::Vm>,
+    ) {
         let machine = e.rec.lock().unwrap().id.clone();
         let started = Instant::now();
         stage("settle", "exit_observed", &machine, pid, started, true);
@@ -47,7 +56,14 @@ impl Manager {
         let (mut exit, vmm_oom) = {
             let live = e.live.lock().unwrap();
             match live.as_ref() {
-                Some(l) if l.pid == pid => (l.exit.clone(), l.vmm_oom.clone()),
+                Some(l)
+                    if l.pid == pid
+                        && expected.is_none_or(|vm| {
+                            *vm.exited.borrow() && gateway_policy::same_gateway_process(l, vm)
+                        }) =>
+                {
+                    (l.exit.clone(), l.vmm_oom.clone())
+                }
                 _ => return,
             }
         };
@@ -81,8 +97,19 @@ impl Manager {
         let started = Instant::now();
         let revoked = self.unplug(&rec.id, &rec.ip).await;
         stage("settle", "network", &machine, pid, started, revoked.is_ok());
+        let isolating = e.gateway_isolating.load(Relaxed);
+        if isolating && revoked.is_err() {
+            return;
+        }
         *e.live.lock().unwrap() = None;
         e.identity_trusted.store(false, Relaxed);
+        if isolating {
+            *e.stop_req.lock().unwrap() = None;
+            e.rec.lock().unwrap().error.clear();
+            self.settle_stopped(e, stop::HOST);
+            e.gateway_isolating.store(false, Relaxed);
+            return;
+        }
         // The init's report, or none: the process is gone, so the wait ends either way. A
         // process that ended without the init's word (killed, a kernel panic) reads as 255;
         // nothing the guest prints on its console can set its exit.
@@ -264,6 +291,10 @@ impl Manager {
                 }
                 return;
             }
+            if e.snapshot().gateway_policy.is_some() {
+                m.restart_bound_gateway(&e).await;
+                return;
+            }
             let _turns = e.lock_for_start().await;
             let r = e.snapshot();
             if r.state != state::STOPPED || r.stopped_reason != stop::EXIT {
@@ -309,16 +340,12 @@ impl Manager {
 
     // --- stop ---
 
-    /// Ends the process of a machine whose entry lock is held: asks the guest to stop and
-    /// kills after `grace` (at once when zero), waits for Firecracker to be gone, then clears
-    /// the entry itself, since the watcher cannot take the lock to settle it, and wakes whoever
-    /// waited for that.
-    pub(super) async fn end_process(
+    pub(super) async fn confirm_process_exit(
         &self,
         e: &Arc<Entry>,
         live: &fc::Vm,
         grace: Duration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut exited = live.exited.clone();
         let mut forced = false;
         if !*exited.borrow() {
@@ -345,13 +372,27 @@ impl Manager {
                 // settlement ended without confirming the death: the machine, its backing and
                 // its charge stay, and the next attempt (the reconciler's) settles it.
                 anyhow::ensure!(
-                    confirmed.is_ok(),
+                    confirmed.is_ok_and(|gone| *gone),
                     "VMM exit unconfirmed: its settlement ended without proof; machine retained"
                 );
             }
         }
+        Ok(forced)
+    }
+
+    /// Ends the process of a machine whose entry lock is held: asks the guest to stop and
+    /// kills after `grace` (at once when zero), waits for Firecracker to be gone, then clears
+    /// the entry itself, since the watcher cannot take the lock to settle it, and wakes whoever
+    /// waited for that.
+    pub(super) async fn end_process(
+        &self,
+        e: &Arc<Entry>,
+        live: &fc::Vm,
+        grace: Duration,
+    ) -> Result<()> {
+        let forced = self.confirm_process_exit(e, live, grace).await?;
         if e.snapshot().clone_origin.is_some() {
-            if !*exited.borrow() {
+            if !*live.exited.borrow() {
                 tracing::error!(
                     machine = e.snapshot().id,
                     "clone exit unconfirmed; backing and reservation retained"
@@ -436,6 +477,7 @@ impl Manager {
             let pid = e.rec.lock().unwrap().pid;
             stage(operation, "lock", &machine, pid, started, true);
             self.check_version(e, at)?;
+            self.check_gateway_isolation(e)?;
             // InUse::drop touches the record before decrementing in_flight.
             let in_flight = e.in_flight.load(Relaxed);
             let r = e.snapshot();
@@ -631,26 +673,50 @@ impl Manager {
         }
     }
 
+    pub async fn destroy_with_publish(
+        &self,
+        id: &str,
+        at: Option<u64>,
+        publish: Option<String>,
+    ) -> Result<api::DestroyResult, MError> {
+        match self.own_entry(id) {
+            Err(MError::NotFound) => Ok(api::DestroyResult::default()),
+            Err(err) => Err(err),
+            Ok(_) => self.destroy_machine_with_publish(id, at, publish).await,
+        }
+    }
+
     /// One critical section under the entry's lock, from the state to the record's removal:
     /// nothing starts the machine in between, and a destroy that fails leaves it
     /// `destroying` for the sleeper's tick to try again. `at` is the caller's `If-Match`.
     pub(super) async fn destroy_machine(&self, id: &str, at: Option<u64>) -> Result<(), MError> {
+        self.destroy_machine_with_publish(id, at, None)
+            .await
+            .map(drop)
+    }
+
+    pub(in crate::machine) async fn destroy_machine_with_publish(
+        &self,
+        id: &str,
+        at: Option<u64>,
+        publish: Option<String>,
+    ) -> Result<api::DestroyResult, MError> {
         let e = match self.entry(id) {
             Ok(e) => e,
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(api::DestroyResult::default()),
         };
-        let others = {
+        let (others, published) = {
             let _guard = e.lock.lock().await;
             if !self.inner.machines.lock().unwrap().contains_key(id) {
                 // A destroy that held the lock before this one finished the job.
-                return Ok(());
+                return Ok(api::DestroyResult::default());
             }
-            self.destroy_locked(&e, id, at).await?
+            self.destroy_locked(&e, id, at, publish.as_deref()).await?
         };
         // Its lock released, it is gone: the machines its disks touched are tidied, each
         // under its own lock (ADR 0031).
         self.tidy_machines(others).await;
-        Ok(())
+        Ok(api::DestroyResult { published })
     }
 
     /// The destroy's critical section. Returns the machines to tidy after it: those its disks
@@ -661,9 +727,11 @@ impl Manager {
         e: &Arc<Entry>,
         id: &str,
         at: Option<u64>,
-    ) -> Result<Vec<String>, MError> {
+        publish: Option<&str>,
+    ) -> Result<(Vec<String>, Option<api::PublishedVolume>), MError> {
         let e = e.clone();
         self.check_version(&e, at)?;
+        self.check_gateway_isolation(&e)?;
         if e.snapshot().launch_identity.is_some() && self.destination_assignment_pending(id)? {
             return Err(MError::Conflict(
                 "destination assignment must settle before destruction".into(),
@@ -671,6 +739,16 @@ impl Manager {
         }
         self.validate_launch_record(&e.snapshot())?;
         self.check_clone_readers(id, None)?;
+        let publish_intent = match (e.snapshot().publishing.clone(), publish) {
+            (Some(existing), _) => Some(existing),
+            (None, Some(lineage)) if self.accept_publish(&e.snapshot(), lineage).await? => {
+                Some(lineage.into())
+            }
+            _ => None,
+        };
+        if let Some(lineage) = publish_intent {
+            e.rec.lock().unwrap().publishing = Some(lineage);
+        }
         // No event: the destroy is one step, and `destroyed` ends it.
         e.set_state(state::DESTROYING, |_| None);
         self.save(&e)?;
@@ -698,6 +776,8 @@ impl Manager {
         self.final_meter(&e, Utc::now())
             .await
             .context("final machine counters before retirement")?;
+        let published = self.finish_publish(&rec).await?;
+        self.release_lineage_reader(&rec).await?;
         {
             // Hold the identity registry through synchronous retirement. A distinct original
             // ID that encodes to this leaf is not an owner we may clean up.
@@ -775,6 +855,11 @@ impl Manager {
                 ));
             }
         }
+        if let Some(from) = &rec.volume_from {
+            if let Err(error) = self.tidy_lineage(&from.lineage).await {
+                self.defer_lineage_tidy(&from.lineage, &error);
+            }
+        }
         // Its backups stay, for a restore: a holder keeps them listed, counted and finite.
         self.hold_at_destroy(&rec, had_disks, e.backup_turn.clone())
             .await?;
@@ -788,10 +873,15 @@ impl Manager {
         self.inner
             .events
             .emit(Ev::normal(reason::DESTROYED, "destroyed").of(id, &rec.namespace));
+        if let Some(from) = &rec.volume_from {
+            if let Err(error) = self.settle_lineage_tombstone(&from.lineage).await {
+                tracing::warn!(machine = id, %error, "lineage floor reap deferred to startup");
+            }
+        }
         tracing::info!(machine = id, "machine destroyed");
         others.sort();
         others.dedup();
-        Ok(others)
+        Ok((others, published))
     }
 }
 

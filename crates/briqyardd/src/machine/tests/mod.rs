@@ -8,8 +8,11 @@ mod assignment_close;
 mod balloon;
 mod boot_queue;
 mod classes;
+mod close;
+mod egress;
 mod event_log;
 mod gateway;
+mod gateway_policy;
 mod leaves;
 mod lifecycle;
 mod memory;
@@ -46,6 +49,8 @@ use update::*;
 pub(in crate::machine) fn record() -> Record {
     let now = Utc.with_ymd_and_hms(2026, 10, 18, 22, 0, 0).unwrap();
     Record {
+        volume_from: None,
+        publishing: None,
         id: "m_abc123".into(),
         namespace: "t1".into(),
         role: None,
@@ -80,6 +85,7 @@ pub(in crate::machine) fn record() -> Record {
         volume: Some(api::VolumeSpec {
             size_gb: 2,
             mount: "/data".into(),
+            from: None,
         }),
         ports: vec![5432],
         sleep: "30m".into(),
@@ -87,6 +93,7 @@ pub(in crate::machine) fn record() -> Record {
         probes: api::Probes::default(),
         egress: api::Egress::default(),
         limits: api::EgressLimits::default(),
+        egress_tag: None,
         disk_limits: api::DiskLimits::default(),
         metadata: BTreeMap::new(),
         state: state::CREATED.into(),
@@ -128,6 +135,7 @@ pub(in crate::machine) fn record() -> Record {
         warm_slot: None,
         launch_identity: None,
         assigned_run: None,
+        gateway_policy: None,
         stopped_updates: BTreeMap::new(),
         rest: Default::default(),
         snapshots: Vec::new(),
@@ -145,6 +153,28 @@ pub(super) struct Harness {
 }
 
 impl Harness {
+    pub(in crate::machine) fn gateway_policy_answers(
+        &self,
+        binding: api::GatewayPolicyBinding,
+        valid: bool,
+    ) {
+        *self.host.policy_reply.lock().unwrap() = Some(Arc::new(move |challenge, _| PolicyReply {
+            stdout: if valid {
+                serde_json::to_vec(&json!({
+                    "challenge": challenge,
+                    "policy_format": binding.policy_format,
+                    "policy_digest": binding.policy_digest,
+                    "enforcement_version": binding.enforcement_version,
+                    "ready": true,
+                }))
+                .unwrap()
+            } else {
+                b"malformed".to_vec()
+            },
+            ..Default::default()
+        }));
+    }
+
     pub(in crate::machine) fn fs_freeze_fault(&self, fault: u32) {
         self.host.fs_freeze_fault.store(fault, Relaxed);
     }
@@ -254,12 +284,19 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             warm_pool_cache: Mutex::new(None),
             warm_probe_override: Mutex::new(None),
             verified_templates: Mutex::new(std::collections::HashSet::new()),
+            template_verification: Default::default(),
+            template_flights: Default::default(),
+            #[cfg(test)]
+            template_hashes: Default::default(),
+            template_verification_stop: Default::default(),
+            template_verification_hold: Default::default(),
             range: Range::parse(&cfg.network.range).unwrap(),
             cfg,
             idle_protection: Mutex::new(idle_protection::Protection::load(&store).unwrap()),
             execution_fence: Mutex::new(execution_fence::ExecutionFence::load(&store).unwrap()),
             store,
             zfs,
+            lineages: std::sync::Mutex::new(lineages::Lineages::default()),
             images,
             dns: Resolver::new(&["127.0.0.1".into()]),
             vmm: host.clone(),
@@ -271,14 +308,20 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             machines: Mutex::new(HashMap::new()),
             address_holds: Mutex::new(std::collections::HashSet::new()),
             launch_holds: Mutex::new(BTreeMap::new()),
+            left_at_close: Mutex::new(BTreeMap::new()),
             namespaces: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
             endpoint_events,
             policies: Mutex::new(HashMap::new()),
+            egress_tags: Mutex::new(crate::machine::egress::Tags::default()),
+            egress_observation: Mutex::new(crate::machine::egress::Observation::default()),
             namespace_create: tokio::sync::Mutex::new(()),
             namespace_reserved: Mutex::new(HashMap::new()),
             namespace_turns: Default::default(),
             namespace_lifecycle: tokio::sync::RwLock::new(()),
+            quota_writes: tokio::sync::Mutex::new(()),
+            quota_unsynced: Default::default(),
+            rename_unresolved: Default::default(),
             backups,
             boot_gate: tokio::sync::Semaphore::new(2),
             boots_at_once: 2,
@@ -394,6 +437,20 @@ impl Harness {
         self.host.refuse_clone_exit.store(refused, Relaxed);
     }
 
+    pub(super) fn refuse_detach(&self, refused: bool) {
+        self.host.refuse_detach.store(refused, Relaxed);
+    }
+
+    pub(super) fn egress_counter_tags(&self) -> std::collections::BTreeSet<u32> {
+        self.host
+            .egress_counters
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect()
+    }
+
     /// Registers a machine in `state`, as if loaded, and returns its entry.
     pub(super) fn add(&self, id: &str, state: &str, memory_mb: u32) -> Arc<Entry> {
         let mut r = record();
@@ -422,6 +479,7 @@ impl Harness {
                 subnet_index: idx,
                 created_at: Utc::now(),
                 quota: api::Quota::default(),
+                quota_version: 1,
             },
             self.m.inner.range.subnet(idx).unwrap(),
         );
@@ -565,4 +623,36 @@ pub(super) async fn with_volume(h: &Harness, id: &str, state: &str, gb: u32) -> 
 
 pub(super) fn grow_to(size_gb: u32) -> api::UpdateMachineRequest {
     spec(|s| s.volume = Some(api::VolumeSize { size_gb }))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static COLLECTED_FRAME_BARRIER: Arc<CollectedFrameBarrier>;
+}
+
+#[cfg(test)]
+struct CollectedFrameBarrier {
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+pub(in crate::machine) async fn after_collected_frame() {
+    let Ok(barrier) = COLLECTED_FRAME_BARRIER.try_with(Clone::clone) else {
+        return;
+    };
+    barrier.reached.notify_one();
+    barrier.resume.notified().await;
+}
+
+#[cfg(test)]
+pub(crate) async fn channel_manager() -> Manager {
+    harness("10.64.0.0/22", 4096).await.m
+}
+
+/// A manager and what keeps its directories alive: the harness, dropped at the test's end.
+#[cfg(test)]
+pub(crate) async fn kept_manager() -> (Manager, Box<dyn std::any::Any>) {
+    let h = harness("10.64.0.0/22", 4096).await;
+    (h.m.clone(), Box::new(h))
 }

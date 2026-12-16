@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 mod admission_holds;
 mod shared;
 mod tokens;
+mod vacate;
 pub use shared::*;
 pub use tokens::*;
 
@@ -57,6 +58,8 @@ pub struct HostRec {
     pub egress_siblings_v1: bool,
     #[serde(default)]
     pub named_memory_fork_v1: bool,
+    #[serde(default)]
+    pub volume_lineage_v1: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_memory_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -84,6 +87,8 @@ pub struct HostRec {
     /// How the host came: `static` (`hosts:`), `manual` (`host add`) or `join` (a join token).
     #[serde(default)]
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment: Option<crate::enrollment::Enrollment>,
     /// ready, draining, retiring, upgrading, down, provisioning, bootstrapped, joining, failed
     pub state: String,
     #[serde(default)]
@@ -99,6 +104,8 @@ pub struct HostRec {
     #[serde(alias = "tenants")]
     pub namespaces: Vec<String>,
     pub last_seen: DateTime<Utc>,
+    #[serde(skip)]
+    pub retirement_observation: Option<RetirementObservation>,
     #[serde(default)]
     pub version: String,
     /// Free space for disks, in MB, from the last report, less what its holds took since.
@@ -151,6 +158,17 @@ pub struct HostRec {
     /// only: the next report after a restart is the truth.
     #[serde(skip)]
     pub holds: Vec<Hold>,
+    /// The fleet could not reach the host lately (a read or a forward that got no answer): a
+    /// preference against placing a new namespace there, never a refusal (ADR 0169). In memory
+    /// only; the host's next heartbeat or answered read clears it.
+    #[serde(skip)]
+    pub suspect: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RetirementObservation {
+    pub started: std::time::Instant,
+    pub empty: bool,
 }
 
 /// A create (or a gateway) placed on a host, counted in its `used` and `disk_free_mb` until a
@@ -196,6 +214,15 @@ pub fn url_host(url: &str) -> &str {
 }
 
 impl HostRec {
+    pub fn observe_retirement(&mut self, observation: RetirementObservation) {
+        if self.retirement_observation.is_none_or(|current| {
+            observation.started > current.started
+                || (observation.started == current.started && !observation.empty)
+        }) {
+            self.retirement_observation = Some(observation);
+        }
+    }
+
     /// Heartbeat usage is already physical. Only a new hold adds this host's allowance.
     pub fn reservation_mb(&self, guest_mb: u32) -> Option<u32> {
         if guest_mb == 0 {
@@ -228,7 +255,8 @@ impl HostRec {
     }
 
     /// Which of two hosts a new namespace prefers once the other keys tie (ADR
-    /// 0132, 0133): `Greater` is the host to pick. The host that is not avoided, then the lower share of memory
+    /// 0132, 0133, 0169): `Greater` is the host to pick. The host that is not suspect, then the one
+    /// that is not avoided, then the lower share of memory
     /// used, compared exactly by cross-multiplication (holds are in `used`), then the more free
     /// memory, then the lower id. A host without memory capacity counts as full.
     pub fn load_order(&self, other: &HostRec) -> std::cmp::Ordering {
@@ -238,8 +266,9 @@ impl HostRec {
         };
         let ((used_a, cap_a), (used_b, cap_b)) = (share(self), share(other));
         // used_a / cap_a < used_b / cap_b: self is the emptier.
-        (!self.avoided())
-            .cmp(&!other.avoided())
+        (!self.suspect)
+            .cmp(&!other.suspect)
+            .then_with(|| (!self.avoided()).cmp(&!other.avoided()))
             .then_with(|| {
                 (u128::from(used_b) * u128::from(cap_a))
                     .cmp(&(u128::from(used_a) * u128::from(cap_b)))
@@ -331,6 +360,7 @@ impl HostRec {
             memory_policy: self.memory_policy,
             egress_siblings_v1: self.egress_siblings_v1,
             named_memory_fork_v1: self.named_memory_fork_v1,
+            volume_lineage_v1: self.volume_lineage_v1,
             named_memory_profiles: self.named_memory_profiles.clone(),
             warm_pool_profiles: self.warm_pool_profiles.clone(),
             runtime_classes: self.runtime_classes.clone(),
@@ -339,7 +369,7 @@ impl HostRec {
             ssh: self.ssh.clone(),
             region: self.region.clone(),
             provider: self.provider.clone(),
-            state: self.state.clone(),
+            state: self.placement_state().to_string(),
             capacity: self.capacity,
             used: self.used,
             // 0 is "reports none", as in `has_disk`.
@@ -402,13 +432,14 @@ impl HostRec {
 
     /// Ready and under the fill ceiling: what `takes_new_namespaces` asks but the conditions.
     pub fn has_memory_for_namespaces(&self, policy: &Policy) -> bool {
-        self.state == "ready" && self.fill() < policy.fill_ceiling
+        self.placement_state() == "ready" && self.fill() < policy.fill_ceiling
     }
 
     /// Whether the host offers what `policy` requires of a placement: the egress sibling
     /// capability, the named-memory profile, the runtime class.
     pub fn has_capabilities(&self, policy: &Policy) -> bool {
-        (!policy.require_egress_siblings || self.egress_siblings_v1)
+        (!policy.require_volume_lineage || self.volume_lineage_v1)
+            && (!policy.require_egress_siblings || self.egress_siblings_v1)
             && (!policy.require_named_memory
                 || (self.named_memory_fork_v1
                     && self
@@ -477,6 +508,7 @@ pub struct Policy {
     /// This placement requires the explicit namespace sibling capability.
     pub require_egress_siblings: bool,
     pub require_named_memory: bool,
+    pub require_volume_lineage: bool,
     pub named_memory_profile: String,
     /// The runtime class the placement serves (ADR 0088); empty: `default`.
     pub runtime_class: String,
@@ -490,6 +522,8 @@ pub struct Policy {
     /// Waves of queued boots from which a region is busy for a request that spills (ADR 0130);
     /// 0: no spill.
     pub spill_waves: u32,
+    /// How long after a plain first create its namespace can be vacated (ADR 0173).
+    pub vacate_window: Duration,
 }
 
 impl Default for Policy {
@@ -497,12 +531,14 @@ impl Default for Policy {
         Self {
             require_egress_siblings: false,
             require_named_memory: false,
+            require_volume_lineage: false,
             named_memory_profile: "init-ready-v1".into(),
             runtime_class: String::new(),
             fill_ceiling: 0.85,
             down_after: Duration::seconds(60),
             admission_hold: Duration::minutes(4),
             spill_waves: 2,
+            vacate_window: Duration::seconds(600),
         }
     }
 }
@@ -538,15 +574,84 @@ pub struct Registry {
     /// key, so the key outlives the record, for a restore on another host.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_keys: Vec<RetiredKey>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub retirements: HashMap<String, crate::retirement::Tombstone>,
     /// The join tokens (ADR 0059): their hashes, never a secret.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub join_tokens: Vec<JoinTokenRec>,
+    /// The plain first create of a namespace, while it can still be vacated (ADR 0173).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub first_creates: HashMap<String, FirstCreate>,
+    /// namespace → the host it was vacated from and may not be placed on again (ADR 0173).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub vacated: HashMap<String, Vacated>,
     /// Fields this fleet does not know, written back as they were.
     #[serde(flatten)]
     pub unknown: Unknown,
     /// The id of the last hold made (ADR 0044).
     #[serde(skip)]
     last_hold: u64,
+    /// Hosts that became suspects and stopped being one since the fleet started, by `(to, cause)`
+    /// (ADR 0169): `to` is `suspect` or `clear`, `cause` what showed it.
+    #[serde(skip)]
+    pub suspect_transitions: BTreeMap<(&'static str, &'static str), u64>,
+    /// Reads of every host by the probe since the fleet started, by `result` (ADR 0173):
+    /// `answered` or `failed`.
+    #[serde(skip)]
+    pub probes: BTreeMap<&'static str, u64>,
+    /// Hosts whose probe is in flight.
+    #[serde(skip)]
+    pub probing: std::collections::HashSet<String>,
+    /// Vacated namespaces whose host is being cleaned now, and when each clean last started.
+    #[serde(skip)]
+    pub reclaiming: std::collections::HashSet<String>,
+    #[serde(skip)]
+    pub reclaim_started: HashMap<String, std::time::Instant>,
+}
+
+/// A plain first create (no admission, seed, lineage, enrollment, gateway, source or move), kept
+/// for `placement.vacate_window_sec` (ADR 0173).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FirstCreate {
+    pub host: String,
+    /// The namespace's placement version once the create had pinned it: a later change of the
+    /// namespace advances it.
+    pub version: u64,
+    pub at: DateTime<Utc>,
+    /// The machine the host answered with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// A namespace taken from a host the fleet could not reach (ADR 0173): nothing places it there
+/// again, nothing of it there is listed or learned, until the host has been cleaned and reports
+/// the namespace gone.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Vacated {
+    pub host: String,
+    pub at: DateTime<Utc>,
+    /// The machines the fleet knew of the namespace on the host.
+    #[serde(default)]
+    pub machines: Vec<String>,
+    /// When the fleet had deleted the namespace's machines and the namespace on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaimed_at: Option<DateTime<Utc>>,
+}
+
+/// Why a namespace cannot be vacated from a host (ADR 0173).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VacateRefusal {
+    NotVacatable,
+    VacatedElsewhere,
+}
+
+/// What `Registry::vacatable` found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Vacatable {
+    /// The namespace was vacated from the host already.
+    Done,
+    /// It can be, once the host is proven unreachable.
+    Now,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -564,7 +669,24 @@ pub struct RetiredKey {
     pub retired_at: DateTime<Utc>,
 }
 
+/// How far above every version it held a restored registry puts its floor. A backup lags the
+/// fleet it restores by the churn refresh (`backup::CHURN_REFRESH`) at best, by hours or days if
+/// the store failed or an older object is named; a million is more creates than any of those
+/// takes, so no create after a restore gets a version a stale answer once held.
+const RESTORE_VERSION_MARGIN: u64 = 1_000_000;
+
 impl Registry {
+    /// A restored registry may lag the fleet it replaces in the versions its creates advanced:
+    /// the floor goes past every version it holds, by a margin larger than that lag (ADR 0119:
+    /// only the order matters, never the number).
+    pub fn raise_floor_after_restore(&mut self) {
+        let held = self.namespace_versions.values().copied().max().unwrap_or(0);
+        self.namespace_version_floor = self
+            .namespace_version_floor
+            .max(held)
+            .saturating_add(RESTORE_VERSION_MARGIN);
+    }
+
     /// The registry in `path`; none yet is an empty one. A file that cannot be read or parsed
     /// is an error, never an empty registry: the next write would replace every host's token
     /// and pool key with nothing (ADR 0026). Fields it does not know are kept (`unknown`).
@@ -580,14 +702,19 @@ impl Registry {
 
     /// The record a heartbeat from `url` belongs to: the one host at that address.
     pub fn expecting(&self, url: &str) -> Option<&HostRec> {
-        self.hosts
-            .values()
-            .find(|h| !h.url.is_empty() && url_host(&h.url) == url_host(url))
+        self.hosts.values().find(|h| {
+            !h.url.is_empty()
+                && url_host(&h.url) == url_host(url)
+                && !self.retirements.contains_key(&h.id)
+        })
     }
 
     /// Applies a heartbeat (or a poll's answer) to the record of its id, added as ready when
     /// the fleet did not have it. What the host reports replaces what placement reserved.
     pub fn heartbeat(&mut self, h: HostRec, now: DateTime<Utc>) {
+        if self.retirements.contains_key(&h.id) {
+            return;
+        }
         let entry = self.hosts.entry(h.id.clone()).or_insert_with(|| HostRec {
             state: "ready".into(),
             ..h.clone()
@@ -618,6 +745,9 @@ impl Registry {
         entry.conditions = h.conditions.clone();
         entry.started = h.started;
         entry.last_seen = now;
+        if let Some(observation) = h.retirement_observation {
+            entry.observe_retirement(observation);
+        }
         // A host that answers is ready, whatever it was (down, added, failed to bootstrap);
         // only what an operator asked is kept: a drain, a retire, an upgrade under way.
         if !serving(&entry.state) {
@@ -633,8 +763,11 @@ impl Registry {
         let routes = &self.sandbox_requests;
         let admissions = &self.sandbox_admissions;
         let moves = &self.namespace_moves;
+        let unresolved = entry.enrollment.as_ref().map(|e| &e.dispatches);
         self.namespaces.retain(|t, host| {
             moves.values().any(|m| m.namespace == *t)
+                || unresolved
+                    .is_some_and(|ds| ds.values().any(|d| d.unresolved_namespace() == Some(t)))
                 || admissions
                     .values()
                     .any(|a| a.namespace == *t && a.pending())
@@ -653,14 +786,16 @@ impl Registry {
                 self.note_namespace_create(&t);
             }
         }
-        for t in h.namespaces {
-            if !self.namespaces.contains_key(&t) {
+        for t in &h.namespaces {
+            if !self.namespaces.contains_key(t) && !self.vacated_on(t, &id) {
                 self.namespaces.insert(t.clone(), id.clone());
-                self.note_namespace_create(&t);
+                self.note_namespace_create(t);
             }
         }
+        self.settle_vacated(&id, &h.namespaces, now);
         self.pinned_at
             .retain(|t, _| self.namespaces.contains_key(t));
+        self.mark_heard(&id, "heartbeat");
         self.prune(now);
     }
 
@@ -677,6 +812,16 @@ impl Registry {
             .namespace_moves
             .values()
             .map(|m| m.namespace.as_str())
+            .chain(
+                self.hosts
+                    .values()
+                    .filter_map(|h| h.enrollment.as_ref())
+                    .flat_map(|e| {
+                        e.dispatches
+                            .values()
+                            .filter_map(|d| d.unresolved_namespace())
+                    }),
+            )
             .chain(
                 self.sandbox_admissions
                     .values()
@@ -749,6 +894,7 @@ impl Registry {
         }
         self.machines.retain(|_, h| h != id);
         self.endpoints.retain(|_, h| h != id);
+        self.vacated.retain(|_, v| v.host != id);
         self.pinned_at
             .retain(|t, _| self.namespaces.contains_key(t));
     }
@@ -763,6 +909,29 @@ impl Registry {
             .collect()
     }
 
+    /// Notes that the fleet could not reach `host` (`cause`: `read`, `probe` or `forward`): new namespaces
+    /// prefer another host until it answers (ADR 0169).
+    pub fn mark_suspect(&mut self, host: &str, cause: &'static str) {
+        self.set_suspect(host, true, cause);
+    }
+
+    /// Notes that `host` answered the fleet (`cause`: `read`, `probe`, `forward` or `heartbeat`).
+    pub fn mark_heard(&mut self, host: &str, cause: &'static str) {
+        self.set_suspect(host, false, cause);
+    }
+
+    fn set_suspect(&mut self, host: &str, suspect: bool, cause: &'static str) {
+        let Some(h) = self.hosts.get_mut(host) else {
+            return;
+        };
+        if std::mem::replace(&mut h.suspect, suspect) == suspect {
+            return;
+        }
+        let to = if suspect { "suspect" } else { "clear" };
+        *self.suspect_transitions.entry((to, cause)).or_default() += 1;
+        tracing::info!(host, to, cause, "host suspect state");
+    }
+
     /// Marks silent hosts down.
     pub fn sweep(&mut self, policy: &Policy, now: DateTime<Utc>) {
         for h in self.hosts.values_mut() {
@@ -770,6 +939,7 @@ impl Registry {
                 h.state = "down".into();
             }
         }
+        self.expire_vacate(now, policy.vacate_window);
     }
 
     /// The host of a namespace, or the best host for a new one: of `region` when one is asked
@@ -790,7 +960,8 @@ impl Registry {
     ) -> Option<String> {
         let id = match self.namespaces.get(namespace) {
             Some(h) => {
-                if self.hosts.get(h)?.memory_policy_unresolved() {
+                let host = self.hosts.get(h)?;
+                if host.withdrawn() || host.memory_policy_unresolved() {
                     return None;
                 }
                 h.clone()
@@ -800,7 +971,8 @@ impl Registry {
                     .hosts
                     .values()
                     .filter(|h| {
-                        h.takes_new_namespaces(policy)
+                        !self.vacated_on(namespace, &h.id)
+                            && h.takes_new_namespaces(policy)
                             && h.has_capabilities(policy)
                             && (region.is_empty() || h.region == region)
                             && h.reservation_mb(need_mb)
@@ -811,7 +983,7 @@ impl Registry {
                     // (ADR 0132).
                     .max_by(|a, b| {
                         let default = api::class_name(&policy.runtime_class) == api::DEFAULT_CLASS;
-                        let key = |h: &HostRec| !(default && h.serves_nested());
+                        let key = |h: &HostRec| (!h.suspect, !(default && h.serves_nested()));
                         key(a).cmp(&key(b)).then_with(|| a.load_order(b))
                     })?;
                 let id = best.id.clone();
@@ -894,7 +1066,7 @@ impl Registry {
     /// host without a placement (a move or a fork into a new one, ADR 0056). Kept at least as
     /// long as a placement's, until the host lists the namespace.
     pub fn pin(&mut self, namespace: &str, host: &str) {
-        if !self.namespaces.contains_key(namespace) {
+        if !self.namespaces.contains_key(namespace) && !self.vacated_on(namespace, host) {
             self.namespaces.insert(namespace.into(), host.into());
             self.note_namespace_create(namespace);
             self.pinned_at.insert(namespace.into(), Utc::now());
@@ -911,10 +1083,12 @@ impl Registry {
             self.note_namespace_create(namespace);
         }
         self.pinned_at.remove(namespace);
+        self.first_creates.remove(namespace);
     }
 
     /// Advance placement identity on every admitted create, including an existing network.
     pub fn note_namespace_create(&mut self, namespace: &str) {
+        self.first_creates.remove(namespace);
         let floor = self.namespace_version_floor;
         let version = self.namespace_versions.entry(namespace.into()).or_default();
         *version = (*version).max(floor).saturating_add(1);

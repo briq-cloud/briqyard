@@ -24,6 +24,7 @@ mod exec;
 pub mod execution;
 mod files;
 mod images;
+mod lineages;
 mod machines;
 mod namespaces;
 mod observe;
@@ -37,6 +38,7 @@ use endpoints::*;
 use errors::*;
 use exec::*;
 use images::*;
+use lineages::*;
 use machines::*;
 use namespaces::*;
 use observe::*;
@@ -107,6 +109,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(warm_catalog_eligibility),
         )
         .route("/v1/machines", get(list_machines).post(create_machine))
+        .route("/v1/lineages", get(list_lineages))
+        .route("/v1/lineages/:id", get(get_lineage).delete(delete_lineage))
         .route("/v1/sandbox-requests/lookup", post(sandbox_request_lookup))
         .route(
             "/v1/machines/:id",
@@ -186,6 +190,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/usage", get(usage))
         .route("/v1/top", get(top))
         .route("/v1/events", get(events))
+        .route("/v1/egress-signals", get(egress_signals))
         .merge(namespace_routes("/v1/namespaces"))
         // The former name (ADR 0055), answered until the control plane has moved.
         .merge(namespace_routes("/v1/tenants"))
@@ -206,7 +211,15 @@ fn namespace_routes(prefix: &str) -> Router<Arc<AppState>> {
             put(set_gateway).delete(delete_gateway),
         )
         .route(
+            &format!("{prefix}/:id/gateway/policy-status"),
+            post(gateway_policy_status),
+        )
+        .route(
             &format!("{prefix}/:id/quota"),
             get(get_quota).put(set_quota),
+        )
+        .route(
+            &format!("{prefix}/:id/quota/at/:version"),
+            put(set_quota_at),
         )
 }

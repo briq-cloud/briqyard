@@ -64,7 +64,7 @@ async fn warm_metrics_use_actual_records_and_cached_receipts_without_probing() {
     ] {
         assert!(after.contains(expected), "{expected}\n{after}");
     }
-    assert_eq!(h.m.quota("t1").unwrap().used.memory_mb, 512);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.memory_mb, 512);
     let pool_key = hex::encode(sha2::Sha256::digest(b"t1\0tools"));
     let mut durable =
         h.m.inner
@@ -114,7 +114,7 @@ async fn draining_metrics_keep_full_reservations_until_confirmed_cleanup() {
         .any(|line| line.starts_with("briqyard_warm_pool_blocked{")
             && line.contains("reason=\"cleanup\"")
             && line.ends_with(" 1")));
-    assert_eq!(h.m.quota("t1").unwrap().used.memory_mb, 512);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.memory_mb, 512);
     h.refuse_clone_exit(false);
     h.m.warm_step().await;
     let cleaned = h.m.metrics();

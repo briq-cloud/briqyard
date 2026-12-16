@@ -15,6 +15,15 @@ on:
         required: false
         default: false
         type: boolean
+      suites_only:
+        description: >-
+          Run only these suites of more-suites, comma separated (stress, monitoring, alerts,
+          qualification, restore, scale); the e2e, fleet-smoke and two-host jobs are skipped.
+          Empty runs everything. An unknown or repeated name fails the run. Not with
+          measure_freeze or two_hosts_only.
+        required: false
+        default: ''
+        type: string
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -33,7 +42,7 @@ jobs:
   # Which suites of `more-suites` run (ADR 0110). Not an optimisation that may fail quietly:
   # if this job fails the run is red and `more-suites` does not start.
   changes:
-    if: ${{ github.event.pull_request.draft != true && !inputs.two_hosts_only && !inputs.measure_freeze }}
+    if: ${{ github.event.pull_request.draft != true && ((!inputs.two_hosts_only && !inputs.measure_freeze) || inputs.suites_only != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -48,25 +57,42 @@ jobs:
         id: select
         env:
           EVENT: ${{ github.event_name }}
+          ONLY: ${{ inputs.suites_only }}
+          EXCLUSIVE: ${{ inputs.two_hosts_only || inputs.measure_freeze }}
         run: |
-          set -o pipefail
+          set -eo pipefail
           all=$(python3 hack/native-suites.py --all)
           if [ "$EVENT" = pull_request ]; then
             suites=$(git -c core.quotePath=off diff --name-only HEAD^1 HEAD | python3 hack/native-suites.py)
+          elif [ -n "$ONLY" ]; then
+            if [ "$EXCLUSIVE" = true ]; then
+              echo 'The suites_only input cannot be combined with measure_freeze or two_hosts_only' >&2
+              exit 1
+            fi
+            suites=$(python3 hack/native-suites.py --only "$ONLY")
           else
             suites=$all
+          fi
+          if ! jq -e 'type == "array" and length > 0' <<<"$suites" > /dev/null; then
+            echo "No suite selected: $suites" >&2
+            exit 1
           fi
           echo "suites=$suites" >> "$GITHUB_OUTPUT"
           left_out=$(jq -rn --argjson all "$all" --argjson run "$suites" '$all - $run | join(", ")')
           {
             echo "### Suites of more-suites"
             echo "Run: $(jq -r 'join(", ")' <<<"$suites")"
-            if [ -n "$left_out" ]; then
+            if [ -n "$ONLY" ]; then
+              echo "Selected by the dispatch input suites_only (\`$ONLY\`). The \`suites\` job (e2e, fleet-smoke, scoped execution) and the \`two-hosts\` job were skipped."
+              if [ -n "$left_out" ]; then
+                echo "Not selected: $left_out."
+              fi
+            elif [ -n "$left_out" ]; then
               echo "Left out: $left_out. Nothing they read changed; a release PR (it changes Cargo.toml) runs them."
             fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
   suites:
-    if: ${{ github.event.pull_request.draft != true && !inputs.two_hosts_only && !inputs.measure_freeze }}
+    if: ${{ github.event.pull_request.draft != true && !inputs.two_hosts_only && !inputs.measure_freeze && inputs.suites_only == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -214,8 +240,12 @@ jobs:
           path: .native-harness
           persist-credentials: false
       - name: Record tested identity and host
+        env:
+          HARNESS_SHA: ${{ github.sha }}
+          REQUESTED_REF: ${{ inputs.ref }}
         run: |
           git -C "$GITHUB_WORKSPACE" rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Harness: $HARNESS_SHA; requested ref: ${REQUESTED_REF:-none}" | tee -a "$GITHUB_STEP_SUMMARY"
           uname -a | tee -a "$GITHUB_STEP_SUMMARY"
           ls -l /dev/kvm
           free -m
@@ -248,7 +278,15 @@ jobs:
         env:
           NATIVE_SUITE: ${{ matrix.suite }}
         run: |
-          mkdir -p native-logs
+          if [ "$NATIVE_SUITE" = qualification ] && dir=$(mktemp -d "$RUNNER_TEMP/qualification-case.XXXXXXXX"); then
+            export QUAL_CASE_DIR="$dir"
+            echo "QUAL_CASE_DIR=$dir" >> "$GITHUB_ENV" || :
+          fi
+          mkdir -p native-logs || {
+            rc=$?
+            if [ "$NATIVE_SUITE" = qualification ]; then echo 'qualification_capture=preflight_failed' >> "$GITHUB_OUTPUT" || :; fi
+            exit "$rc"
+          }
           start=$SECONDS
           set +e
           bash .native-harness/hack/native-ci-more.sh "$NATIVE_SUITE" 2>&1 | tee "native-logs/$NATIVE_SUITE.log"
@@ -256,6 +294,9 @@ jobs:
           rc=${statuses[0]}
           if [ "${statuses[1]}" != 0 ]; then rc=${statuses[1]}; fi
           echo "duration=$((SECONDS-start))" >> "$GITHUB_OUTPUT"
+          if [ "$NATIVE_SUITE" = qualification ]; then
+            if [ "${statuses[1]}" = 0 ]; then echo 'qualification_capture=ok'; else echo 'qualification_capture=failed'; fi >> "$GITHUB_OUTPUT"
+          fi
           exit "$rc"
       - name: Daemon journal on failure
         if: failure()
@@ -280,11 +321,111 @@ jobs:
           path: |
             native-logs/${{ matrix.suite }}.log
             native-logs/recovery-helper.log
+            native-logs/qualification/gateway-policy-receipt.json
+            native-logs/qualification/gateway-policy-observations.jsonl
             native-logs/${{ matrix.suite }}/
           if-no-files-found: ignore
+      - name: Qualification failure ID
+        id: qualification_case
+        if: ${{ failure() && !cancelled() && matrix.suite == 'qualification' }}
+        continue-on-error: true
+        shell: /usr/bin/python3 -IS {0}
+        env:
+          CASE_ROOT: ${{ runner.temp }}
+          SUITE_OUTCOME: ${{ steps.suite.outcome }}
+          CAPTURE: ${{ steps.suite.outputs.qualification_capture }}
+        run: |
+          import json, os, re, stat, tempfile
+          from pathlib import Path
+
+          cases = """
+          security_checks unknown
+          create_interrupted create_settled create_state create_again
+          fork_interrupted fork_source fork_state fork_counter fork_again
+          backup_interrupted backup_source backup_listed backup_catalog backup_unlisted_stream
+          backup_restore backup_again snapshot_interrupted snapshot_recovered snapshot_again
+          suspend_interrupted suspend_state suspend_recovered suspend_again
+          vmm_restart fleet_down fleet_ready fleet_list fleet_create
+          power_settled power_running power_counters
+          pool_full pool_create_refused pool_create_state pool_liveness pool_pressure
+          pool_placement pool_placement_resumed pool_create_resumed
+          """.split()
+          public = {(name + "\n").encode(): name for name in cases}
+          limit = max(map(len, public))
+          root = Path(os.environ["CASE_ROOT"])
+
+          def read(directory, name):
+              try:
+                  fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+              except FileNotFoundError:
+                  return None
+              try:
+                  s = os.fstat(fd)
+                  if (not stat.S_ISREG(s.st_mode) or stat.S_IMODE(s.st_mode) != 0o600
+                          or s.st_uid != os.getuid() or s.st_nlink != 1 or s.st_size > limit):
+                      return b""
+                  data = os.read(fd, limit + 1)
+                  return data if len(data) == s.st_size else b""
+              finally:
+                  os.close(fd)
+
+          def failure():
+              outcome, capture = os.environ["SUITE_OUTCOME"], os.environ["CAPTURE"]
+              if outcome == "skipped":
+                  return "setup"
+              if capture == "failed":
+                  return "unknown"
+              if outcome == "success":
+                  return "teardown"
+              if outcome != "failure":
+                  return "unknown"
+              if capture == "preflight_failed":
+                  return "setup"
+              if capture != "ok":
+                  return "unknown"
+              path = Path(os.environ["QUAL_CASE_DIR"])
+              if not root.is_absolute() or path.parent != root or not re.fullmatch(r"qualification-case\.[a-zA-Z0-9]{8}", path.name):
+                  return "unknown"
+              directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+              try:
+                  s = os.fstat(directory)
+                  if s.st_uid != os.getuid() or stat.S_IMODE(s.st_mode) != 0o700 or read(directory, "stage-setup") != b"setup\n":
+                      return "unknown"
+                  first = read(directory, "first")
+                  if first is not None:
+                      return public.get(first, "unknown")
+                  for stage, fallback in (("done", "unknown"), ("cleanup", "teardown"), ("active", "unknown")):
+                      marker = read(directory, "stage-" + stage)
+                      if marker is not None:
+                          return fallback if marker == (stage + "\n").encode() else "unknown"
+                  return "setup"
+              finally:
+                  os.close(directory)
+
+          try:
+              case = failure()
+          except (KeyError, OSError, ValueError):
+              case = "unknown"
+          receipt = json.dumps({"failure_id": case}, separators=(",", ":")) + "\n"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(receipt)
+          os.umask(0o077)
+          out = Path(tempfile.mkdtemp(prefix="qualification-result.", dir=root)) / "qualification-case.json"
+          with out.open("x") as artifact:
+              artifact.write(receipt)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"file={out}\n")
+      - name: Upload qualification failure ID
+        if: ${{ failure() && !cancelled() && matrix.suite == 'qualification' && steps.qualification_case.outputs.file != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-qualification-case
+          path: ${{ steps.qualification_case.outputs.file }}
+          if-no-files-found: error
 
   two-hosts:
-    if: ${{ github.event.pull_request.draft != true && !inputs.measure_freeze }}
+    if: ${{ github.event.pull_request.draft != true && !inputs.measure_freeze && inputs.suites_only == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -345,7 +486,7 @@ jobs:
           if-no-files-found: ignore
 
   measure:
-    if: ${{ github.event.pull_request.draft != true && inputs.measure_freeze }}
+    if: ${{ github.event.pull_request.draft != true && inputs.measure_freeze && inputs.suites_only == '' }}
     strategy:
       fail-fast: false
       matrix:

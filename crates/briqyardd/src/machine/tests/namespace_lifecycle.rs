@@ -4,6 +4,22 @@ use super::*;
 use std::task::Poll;
 
 #[tokio::test]
+async fn a_queued_namespace_delete_checks_the_rename_fence_before_deciding_the_name_is_gone() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    let admission = h.m.inner.namespace_lifecycle.read().await;
+    let delete = h.m.delete_namespace("source");
+    tokio::pin!(delete);
+    assert!(futures::poll!(&mut delete).is_pending());
+    h.m.inner
+        .rename_unresolved
+        .lock()
+        .unwrap()
+        .insert("source".into());
+    drop(admission);
+    assert!(matches!(delete.await, Err(MError::QuotaUnsynced(_))));
+}
+
+#[tokio::test]
 async fn create_waits_for_namespace_teardown() {
     let h = harness("10.64.0.0/22", 4096).await;
     h.namespace("t1");

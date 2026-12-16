@@ -268,6 +268,7 @@ pub(super) async fn join_host(
             }
         };
         let id = host_id(asked, ip)?;
+        retirement::allow_enrollment(&reg, &id)?;
         let url = bootstrap::host_url(&ip.to_string());
         // A host that joined and never heartbeated holds nothing but a token no daemon has (a
         // failed install): a new join replaces it, rotating its token, when it comes from the
@@ -345,7 +346,9 @@ pub(super) async fn join_host(
         if reg.hosts.get(&rec.id).is_some_and(|h| h.token == rec.token) {
             reg.hosts.remove(&rec.id);
             for o in replaced {
-                reg.hosts.insert(o.id.clone(), o);
+                if !reg.retirements.contains_key(&o.id) {
+                    reg.hosts.entry(o.id.clone()).or_insert(o);
+                }
             }
             if let Some(t) = presented.split_once('.').map(|(id, _)| id) {
                 reg.release_token(t, before);

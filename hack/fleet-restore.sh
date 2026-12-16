@@ -15,6 +15,7 @@ ok()   { pass=$((pass+1)); echo "  ok   $1"; }
 bad()  { fail=$((fail+1)); echo "  FAIL $1"; }
 check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 . "$(dirname "${BASH_SOURCE[0]}")/suite-end.sh"
+require_enrollment_cleanup
 on_fleet()  { $FLEET_SH sh -c "$1"; }
 on_second() { $SECOND_HOST_SH sh -c "$1"; }
 # The fleet restarts during the run; the dev VMs reach it through a port forward that comes

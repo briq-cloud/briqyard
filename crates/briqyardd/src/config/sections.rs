@@ -135,6 +135,37 @@ pub struct EgressLimits {
     pub bandwidth_mbit: u32,
 }
 
+/// How a host measures and signals its machines' internet flows (ADR 0161).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EgressSignals {
+    pub window_sec: u64,
+    pub sustain: u32,
+    pub new_flows_per_sec: u64,
+    pub packets_per_sec: u64,
+    pub distinct_addresses: usize,
+    pub distinct_ports: usize,
+    pub sample: usize,
+    pub max_tracked: usize,
+    pub max_tracked_host: usize,
+}
+
+impl Default for EgressSignals {
+    fn default() -> Self {
+        Self {
+            window_sec: 10,
+            sustain: 2,
+            new_flows_per_sec: 1000,
+            packets_per_sec: 100_000,
+            distinct_addresses: 1000,
+            distinct_ports: 1000,
+            sample: 0,
+            max_tracked: 4096,
+            max_tracked_host: 1_048_576,
+        }
+    }
+}
+
 impl Default for EgressLimits {
     /// Mail is what gets a server's address blocklisted first.
     fn default() -> Self {

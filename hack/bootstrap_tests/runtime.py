@@ -44,7 +44,7 @@ if os.environ.get("MUTATE_DAEMON"):
     with Path(__file__).open("a") as changed:
         changed.write("# changed after capability probe\\n")
 live = Path(os.environ["LIVE_CONFIG"])
-assert live.read_bytes() == Path(os.environ["OLD_CONFIG"]).read_bytes()
+assert os.environ.get("FRESH_HOST") or live.read_bytes() == Path(os.environ["OLD_CONFIG"]).read_bytes()
 candidate = yaml.safe_load(Path(sys.argv[2]).read_text())
 for key in ("firecracker", "jailer", "kernel", "init"):
     assert Path(candidate[key]).is_file(), key
@@ -72,6 +72,7 @@ if os.environ.get("REJECT_CONFIG") == "1":
             self.old_paths[key] = dest
         self.config.write_text(yaml.safe_dump({k: str(v) for k, v in self.old_paths.items()} | {"token": "test", "network": {"tcp_ports": "30000-32767"}}))
         self.original = self.config.read_bytes()
+        self.pristine = self.original
         self.old_config = self.root / "old-config"
         self.old_config.write_bytes(self.original)
         self.kernel_sha = sha(self.old_paths["kernel"])
@@ -312,6 +313,180 @@ fetch() { [ "${NO_ARTIFACT_NETWORK:-0}" != 1 ] || exit 99; cp "$KERNEL_URL" "$3"
         self.assertNotIn("runtime_classes", yaml.safe_load(self.config.read_text()))
         self.assertFalse((self.root / "var/lib/briqyard/classes").exists())
 
+    def test_a_new_host_gets_a_20_gb_root_and_the_20_percent_pool_guard(self):
+        self.config.unlink()
+        self.original = b""
+        result = self.run_install(FRESH_HOST="1", LISTEN="127.0.0.1:7420", bind="127.0.0.1", advertise="http://127.0.0.1:7420",
+                                  API_TOKEN="test", POOL="byard", KEY_FILE="/etc/briqyard/pool.key", FLEET_URL="",
+                                  clients="", PUBLIC_TCP_PORTS="")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = yaml.safe_load(self.config.read_text())
+        self.assertEqual((written["root_disk_gb"], written["conditions"]), (20, {"disk_free_pct": 20}))
+        self.assertEqual(yaml.safe_load((self.root / "validated").read_text()), written)
+
+    def upgrade_with(self, extra):
+        self.original = self.pristine + extra.encode()
+        self.config.write_bytes(self.original)
+        self.old_config.write_bytes(self.original)
+        return self.run_install()
+
+    def test_an_existing_config_without_the_keys_gains_both_at_its_end(self):
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.config.read_text().endswith("root_disk_gb: 20\nconditions:\n  disk_free_pct: 20\n"))
+        written = yaml.safe_load(self.config.read_text())
+        self.assertEqual((written["root_disk_gb"], written["conditions"]), (20, {"disk_free_pct": 20}))
+
+    def test_a_root_of_8_becomes_20_in_place_and_nothing_else_changes(self):
+        result = self.upgrade_with("root_disk_gb: 8 # keep\nconditions:\n  disk_free_pct: 10\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = self.config.read_text()
+        self.assertEqual(text.count("root_disk_gb"), 1)
+        self.assertTrue(text.endswith("root_disk_gb: 20 # keep\nconditions:\n  disk_free_pct: 10\n"))
+
+    def test_an_operators_root_and_guard_stay(self):
+        result = self.upgrade_with("root_disk_gb: 16\nconditions:\n  disk_free_pct: 0\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = yaml.safe_load(self.config.read_text())
+        self.assertEqual((written["root_disk_gb"], written["conditions"]), (16, {"disk_free_pct": 0}))
+        self.assertTrue(self.config.read_text().endswith("root_disk_gb: 16\nconditions:\n  disk_free_pct: 0\n"))
+
+    def test_a_conditions_block_with_other_keys_gains_the_guard_before_its_first_key(self):
+        result = self.upgrade_with("root_disk_gb: 20\nconditions:\n    # keep\n    memory_pct: 90\n    probes: []\nconsole_max_mb: 16\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.config.read_text().endswith(
+            "root_disk_gb: 20\nconditions:\n    # keep\n    disk_free_pct: 20\n    memory_pct: 90\n    probes: []\nconsole_max_mb: 16\n"))
+
+    def test_a_second_upgrade_changes_nothing(self):
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        first = self.config.read_bytes()
+        self.old_config.write_bytes(first)
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.config.read_bytes(), first)
+        self.assertEqual(self.config.read_text().count("root_disk_gb"), 1)
+
+    def test_shapes_that_cannot_be_edited_safely_are_refused_untouched(self):
+        for extra, reason in (("conditions: {memory_pct: 90}\n", "conditions must be a block mapping"),
+                              ("conditions:\n", "conditions must be a block mapping"),
+                              ("root_disk_gb: &r 8\nconditions:\n  memory_pct: 90\n", "root_disk_gb is anchored or aliased"),
+                              ("conditions: &c\n  memory_pct: 90\n", "conditions is anchored or aliased"),
+                              ("root_disk_gb: 20\nroot_disk_gb: 8\nconditions:\n  memory_pct: 90\n", "duplicate root_disk_gb")):
+            with self.subTest(extra=extra):
+                result = self.upgrade_with(extra)
+                self.assert_untouched(result)
+                self.assertIn(reason, result.stderr)
+
+    def digests(self):
+        return sha(self.old_paths["init"]), sha(self.release / "briqyard-init-linux-x86_64")
+
+    def recipes(self, init_ready, *values):
+        return ("templates:\n  enabled: true\n  init_ready_init_sha256: " + init_ready + "\n  sandbox_recipes:\n" + "".join(
+            "    - image: registry.example/public@sha256:" + "a" * 64 + "\n      init_sha256: " + v + "\n      volume_gb: 0\n" for v in values))
+
+    def test_recipe_digests_equal_to_the_running_init_follow_the_installed_init(self):
+        old, new = self.digests()
+        self.assertNotEqual(old, new)
+        extra = self.recipes(old + " # bound", f"'{old}'", f'"{old}" # keep', old)
+        result = self.upgrade_with(extra)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = yaml.safe_load(self.config.read_text())
+        self.assertEqual(written["templates"]["init_ready_init_sha256"], new)
+        self.assertEqual([r["init_sha256"] for r in written["templates"]["sandbox_recipes"]], [new] * 3)
+        text = self.config.read_text()
+        self.assertIn(f"init_ready_init_sha256: {new} # bound\n", text)
+        self.assertIn(f"init_sha256: '{new}'\n", text)
+        self.assertIn(f'init_sha256: "{new}" # keep\n', text)
+        self.assertEqual(yaml.safe_load((self.root / "validated").read_text())["templates"], written["templates"])
+        self.assertNotIn(old, text)
+        self.assertTrue((self.root / "handover").exists())
+
+    def test_only_the_digest_values_change(self):
+        old, new = self.digests()
+        extra = self.recipes(old, old)
+        result = self.upgrade_with(extra)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(extra.replace(old, new), self.config.read_text())
+
+    def test_a_digest_that_is_not_the_running_inits_stays(self):
+        old, new = self.digests()
+        stale, other = "b" * 64, "c" * 64
+        extra = self.recipes(stale, other, stale, old)
+        result = self.upgrade_with(extra)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = yaml.safe_load(self.config.read_text())
+        self.assertEqual(written["templates"]["init_ready_init_sha256"], stale)
+        self.assertEqual([r["init_sha256"] for r in written["templates"]["sandbox_recipes"]], [other, stale, new])
+
+    def test_a_second_upgrade_changes_no_digest_and_a_same_init_release_changes_none(self):
+        old, new = self.digests()
+        result = self.upgrade_with(self.recipes(old, old))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        first = self.config.read_bytes()
+        self.old_config.write_bytes(first)
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.config.read_bytes(), first)
+        (self.release / "briqyard-init-linux-x86_64").write_text("init old\n")
+        self.sums()
+        self.original = self.pristine + self.recipes(old, old).encode()
+        self.config.write_bytes(self.original)
+        self.old_config.write_bytes(self.original)
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(yaml.safe_load(self.config.read_text())["templates"]["init_ready_init_sha256"], old)
+
+    def test_a_downgrade_points_the_digests_back_at_the_older_init(self):
+        old, new = self.digests()
+        self.old_paths["init"].write_text("briqyard-init new\n")
+        (self.release / "briqyard-init-linux-x86_64").write_text("init old\n")
+        self.sums()
+        result = self.upgrade_with(self.recipes(new, new))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = yaml.safe_load(self.config.read_text())
+        self.assertEqual(written["templates"]["init_ready_init_sha256"], old)
+        self.assertEqual(written["templates"]["sandbox_recipes"][0]["init_sha256"], old)
+
+    def test_no_recipes_means_no_read_of_the_init(self):
+        self.old_paths["init"].unlink()
+        for extra in ("", "templates:\n", "templates:\n  enabled: true\n  sandbox_recipes:\n", "templates:\n  sandbox_recipes: []\n"):
+            with self.subTest(extra=extra):
+                result = self.upgrade_with(extra)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_digests_that_cannot_be_matched_to_the_running_init_are_refused_untouched(self):
+        old, _ = self.digests()
+        self.old_paths["init"].unlink()
+        result = self.upgrade_with(self.recipes(old, old))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertFalse((self.root / "handover").exists())
+        self.assertIn("cannot read the init the host runs", result.stderr)
+
+    def test_shapes_that_cannot_be_edited_safely_keep_the_init_digests_untouched(self):
+        old, _ = self.digests()
+        recipe = "    - image: registry.example/public@sha256:" + "a" * 64 + "\n      init_sha256: "
+        for extra, reason in ((f"templates:\n  init_ready_init_sha256: &d {old}\n  sandbox_recipes: []\n", "anchor or an alias"),
+                              (f"templates:\n  sandbox_recipes:\n{recipe}&d {old}\n      volume_gb: 0\n", "anchor or an alias"),
+                              (f"templates:\n  sandbox_recipes:\n    - &r\n      init_sha256: {old}\n    - *r\n", "is aliased"),
+                              (f"x: &d {old}\ntemplates:\n  sandbox_recipes:\n{recipe}*d\n", "anchor or an alias"),
+                              (f"templates:\n  sandbox_recipes:\n    - <<: {{init_sha256: '{old}'}}\n", "merge"),
+                              (f"templates:\n  sandbox_recipes:\n{recipe}{old}\n      init_sha256: {old}\n", "duplicate init_sha256"),
+                              (f"templates:\n  sandbox_recipes:\n{recipe}>-\n        {old}\n", "cannot be edited safely"),
+                              (f"templates:\n  sandbox_recipes:\n{recipe}\"\\x{old[0].encode().hex()}{old[1:]}\"\n", "cannot be edited safely"),
+                              (f"x: &t\n  init_ready_init_sha256: {old}\ntemplates: *t\n", "through an alias"),
+                              (f"x: &s\n  - init_sha256: {old}\ntemplates:\n  sandbox_recipes: *s\n", "through an alias"),
+                              (f"x: &m\n  init_sha256: {old}\ntemplates:\n  sandbox_recipes:\n    - *m\n", "through an alias"),
+                              (f"x: &d {old}\ntemplates:\n  init_ready_init_sha256: *d\n", "anchor or an alias"),
+                              ("templates:\n  sandbox_recipes: 3\n", "must be a list"),
+                              (f"templates:\n  sandbox_recipes:\n    - [{old}]\n", "must be a mapping"),
+                              (f"templates:\n  init_ready_init_sha256: [{old}]\n", "must be an unaliased scalar")):
+            with self.subTest(extra=extra):
+                result = self.upgrade_with(extra)
+                self.assert_untouched(result)
+                self.assertIn(reason, result.stderr)
+
     def test_floor_can_advance_after_probes_before_copy_with_full_candidate(self):
         floor = self.root / "data/state/meta/required-assignment-protocol.json"
         self.config.write_text(yaml.safe_dump(yaml.safe_load(self.config.read_text()) | {"data_dir": str(self.root / "data")}))
@@ -435,7 +610,7 @@ fetch() { [ "${NO_ARTIFACT_NETWORK:-0}" != 1 ] || exit 99; cp "$KERNEL_URL" "$3"
         for key, value in original_values.items():
             restored = restored.replace(key + ": " + json.dumps(paths[key]) + " # runtime " + key,
                                         key + ": " + value + " # runtime " + key)
-        self.assertEqual(restored.encode(), self.original)
+        self.assertEqual(restored.replace("root_disk_gb: 20\nconditions:\n  disk_free_pct: 20\n", "").encode(), self.original)
         # Existing scalar tokens, aliases and all nested content are unchanged.
         self.assertIn(unrelated.encode(), self.config.read_bytes())
 
@@ -447,7 +622,8 @@ fetch() { [ "${NO_ARTIFACT_NETWORK:-0}" != 1 ] || exit 99; cp "$KERNEL_URL" "$3"
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(self.config.read_text().startswith("token: on # keep\n"))
         self.assertTrue(self.config.read_text().endswith("...\n"))
-        self.assertEqual(set(yaml.safe_load(self.config.read_text())), {"token", "firecracker", "jailer", "kernel", "init"})
+        self.assertEqual(set(yaml.safe_load(self.config.read_text())),
+                         {"token", "firecracker", "jailer", "kernel", "init", "root_disk_gb", "conditions"})
 
     def test_ambiguous_runtime_aliases_merges_and_duplicate_keys_fail_closed(self):
         base = self.original.decode()

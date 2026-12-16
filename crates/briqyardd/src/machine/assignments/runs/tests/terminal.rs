@@ -39,8 +39,8 @@ async fn exact_settlement_releases_only_after_journal_and_next_sequence_reserves
         assert_eq!(entry.snapshot().updated_at, latest.updated_at);
         assert_eq!(entry.snapshot().init_version, latest.init_version);
         assert_eq!(entry.snapshot().launch_identity, identity);
-        assert_eq!(h.m.quota("destination").unwrap().used.memory_mb, 0);
-        assert_eq!(h.m.quota("destination").unwrap().used.cpu_millis(), 0);
+        assert_eq!(h.m.quota("destination").await.unwrap().used.memory_mb, 0);
+        assert_eq!(h.m.quota("destination").await.unwrap().used.cpu_millis(), 0);
         let next = h.m.plan_assigned_run(&entry, false).await.unwrap();
         assert_eq!(
             next.current.previous_run_sha256.as_ref(),
@@ -65,7 +65,7 @@ async fn current_checkpoint_preserves_assigned_or_creation_lineage_across_next_s
         h.m.settle_assigned_run(&entry, Disposition::CheckpointAvailable)
             .await
             .unwrap();
-        assert_eq!(h.m.quota("destination").unwrap().used.memory_mb, 0);
+        assert_eq!(h.m.quota("destination").await.unwrap().used.memory_mb, 0);
         let terminal: Current =
             h.m.inner
                 .store
@@ -120,7 +120,7 @@ async fn current_checkpoint_preserves_assigned_or_creation_lineage_across_next_s
             assert!(resumed.observed_checkpoint.is_none());
         }
         assert_eq!(
-            h.m.quota("destination").unwrap().used.memory_mb,
+            h.m.quota("destination").await.unwrap().used.memory_mb,
             resumed.target.size.memory_mb
         );
         assert!(!entry.identity_trusted.load(Relaxed));
@@ -145,7 +145,7 @@ async fn uncertain_terminal_write_retains_cache_charge_and_forbids_sequence_admi
         Phase::Observed
     );
     assert_eq!(
-        h.m.quota("destination").unwrap().used.memory_mb,
+        h.m.quota("destination").await.unwrap().used.memory_mb,
         entry.snapshot().size.memory_mb
     );
     assert!(h.m.plan_assigned_run(&entry, false).await.is_err());
@@ -153,7 +153,7 @@ async fn uncertain_terminal_write_retains_cache_charge_and_forbids_sequence_admi
     h.m.settle_assigned_run(&entry, Disposition::Failed)
         .await
         .unwrap();
-    assert_eq!(h.m.quota("destination").unwrap().used.memory_mb, 0);
+    assert_eq!(h.m.quota("destination").await.unwrap().used.memory_mb, 0);
 }
 
 #[tokio::test]
@@ -247,7 +247,7 @@ async fn settlement_interruption_repairs_before_admission_and_preserves_latest_a
             repaired.snapshot().assigned_run.unwrap().phase,
             Phase::Settled
         );
-        assert_eq!(h.m.quota("destination").unwrap().used.memory_mb, 0);
+        assert_eq!(h.m.quota("destination").await.unwrap().used.memory_mb, 0);
         assert!(h.m.inner.store.list::<Intent>(INTENTS).unwrap().is_empty());
         h.m.plan_assigned_run(&repaired, false).await.unwrap();
         assert!(h.host_calls().is_empty());
@@ -289,7 +289,7 @@ async fn settled_next_sequence_rechecks_quota_pending_updates_and_current_disks(
         .memory_mb = Some(0);
     assert!(h.m.reserve_assigned_run(&entry, false).await.is_err());
     assert_eq!(entry.snapshot().assigned_run.unwrap().phase, Phase::Settled);
-    assert_eq!(h.m.quota("destination").unwrap().used.memory_mb, 0);
+    assert_eq!(h.m.quota("destination").await.unwrap().used.memory_mb, 0);
     h.m.inner
         .namespaces
         .lock()
@@ -340,5 +340,5 @@ async fn legacy_schema1_observation_upgrades_to_terminal_without_relabeling_crea
     );
     assert_eq!(settled.receipt, legacy.receipt);
     assert_eq!(settled.creation_reader, legacy.creation_reader);
-    assert_eq!(h.m.quota("destination").unwrap().used.memory_mb, 0);
+    assert_eq!(h.m.quota("destination").await.unwrap().used.memory_mb, 0);
 }

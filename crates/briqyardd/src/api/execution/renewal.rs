@@ -78,6 +78,9 @@ pub(super) async fn continue_operation(
         .continue_operation(&verified, st.clock()?)
         .map_err(|_| StatusCode::CONFLICT)?;
     let applied = (|| {
+        st.manager
+            .pin_continuation_receipt(&req.admission, &evidence.protection.admission)
+            .map_err(|_| StatusCode::CONFLICT)?;
         let fresh = sample()?;
         lease
             .apply_committed(evidence.clone(), &fresh)

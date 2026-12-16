@@ -95,7 +95,11 @@ pub(super) fn provision(
     execution: &Execution,
     host: TrustedHost<'_>,
     administrator: Digest,
-) -> Result<(axum_server::tls_rustls::RustlsConfig, Router)> {
+) -> Result<(
+    axum_server::tls_rustls::RustlsConfig,
+    Router,
+    Arc<execution_service::Service>,
+)> {
     let channel = &execution.channel;
     let (credentials, keys, tls) = channel.load().map_err(anyhow::Error::msg)?;
     let (bundle_host, bundle_fleet) = credentials.administrators().map_err(anyhow::Error::msg)?;
@@ -134,6 +138,7 @@ pub(super) fn provision(
         })
         .transpose()
         .map_err(anyhow::Error::msg)?;
+    journal_commit_path();
     let journal = api::execution::admission::Journal::open(
         &channel.journal,
         api::execution::admission::Role::Authority(execution.authority.clone()),
@@ -151,7 +156,7 @@ pub(super) fn provision(
                 && key.public_key.as_slice() == issuer.public_key()),
         "execution signing identity mismatch"
     );
-    let router = execution_service::router_with_continuation(
+    let service = execution_service::service(
         issuer,
         transport,
         execution.host_id.clone(),
@@ -172,16 +177,24 @@ pub(super) fn provision(
         continuation,
     )
     .map_err(anyhow::Error::msg)?;
+    let router = execution_service::routes(service.clone());
     Ok((
         axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls)),
         router,
+        service,
     ))
+}
+
+pub(super) fn project(journal: &Path, lower_bound_ms: u64) -> Result<()> {
+    let report = api::execution::admission::project_capacity(journal, lower_bound_ms)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
 }
 
 pub(super) async fn run(path: &Path) -> Result<()> {
     let config = AuthorityConfig::load(path)?;
     let (host_admin, fleet_admin) = config.administrators()?;
-    let (tls, router) = provision(
+    let (tls, router, service) = provision(
         &config.execution,
         TrustedHost {
             id: &config.execution.host_id,
@@ -209,9 +222,28 @@ pub(super) async fn run(path: &Path) -> Result<()> {
         _ = async { tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} } } => {
             handle.graceful_shutdown(Some(crate::DRAIN));
             server.await?;
+            // Stopped by SIGTERM or Ctrl-C: the journal ends as a v1 file. A hand-over of the
+            // daemon never reaches here, and a journal killed mid-way is replayed by the next open.
+            crate::close_journal(&service).await;
         }
     }
     Ok(())
+}
+
+/// `BRIQYARD_JOURNAL_COMMIT`, read once before the journal opens: `lean` (the default) or
+/// `legacy`, the commit path of v0.2.27 (ADR 0174). A value it does not know takes the
+/// default, with a warning. Every journal of the process follows the one choice.
+pub(crate) fn journal_commit_path() {
+    if let Err(value) = api::execution::admission::CommitPath::from_env() {
+        tracing::warn!(
+            value,
+            "unknown BRIQYARD_JOURNAL_COMMIT, using the lean journal commit"
+        );
+    }
+    tracing::info!(
+        commit = api::execution::admission::CommitPath::selected().as_str(),
+        "execution authority journal commit"
+    );
 }
 
 #[cfg(test)]
@@ -365,7 +397,7 @@ mod tests {
         let path = root.path().join("missing.yaml");
         assert!(crate::run(crate::Args {
             config: path,
-            cmd: Some(crate::Cmd::Authority)
+            cmd: Some(crate::Cmd::Authority { command: None })
         })
         .await
         .is_err());
@@ -376,11 +408,31 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         assert!(crate::run(crate::Args {
             config: path,
-            cmd: Some(crate::Cmd::Authority)
+            cmd: Some(crate::Cmd::Authority { command: None })
         })
         .await
         .is_err());
         assert!(!root.path().join("registry").exists());
+    }
+    #[tokio::test]
+    async fn authority_journal_projection_does_not_load_fleet_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("journal.json");
+        let bytes = include_bytes!("../../briqyard-api/tests/fixtures/authority-compacted-v1.json");
+        private_file(&journal, bytes);
+        crate::run(crate::Args {
+            config: root.path().join("nonexistent.yaml"),
+            cmd: Some(crate::Cmd::Authority {
+                command: Some(crate::AuthorityCmd::JournalProject {
+                    journal: journal.clone(),
+                    lower_bound_ms: 1_999_000,
+                }),
+            }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(journal).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
     fn private_file(path: &Path, bytes: &[u8]) {
         use std::os::unix::fs::PermissionsExt;
@@ -483,7 +535,7 @@ mod tests {
         digests("host-admin");
         assert!(provision(&execution, host("host-admin"), d("fleet-admin")).is_err());
         digests("gateway");
-        let (_, app) = provision(&execution, host("host-admin"), d("fleet-admin")).unwrap();
+        let (_, app, _) = provision(&execution, host("host-admin"), d("fleet-admin")).unwrap();
         for route in ["/v1/machines", "/v1/hosts", "/metrics", "/healthz"] {
             let response = app
                 .clone()

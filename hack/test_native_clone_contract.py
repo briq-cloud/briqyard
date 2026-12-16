@@ -12,6 +12,8 @@ spec.loader.exec_module(contract)
 
 
 class FakeAPI:
+    empty_size_error = "invalid request body at line 1, column 45"
+
     def __init__(self):
         self.calls = []
         self.machines = {"m_unrelated": {"id": "m_unrelated", "namespace": "test",
@@ -29,7 +31,7 @@ class FakeAPI:
                 if body.get("size", {}).get("memory_mb") == 512:
                     return 400, {"code": "invalid", "error": "named memory clone keeps its template size"}, {}
             elif "template_build" not in body:
-                return 400, {"code": "invalid", "error": "missing field vcpus" if body.get("size") == {} else "size.vcpus"}, {}
+                return 400, {"code": "invalid", "error": self.empty_size_error if body.get("size") == {} else "size.vcpus"}, {}
             machine = copy.deepcopy(body)
             machine["namespace"] = body["tenant"]
             machine["id"] = f"m_{len(self.calls)}"
@@ -193,6 +195,17 @@ class NativeContract(unittest.TestCase):
                                ("hack/native-clone-contract.py.bak", False)]:
             result = subprocess.run(["grep", "-qxE", selector], input=path + "\n", text=True)
             self.assertEqual(result.returncode == 0, selected)
+
+    def test_cold_empty_rejects_unrelated_invalid_responses(self):
+        for error in ("invalid namespace id", "size.vcpus must be 1..32",
+                      "not the decoder: invalid request body at line 1, column 45"):
+            with self.subTest(error=error):
+                api = FakeAPI()
+                api.empty_size_error = error
+                runner = contract.Contract(api, "test")
+                with self.assertRaises(contract.ContractFailure):
+                    runner.run("m_sandbox", "s_sandbox")
+                self.assertEqual((runner.phase, runner.checks), ("cold-empty", 2))
 
     def test_configuration_failure_restores_and_stops_before_activation(self):
         shell = Path(__file__).with_name("native-ci-upgrade.sh").read_text()

@@ -267,6 +267,8 @@ sudo rm -rf $R && sudo mkdir -p $R && sudo cp "$HEAD_DIR"/* $R/
 HEAD_VER=$(briqyard --version | awk '{print $2}')
 # The host bootstrap retains the previous daemon/configuration after the fleet-first step.
 sudo find /etc/briqyard -maxdepth 1 -type d -name 'rollback.*' | sort > "$WORK/rollback-before"
+root_disk() { sudo python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1])).get("root_disk_gb", 8))' /etc/briqyard/config.yaml; }
+OLD_ROOT=$(root_disk) || die "root size before the upgrade"
 t0=$SECONDS
 out=$(fleet host upgrade local --release "file://$R" 2>&1); urc=$?
 UPGRADE_SECONDS=$((SECONDS - t0))
@@ -296,6 +298,13 @@ check "the host is ready on the head, a new daemon start" '[ "$(hostf .state)" =
 check "nothing stopped, every running machine adopted" '[ "$(hostf .started.stopped)" = 0 ] && [ "$(hostf .started.adopted)" -ge 4 ]'
 check "memory_protection is clear" 'briqyard status | jq -e "all(.conditions[] | select(.type == \"memory_protection\"); .status == false)" >/dev/null'
 check "no condition says recovery_unresolved" '! briqyard status | grep -q recovery_unresolved'
+# ADR 0172: the upgrade rewrote every init digest the old init was bound to (the harness gave both
+# recipes and init-ready the previous release's init), so the head's daemon still offers the profiles.
+# A source whose init differs from the head's makes this a migration; the same init, a no-op.
+bound() { sudo python3 -c 'import sys, yaml; t = yaml.safe_load(open("/etc/briqyard/config.yaml"))["templates"]; print(t["init_ready_init_sha256"], *[r["init_sha256"] for r in t["sandbox_recipes"]])' ; }
+check "every init digest of the configuration is the head's init (previous ${OLD_INIT:0:12}, head ${NEW_INIT:0:12})" '[ "$(bound)" = "$NEW_INIT $NEW_INIT" ]'
+profiles=0; for _ in $(seq 1 60); do [ "$(hostf '[.named_memory_profiles[] | select(. == "init-ready-v1" or . == "sandbox-ready-v1")] | length')" = 2 ] && profiles=1 && break; sleep 1; done
+check "init-ready-v1 and sandbox-ready-v1 are still offered by the host" '[ "$profiles" = 1 ]'
 echo "   status: $(briqyard status | jq -c '[.conditions[] | select(.status) | .type]')"
 check "the API was silent at most ${API_DOWN_MAX} s" 'awk -v g="$API_GAP" -v m="$API_DOWN_MAX" "BEGIN{exit !(g <= m)}"'
 check "the endpoint served throughout, no gap over ${GAP_MAX} s" 'awk -v g="$EP_GAP" -v m="$GAP_MAX" "BEGIN{exit !(g <= m && g > 0)}"'
@@ -317,15 +326,17 @@ check "the suspended machine stays suspended" '[ "$(briqyard machine get "$SUS" 
 briqyard machine start "$SUS" >/dev/null 2>&1
 check "the suspended machine resumes with its memory" 'wait_running "$SUS" && [ "$(briqyard machine exec "$SUS" -- cat /dev/shm/mark)" = memory-mark ] && [ "$(briqyard events --machine "$SUS" | awk "\$4 == \"resumed\"" | wc -l)" = 1 ]'
 
-# ADR 0101: a seed is bound to the init's digest. Same digest: the clone is accepted. Another: the
-# templates are off and the clone is refused, with a client error that says so, never a 5xx.
-echo "   init digest previous ${OLD_INIT:0:12}, head ${NEW_INIT:0:12}"
+# ADR 0101: a seed is bound to the init's digest and to the host's root size (ADR 0155: the
+# upgrade lifts an 8 GB root to 20). Both unchanged: the clone is accepted. Either changed: the
+# clone is refused, with a client error that says so, never a 5xx.
+NEW_ROOT=$(root_disk) || die "root size after the upgrade"
+echo "   init digest previous ${OLD_INIT:0:12}, head ${NEW_INIT:0:12}; root ${OLD_ROOT} GB, head ${NEW_ROOT} GB"
 code=$(seal_machine post-clone | curl -sS -o "$WORK/clone.out" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d @- http://127.0.0.1:7420/v1/machines)
-if [ "$OLD_INIT" = "$NEW_INIT" ]; then
-  check "seed: the init is unchanged, so the clone is accepted" '[ "$code" = 200 ] || [ "$code" = 201 ]'
+if [ "$OLD_INIT" = "$NEW_INIT" ] && [ "$OLD_ROOT" = "$NEW_ROOT" ]; then
+  check "seed: the init and the root size are unchanged, so the clone is accepted" '[ "$code" = 200 ] || [ "$code" = 201 ]'
   [ -z "$(jq -r '.id // empty' "$WORK/clone.out" 2>/dev/null)" ] || briqyard machine rm "$(jq -r .id "$WORK/clone.out")" >/dev/null 2>&1
 else
-  check "seed: the init changed, so the clone is refused (HTTP $code) by a client error" '[ "$code" -ge 400 ] && [ "$code" -lt 500 ]'
+  check "seed: the init or the root size changed, so the clone is refused (HTTP $code) by a client error" '[ "$code" -ge 400 ] && [ "$code" -lt 500 ]'
   echo "       refusal: $(head -c 300 "$WORK/clone.out")"
 fi
 
@@ -433,6 +444,9 @@ done
 PRIOR_KERNEL=$(sudo python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["kernel"])' "$RETAINED/config.yaml")
 PRIOR_KERNEL_SHA=$(sudo sha256sum "$PRIOR_KERNEL" | awk '{print $1}')
 sudo cp /etc/briqyard/config.yaml "$WORK/head-config.yaml" || die "head configuration capture"
+# Every bootstrap run applies the disk defaults (ADR 0155), so the retained configuration is compared as that run leaves it.
+sudo cp "$RETAINED/config.yaml" "$WORK/retained-config.yaml" || die "retained configuration copy"
+sudo bash -c 'source <(sed -n "/^runtime_disk_defaults() {/,/^}\$/p" "$1") && runtime_disk_defaults "$2"' bash "$HARNESS/bootstrap-host.sh" "$WORK/retained-config.yaml" || die "retained configuration with the disk defaults"
 # The destination is runner-owned; only the executable reads require root.
 # shellcheck disable=SC2024
 sudo sha256sum /usr/local/bin/briqyard{,d,-fleet} > "$WORK/head-binaries.sums" || die "head binary capture"
@@ -449,8 +463,8 @@ if [ "$rrc" = 0 ]; then
   for _ in $(seq 1 90); do briqyard status >/dev/null 2>&1 && break; sleep 1; done
   check "rollback installs the retained daemon" '[ "$(daemon_version)" = "$PREV_VER" ]'
   check "rollback hands over to a new daemon" '[ "$(systemctl show -p MainPID --value briqyardd)" != "$HEAD_PID" ]'
-  # Paths may be canonicalized to immutable files; all other settings and input bytes must match.
-  check "rollback restores retained configuration and runtime identity" 'sudo python3 - "$RETAINED/config.yaml" /etc/briqyard/config.yaml <<'\''PY'\''
+  # Paths may be canonicalized to immutable files; all other settings and input bytes must match, and the rollback adds nothing beyond the installer's disk defaults.
+  check "rollback restores the retained configuration, with the installer's disk defaults applied, and runtime identity" 'sudo python3 - "$WORK/retained-config.yaml" /etc/briqyard/config.yaml <<'\''PY'\''
 import hashlib, sys
 from pathlib import Path
 import yaml
@@ -476,7 +490,8 @@ if [ "$rrc" = 0 ]; then
   timeout 900 sudo env BRIQYARD_RELEASE="file://$HEAD_DIR" BRIQYARD_RUNTIME_CLASSES="$CLASSES" BRIQYARD_POOL_FILE_GB=40 BRIQYARD_ARC_GB=1 LISTEN=127.0.0.1:7420 \
     bash "$HARNESS/bootstrap-host.sh" > "$WORK/return-to-head.log" 2>&1 || die "return to head after supported rollback"
   for _ in $(seq 1 90); do briqyard status >/dev/null 2>&1 && break; sleep 1; done
-  check "the candidate serves again after rollback" '[ "$(daemon_version)" = "$HEAD_VER" ] && briqyard status >/dev/null && sudo cmp -s "$WORK/head-config.yaml" /etc/briqyard/config.yaml && sudo sha256sum -c --quiet "$WORK/head-binaries.sums"'
+  check "the candidate serves again after rollback" '[ "$(daemon_version)" = "$HEAD_VER" ] && briqyard status >/dev/null && sudo sha256sum -c --quiet "$WORK/head-binaries.sums"'
+  check "rolling forward again leaves the configuration byte-identical" 'sudo cmp -s "$WORK/head-config.yaml" /etc/briqyard/config.yaml'
   for id in $RUNNING; do
     was=$(awk -v i="$id" '$1 == i {print $2}' "$WORK/before")
     check "return to candidate preserves VMM process for $id" '[ "$(vmm "$id")" = "$was" ] && [ "$(briqyard machine get "$id" | jq -r .state)" = running ]'

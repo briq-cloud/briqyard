@@ -67,18 +67,18 @@ async fn pending_assignment_blocks_every_quota_dimension_for_ordinary_admission(
     for dimension in 0..4 {
         let (h, entry, request) = fixture().await;
         let charge = quota_need(&entry.snapshot(), true);
-        h.m.set_quota("destination", quota_for(&charge, dimension))
+        h.m.set_quota("destination", quota_for(&charge, dimension), None)
             .await
             .unwrap();
         h.m.stage_destination_assignment(request, &entry, 2)
             .await
             .unwrap();
-        let used = h.m.quota("destination").unwrap().used;
+        let used = h.m.quota("destination").await.unwrap().used;
         assert_eq!(used.machines, 1);
         assert_eq!(used.memory_mb, charge.memory_mb);
         assert_eq!(used.cpu_millis(), charge.cpu_millis());
         assert_eq!(used.disk_gb, charge.disk_gb);
-        assert_eq!(h.m.quota("t1").unwrap().used.disk_gb, 0);
+        assert_eq!(h.m.quota("t1").await.unwrap().used.disk_gb, 0);
         let mut ordinary = h.request("competing");
         ordinary.namespace = "destination".into();
         ordinary.volume = entry.snapshot().volume;
@@ -158,6 +158,7 @@ async fn concurrent_pending_assignments_cannot_share_quota_name_or_address() {
                     machines: Some(1),
                     ..Default::default()
                 },
+                None,
             )
             .await
             .unwrap();
@@ -206,7 +207,7 @@ async fn concurrent_pending_assignments_cannot_share_quota_name_or_address() {
                 .len(),
             1
         );
-        assert_eq!(h.m.quota("destination").unwrap().used.machines, 1);
+        assert_eq!(h.m.quota("destination").await.unwrap().used.machines, 1);
     }
 }
 
@@ -355,7 +356,7 @@ async fn live_transfer_preserves_entry_process_backing_and_exact_replay_at_each_
         let after = committed(&h.m.inner.machines.lock().unwrap()).0;
         assert_eq!(after.memory_mb, physical.memory_mb);
         assert_eq!(after.cpu_millis(), physical.cpu_millis());
-        assert_eq!(h.m.quota("destination").unwrap().used.machines, 1);
+        assert_eq!(h.m.quota("destination").await.unwrap().used.machines, 1);
         assert!(!h.m.destination_assignment_pending(&before.id).unwrap());
         let replay =
             h.m.commit_destination_assignment("destination", "assignment-one", &digest)
@@ -428,7 +429,7 @@ async fn startup_reconstructs_all_pending_liabilities_before_any_transfer() {
         .put_durable(crate::store::NAMESPACES, "destination", &namespace.rec)
         .unwrap();
     restart_load(&h.m).unwrap();
-    assert_eq!(h.m.quota("destination").unwrap().used.machines, 2);
+    assert_eq!(h.m.quota("destination").await.unwrap().used.machines, 2);
     assert!(h
         .m
         .inner
@@ -459,7 +460,7 @@ async fn missing_live_proof_retains_both_allocations_and_all_pending_charges() {
         physical.memory_mb
     );
     assert_eq!(
-        h.m.quota("destination").unwrap().used.memory_mb,
+        h.m.quota("destination").await.unwrap().used.memory_mb,
         source.size.memory_mb
     );
     assert!(h
@@ -494,7 +495,7 @@ async fn pending_liability_blocks_start_growth_and_move_admission() {
                 record.start = false;
             }
         }
-        let charge = h.m.quota("destination").unwrap().used;
+        let charge = h.m.quota("destination").await.unwrap().used;
         let quota = match operation {
             0 => api::Quota {
                 memory_mb: Some(charge.memory_mb),
@@ -509,7 +510,7 @@ async fn pending_liability_blocks_start_growth_and_move_admission() {
                 ..Default::default()
             },
         };
-        h.m.set_quota("destination", quota).await.unwrap();
+        h.m.set_quota("destination", quota, None).await.unwrap();
         match operation {
             0 => assert!(matches!(h.m.creating(&ordinary), Err(MError::Quota(_)))),
             1 => assert!(matches!(

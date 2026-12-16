@@ -128,6 +128,8 @@ pub struct Host {
     pub egress_siblings_v1: bool,
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub named_memory_fork_v1: bool,
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub volume_lineage_v1: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_memory_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -230,6 +232,33 @@ pub struct UpgradeHostRequest {
     pub require_ready: bool,
 }
 
+/// GET or POST /v1/hosts/{id}/retirement (fleet only, ADR 0165).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRetirement {
+    pub host_id: String,
+    pub retirement_id: String,
+    pub retired_at: DateTime<Utc>,
+    /// The pinned host API certificate, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
+    /// Always false in a positive receipt.
+    pub member: bool,
+}
+
+impl HostRetirement {
+    pub fn valid_retirement_id(id: &str) -> bool {
+        valid_host_operation_id(id)
+    }
+}
+
+/// GET /v1/hosts/{id}/retirement/floor: the serving fleet loaded this pair in its configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRetirementFloor {
+    #[serde(flatten)]
+    pub receipt: HostRetirement,
+    pub retirement_floor_version: u8,
+}
+
 /// POST /v1/hosts (fleet only): a server bought by hand, for the fleet to bootstrap.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AddHostRequest {
@@ -250,6 +279,42 @@ pub struct AddHostRequest {
     pub public_tcp_ports: Option<Vec<u16>>,
 }
 
+impl AddHostRequest {
+    pub fn default_id(ip: std::net::Ipv4Addr) -> String {
+        format!("h_{}", ip.to_string().replace('.', "-"))
+    }
+}
+
+/// The stock manual add with an operator-owned placement withdrawal from the first record.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddWithdrawnHostRequest {
+    #[serde(flatten)]
+    pub host: AddHostRequest,
+    pub enrollment_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadmitHostRequest {
+    pub enrollment_id: String,
+}
+
+/// Durable enrollment state. The operation ID correlates operator intent; it is not a credential.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostEnrollment {
+    pub host_id: String,
+    pub enrollment_id: String,
+    pub withdrawn: bool,
+}
+
+/// The public 128-bit operation identity in a host retirement or enrollment.
+pub fn valid_host_operation_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// What a daemon sends the fleet every 15 s, with its own API token as the bearer: the fleet
 /// accepts it for the host record that expects that token at that address.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -259,6 +324,8 @@ pub struct RegisterHostRequest {
     pub egress_siblings_v1: bool,
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub named_memory_fork_v1: bool,
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub volume_lineage_v1: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_memory_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -276,8 +343,13 @@ pub struct RegisterHostRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_policy: Option<MemoryPolicy>,
     pub machines: usize,
-    #[serde(default, alias = "tenants")]
-    pub namespaces: Vec<String>,
+    #[serde(
+        default,
+        alias = "tenants",
+        deserialize_with = "super::spec::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub namespaces: Option<Vec<String>>,
     #[serde(default)]
     pub version: String,
     /// Free space for disks, in MB; absent when the host cannot read its pool (0 is a full
@@ -342,8 +414,18 @@ pub struct Status {
     /// Supports explicit via-mode access to pinned namespace siblings (ADR 0064).
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub egress_siblings_v1: bool,
+    /// Reads a gateway's loaded policy back and fences bound machines on it (ADR 0143); absent
+    /// is false, never inferred from a version.
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub gateway_policy_v1: bool,
+    /// Serves `PUT /v1/namespaces/{id}/quota/at/{version}` and returns a version with the quota
+    /// (ADR 0161). Absent means unsupported; never infer support from the host version.
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub quota_version_v1: bool,
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub named_memory_fork_v1: bool,
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub volume_lineage_v1: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_memory_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -447,6 +529,9 @@ pub struct ApiError {
     /// With `gone`: the oldest event seq the host still keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest: Option<u64>,
+    /// With `conflict` when the version in a quota `PUT` path is stale: the quota as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<Box<NamespaceQuota>>,
 }
 
 /// Durable upgrade observations. A phase without a terminal observation is ambiguous.

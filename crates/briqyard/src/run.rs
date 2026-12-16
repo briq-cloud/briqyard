@@ -4,6 +4,38 @@ use super::*;
 
 pub(super) const NONE: Option<&()> = None;
 
+async fn host_enrollment(
+    c: &Client,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&impl serde::Serialize>,
+    host_id: Option<&str>,
+    operation_id: Option<&str>,
+) -> Result<api::HostEnrollment> {
+    let response = c
+        .send_unchecked(method, path, body, Some(CALL_TIMEOUT))
+        .await
+        .map_err(|_| anyhow!("could not obtain host enrollment response; read enrollment before retrying a write"))?;
+    let status = response.status();
+    anyhow::ensure!(
+        status == reqwest::StatusCode::OK
+            || (path == "/v1/hosts/initially-withdrawn" && status == reqwest::StatusCode::ACCEPTED),
+        "host enrollment request returned {status}; read enrollment before retrying a write"
+    );
+    let receipt: api::HostEnrollment = response.json().await.map_err(|_| {
+        anyhow!("invalid host enrollment response; read enrollment before retrying a write")
+    })?;
+    anyhow::ensure!(
+        api::valid_id(&receipt.host_id)
+            && host_id.is_none_or(|id| id == receipt.host_id)
+            && enrollment_id_arg(&receipt.enrollment_id).is_ok()
+            && operation_id.is_none_or(|id| id == receipt.enrollment_id)
+            && (status != reqwest::StatusCode::ACCEPTED || receipt.withdrawn),
+        "host enrollment response does not match the request; read enrollment before retrying a write"
+    );
+    Ok(receipt)
+}
+
 pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
     use reqwest::Method;
     const GET: Method = Method::GET;
@@ -18,6 +50,20 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                 .await?,
         ),
         Cmd::Openapi => print!("{}", c.raw(GET, "/v1/openapi.yaml", NONE).await?),
+        Cmd::Lineage(command) => match command {
+            LineageCmd::Ls { team } => {
+                let path = team.map_or_else(
+                    || "/v1/lineages".into(),
+                    |team| format!("/v1/lineages?team={team}"),
+                );
+                let lineages: Vec<api::Lineage> = c.call(GET, &path, NONE).await?;
+                print!("{}", lineage_table(&lineages));
+            }
+            LineageCmd::Rm { id, host } => print_json(
+                &c.call::<api::Lineage>(DELETE, &format!("/v1/lineages/{id}?host={host}"), NONE)
+                    .await?,
+            ),
+        },
         Cmd::Machine(m) => match *m {
             MachineCmd::Ls { namespace, labels } => {
                 let path = machines_path(namespace.as_deref(), &labels);
@@ -45,6 +91,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                         Some(api::VolumeSpec {
                             size_gb: gb,
                             mount: mount.to_string(),
+                            from: None,
                         })
                     }
                     None => None,
@@ -100,6 +147,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                         }
                     }),
                     sandbox_seed: None,
+                    gateway_policy: None,
                 };
                 let m: api::Machine = c.call(POST, "/v1/machines", Some(&req)).await?;
                 let m = match a.detach || a.no_start {
@@ -118,7 +166,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
             MachineCmd::Describe { id } => {
                 let m: api::Machine = c.call(GET, &format!("/v1/machines/{id}"), NONE).await?;
                 // By its namespace: through a fleet, that is the machine's host.
-                let path = events_path(Some(&m.namespace), Some(&m.id), false);
+                let path = events_path(Some(&m.namespace), Some(&m.id), None, None, false);
                 let (mut evs, _) = c.events(&path, None).await?;
                 let keep = evs.len().saturating_sub(20);
                 print!("{}", describe(&m, &evs.split_off(keep)));
@@ -157,8 +205,19 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                 )
                 .await?,
             ),
-            MachineCmd::Rm { id } => {
-                c.raw(DELETE, &format!("/v1/machines/{id}"), NONE).await?;
+            MachineCmd::Rm { id, publish } => {
+                if let Some(lineage) = publish {
+                    print_json(
+                        &c.call::<api::DestroyResult>(
+                            DELETE,
+                            &format!("/v1/machines/{id}?publish={lineage}"),
+                            NONE,
+                        )
+                        .await?,
+                    );
+                } else {
+                    c.raw(DELETE, &format!("/v1/machines/{id}"), NONE).await?;
+                }
             }
             MachineCmd::Exec {
                 no_wake,
@@ -551,10 +610,22 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                     image,
                     port,
                     readiness,
+                    policy_digest,
                     envs,
                     files,
                     cmd,
                 } = *a;
+                let policy = policy_digest
+                    .map(|policy_digest| {
+                        let binding = api::GatewayPolicyBinding {
+                            policy_format: api::GATEWAY_POLICY_FORMAT,
+                            policy_digest,
+                            enforcement_version: api::GATEWAY_POLICY_ENFORCEMENT,
+                        };
+                        binding.check().map(|()| binding)
+                    })
+                    .transpose()
+                    .map_err(|why| anyhow::anyhow!("--policy-digest: {why}"))?;
                 let spec = api::GatewaySpec {
                     size: if vcpus.is_some() || memory.is_some() || cpu_millis.is_some() {
                         Some(api::Size {
@@ -575,6 +646,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                         ..Default::default()
                     },
                     start,
+                    policy,
                     ..Default::default()
                 };
                 print_json(
@@ -582,6 +654,21 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                         PUT,
                         &namespace_put_path(&namespace, "gateway", region.as_deref()),
                         Some(&spec),
+                    )
+                    .await?,
+                )
+            }
+            NamespaceCmd::Gateway(GatewayCmd::PolicyStatus {
+                namespace,
+                challenge,
+            }) => {
+                let request = api::GatewayPolicyStatusRequest { challenge };
+                request.check().map_err(|why| anyhow::anyhow!("{why}"))?;
+                print_json(
+                    &c.call::<api::GatewayPolicyStatus>(
+                        POST,
+                        &format!("/v1/namespaces/{namespace}/gateway/policy-status"),
+                        Some(&request),
                     )
                     .await?,
                 )
@@ -602,6 +689,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                 disk_gb,
                 region,
                 cpu_millis,
+                if_match,
             } => {
                 let q = api::Quota {
                     machines,
@@ -610,12 +698,25 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                     disk_gb,
                     cpu_millis,
                 };
+                if q == api::Quota::default() && if_match.is_some() {
+                    bail!("--if-match is for a write: give a limit");
+                }
                 let shown: api::NamespaceQuota = if q == api::Quota::default() {
                     c.call(GET, &format!("/v1/namespaces/{id}/quota"), NONE)
                         .await?
                 } else {
-                    let path = namespace_put_path(&id, "quota", region.as_deref());
-                    c.call(PUT, &path, Some(&q)).await?
+                    let sent = match if_match {
+                        Some(at) => {
+                            let what = format!("quota/at/{at}");
+                            let path = namespace_put_path(&id, &what, region.as_deref());
+                            c.put_quota_at(&path, &q).await?
+                        }
+                        None => {
+                            let path = namespace_put_path(&id, "quota", region.as_deref());
+                            c.send(PUT, &path, Some(&q), Some(CALL_TIMEOUT)).await?
+                        }
+                    };
+                    serde_json::from_str(&sent.text().await?)?
                 };
                 print_json(&shown)
             }
@@ -641,10 +742,18 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
         Cmd::Events {
             namespace,
             machine,
+            reason,
+            host,
             since,
             watch,
         } => {
-            let path = events_path(namespace.as_deref(), machine.as_deref(), watch);
+            let path = events_path(
+                namespace.as_deref(),
+                machine.as_deref(),
+                reason.as_deref(),
+                host.as_deref(),
+                watch,
+            );
             print!("{}", events_table(&[]));
             if watch {
                 let path = with_since(&path, since.as_deref().unwrap_or(""));
@@ -706,6 +815,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                 region,
                 id,
                 public_tcp_ports,
+                initially_withdrawn,
             } => {
                 let req = api::AddHostRequest {
                     ssh,
@@ -714,7 +824,68 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                     id,
                     public_tcp_ports: public_tcp_ports.as_deref().map(port_list).transpose()?,
                 };
-                print_json(&c.call::<api::Host>(POST, "/v1/hosts", Some(&req)).await?)
+                if let Some(enrollment_id) = initially_withdrawn {
+                    let body = api::AddWithdrawnHostRequest {
+                        host: req,
+                        enrollment_id,
+                    };
+                    let host_id = if body.host.id.is_empty() {
+                        let address = if body.host.address.is_empty() {
+                            &body.host.ssh
+                        } else {
+                            &body.host.address
+                        };
+                        let ip: std::net::Ipv4Addr =
+                            address.parse().context("invalid host API address")?;
+                        api::AddHostRequest::default_id(ip)
+                    } else {
+                        body.host.id.clone()
+                    };
+                    anyhow::ensure!(api::valid_id(&host_id), "invalid stable host ID");
+                    print_json(
+                        &host_enrollment(
+                            c,
+                            POST,
+                            "/v1/hosts/initially-withdrawn",
+                            Some(&body),
+                            Some(&host_id),
+                            Some(&body.enrollment_id),
+                        )
+                        .await?,
+                    );
+                } else {
+                    print_json(&c.call::<api::Host>(POST, "/v1/hosts", Some(&req)).await?);
+                }
+            }
+            HostCmd::Enrollment { id } => {
+                print_json(
+                    &host_enrollment(
+                        c,
+                        GET,
+                        &format!("/v1/hosts/{id}/enrollment"),
+                        NONE,
+                        Some(&id),
+                        None,
+                    )
+                    .await?,
+                );
+            }
+            HostCmd::Readmit { id, enrollment_id } => {
+                let body = api::ReadmitHostRequest { enrollment_id };
+                let receipt = host_enrollment(
+                    c,
+                    POST,
+                    &format!("/v1/hosts/{id}/readmit"),
+                    Some(&body),
+                    Some(&id),
+                    Some(&body.enrollment_id),
+                )
+                .await?;
+                anyhow::ensure!(
+                    !receipt.withdrawn,
+                    "host enrollment response still reports withdrawal"
+                );
+                print_json(&receipt);
             }
             HostCmd::Token { cmd } => host_token::run(c, cmd).await?,
             HostCmd::Drain { id } => {
@@ -774,10 +945,35 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                     }
                 }
             }
-            HostCmd::Retire { id } => print_json(
+            HostCmd::Retire {
+                id,
+                permanent: false,
+            } => print_json(
                 &c.call::<api::Host>(POST, &format!("/v1/hosts/{id}/retire"), NONE)
                     .await?,
             ),
+            HostCmd::Retire {
+                ref id,
+                permanent: true,
+            }
+            | HostCmd::Retirement { ref id } => {
+                anyhow::ensure!(api::valid_id(id), "invalid stable host ID");
+                let method = if matches!(h, HostCmd::Retire { .. }) {
+                    POST
+                } else {
+                    GET
+                };
+                let receipt: api::HostRetirement = c
+                    .call(method, &format!("/v1/hosts/{id}/retirement"), NONE)
+                    .await?;
+                anyhow::ensure!(
+                    receipt.host_id == *id
+                        && !receipt.member
+                        && api::HostRetirement::valid_retirement_id(&receipt.retirement_id),
+                    "the response is not a permanent retirement receipt for host {id}"
+                );
+                print_json(&receipt);
+            }
             HostCmd::Rm { id, force } => {
                 let q = if force { "?force=true" } else { "" };
                 c.raw(DELETE, &format!("/v1/hosts/{id}{q}"), NONE).await?;

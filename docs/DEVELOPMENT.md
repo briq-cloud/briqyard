@@ -22,7 +22,18 @@ Both restore runs use three independent Postgres rounds. Their final gates requi
 interruption and off-host results respectively; a skipped required check fails.
 `native-two-host-logs` retains both suites, host journals and boot measurements. Manual
 dispatch can select `two_hosts_only` for targeted validation
-([ADR 0089](adr/0089-native-suites-in-ci.md)).
+([ADR 0089](adr/0089-native-suites-in-ci.md)), or `suites_only` (for example `qualification`) to run only the named suites of the matrix and skip the other jobs
+([ADR 0110](adr/0110-select-monitoring-suites-by-diff.md)).
+
+On a qualification failure, the `native-qualification-case` artifact contains one file:
+`qualification-case.json`, for example `{"failure_id":"backup_catalog"}`. The ID names
+the first recorded failed assertion, not necessarily the root cause. Isolation, traffic and
+protection checks share the single ID `security_checks`. When no assertion recorded a
+failure, `setup` and `teardown` name a known stage; otherwise the ID is `unknown`.
+After the existing log steps, the workflow publishes a value from its own fixed table.
+It reads bounded markers under a private runner temporary directory, never suite or
+helper output. A failed log capture yields `unknown` even if an assertion failed.
+A cancelled or lost runner may leave no receipt; absence is not a pass.
 
 The `scale` job of the `more-suites` matrix runs `hack/native-ci-scale.sh` on its own runner (9 checks, [ADR 0099](adr/0099-leaf-goes-with-its-vmm.md), [ADR 0109](adr/0109-scale-on-its-own-runner.md)): 6500 idle machine cgroups with no record and 60 of stopped machines, a daemon restart; the daemon must open its barrier, report memory protection healthy, accept a create and retire the leaves in background after serving within 480 s. It runs from the workflow revision, so a manual dispatch with an older `ref` runs it against that source.
 
@@ -645,6 +656,14 @@ Every test and suite ends what it starts, however it ends (ADR 0049):
   The bounded post-crash journal summary contains only fixed predicate hints, trusted source
   positions, errno enums, counts and explicit unknown/truncated fields. Hints do not prove
   an initiating predicate. What it covers and what needs real hardware: ADR 0095.
+- `hack/older-runtime-journal-check.sh <ref>`: builds the source of an older runtime in a throwaway
+  worktree and runs `hack/older-runtime/journal_v2_refused.rs` there: a v2 journal (the frozen
+  `crates/briqyard-api/tests/fixtures/journal-log-v1`) is refused and left untouched (ADR 0175).
+  Run it against the last release before the one that reads logs; the frozen fixture is rewritten
+  only on purpose (`cargo test -p briqyard-api --features execution-admission --lib
+  regenerate_the_journal_log_fixture -- --ignored`) and a new frame format is a new `f`. The
+  journal log's kill tests (a child aborted mid-append at a page boundary, a child killed at random)
+  are unit tests of `briqyard-api`: `cargo test -p briqyard-api --features execution-admission --lib log_kill`.
 - `hack/stress.py` with `hack/stress-invariants.sh`: N namespaces through every feature in parallel,
   a daemon SIGKILL, then the races (a client that hangs up mid-create, a start and a
   snapshot's delete against a destroy, more starts at once than the host has memory for), host
@@ -705,9 +724,11 @@ Requires Python 3 and PyYAML (`python3-yaml` on the native host). This runs
 `promtool test rules hack/monitoring/alert-tests.yaml` after binding every fixture
 expression and threshold to the Grafana source. The tool has a 30-second execution
 timeout; a timeout is a failed check. No download or running service is needed.
-The 12 synthetic scenarios have 26 expectations: CPU, memory and disk refusals,
+The 22 synthetic scenarios have 38 expectations: CPU, memory and disk refusals,
 pressure excluded, zero/first-sample baselines, window expiration, the first backup
-failure and second unchanged sample, reset, stale/absent series and other event reasons.
+failure and second unchanged sample, reset, stale/absent series and other event reasons,
+and a region's memory over 35 % and over 60 % (each boundary, the sum of hosts and not
+one loaded host, hosts of unequal size, regions apart, no series).
 Only fixed synthetic labels are used. The CPU case must fail with the old
 `memory|disk` selector; the second backup observation must fail if `increase()` takes
 precedence over the no-baseline branch. `--check-source` checks binding alone (also in
@@ -779,6 +800,20 @@ ADR 0064 follow-up adds barrier regressions for move allocation/rollback and sou
 cleanup, capability checks for inherited restores, and bounded conntrack diagnostics with
 kill/reap coverage. Each reviewed failure was reproduced before its fix; Linux network and
 microVM gates remain required before push.
+
+Native e2e adds one nft state check. It loads the production rules in a disposable
+network namespace, then reads the old, removed and replaced egress map entry and
+the per-tag counter memberships around the production attachment calls. It sends
+no packets. To run it on Linux with sudo and nftables:
+
+```sh
+cargo build --locked -p briqyardd --example egress-nft-state
+bash hack/egress-nft-state.sh "${CARGO_TARGET_DIR:-target}/debug/examples/egress-nft-state"
+```
+
+Revocation removes the address key and the attachment's own counter rows. A stale
+map value might point at another active tag, so revocation leaves those rows alone.
+Any orphaned rows disappear at the next nft table rebuild.
 
 Native e2e additionally runs `hack/e2e-seals.sh` (32 checks, disposable CI host only): both sandbox seed disk shapes seal,
 create siblings with distinct network identities and vsock nonces, execute their first commands,

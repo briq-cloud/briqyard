@@ -27,6 +27,7 @@ pub async fn run(cfg: FleetClient, api_token: String, tls_fingerprint: String, m
         let req = api::RegisterHostRequest {
             memory_policy: Some(api::MemoryPolicy::CURRENT),
             egress_siblings_v1: true,
+            volume_lineage_v1: mgr.volume_lineage_v1(),
             named_memory_fork_v1: !mgr.named_memory_profiles().is_empty(),
             named_memory_profiles: mgr.named_memory_profiles(),
             warm_pool_profiles: mgr.warm_pool_profiles(),
@@ -37,7 +38,7 @@ pub async fn run(cfg: FleetClient, api_token: String, tls_fingerprint: String, m
             capacity: mgr.capacity(),
             used,
             machines: total,
-            namespaces: mgr.namespaces().into_iter().map(|t| t.id).collect(),
+            namespaces: Some(mgr.namespaces().into_iter().map(|t| t.id).collect()),
             version: briqyard_version::VERSION.into(),
             disk_free_mb: mgr.disk_free_mb().await,
             boots_at_once: Some(mgr.boots_at_once()),

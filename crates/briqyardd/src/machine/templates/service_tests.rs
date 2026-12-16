@@ -119,6 +119,7 @@ async fn a_builder_without_hooks_or_with_a_volume_is_refused_before_anything_is_
     req.volume = Some(api::VolumeSpec {
         size_gb: 1,
         mount: "/data".into(),
+        from: None,
     });
     assert!(h.m.create_made(req).await.is_err());
     let mut req = builder_request(&h);

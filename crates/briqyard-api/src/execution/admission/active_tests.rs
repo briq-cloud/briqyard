@@ -1,7 +1,19 @@
 use super::*;
 
-fn setup(
+pub(super) fn setup(
     path: &Path,
+) -> (
+    Journal,
+    Fixture,
+    ActiveOperationBinding,
+    InstalledProtection,
+) {
+    setup_as(path, CommitPath::selected())
+}
+
+pub(super) fn setup_as(
+    path: &Path,
+    commit_path: CommitPath,
 ) -> (
     Journal,
     Fixture,
@@ -14,7 +26,7 @@ fn setup(
     f.grant_token = sign(&f.grant, GRANT_TYPE, 1, "central-test");
     f.permit.grant_digest = token_digest(&f.grant_token);
     f.permit.limits = f.grant.limits.clone();
-    let mut j = host(path, &f);
+    let mut j = host_as(path, &f, commit_path);
     let instance = j.instance().to_owned();
     j.register_host(
         HostRegistration {
@@ -135,7 +147,10 @@ fn setup(
     j.record_protection(protection.clone(), clock()).unwrap();
     (j, f, b, protection)
 }
-fn continuation(b: &ActiveOperationBinding, p: &InstalledProtection) -> OperationContinuation {
+pub(super) fn continuation(
+    b: &ActiveOperationBinding,
+    p: &InstalledProtection,
+) -> OperationContinuation {
     OperationContinuation {
         v: 1,
         iss: "central".into(),
@@ -150,13 +165,13 @@ fn continuation(b: &ActiveOperationBinding, p: &InstalledProtection) -> Operatio
         protection: p.clone(),
     }
 }
-fn later() -> Clock {
+pub(super) fn later() -> Clock {
     Clock {
         now: 1035,
         uncertainty: 1,
     }
 }
-fn verify(
+pub(super) fn verify(
     f: &Fixture,
     c: &OperationContinuation,
     b: &ActiveOperationBinding,
@@ -168,14 +183,19 @@ fn verify(
         b,
     )
 }
-fn active(j: &mut Journal, f: &Fixture, b: &ActiveOperationBinding, p: &InstalledProtection) {
+pub(super) fn active(
+    j: &mut Journal,
+    f: &Fixture,
+    b: &ActiveOperationBinding,
+    p: &InstalledProtection,
+) {
     j.consume(&f.bundle(), clock()).unwrap();
     j.record_consumed_operation(&f.bundle(), b.clone(), p.clone(), clock())
         .unwrap();
     j.acknowledge_active_operation(&b.admission, clock())
         .unwrap();
 }
-fn extended(j: &mut Journal, p: &InstalledProtection) -> InstalledProtection {
+pub(super) fn extended(j: &mut Journal, p: &InstalledProtection) -> InstalledProtection {
     let p = InstalledProtection {
         installation: "owner".into(),
         admission: "idle-extension".into(),
@@ -184,6 +204,64 @@ fn extended(j: &mut Journal, p: &InstalledProtection) -> InstalledProtection {
     };
     j.record_protection(p.clone(), later()).unwrap();
     p
+}
+
+#[test]
+fn journal_supersession_needs_the_exact_retired_deadline_and_current_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut journal, fixture, binding, old) = setup(&dir.path().join("host"));
+    journal.consume(&fixture.bundle(), clock()).unwrap();
+    let prepared = journal
+        .prepared(&binding.admission)
+        .unwrap()
+        .unwrap()
+        .clone();
+    let new = InstalledProtection {
+        expires_at_ms: old.expires_at_ms + 50_000,
+        ..old.clone()
+    };
+    let boundary = Clock {
+        now: old.expires_at_ms / 1000 + 1,
+        uncertainty: 1,
+    };
+    let past = Clock {
+        now: boundary.now + 1,
+        ..boundary
+    };
+    let retired = Some(old.expires_at_ms);
+    for (candidate, clock, proof) in [
+        (new.clone(), boundary, retired),
+        (new.clone(), past, None),
+        (new.clone(), past, Some(old.expires_at_ms - 1)),
+        (
+            InstalledProtection {
+                generation: new.generation + 1,
+                ..new.clone()
+            },
+            past,
+            retired,
+        ),
+    ] {
+        assert!(matches!(
+            journal.record_protection_after_retirement(candidate, clock, proof),
+            Err(Error::Binding)
+        ));
+        assert_eq!(journal.protection(&old.admission).unwrap(), Some(&old));
+    }
+    journal
+        .record_protection_after_retirement(new.clone(), past, retired)
+        .unwrap();
+    assert_eq!(journal.protection(&old.admission).unwrap(), Some(&new));
+    assert_eq!(
+        journal.status(&binding.admission).unwrap(),
+        Some(Status::Consumed)
+    );
+    assert_eq!(
+        journal.prepared(&binding.admission).unwrap(),
+        Some(&prepared)
+    );
+    assert!(journal.consume(&fixture.bundle(), past).is_err());
+    assert!(journal.record_protection(old, past).is_err());
 }
 
 #[test]

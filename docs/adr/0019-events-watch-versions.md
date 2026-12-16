@@ -1,6 +1,6 @@
 # ADR 0019: Events, a watch and versions: what makes an imperative API safe to drive
 
-Date: 2026-10-20 · Status: accepted; amended by ADR 0021 (`host_condition`, `image_removed`), ADR 0022 (the probes' reasons, marked *0022*), ADR 0023 (the backups' reasons), ADR 0024 (`applied`), ADR 0025 (`quota_exceeded`), ADR 0029 (`session_opened`, which moves no version) ADR 0031 (`snapshot_taken`, `snapshot_deleted`, `restored` for a snapshot), ADR 0036 (`image_pulled` says `from`) and ADR 0047 (repeats folded, `count` and `first_at`, a bookmark as the watch's quiet line; marked *0047*)
+Date: 2026-10-20 · Status: accepted; amended by ADR 0021 (`host_condition`, `image_removed`), ADR 0022 (the probes' reasons, marked *0022*), ADR 0023 (the backups' reasons), ADR 0024 (`applied`), ADR 0025 (`quota_exceeded`), ADR 0029 (`session_opened`, which moves no version) ADR 0031 (`snapshot_taken`, `snapshot_deleted`, `restored` for a snapshot), ADR 0036 (`image_pulled` says `from`) ADR 0047 (repeats folded, `count` and `first_at`, a bookmark as the watch's quiet line; marked *0047*) and ADR 0161 (`reason=` and `host=` filters, the log's identity in `x-briqyard-log`, the signal reasons)
 
 ## Context
 
@@ -51,6 +51,7 @@ briqyard is imperative; briq's reconciler is the declarative layer above it (`..
 | `gateway_stopped` | normal | the sleeper stopped the gateway: nothing sends through it | |
 | `image_pulled` | normal | an image was pulled and built into a root disk | `image`, `digest`, `from`, `seconds` |
 | `host_started` | normal | the daemon started | `version`, `machines`, `adopted`, `stopped`, `swept` |
+| `host_stopped` | warning | the daemon's stop left machines running (or stopping) and says why: only when there are some | `machines`: `[{id, reason}]` |
 | `adopted` | normal | a machine left running by a previous daemon was taken over | `pid` |
 | `host_condition` | warning when it turns true, normal when it clears | a host condition changed (ADR 0021) | `condition`, `status` |
 | `image_removed` | normal | an image was removed: under disk pressure, unused past `image_keep_days`, or on request (ADR 0021) | `image`, `digest`, `key`, `reason` |

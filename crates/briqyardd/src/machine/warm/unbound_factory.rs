@@ -41,6 +41,7 @@ impl Manager {
             volume: recipe.volume().map(|size_gb| api::VolumeSpec {
                 size_gb,
                 mount: "/work".into(),
+                from: None,
             }),
             sleep: "never".into(),
             fork: Some(api::ForkSpec {

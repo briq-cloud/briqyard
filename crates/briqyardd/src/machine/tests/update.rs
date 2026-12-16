@@ -391,7 +391,7 @@ async fn a_volume_grows_at_the_patch_and_its_filesystem_at_the_next_start_cold()
     assert_eq!(h.pool.zfs.volsize("m/m_v/data").await.unwrap(), 5 << 30);
     assert_eq!(m.volume.map(|v| v.size_gb), Some(5));
     assert_eq!(h.stored("m_v").unwrap().volume.unwrap().size_gb, 5);
-    assert_eq!(h.m.quota("t1").unwrap().used.disk_gb, 5);
+    assert_eq!(h.m.quota("t1").await.unwrap().used.disk_gb, 5);
     let p = m.pending.unwrap();
     assert_eq!(
         (p.fields, p.volume),
@@ -467,7 +467,7 @@ async fn a_volume_never_shrinks_and_grows_within_the_quota_and_the_pool() {
         disk_gb: Some(4),
         ..Default::default()
     };
-    h.m.set_quota("t1", quota).await.unwrap();
+    h.m.set_quota("t1", quota, None).await.unwrap();
     h.pool.calls();
     assert_eq!(
         refused(h.m.update("m_v", grow_to(5), None).await),
@@ -475,7 +475,9 @@ async fn a_volume_never_shrinks_and_grows_within_the_quota_and_the_pool() {
     );
     let last = h.events_of("m_v").pop().unwrap();
     assert_eq!(last.reason, "quota_exceeded");
-    h.m.set_quota("t1", api::Quota::default()).await.unwrap();
+    h.m.set_quota("t1", api::Quota::default(), None)
+        .await
+        .unwrap();
     // The pool's room, as at a create.
     h.pool
         .answer("used,available", &format!("0\n{}\n", 1u64 << 30));
@@ -527,6 +529,7 @@ async fn a_fork_takes_a_larger_volume_never_a_smaller_one() {
         volume: Some(api::VolumeSpec {
             size_gb: gb,
             mount: "/data".into(),
+            from: None,
         }),
         image: String::new(),
         start: Some(false),
@@ -835,4 +838,28 @@ async fn stopped_same_values_need_no_exit_proof_but_pending_cancellation_does() 
     let result = h.m.update(&r.id, same, None).await;
     assert!(matches!(result, Err(MError::Conflict(_))), "{result:?}");
     assert_eq!(serde_json::to_value(e.snapshot()).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_lineage_reader_refuses_a_new_backup_policy() {
+    let h = harness("10.68.0.0/22", 4096).await;
+    let e = h.add("m_reader", state::CREATED, 256);
+    e.rec.lock().unwrap().volume_from = Some(Box::new(api::VolumeFrom {
+        lineage: "cache_main".into(),
+        generation: Some("m_head".into()),
+        team: "one".into(),
+        reason: None,
+    }));
+    let req = api::UpdateMachineRequest {
+        backup: Some(Some(api::BackupPolicy {
+            every: "1d".into(),
+            keep: 1,
+        })),
+        ..Default::default()
+    };
+    assert!(matches!(
+        h.m.update("m_reader", req, None).await,
+        Err(MError::Invalid(_))
+    ));
+    assert!(e.snapshot().backup.policy.is_none());
 }

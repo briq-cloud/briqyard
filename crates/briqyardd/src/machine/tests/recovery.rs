@@ -50,6 +50,7 @@ async fn failed_adoption_publication_keeps_process_and_pending_evidence() {
     assert_eq!(entry.snapshot().pid, pid);
     assert_eq!(entry.snapshot().state, state::RUNNING);
     assert!(entry.live.lock().unwrap().is_some());
+    super::egress::assert_diagnostic_egress(&h, "m_kept").await;
     assert!(!h
         .host
         .calls()
@@ -70,6 +71,7 @@ async fn a_namespace_outside_the_range_is_refused_at_load() {
         subnet_index: 4,
         created_at: Utc::now(),
         quota: api::Quota::default(),
+        quota_version: 1,
     };
     h.m.inner
         .store

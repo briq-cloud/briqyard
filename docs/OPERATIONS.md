@@ -213,13 +213,13 @@ grep "mirror failed"`); `image_pulled` events say `through <mirror>` when it ser
 | `runtime_classes` | none | Kernels served besides `kernel` (the `default` class), by name (ADR 0088); see [Runtime classes](#runtime-classes-adr-0088) |
 | `kernel_args` | none | Appended to the boot arguments, which start with `console=ttyS0 quiet`: the console carries the kernel's errors and panics only, each line stamped (`printk.time=1`, which tells the kernel's lines from the program's, ADR 0115). `loglevel=7` brings every boot message back (ADR 0093) |
 | `pci` | `false` | Firecracker's PCI transport (needs a guest kernel with PCI) |
-| `root_disk_gb` | `8` | Size of every root disk (thin) |
+| `root_disk_gb` | `8` | Size of every root disk (thin). A new machine's root is this size, and an existing machine keeps its own. A new host is bootstrapped with `20`, and `host upgrade` lifts an absent or `8` to `20` (ADR 0155); any other value is yours and stays. The value is part of every image key: the first upgrade that changes it invalidates the host's sealed seeds and named templates, like a new init digest, so follow the init-digest procedure. A config that must stay at `8` needs a release or a per-host procedure that does not lift it |
 | `image_keep_days` | `14` | An image no machine uses is removed this long after it was built; under disk pressure, sooner (ADR 0021) |
 | `usage_keep_days` | `90` | Closed hours of usage (`GET /v1/usage`) are kept this long, then removed by the tick |
 | `events_keep_days` | `7` | Events (`GET /v1/events`, ADR 0019) are kept this long, and at most 100,000 lines per host; whole hours go, the newest always stays. Repeats of `session_opened`, `quota_exceeded`, `ready` and `not_ready` within 10 minutes of their line are one line with `count` (ADR 0047) |
 | `image_resolve_minutes` | `10` | A tag's digest is reused this long before the registry is asked again (a `HEAD`, which Docker Hub does not count as a pull); when the registry refuses (a rate limit), the image already on the host serves |
 | `conditions.memory_pct` | `95` | `memory_pressure` when committed memory is over this share of capacity (ADR 0021): the fleet places nothing new on the host |
-| `conditions.disk_free_pct` | `10` | `disk_pressure` when the pool's free space is under this share of its size: the fleet places nothing new, and unused images go, oldest first, until it is back. `0`: never |
+| `conditions.disk_free_pct` | `10` | `disk_pressure` when the pool's free space is under this share of its size: the fleet places nothing new, and unused images go, oldest first, until it is back. `0`: never. A new host is bootstrapped with `20` (the guard fires at 80 % of the pool used), and `host upgrade` adds `20` when the key is absent; an existing value stays |
 | `conditions.probes` | none | Local services the daemon asks (ADR 0133), each `{ name, http, interval_sec: 15, timeout_sec: 5, failures: 3 }`: `http` is a URL asked with GET (no credentials or query: the status shows it), a miss is anything but a 200. The condition `name` (a letter, then letters, digits and `_`; not one of the daemon's own) is true after `failures` misses in a row and false on the first success. It has `effect: avoid`: a new namespace goes to another host when one can take it, and namespaces already there still create. Upgrade the fleet first: an older fleet reads any true condition as a pressure |
 | `console_max_mb` | `64` | A running machine's console is rotated past this size; one previous file is kept |
 | `boot_timeout_sec` | `120` | How long a guest may take to answer after its process starts |
@@ -242,6 +242,13 @@ grep "mirror failed"`); `image_pulled` events say `through <mirror>` when it ser
 | `egress_limits.blocked_ports` | `[25]` | Destination ports no machine reaches on the internet, TCP and UDP (ADR 0018). A machine's own `limits` override each field |
 | `egress_limits.new_connections_per_minute` | `0` (none) | New internet connections a machine may open a minute, as many at once |
 | `egress_limits.bandwidth_mbit` | `0` (none) | A machine's internet bandwidth, in and out together; at most 100000 |
+| `egress_signals.window_sec` | `10` | Seconds in an egress detector window, 5 to 60 |
+| `egress_signals.sustain` | `2` | Consecutive windows over a threshold to raise, or under it to clear; at least 1 |
+| `egress_signals.new_flows_per_sec` | `1000` | New internet flows a second that raise `new_flows`; `0` disables that signal |
+| `egress_signals.packets_per_sec` | `100000` | Original-direction packets a second that raise `packets`; `0` disables it |
+| `egress_signals.distinct_addresses`, `egress_signals.distinct_ports` | `1000` | Distinct internet destination addresses or `(protocol, port)` pairs in a window that raise; `0` disables each. An enabled threshold must be below `min(max_tracked, max_tracked_host - 1)` because addresses and ports share the host cap |
+| `egress_signals.sample` | `0` | First-seen destinations kept with a raise, 0 to 32, as `<address>:<port>/<protocol>` |
+| `egress_signals.max_tracked`, `egress_signals.max_tracked_host` | `4096`, `1048576` | The per-machine cap of each distinct set and the host's total destination-entry cap |
 | `disk_limits.bandwidth_mb_per_vcpu` | `32` | MB a second on each disk of a machine (root and volume), per vCPU of its size (ADR 0030). A machine's own `disk_limits` override each field with an absolute value. `0`: none |
 | `disk_limits.iops_per_vcpu` | `4000` | Disk requests a second, per vCPU, on each disk. `0`: none |
 | `disk_limits.burst_sec` | `10` | Seconds at those rates let through at full speed once after a start, a wake or a change |
@@ -254,6 +261,20 @@ grep "mirror failed"`); `image_pulled` events say `through <mirror>` when it ser
 | `capacity.memory_mb`, `capacity.vcpus` | host memory − `reserved_memory_mb` − the ZFS cache's ceiling (`zfs_arc_max`, when set), (threads − `reserved_threads`) × 4 | What the host hands out; shared vCPUs oversubscribe |
 | `capacity.reserved_memory_mb`, `capacity.reserved_threads` | `2048`, `0` | What the host keeps for itself and its other services (an edge: 3072). `memory_mb` plus this plus the ZFS cache ceiling must fit in physical memory, else the host takes nothing new (`memory_protection`: `capacity_exceeds_physical_memory`; the daemon logs the figures): lower `memory_mb` or this, or leave `memory_mb` unset |
 | `fleet.url`, `fleet.advertise`, `fleet.region` | none | Register with a fleet every 15 s, presenting `token` and the certificate's fingerprint. `advertise` has the API's scheme (`https://` for TLS), or the daemon refuses to start. An `http://` `url` must be a loopback or private address (ADR 0026) |
+
+## Egress flow signals (ADR 0161)
+
+The daemon measures NAT'd IPv4 internet traffic per start. `via` and `none` machines do not cross that NAT. Every start gets a durable, never-recycled conntrack tag if the 31-bit range is not exhausted; exhaustion leaves starts unmeasured. New flows and original-direction packets use nftables counters keyed by the full run mark. Known counts contribute to the per-machine totals even before a rate baseline exists; stopping retains the last observed totals. Distinct destinations come from conntrack `NEW` events, attributed by that tag.
+
+A window is `exact`, `lower_bound`, or `none`. Kernel overruns, a drain that takes over a second, or a tracking-cap hit make distinct evidence a lower bound: it can raise but cannot clear. Socket loss or backlog discard gives `none`, which breaks both sustain runs without raising or clearing. Nft counter windows continue independently. A stop clears all of the machine's signals; daemon start also begins with none raised.
+
+`egress_signal` is a warning with the measure, value, threshold, window and reading in `data`. `egress_signal_cleared` names its raise. Neither event moves the machine version. `GET /v1/egress-signals` gives `log_id`, the last committed `seq`, and each raised signal's original event sequence and timestamp. Read it, then events after `seq`. Through the fleet use `GET /v1/egress-signals?host=<host-id>` and follow each host separately.
+
+Keep the cursor on either 503. In [unresolved startup](#unresolved-startup), both the snapshot and events return `capacity`. The detector has not started: it reports down and zero completed windows; per-machine flow measurements are absent, not zero. If recovery succeeded but the `host_started` marker has not committed, only the snapshot returns `egress_snapshot_unavailable`. The daemon retries the marker without blocking event reads. Detector-up reports the conntrack subscription only, not snapshot or nft counter availability.
+
+Watch `briqyard_egress_detector_up`, `briqyard_egress_detector_overruns_total`, `briqyard_egress_detector_windows_total{reading}` and `briqyard_egress_detector_tracked`. Per machine are `briqyard_machine_internet_new_flows_total`, `briqyard_machine_internet_out_packets_total`, `briqyard_machine_internet_destinations{kind}` (the last exact window), and `briqyard_machine_egress_signal{signal}`. Destinations never become metric labels; the optional sample lives only on the event and its raised state.
+
+Thresholds are an observation profile, not an abuse verdict. Calibrate them against normal workloads before a control plane acts. The daemon itself takes no action on a signal.
 
 ## A proxy in front
 
@@ -314,6 +335,7 @@ A connection to a sleeping machine wakes it, and waits for its boot.
 | `<data_dir>/api-cert.pem`, `api-key.pem` | The API's certificate and key (`0600`). Both removed, a new pair is made at the next start: a new fingerprint to pin. The certificate without its key: the daemon refuses to start |
 | `<data_dir>/state/usage/<hour>.json` | Each machine's usage in that UTC hour (ADR 0017); the open hour is rewritten once a minute |
 | `<data_dir>/state/events/<hour>.ndjson` | The host's events of that hour, one JSON line each, appended and synced (ADR 0019) |
+| `<data_dir>/state/events/log_id` | The event log's identity (ADR 0161), 32 hex digits, made with the log and answered in `x-briqyard-log`. An event whose line could not be written is warned about ("event not written"), announced to no one and has its seq spent; a read's cursor stays at the last line written, and moves only when a line is committed (a folded flip takes a seq and no line). Removing the events directory is a new log: readers that see the new identity read from the start |
 | `<data_dir>/run/<machine>/` | On `byard/run`: `console.log` (the guest's serial console and Firecracker's log, timestamped; a runtime line has `!` after the timestamp, ADR 0115), `firecracker.fifo` (Firecracker's log, read into the console; in the jail's root when jailed), `console.<offset>.log` (the previous file, rotated at `console_max_mb`, named after where it starts in the console), `config.tar` (the config drive, `0600`), sockets when not jailed |
 | `<jail_dir>/firecracker/<machine>/root/` | The chroot, on `byard/jail`: kernel, config drive (`0400`, the jail's user), device nodes, sockets, `snap.state` and `snap.mem` while suspended |
 | `<jail_dir>/firecracker/<machine>/snapshots/` | `<snap>.state` and `<snap>.mem` of each snapshot taken with memory (ADR 0031); `<data_dir>/run/<machine>/snapshots/` without the jailer |
@@ -354,6 +376,13 @@ briqyard host ls                                          # VERSION, and each ho
 The init's digest changes only when the init does (ADR 0101), so a release that does not touch
 the init, its dependencies or the toolchain keeps its seeds. `RELEASING.md` says how to check.
 
+A release whose init has another digest moves the init digests of the host's configuration
+itself (ADR 0172): the values of `templates.sandbox_recipes[*].init_sha256` and
+`templates.init_ready_init_sha256` that equal the digest of the init the host runs become the
+installed init's, so the host keeps offering its profiles after the hand-over. Nobody edits them
+by hand on a registered host. The seeds sealed on the previous init are refused at launch (a
+cold start) until they are sealed again.
+
 A release that changes the boot identity (ADR 0087: the CPU template) makes every seed sealed
 before it refused by name. With a control plane that names seeds in its creates: it stops naming
 them first (its creates boot cold), then the hosts upgrade and the seeds are sealed and qualified
@@ -385,6 +414,13 @@ scripts, which refuse either safety option when true. Omitted or false keeps exi
 `--require-ready` refuses a host already drained when the runtime takes ownership,
 before preparation. Omit it only with authority to upgrade a pre-existing drain. A lost upgrade response permits
 observation and verification only, never automatic redispatch.
+
+The install also sets the host CPU policy (ADR 0150): boost on (`cpufreq/boost` or
+`intel_pstate/no_turbo`), the `performance` governor on every policy, and
+`/etc/tmpfiles.d/briqyard-cpu.conf` so every boot sets them again. `== cpu performance` prints what
+it applied. `warning: the kernel refuses boost` means the firmware started with boost off: amd-pstate
+keeps it off for that boot, so enable Core Performance Boost in the firmware and reboot the host,
+drained.
 
 The install is also what sets the memory prerequisites (ADR 0065): the unit's
 `OOMScoreAdjust=-900` before the new daemon starts, then swap off, KSM and `systemd-oomd`
@@ -506,12 +542,16 @@ What the machines see:
 | Their init | The one in their root disk until it is made again (an image change); `init_version` on the machine |
 | Their Firecracker | The process they booted with until their next start; `vmm_version` on the machine, the host's in `briqyard status` |
 
+Before it serves, the new daemon waits out every command granted before the signal (ADR 0124). When the old daemon held every machine, it leaves `handed-over-fence` in the run directory (ADR 0156), and the new one waits only the remainder of the longest command, nothing on a quiet host: `hand-over fence witness accepted` with `wait_ms`. After a crash, a reboot, a hand-over past 60 s or any mismatch it waits the full 60 s (80 s with renewable receipts) plus the wall recheck: `hand-over fence witness not used` says why. On a staging host that full drain was 60.5 s of an 86 to 91 s gap, the rest being recovery and adoption.
+
 Each binary says what it is: `briqyardd --version`, `0.1.0+fdad892eeefa` (release and commit).
 The wire between versions is additive (ADR 0027): a newer daemon reads every init in use, a
 newer fleet every host one version behind. A caller uses a field new in a release once
 `host ls` shows every host on it: an older host ignores a field it does not know. A
 configuration field new in a release goes into the file after the upgrade (an older binary
-refuses it), and out of it before a rollback. For releases with checked runtime packages,
+refuses it), and out of it before a rollback. The fleet's
+[`retirement_floor`](FLEET-OPERATIONS.md#permanently-retire-a-host-id-adr-0165) is an exception:
+keep it and use a fleet binary that enforces it. For releases with checked runtime packages,
 a rollback uses the current bootstrap and a compatible release. Every managed replacement,
 including automatic rollback, must return the exact successful answers to
 `assignment-capabilities`, `assigned-run-capabilities` and
@@ -531,8 +571,8 @@ available for inspection and recovery with a compatible daemon.
 Do not delete that rollback directory or its referenced runtime inputs until the rollback
 window is closed.
 
-**A reboot** (an OS or host kernel upgrade): `briqyard host drain <id>`, then on the host
-`systemctl stop briqyardd` (every machine suspended), the upgrade and the reboot; the daemon's
+**A reboot** (an OS upgrade; a host kernel upgrade is its own step, see A host kernel change below): `briqyard host drain <id>`, then on the host
+`systemctl stop briqyardd` (every machine suspended; one the stop could not end, or ran out of its 60 s for, is named with its reason in the `host_stopped` warning event and one `machines left running at shutdown` log line, and the next daemon adopts it when its process is still up and answering, ends it and marks it stopped when the process is up but does not answer or its record was `stopping` or `starting`, and marks it stopped when the reboot already killed the process), the upgrade and the reboot; the daemon's
 start boots again each machine it stopped whose sleep window had not run out (cold, the kernel
 changed), and `briqyard host undrain <id>`. `systemctl restart briqyardd` by hand does the same
 without the reboot: a quarter-second pause per machine. A daemon that crashes leaves its
@@ -544,9 +584,60 @@ own (ADR 0050): the bootstrap keeps needrestart off `briqyardd` and `briqyard-fl
 false. The daemon picks an updated library up at its next `host upgrade` (the same release
 again is fine) or reboot. `briqyard doctor` warns when either would happen on its own.
 
+**A host kernel change** (or a microcode change) invalidates every memory template sealed on the
+host. A template records the host kernel (the boot identity's `host_kernel`) and the CPU's model,
+flags and microcode (its fingerprint). A clone from it under another is refused with 400
+`memory template boot identity is incompatible` or `memory template provenance/profile is
+incompatible` (ADR 0154). The daemon logs nothing for it: every create that names such a seed
+fails until the seed is sealed again.
+
+The bootstrap therefore holds the packages that select a kernel or microcode (`apt-mark hold`):
+every installed `linux-` metapackage that depends on a versioned kernel package, directly or through another one (GA, `-hwe-`, `-edge`, and `-virtual` whatever kernel it pulls; a package that only builds against the kernel, such as `zfs-dkms`, is not one), the running release's own
+image, modules and headers packages, and `intel-microcode` and `amd64-microcode`. One selection
+serves the bootstrap and `KERNEL_ONLY=list`. The hold keeps apt, apt-get and unattended-upgrades from changing
+those packages, and nothing more: a firmware update still changes the microcode, and the boot
+identity also holds the VMM and guest kernel digests. After any reboot, clone once from each
+seed of the host before it takes creates again. Security updates for other packages still land,
+and microcode and kernel fixes wait for the step below.
+
+The same script runs that selection on a host already installed (use the `bootstrap-host.sh` of
+the release it runs; `hold` and `upgrade` take the installer lock, `list` changes nothing):
+
+```sh
+KERNEL_ONLY=list bash bootstrap-host.sh    # the packages, one per line; stderr: the running kernel and the one the next reboot boots
+KERNEL_ONLY=hold bash bootstrap-host.sh    # hold them (the full bootstrap and `host upgrade` do it too)
+KERNEL_ONLY=upgrade bash bootstrap-host.sh # unhold, `apt-get install` them by name, hold them again
+```
+
+A host installed before ADR 0154 is held by `KERNEL_ONLY=hold`, or by its next
+`host upgrade`. `hold` and `upgrade` wait for a running unattended-upgrades run (`apt-daily-upgrade.service`, up to ten minutes) before they change a hold, and `upgrade` waits for the dpkg lock. An update that starts in between is not prevented: the pending-kernel warning below is what shows it. The bootstrap, `KERNEL_ONLY=hold` and `KERNEL_ONLY=list` warn when the next reboot boots a kernel
+other than the running one: that is a move, whether or not anyone planned it. A kernel or
+microcode move is a step of its own, on one host at a time:
+
+1. `briqyard host drain <id>`, and stop the daemon (see A reboot).
+2. `KERNEL_ONLY=upgrade` (skip it when the kernel to boot is already installed and pending: the warning names it). It holds the packages again when it ends, and when it fails. Read the kernel the next reboot boots in its last line, and stop if it is not the release you intend.
+3. Reboot. Check `uname -r` is that release.
+4. `KERNEL_ONLY=hold`: it holds the new release's own packages and releases the previous release's (the names it recorded in `/etc/briqyard/kernel-holds`; a package you had held before the bootstrap came, a fallback kernel for instance, is never recorded and is left alone. A hold is only a flag, so one you make after the bootstrap recorded the package looks like its own: to keep an old kernel, delete its line from that file before this step), so apt can remove the old kernel.
+5. Seal the host's memory templates again, qualify them, and point the control plane at the new seeds (see A release that changes the boot identity). Then `briqyard host undrain <id>`.
+
 A host from before ADR 0014 (jails on `/`): stop the daemon and empty `jail_dir` before the
 first start that mounts `byard/jail` there, or the old files stay hidden on `/` and the
 machines suspended then boot cold.
+
+## Volume lineages
+
+A host keeps a lineage under `<pool>/v/<id>` and its private record under `state/lineages`.
+`POST /v1/machines` with `volume.from: {lineage, empty}` clones its head unless `empty` is
+true. A missing lineage, a deleting lineage or a head larger than the requested volume starts
+empty and records `volume_from` with no generation. These machines cannot be forked,
+snapshotted or backed up.
+
+Stop a machine cleanly before `DELETE /v1/machines/{id}?publish=<lineage>`. The answer names
+the accepted generation and its monotonic sequence, or a null publication. `briqyard lineage
+ls`, `lineage rm --host HOST` and `machine rm --publish LINEAGE` cover the same operations through
+the fleet. The caller names the lineage host; the fleet keeps no lineage index. Lineages have
+no backups and are not covered by a namespace quota. Host free-disk reports account for the
+head and each generation pinned by a reader.
 
 ## Backups
 
@@ -751,7 +842,13 @@ registry backups, operator archives and local backing/reference scopes are exclu
   `briqyard machine ls -l app=web -l tier` selects by labels (its `metadata`; `run -l K=V` sets them).
 - Quotas (ADR 0025): `briqyard namespace quota <namespace>` shows a namespace's limits and use;
   `--machines N --memory-mb N --vcpus N --disk-gb N` puts exactly those (the control plane sets
-  them). A refusal is a `quota_exceeded` warning in `briqyard events --namespace <namespace>`.
+  them). `version` in the answer is what `--if-match <version>` compares: the write lands only on that
+  version (409 with the quota as it is when it moved, 404 and nothing made for a namespace that does not
+  exist; ADR 0161). The CLI sends it to `PUT /v1/namespaces/<id>/quota/at/<version>` (the fleet's ingress
+  serves it too), and an ingress or host that lacks that route is `capability_unsupported` with nothing
+  written (a redirect is never followed, and a 404 or 405 whose body says JSON and is no API error is not "unsupported": 502, retry); a plain `PUT .../quota` that carries an `If-Match` is 400, the version being in the path. 503 `quota_unsynced`: the revision's directory sync failed (or the startup one did), so no
+  answer about that namespace's quota is certified: retry. After a namespace move whose records could not be written (a disk fault, logged), both names answer the same until the daemon restarts, which is the only thing that settles which one holds the quota: restart it as the Upgrade section says, not by hand. Neither name can be made again or deleted before then (503). The CLI follows no redirect for any command: a 3xx is an error. A refusal is a `quota_exceeded` warning in `briqyard events --namespace <namespace>`.
+  `briqyard events --reason a,b` keeps those reasons; `--host <id>` through a fleet reads one host.
 - A shell in a machine (ADR 0029): `briqyard machine exec -it <id> -- sh`; `-i` alone for a pipe.
   Each session is a `session_opened` event (`briqyard events --machine <id>`) and an `exec
   session ended` log line with its code and length. A machine with a session open does not go
@@ -813,6 +910,7 @@ registry backups, operator archives and local backing/reference scopes are exclu
 | `the host now runs …, newer than this fleet` | Upgrade the fleet, then `host undrain` the host |
 | A machine stays `destroying` | Its disks could not be destroyed (`zfs destroy` in the log), or, its disks gone, the backup store did not list its backups within 30 s (`resume destroy`); the daemon tries again every 15 s |
 | `record of a destroyed machine, written back after its destroy: removed` (`warn` at start) | A daemon up to v0.1.2 could write a destroyed machine's record back (a call that waited on the machine during its destroy); the next start destroyed it again. A `destroying` record whose address another machine holds is now deleted at start, nothing else done; another one is finished as a destroy, its holder made from what the backup store lists (30 s at most, else tried again) |
+| A machine slows during heavy buffered disk writes | Its VMM may be under `memory.high` reclaim and writeback throttling (ADR 0160): read the leaf's `memory.high` and `high` count in `memory.events.local`. This is back-pressure, not a hard-limit OOM; compare write throughput and check for `vmm_oom_killed` separately |
 | The process exits at once (`stopped`, `exit.code`) | `briqyard machine logs`: the image's own output. `restart.policy: on-failure` tries three times, 10 s, 20 s, 40 s apart (`restarting_at`); `crash_loop` events from the third |
 | `/wait` answers 409 `not_ready`, or the ingress 502 after a wait | The program runs but its readiness or startup probe does not pass: `briqyard machine describe` shows each probe's last result. A TCP or HTTP probe needs the program on the machine's address, not only `127.0.0.1` |
 | `startup_failed` then `error` | The startup probe did not pass within `failure_threshold` × `period_sec` of a start: the boot failed, as `boot_failed` does. On a restart it is a crash instead, restarted by the policy |
@@ -823,6 +921,7 @@ registry backups, operator archives and local backing/reference scopes are exclu
 | 403 `quota` | The namespace is at a limit of its quota: `briqyard namespace quota <namespace>` shows the limit and the use |
 | `host h_… is under disk_pressure` (fleet, 503 `capacity`) | The namespace's host takes nothing new until the condition clears. Disk: `zfs list -o space byard`; unused images go by themselves, then backups and destroys of what is left. Memory: stop machines, or move the namespace (below) |
 | `host h_… is down` (fleet, 503) | The host missed its heartbeats for `placement.down_after_sec`: its machines answer again once it is back. `briqyard host ls`, then the host's `journalctl -u briqyardd` |
+| `host h_…: no answer within … s` (fleet, 502 `host_unreachable`) | The host accepted the call and stayed silent past what that call is given (ADR 0169): 30 s for a read, a wait's own deadline plus 60 s (a create or an exec has no such bound: a host whose connection is gone fails them in 10 to 15 s with another `host_unreachable`). Its connection is gone or the daemon is stuck: `briqyard host ls`, then the host. The fleet treats it as a suspect: new namespaces go to another host of the region until it answers (`briqyard_fleet_host_suspect_transitions_total`, `host suspect state` in the log), and it is never refused for that alone. `placement.suspect_read_ms` (default 1000, at most 5000) is what the read of the host a new namespace lands on is given, and the bound of the probe that reads every host each `placement.probe_ms` (default 1000; 0: off; ADR 0173): a silent host is a suspect within about 2 s. A namespace whose first create was sent to such a host can be taken off it: [vacate](FLEET-OPERATIONS.md#vacating-a-fresh-namespace-from-a-host-the-fleet-cannot-reach) |
 | `busy` in an admission's `regions` (fleet) | The region was passed over for its queue of boots (ADR 0130): the request set `spill_when_busy`, and the host the pick chose there was `placement.spill_waves` (default 2) or more waves deep, a wave being `boots_at_once` boots queued. `depth` is the waves seen. A fresh read of that region's hosts (`placement.busy_read_ms`, default 300, at most 1000) confirms it before the answer. `briqyard_fleet_placement_spills_total{from,to}` counts the spills; `spill_waves: 0` turns the walk off |
 | `regions_full` / `region_unconfirmed` (fleet, 503 `capacity`) | A placement admission (ADR 0128) found every region walked full, or stopped at a region with a down, stale or upgrading host. The answer's `regions` says which. `placement.admission_hold_sec` (default 240) is how long an admission holds capacity before the heartbeat gives it back; see FLEET-OPERATIONS.md, "Placement admission across regions" |
 | `fleet heartbeat refused` in a host's log | `unknown_host`: the fleet has no record at the host's `fleet.advertise` address (list it under `hosts:`). `unauthorized`: the host's `token` is not the one the fleet holds for it. `tls_mismatch`: its certificate is not the pinned one, or none is pinned (set `tls_fingerprint`); a host just added gets this until its bootstrap has pinned it |
@@ -902,8 +1001,8 @@ See [the fleet runbook](FLEET-OPERATIONS.md#the-fleet-in-docker-adr-0060).
 
 See [the fleet runbook](FLEET-OPERATIONS.md#the-registrys-backup-adr-0032).
 
-The fleet's `/metrics` always includes these five families (prefix
-`briqyard_fleet_registry_backup_`), ten samples total (ADR 0082):
+The fleet's `/metrics` always includes these seven families (prefix
+`briqyard_fleet_registry_backup_`), twelve samples total (ADR 0082, ADR 0151):
 
 | Suffix | Type and meaning |
 |---|---|
@@ -911,6 +1010,7 @@ The fleet's `/metrics` always includes these five families (prefix
 | `publication_observed` | Gauge, 0 or 1: this process observed a full two-object ACK; NaN if its cache is unavailable |
 | `last_ack_timestamp_seconds` | Gauge, Unix receipt seconds; NaN when absent or unavailable; neither data age nor remote commit time |
 | `caller_outcomes_total{outcome}` | Counter, fixed `acknowledged`, `unchanged`, `failed`, `canceled`: settled caller results, not upload counts |
+| `latest_puts_total`, `latest_put_bytes_total` | Counters: acknowledged writes of `fleet/registry.json.age` since the process started, and their sealed bytes. Each write is a version in a versioned bucket; the fleet's key cannot list them, so these are the measure, not the bucket's count |
 | `last_ack_current_durable_match{state}` | Gauge, one-hot `match`, `mismatch`, `unknown`: comparison with the valid cached durable-file digest |
 
 Disabled and newly started instances report no observed ACK, NaN time, zero counters and
@@ -1006,13 +1106,17 @@ To verify delivery without an alert, `python3 hack/monitoring-webhook-check.py` 
 |---|---|
 | Not answering | a target's `up == 0` for 2 minutes: a host down, or the fleet itself |
 | Host condition | a host condition true for a minute (`memory_pressure`, `disk_pressure`…) |
-| Pool over 80 % | for 5 minutes |
+| Pool over 80 % | for 5 minutes. On a host bootstrapped with `conditions.disk_free_pct: 20` this is also where `disk_pressure` starts, so the host condition alert fires with it |
 | Machine in a crash loop | restarted at least twice in 10 minutes by its policy (a first restart can predate the first sample), held 3 minutes after |
 | Backup failure observed | a host's `backup_failed` counter grew in 10 minutes, or is positive without a ten-minute baseline; one observed failure is enough |
 | Registry backup not published | `briqyard_fleet_registry_backup_last_ack_timestamp_seconds` is over three hours old or absent for 10 minutes on a fleet with a backup: the fleet's `registry backup` errors say why (store, credentials, the bucket's object limits) |
+| Registry backup failing | `briqyard_fleet_registry_backup_caller_outcomes_total{outcome="failed"}` grew by more than 5 in 15 minutes (held 5 minutes): the store refused the writes (credentials, endpoint, the bucket's version limit); the fleet's `registry backup` errors say why |
+| Registry backup writing too fast | `briqyard_fleet_registry_backup_latest_puts_total` grew over 400 or `..._put_bytes_total` over 100 MiB in a day (normal: about 144 writes, 30 MB) for 30 minutes: the object's versions are filling toward the store's limit; see the `registry backup` row above |
 | Creates refused: no room | `briqyard_fleet_unschedulable_total{resource=~"memory\|cpu\|disk"}` grew (the fleet's refusal, or a pinned namespace's full host): check regional capacity and host compatibility |
 | Creates refused: host under pressure | `{resource="pressure"}` grew: free the namespace's host |
 | Largest slot too small | a region's largest memory slot under `LARGEST_SLOT_MB` for 10 minutes |
+| Region memory over 35 % | warning: a region's `briqyard_memory_mb{kind="used"}` over its `kind="capacity"`, summed over its hosts, above 0.35 for 10 minutes: about where a two-host region's runtime roll starts being refused (ADR 0158) |
+| Region memory over 60 % | critical: the same ratio above 0.6 for 10 minutes: more than the other host of a two-host region holds at the fill ceiling |
 
 **Creates refused: no room** covers memory, CPU time and disk placement refusals.
 CPU refusals also include hosts that do not report CPU-time capacity. Upgrade such a
@@ -1295,9 +1399,12 @@ goes into a runner group limited to this repository, the KVM job runs on `push` 
 
 ### CPU reservations
 
-`size.vcpus` is the guest topology. Optional `size.cpu_millis` limits CPU time in thousandths
-of a CPU, between 1 and `vcpus × 1000`; omission keeps the whole-CPU limit. Fractional
-limits require the jailer and cgroup v2. The CLI accepts `--cpu-millis` on machine run/set,
+`size.vcpus` is the guest topology. Optional `size.cpu_millis` reserves CPU in thousandths
+of a CPU, between 1 and `vcpus × 1000`; omission reserves whole CPUs. The reservation is what
+placement and quotas count and the machine's `cpu.weight` when the host is busy; there is no
+`cpu.max`, so an idle host lets a machine use more (ADR 0150). A running machine keeps the
+ceiling of the runtime that started it until its next start. Fractional reservations require
+the jailer and cgroup v2. The CLI accepts `--cpu-millis` on machine run/set,
 namespace gateway set and namespace quota set. Reports expose precise `cpu_millis`
 separately from guest CPU count. Both legacy `vcpus × 1000` and explicit `cpu_millis`
 quotas apply when both are set.
@@ -1415,8 +1522,9 @@ protection. Clock loss refuses admission, protected broadening and idle stop;
 explicit removal and revocation remain possible. Retained protection adds at least
 60 seconds to recovery before a fresh qualified observation can release it. Removing
 execution configuration does not remove protection or the permanent compatibility
-floor. Do not prune or replace scoped journals to recover capacity. The fixed bounds
-and remaining qualification requirements are in ADR 0124.
+floor. Do not manually prune or replace scoped journals to recover capacity. The authority
+automatically compacts only fully acknowledged expired credentials during a qualified write;
+all refusal evidence and the fixed bounds remain (ADRs 0124 and 0144).
 
 ### Standalone authority
 
@@ -1454,3 +1562,155 @@ retains the evidence with a permanent refusal key. A recovered clock cannot repl
 revive that intent. Reconcile under a fresh intent and the required fencing protocol;
 never remove refusal evidence. Native qualification of the real authenticated guest
 path is still required before the first protected admission.
+
+To inspect authority capacity without changing the journal:
+
+```sh
+briqyard-fleet authority journal-project <journal.json> <qualified-lower-bound-ms>
+```
+
+Pass an already-qualified absolute epoch lower bound in milliseconds. The command reports
+input and projected bytes, credential reclamation, count changes and aggregates for every
+retained category. JSON formatting differences do not count as credential reclamation. It
+takes no writer lock, reads no fleet configuration or credentials, rotates no epoch, writes
+no files and makes no network calls. It prints no token, identifier or record contents.
+Failure diagnostics go to stderr; stdout stays empty on failure. It neither qualifies the
+supplied bound itself nor proposes manual record processing; it answers only whether that
+bound would reclaim credential bytes and how much history would remain.
+
+The authority retires evidence on every qualified write ([ADR 0149](adr/0149-authority-journal-retirement.md)):
+expiring records 1 h after their last expiry, the rest once the host's registration
+generation moved past theirs. Within one generation each installation still leaves about
+3 KB. Watch for these log lines, `diagnostic = "execution_journal"`:
+
+| Line | Meaning |
+| --- | --- |
+| WARN `execution journal near capacity after retirement` (`percent`) | the fullest cap is at 75 % or more after the sweep |
+| ERROR `execution journal full` | an installation was refused with `Full` |
+
+A commit copies and serialises the state once, and `journal.json` is byte-identical to the previous path ([ADR 0174](adr/0174-lean-journal-commit.md)). The authority and the daemon each read `BRIQYARD_JOURNAL_COMMIT` once at startup, before their journal opens (the guarded authority's included, from its first write), and log the mode they hold, `execution authority journal commit` and `execution host journal commit`, with `commit = "lean"` or `"legacy"`.
+
+| Value | Path |
+| --- | --- |
+| unset, `lean` | the default: one copy and one serialisation per commit |
+| `legacy` | the previous path, to roll the change back without a new release. A restart applies it. The daemon reads `/etc/briqyard/briqyardd.env` at its next start, by a hand-over (ADR 0041). The regional authority reads the environment of its own unit: add `Environment=BRIQYARD_JOURNAL_COMMIT=legacy` in a drop-in, or in the env file of the unit when it loads one (`/etc/briqyard/fleet.env` for briqyard-fleet in a container). A unit with neither takes the default |
+| anything else | a WARN `unknown BRIQYARD_JOURNAL_COMMIT, using the lean journal commit`, and the default |
+
+The switch and the legacy path are removed once a release that carries the lean path has served production hosts.
+
+### Journal files, refused opens and rollbacks (ADR 0175)
+
+Each execution journal is a directory: `journal.json` (the snapshot), `journal.next` (only while a
+write is in progress or went wrong), `writer.lock`, and from the release that writes logs
+`journal.log`. The release carrying ADR 0175's reader reads a log and writes none: a journal it stops cleanly is today's v1
+file. A `journal.json` that starts `{"v":2,` is a v2 snapshot with a log beside it; every runtime
+older than that release refuses it.
+
+A refused open stops the whole daemon (or the authority). Nothing below is run while the unit
+runs, and none of it is guessed: **read the refusal first** (`journalctl -u briqyardd` or
+`-u briq-execution-authority`), then find it here.
+
+| Refusal | Meaning | Do |
+| --- | --- | --- |
+| `execution journal persistence unavailable` with a `journal.next` in the directory | A write went wrong: the file is retained as uncertain evidence. It is never removed or retried, today or with a log | [A retained `journal.next`](#a-retained-journalnext) |
+| `journal.log ends in an incomplete frame` | A crash inside one append | [A torn tail](#a-torn-tail) |
+| `journal.json is v1 but journal.log holds frames`, `journal.json is v2 but journal.log is missing`, `journal.log is present without journal.json` | Files of different moments: a restore of one file, or an archive that moved only one | Do not repair. Restore both files from the same copy, or keep the files for the owner |
+| `a journal.log frame before the last is damaged`, `… do not follow the snapshot one by one`, `… belongs to another instance`, `… holds frames at or below the snapshot mixed with frames above it`, `… has a format this runtime does not know` | The log is not what a writer produces | Do not repair and do not run `repair-tail` (it refuses). Keep the directory for the owner |
+| `a frame removes a key the journal does not hold` | A frame that cannot follow its snapshot: a log from another moment or a damaged disk | Do not repair and do not run `repair-tail` (it refuses). Keep the directory for the owner |
+| `journal.log is larger than a log may be (32 MiB)` | A log no writer of this format produces (a writer snapshots at 4 MiB): a file replaced or grown by hand, or a newer release that raised its threshold past this reader's bound | Do not repair; `journal fold` of this release refuses it too. Start the release that wrote it and stop it with SIGTERM, which folds, then roll back. Keep the directory for the owner |
+| `a guarded open needs a v1 journal.json with no log or an empty one` | A sealed start found a live log | Stop the predecessor with SIGTERM if it runs, or `journal fold` its directory, then start again |
+
+#### A retained `journal.next`
+
+A write goes through `journal.next`: created, written, fsynced, then renamed over `journal.json`.
+A write that fails before the rename leaves `journal.next` behind, and the runtime refuses to open
+until an operator moves it: it is uncertain evidence, never removed or retried by the service. So
+`journal.json` holds every commit that was acknowledged, and `journal.next` at most the one commit
+that failed, whose caller got an error and made no external effect. This holds with a log too.
+
+1. Stop the unit, if it runs.
+2. Keep the evidence: `cp -a <dir> <dir>.evidence-<date>` on the same host, with the failure's
+   log lines (`journalctl -u <unit>`, `execution journal persistence unavailable`).
+3. Find why the write failed (a full disk, a read-only mount, an IO error in `dmesg`) and fix it,
+   or the next write fails the same way.
+4. Move the file out of the directory: `mv <dir>/journal.next <dir>.evidence-<date>/`. Start the
+   unit.
+
+#### A torn tail
+
+The release carrying ADR 0175's reader, and every later one, refuse a log whose last frame is incomplete. It is a crash inside one `write`,
+or a disk that lost data it had acknowledged; open cannot tell which, so it never truncates.
+
+```sh
+sudo -u <owner> briqyard-fleet journal read <dir>      # incomplete_tail: true, and the seq it holds
+sudo -u <owner> briqyard-fleet journal repair-tail <dir>
+```
+
+With the unit stopped, `repair-tail` takes `writer.lock`, copies the bytes after the last complete
+frame into `journal.tail-<seq>-<unix time>` (mode `0600`, fsynced), then truncates the log to its
+last complete frame. It prints the archive, its size and the last `seq`. It refuses a running unit,
+a log with no torn tail, and a log damaged anywhere but its end. Start the unit. Keep the archive
+with the incident: an acknowledged commit lost to a lying disk shows as a complete payload in it.
+
+`hack/qualify.sh` and `hack/chaos.py` kill processes thousands of times: a torn-tail refusal after
+a kill is an expected outcome there, and `repair-tail` is its recovery step.
+
+#### Reading a journal from a script
+
+```sh
+briqyard-fleet journal read <dir>
+```
+
+Prints one JSON object: `format`, `seq`, `log_bytes`, `bytes` (the size of the v1 state, grants
+and tokens included), `incomplete_tail`, and `state`, the folded v1 state with every grant and
+allocation token of a delegation intent replaced by its digest. It never takes `writer.lock` and
+changes nothing, so it can run beside a running unit; there it can report `incomplete_tail: true`
+(a writer in the middle of an append) or fail with `journal_changed` (a snapshot replaced
+`journal.json` under the read: run it again). Run it as root or as the owner of the directory. Fail
+closed on an incomplete tail of a stopped unit. `briqyard-fleet authority journal-project`
+accepts the directory as well as `journal.json`.
+
+#### Before a rollback below this release, and before a guarded open
+
+A rollback to a runtime older than the release carrying ADR 0175's reader is refused by the installer
+once a release writes them. By hand, fold first, with **both units stopped**:
+
+```sh
+sudo -u <owner> briqyard-fleet journal fold <journal-dir>   # each of the two journals
+```
+
+It writes the v2 journal back as v1 as a clean stop does, keeping its instance, and prints
+`{"folded":true}`; `false` means the journal was already v1. It refuses a torn tail
+([above](#a-torn-tail)) and a running unit. A journal stopped with SIGTERM is already folded.
+One stopped with SIGKILL, or after `TimeoutStopSec`, or killed by a crash, or left by a hand-over,
+is v2 plus a log until it opens or is folded.
+
+The sealed (guarded) authority start accepts only a v1 `journal.json` with no log, or an empty log (no frames). Stop its
+predecessor with SIGTERM, or fold its directory, before it.
+
+#### Probe
+
+`briqyardd execution-journal-capabilities` and `briqyard-fleet execution-journal-capabilities`
+print `execution-journal-log-v1`. An older binary fails the command: that failure is how a caller
+tells a runtime that cannot read a log. `scoped-execution-capabilities` is unchanged.
+
+Every operation of the regional authority listener that takes the issuer lock logs one INFO line, `diagnostic = "execution_authority_timing"`, to split queueing, holding, journal commits and host calls. It carries no grant, token, key, id or payload.
+
+| Field | Meaning |
+| --- | --- |
+| `op` | `register`, `discover`, `ownership`, `protect`, `delegation`, `invalidate`, `revoke`, `observe`, `operation_active`, `operation_protect`, `operation_continue`, `renewal_observe`; `exec` is three lines: `exec_prepare`, `exec_dispatch`, `exec_finish` |
+| `outcome` | `ok`, `cancelled`, or the refusal class: `bad_request`, `not_found`, `conflict`, `unprocessable`, `internal`, `bad_gateway`, `unavailable`, `timeout`, `error` |
+| `lock_count`, `lock_wait_ms`, `lock_held_ms` | acquisitions, time queued for the lock, time holding it (publish included) |
+| `commit_count`, `commit_ms` | journal commits and their summed time |
+| `commit_write_ms`, `commit_file_fsync_ms`, `commit_rename_ms`, `commit_dir_fsync_ms` | `commit_ms` split by stage (the serialisation is in `commit_ms` only) |
+| `rpc_locked_ms`, `rpc_unlocked_ms` | host calls made while holding the lock, and outside it |
+| `total_ms` | the whole operation, or the segment of `exec` |
+
+A cancelled operation (handler timeout, client disconnect) logs its line with `outcome` `cancelled`, including the lock wait or host call it was in when cut. The guarded-transition service (`protected`) is not served by any listener yet and logs no timing line.
+
+Expiring records leave within about an hour once installation churn drops. What stays is
+the residue of the host's current registration generation. Only the control plane's
+registration rollover to the next generation frees it, and its sweep recovers a full journal
+with no file edits. The rollover follows a runtime upgrade or a restart of the authority or
+the host, which voids every live installation on that host, and the control plane refuses it
+while anything is live or pending.

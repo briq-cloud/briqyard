@@ -3,12 +3,12 @@
 set -euo pipefail
 [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || exit 2
 HARNESS=$(cd "$(dirname "$0")" && pwd)
+. "$HARNESS/enrollment-guest-owner.sh"
 WORK=$RUNNER_TEMP/two-host-probe
 mkdir -p native-logs
 # shellcheck disable=SC2329
 cleanup() {
-  rc=$?
-  trap - EXIT
+  local rc=$1
   # The artifact directory belongs to the runner, not root.
   # shellcheck disable=SC2024
   sudo journalctl -u briqyardd -u briqyard-fleet --no-pager > native-logs/local-journal.log || true
@@ -19,8 +19,7 @@ cleanup() {
   cp "$WORK/serial.log" native-logs/qemu-serial.log 2>/dev/null || true
   exit "$rc"
 }
-trap cleanup EXIT
-trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+own_two_host_exit
 KEEP_SECOND_HOST=1 bash "$HARNESS/native-two-host-probe.sh"
 bash "$HARNESS/native-ci.sh" "$PWD"
 # Preserve native-ci's one-host setup; add the second static host before its bootstrap
@@ -127,11 +126,15 @@ PY
   [ "$ready" = 1 ] || { echo 'the fleet did not see both hosts ready after its token changed'; exit 1; }
 }
 rc=0
+if [[ -f crates/briqyard-fleet/src/tests/enrollment_guest.rs ]]; then
+  [[ -f hack/enrollment-guest-owner.sh ]] || { echo "Enrollment fixture lacks an external cleanup owner" >&2; exit 1; }
+  qualify_enrollment
+fi
 for suite in fleet-two-hosts fleet-restore; do
   start=$SECONDS
   if [ "$suite" = fleet-two-hosts ]; then fleet_token two-hosts-fleet-token; export BRIQYARD_TOKEN=two-hosts-fleet-token; fi
   set +e
-  bash "hack/$suite.sh" 2>&1 | tee "native-logs/$suite.log"
+  BRIQYARD_NATIVE_ENROLLMENT_QUALIFIED="$enrollment_qualified" bash "hack/$suite.sh" 2>&1 | tee "native-logs/$suite.log"
   statuses=("${PIPESTATUS[@]}")
   set -e
   if [ "$suite" = fleet-two-hosts ]; then unset BRIQYARD_TOKEN; fleet_token ''; fi

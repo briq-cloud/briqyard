@@ -4,6 +4,27 @@
 //! requires the trusted control channel's acknowledgement of this exact new instance.
 use super::*;
 mod active;
+mod capacity;
+mod commit_path;
+mod commit_stats;
+mod log;
+mod log_tool;
+mod log_writer;
+mod storage;
+pub use capacity::{project as project_capacity, CapacityProjection, CollectionProjection};
+pub use commit_path::CommitPath;
+pub use commit_stats::CommitStats;
+use compaction::{
+    capacity_at, compact_authority, near_capacity, over_capacity, over_records, serialise,
+};
+pub use log::{LogRefusal, JOURNAL_LOG_CAPABILITY};
+pub use log_tool::{fold_directory, read_directory, repair_tail, ReadReport, RepairReport};
+#[cfg(test)]
+use storage::read_state;
+use storage::read_state_size;
+mod compaction;
+mod host_retirement;
+mod retirement;
 pub use active::{ActiveOperation, ActivePhase};
 mod authority_install;
 mod delegation_install;
@@ -14,7 +35,9 @@ mod renewal_attempt;
 pub use operation_policy::HostOperationPolicy;
 pub use renewal_attempt::RenewalAttempt;
 mod projection;
+mod sealed_authority;
 pub use authority_install::{AuthorityIntent, AuthorityPayload};
+pub(super) use capacity::transition_projection_target;
 pub use delegation_install::DelegationIntent;
 pub use installation_flow::{
     validate_discovery_receipt, DiscoveryIntent, OwnershipControl, ProtectionIntent,
@@ -23,12 +46,13 @@ use nix::libc;
 pub use operation::{OperationIntent, OperationPhase};
 pub use projection::{Projection, ProjectionEvidence, MAX_PROJECTION_BYTES};
 use ring::rand::{SecureRandom, SystemRandom};
+use sealed_authority::SealedAuthority;
+pub use sealed_authority::{AuthorityTransitionView, PreparedWitness, RegistrationState};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    fs::File,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -57,13 +81,13 @@ pub enum Status {
     Consumed,
     Finished,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Admission {
     permit: Permit,
     status: Status,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Installed {
     allocation: Allocation,
@@ -119,6 +143,18 @@ struct State {
     operation_policies: BTreeMap<String, HostOperationPolicy>,
     #[serde(default)]
     renewal_attempts: BTreeMap<String, RenewalAttempt>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    sealed_authority: Option<SealedAuthority>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 /// Authenticated installer input. These records are never constructed from a grant.
@@ -203,6 +239,10 @@ pub enum Error {
     AlreadyAdmitted,
     #[error("execution journal capacity reached")]
     Full,
+    #[error("execution journal log refused: {0}")]
+    Log(LogRefusal),
+    #[error("execution journal is closed")]
+    Closed,
 }
 
 /// One exclusive writer for a bounded private journal. Keep this alive for the service
@@ -221,6 +261,17 @@ pub enum Error {
 pub struct Journal {
     view: JournalView,
     published: Arc<RwLock<JournalView>>,
+    stored_bytes: usize,
+    commits: CommitStats,
+    commit_path: CommitPath,
+    /// `Some` only for the journals this release's tests open (ADR 0175).
+    log: Option<log_writer::LogWriter>,
+    /// The `seq` of the last commit, which a snapshot carries.
+    seq: u64,
+    #[cfg(test)]
+    fail_at: Option<&'static str>,
+    #[cfg(test)]
+    hooks: log_writer::Hooks,
 }
 
 /// What proves this process still owns the journal directory. Shared by the writer and
@@ -230,6 +281,7 @@ struct Fence {
     directory: File,
     lock: File,
     poisoned: AtomicBool,
+    closed: AtomicBool,
 }
 
 /// An immutable committed state with the read-only half of the journal's methods. A
@@ -262,6 +314,16 @@ impl std::ops::Deref for Journal {
     }
 }
 impl Journal {
+    #[cfg(test)]
+    pub(super) fn set_commit_path(&mut self, path: CommitPath) {
+        self.commit_path = path;
+    }
+
+    /// Durable write timings since this journal opened.
+    pub fn commit_stats(&self) -> CommitStats {
+        self.commits
+    }
+
     /// A handle that reads published states without waiting for a write.
     pub fn reader(&self) -> JournalReader {
         JournalReader(self.published.clone())
@@ -281,6 +343,19 @@ impl Journal {
         }
     }
 
+    /// The fullest cap in percent, from the last durable write, once it reaches the
+    /// compaction threshold. Retirement runs before every qualified write, so this is
+    /// what remains after it: a journal heading for `Full`.
+    pub fn capacity_warning(&self) -> Option<usize> {
+        let records = compaction::collection_lengths(&self.state)
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+        let percent =
+            (self.stored_bytes * 100 / MAX_BYTES as usize).max(records * 100 / MAX_RECORDS);
+        (percent >= compaction::COMPACTION_PERCENT).then_some(percent)
+    }
+
     /// Clock loss after a durable host ACK must never promote that uncertain
     /// intent again. Retain its full evidence and a permanent bounded refusal.
     pub fn refuse_installation_readiness(&mut self, kind: &str, id: &str) -> Result<(), Error> {
@@ -295,7 +370,7 @@ impl Journal {
         }
         let mut next = State::clone(&self.state);
         next.uncertain_installations.insert(format!("{kind}:{id}"));
-        let result = self.commit(next);
+        let result = self.commit(next, None);
         if result.is_err() {
             self.fence.poisoned.store(true, Ordering::SeqCst);
         }
@@ -310,151 +385,6 @@ impl Journal {
         }
     }
 
-    pub fn open(root: &Path, role: Role) -> Result<Self, Error> {
-        if !valid_id(match &role {
-            Role::Authority(id) | Role::Host(id) => id,
-        }) {
-            return Err(Error::Binding);
-        }
-        match std::fs::DirBuilder::new().mode(0o700).create(root) {
-            Ok(()) => File::open(root.parent().ok_or(Error::Ownership)?)
-                .and_then(|f| f.sync_all())
-                .map_err(|_| Error::Persistence)?,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return Err(Error::Persistence),
-        }
-        if std::fs::symlink_metadata(root)
-            .map_err(|_| Error::Ownership)?
-            .file_type()
-            .is_symlink()
-        {
-            return Err(Error::Ownership);
-        }
-        let root = root.canonicalize().map_err(|_| Error::Persistence)?;
-        let metadata = root.metadata().map_err(|_| Error::Persistence)?;
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-            return Err(Error::Ownership);
-        }
-        let directory = File::open(&root).map_err(|_| Error::Persistence)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(root.join("writer.lock"))
-            .map_err(|_| Error::Ownership)?;
-        let lm = lock.metadata().map_err(|_| Error::Ownership)?;
-        if !lm.is_file()
-            || lm.uid() != metadata.uid()
-            || lm.mode() & 0o777 != 0o600
-            || lm.nlink() != 1
-        {
-            return Err(Error::Ownership);
-        }
-        lock.try_lock().map_err(|_| Error::Ownership)?;
-        let mut state = match read_state(&root.join("journal.json"))? {
-            Some(state) if state.v == 1 && state.role == role => state,
-            Some(_) => return Err(Error::Binding),
-            None => State {
-                v: 1,
-                role,
-                instance: String::new(),
-                clock_floor: 0,
-                allocations: BTreeMap::new(),
-                fences: BTreeMap::new(),
-                retired: BTreeMap::new(),
-                admissions: BTreeMap::new(),
-                registration: None,
-                registration_highwater: 0,
-                ownership: BTreeMap::new(),
-                ownership_highwater: BTreeMap::new(),
-                delegations: BTreeMap::new(),
-                delegation_versions: BTreeMap::new(),
-                delegation_tombstones: BTreeMap::new(),
-                prepared: BTreeMap::new(),
-                protections: BTreeMap::new(),
-                authority_intents: BTreeMap::new(),
-                authority_highwater: BTreeMap::new(),
-                discovery_intents: BTreeMap::new(),
-                protection_intents: BTreeMap::new(),
-                delegation_intents: BTreeMap::new(),
-                operation_intents: BTreeMap::new(),
-                uncertain_installations: BTreeSet::new(),
-                active_operations: BTreeMap::new(),
-                operation_policies: BTreeMap::new(),
-                renewal_attempts: BTreeMap::new(),
-            },
-        };
-        if state
-            .delegation_versions
-            .values()
-            .map(Vec::len)
-            .sum::<usize>()
-            > MAX_RECORDS
-            || state.renewal_attempts.len() > MAX_RECORDS
-            || state.operation_policies.len() > MAX_RECORDS
-            || state.active_operations.len() > MAX_RECORDS
-            || state.admissions.len() > MAX_RECORDS
-            || state.allocations.len() > MAX_RECORDS
-            || state.discovery_intents.len() > MAX_RECORDS
-            || state.protection_intents.len() > MAX_RECORDS
-            || state.delegation_intents.len() > MAX_RECORDS
-            || state.operation_intents.len() > MAX_RECORDS
-            || state.uncertain_installations.len() > MAX_RECORDS
-        {
-            return Err(Error::Full);
-        }
-        let mut random = [0u8; 24];
-        SystemRandom::new()
-            .fill(&mut random)
-            .map_err(|_| Error::Persistence)?;
-        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-        state.instance = URL_SAFE_NO_PAD.encode(random);
-        // No allocation silently survives a service incarnation. Old admissions remain
-        // status-only evidence. A restored journal must acquire new fenced authority.
-        state.allocations.clear();
-        for operation in state.active_operations.values_mut() {
-            if matches!(operation.phase, ActivePhase::Consumed | ActivePhase::Active) {
-                operation.phase = ActivePhase::Recovered;
-            }
-        }
-        for (authority, epoch) in &state.fences {
-            let retired = state.retired.entry(authority.clone()).or_default();
-            if !retired.contains(epoch) {
-                retired.push(epoch.clone());
-            }
-        }
-        state.fences.clear();
-        // A host restart retires the old registration. Ownership and prepared
-        // records remain as rejection evidence, never as current authority.
-        state.registration = None;
-        let view = JournalView {
-            state: Arc::new(state),
-            fence: Arc::new(Fence {
-                root,
-                directory,
-                lock,
-                poisoned: AtomicBool::new(false),
-            }),
-        };
-        let mut journal = Self {
-            published: Arc::new(RwLock::new(view.clone())),
-            view,
-        };
-        journal.commit(State::clone(&journal.state))?;
-        journal.publish();
-        Ok(journal)
-    }
-
-    pub fn registration(&self) -> Result<Option<&HostRegistration>, Error> {
-        self.ownership()?;
-        Ok(self.state.registration.as_ref())
-    }
-
-    /// The installer supplies the expected current instance. Fencing is durable before
-    /// registration can be acknowledged; a crash between writes leaves no ready ACK.
     pub fn register_host(&mut self, record: HostRegistration, clock: Clock) -> Result<(), Error> {
         self.check(clock)?;
         if !matches!(self.role(), Role::Host(_))
@@ -491,7 +421,57 @@ impl Journal {
         next.prepared.clear();
         next.protections.clear();
         next.clock_floor = clock.now;
-        self.commit(next)
+        self.commit(next, Some(clock))
+    }
+
+    /// Atomically fence, register, revoke and invalidate for the guarded execution router.
+    pub fn register_guarded_host(
+        &mut self,
+        record: HostRegistration,
+        clock: Clock,
+    ) -> Result<(), Error> {
+        if let Some(next) = self.registered_state(record, clock)? {
+            self.commit(next, Some(clock))?;
+        }
+        Ok(())
+    }
+
+    fn registered_state(
+        &self,
+        record: HostRegistration,
+        clock: Clock,
+    ) -> Result<Option<State>, Error> {
+        self.check(clock)?;
+        if !matches!(self.role(), Role::Host(_))
+            || record.host_instance != self.instance()
+            || !valid_id(&record.authority)
+            || !valid_id(&record.epoch)
+            || !valid_id(&record.key_id)
+            || record.generation == 0
+        {
+            return Err(Error::Binding);
+        }
+        if self.state.registration.as_ref() == Some(&record) {
+            return Ok(None);
+        }
+        if record.generation <= self.state.registration_highwater {
+            return Err(Error::Binding);
+        }
+        let mut next =
+            self.fenced_state(&record.authority, &record.epoch, &record.host_instance)?;
+        next.registration_highwater = record.generation;
+        next.registration = Some(record);
+        for operation in next.active_operations.values_mut() {
+            if matches!(operation.phase, ActivePhase::Consumed | ActivePhase::Active) {
+                operation.phase = ActivePhase::Revoked;
+            }
+        }
+        next.ownership.clear();
+        next.delegations.clear();
+        next.prepared.clear();
+        next.protections.clear();
+        next.clock_floor = clock.now;
+        Ok(Some(next))
     }
 
     pub fn installed_ownership(&self, installation: &str) -> Result<Option<&HostOwnership>, Error> {
@@ -550,7 +530,7 @@ impl Journal {
             .retain(|_, p| p.installation != record.installation);
         next.ownership.insert(record.installation.clone(), record);
         next.clock_floor = clock.now;
-        self.commit(next)
+        self.commit(next, Some(clock))
     }
 
     pub fn invalidate_ownership(
@@ -587,7 +567,7 @@ impl Journal {
         next.protections
             .retain(|_, p| p.installation != installation);
         next.clock_floor = clock.now;
-        self.commit(next)
+        self.commit(next, Some(clock))
     }
 
     pub fn delegation(&self, id: &str) -> Result<Option<&HostDelegation>, Error> {
@@ -605,6 +585,17 @@ impl Journal {
         record: InstalledProtection,
         clock: Clock,
     ) -> Result<(), Error> {
+        self.record_protection_after_retirement(record, clock, None)
+    }
+
+    /// The native installer may replace the exact expired journal deadline it
+    /// observed after durably accepting and pinning a different receipt for this ID.
+    pub fn record_protection_after_retirement(
+        &mut self,
+        record: InstalledProtection,
+        clock: Clock,
+        retired_expiry_ms: Option<u64>,
+    ) -> Result<(), Error> {
         self.check(clock)?;
         let Some(owner) = self.state.ownership.get(&record.installation) else {
             return Err(Error::Binding);
@@ -621,16 +612,24 @@ impl Journal {
         {
             return Err(Error::Binding);
         }
-        if self.state.protections.get(&record.admission) == Some(&record) {
-            return Ok(());
-        }
-        if self.state.protections.contains_key(&record.admission) {
-            return Err(Error::Binding);
+        if let Some(old) = self.state.protections.get(&record.admission) {
+            if old == &record {
+                return Ok(());
+            }
+            if Some(old.expires_at_ms) != retired_expiry_ms
+                || old.expires_at_ms
+                    >= clock
+                        .now
+                        .saturating_sub(clock.uncertainty)
+                        .saturating_mul(1000)
+            {
+                return Err(Error::Binding);
+            }
         }
         let mut next = State::clone(&self.state);
         next.protections.insert(record.admission.clone(), record);
         next.clock_floor = clock.now;
-        self.commit(next)
+        self.commit(next, Some(clock))
     }
 
     pub fn revoke_delegation(&mut self, id: &str, version: u64, clock: Clock) -> Result<(), Error> {
@@ -653,7 +652,7 @@ impl Journal {
             }
         }
         next.clock_floor = clock.now;
-        self.commit(next)
+        self.commit(next, Some(clock))
     }
 
     pub fn prepared(&self, id: &str) -> Result<Option<&PreparedAdmission>, Error> {
@@ -689,7 +688,7 @@ impl Journal {
         let mut next = State::clone(&self.state);
         next.prepared.insert(record.admission.clone(), record);
         next.clock_floor = clock.now;
-        self.commit(next)
+        self.commit(next, Some(clock))
     }
 
     /// Called before invoking the manager. A lost response can only be inspected.
@@ -726,7 +725,7 @@ impl Journal {
         let record = saved.clone();
         saved.dispatched = true;
         next.clock_floor = clock.now;
-        self.commit(next)?;
+        self.commit(next, Some(clock))?;
         Ok(record)
     }
 
@@ -741,6 +740,12 @@ impl Journal {
         clock: Clock,
     ) -> Result<(), Error> {
         self.check(clock)?;
+        let mut next = self.fenced_state(authority, epoch, instance)?;
+        next.clock_floor = clock.now;
+        self.commit(next, Some(clock))
+    }
+
+    fn fenced_state(&self, authority: &str, epoch: &str, instance: &str) -> Result<State, Error> {
         if !matches!(self.role(), Role::Host(_))
             || instance != self.instance()
             || !valid_id(authority)
@@ -767,8 +772,7 @@ impl Journal {
             a.allocation.authority != authority || a.allocation.authority_epoch == epoch
         });
         next.fences.insert(authority.into(), epoch.into());
-        next.clock_floor = clock.now;
-        self.commit(next)
+        Ok(next)
     }
 
     /// Install the exact signed allocation vector after trusted ownership/fencing
@@ -850,7 +854,7 @@ impl Journal {
             }
         }
         next.clock_floor = clock.now;
-        self.commit(next)
+        self.commit(next, Some(clock))
     }
 
     /// Authority-side transaction, before the signed permit is returned to any caller.
@@ -926,7 +930,7 @@ impl Journal {
             },
         );
         next.clock_floor = clock.now;
-        self.commit(next)
+        self.commit(next, Some(clock))
     }
 
     /// Completion records evidence only; capacity is never refunded. Absence of this
@@ -959,7 +963,7 @@ impl Journal {
             }
         }
         next.clock_floor = clock.now;
-        self.commit(next)
+        self.commit(next, Some(clock))
     }
     /// Only expired evidence may be pruned. The persisted clock floor prevents a local
     /// clock rollback from making a pruned credential live again. Never refunds units.
@@ -980,7 +984,7 @@ impl Journal {
         // High-water and tombstones remain: a delayed installation cannot revive
         // a previously revoked identity even after its status record is pruned.
         next.clock_floor = clock.now;
-        self.commit(next)
+        self.commit(next, Some(clock))
     }
     fn bound(&self, bundle: &VerifiedBundle) -> bool {
         let permit = bundle.permit();
@@ -995,63 +999,8 @@ impl Journal {
             }
         }
     }
-    fn commit(&mut self, next: State) -> Result<(), Error> {
-        self.ownership()?;
-        if next
-            .delegation_versions
-            .values()
-            .map(Vec::len)
-            .sum::<usize>()
-            > MAX_RECORDS
-            || next.renewal_attempts.len() > MAX_RECORDS
-            || next.operation_policies.len() > MAX_RECORDS
-            || next.active_operations.len() > MAX_RECORDS
-            || next.admissions.len() > MAX_RECORDS
-            || next.allocations.len() > MAX_RECORDS
-            || next.retired.values().map(Vec::len).sum::<usize>() > MAX_RECORDS
-            || next.ownership.len() > MAX_RECORDS
-            || next.ownership_highwater.len() > MAX_RECORDS
-            || next.delegations.len() > MAX_RECORDS
-            || next.delegation_tombstones.len() > MAX_RECORDS
-            || next.prepared.len() > MAX_RECORDS
-            || next.protections.len() > MAX_RECORDS
-            || next.authority_intents.len() > MAX_RECORDS
-            || next.authority_highwater.len() > MAX_RECORDS
-            || next.discovery_intents.len() > MAX_RECORDS
-            || next.protection_intents.len() > MAX_RECORDS
-            || next.uncertain_installations.len() > MAX_RECORDS
-        {
-            return Err(Error::Full);
-        }
-        let bytes = serde_json::to_vec(&next).map_err(|_| Error::Persistence)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(Error::Full);
-        }
-        let write = || -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(self.fence.root.join("journal.next"))?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            std::fs::rename(
-                self.fence.root.join("journal.next"),
-                self.fence.root.join("journal.json"),
-            )?;
-            self.fence.directory.sync_all()
-        };
-        // A retained temp file is uncertain evidence. It is not silently removed or retried.
-        if write().is_err() {
-            self.fence.poisoned.store(true, Ordering::SeqCst);
-            return Err(Error::Persistence);
-        }
-        // Visible to readers only at `publish`, once the whole action has returned.
-        self.view.state = Arc::new(next);
-        Ok(())
-    }
 }
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -1059,40 +1008,12 @@ fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-.:/".contains(&b))
 }
-fn read_state(path: &Path) -> Result<Option<State>, Error> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(Error::Persistence),
-    };
-    let metadata = file.metadata().map_err(|_| Error::Persistence)?;
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o777 != 0o600
-        || metadata.nlink() != 1
-    {
-        return Err(Error::Ownership);
-    }
-    if metadata.len() > MAX_BYTES {
-        return Err(Error::Full);
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Error::Persistence)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(Error::Full);
-    }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| Error::Persistence)
-}
-
 impl JournalView {
+    pub fn registration(&self) -> Result<Option<&HostRegistration>, Error> {
+        self.ownership()?;
+        Ok(self.state.registration.as_ref())
+    }
+
     pub fn instance(&self) -> &str {
         &self.state.instance
     }
@@ -1124,6 +1045,9 @@ impl JournalView {
 
     fn ownership(&self) -> Result<(), Error> {
         let fence = &self.fence;
+        if fence.closed.load(Ordering::SeqCst) {
+            return Err(Error::Closed);
+        }
         if fence.poisoned.load(Ordering::SeqCst) {
             return Err(Error::Persistence);
         }

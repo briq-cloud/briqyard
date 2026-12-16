@@ -88,6 +88,7 @@ async fn startup_legacy_via_cannot_publish_an_unverified_assigned_target() {
             mode: "via".into(),
             via: Some(assigned.id.clone()),
             siblings: false,
+            gateway_policy: None,
         };
     }
     h.m.save(&via).unwrap();
@@ -204,5 +205,5 @@ async fn live_completed_assignment_publication_still_requires_exact_receipt_and_
         .is_err());
     assert!(h.host_calls().is_empty());
     assert!(h.m.destination_assignment_owns(&assigned.id).unwrap());
-    assert_eq!(h.m.quota("destination").unwrap().used.machines, 1);
+    assert_eq!(h.m.quota("destination").await.unwrap().used.machines, 1);
 }

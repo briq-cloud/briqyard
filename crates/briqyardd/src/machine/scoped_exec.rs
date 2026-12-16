@@ -22,6 +22,8 @@ pub struct ExecutionProtectionRequest<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionProtectionReceipt {
+    _journal_pin: Arc<()>,
+    pub(crate) retired_journal_expiry_ms: Option<u64>,
     pub admission: String,
     pub expires_at_ms: u64,
     pub targets: Vec<Target>,
@@ -264,23 +266,12 @@ impl Manager {
             request.resource_revision,
             ledger.instance(),
         )?;
-        self.inner
-            .execution_fence
-            .lock()
-            .unwrap()
-            .protect(
-                &self.inner.store,
-                &snapshot,
-                expires_at_ms,
-                execution_mutations::execution_now_ms()?,
-            )
-            .map_err(|_| MError::Conflict("execution namespace protection unresolved".into()))?;
-        self.inner
-            .idle_protection
-            .lock()
-            .unwrap()
-            .accept(&self.inner.store, request.admission, targets, expires_at_ms)
-            .map_err(|_| MError::Conflict("execution protection persistence unresolved".into()))?;
+        let journal_pin = self.persist_execution_protection(
+            &snapshot,
+            request.admission,
+            targets,
+            expires_at_ms,
+        )?;
         // A successful fsync is followed by a final live identity check while every
         // lifecycle turn remains held. No ACK can refer to a replaced run.
         for (target, entry) in ordered.iter().zip(&entries) {
@@ -302,6 +293,12 @@ impl Manager {
             ledger.instance(),
         )?;
         Ok(ExecutionProtectionReceipt {
+            _journal_pin: journal_pin,
+            retired_journal_expiry_ms: ledger
+                .protection(request.admission)
+                .map_err(|_| invalid("execution protection journal unavailable"))?
+                .filter(|old| old.expires_at_ms < expires_at_ms)
+                .map(|old| old.expires_at_ms),
             admission: request.admission.into(),
             expires_at_ms,
             targets: targets.to_vec(),
@@ -641,12 +638,6 @@ impl Manager {
                 .map_err(|_| invalid("operation protection unavailable"))?
                 .cloned()
                 .ok_or_else(|| invalid("operation protection unavailable"))?;
-            self.inner
-                .idle_protection
-                .lock()
-                .unwrap()
-                .require_renewable(&self.inner.store, &protection.admission)
-                .map_err(|_| invalid("renewable recovery protection unavailable"))?;
             let operation_deadline = tokio::time::Instant::from_std(sample.monotonic)
                 + Duration::from_millis(
                     binding
@@ -658,13 +649,25 @@ impl Manager {
                         )
                         .ok_or_else(|| invalid("operation envelope elapsed"))?,
                 );
+            self.inner
+                .idle_protection
+                .lock()
+                .unwrap()
+                .renew_until(
+                    &self.inner.store,
+                    &protection.admission,
+                    operation_deadline.into_std(),
+                )
+                .map_err(|_| invalid("renewable recovery protection unavailable"))?;
             Some((binding, protection, operation_deadline))
         } else {
             None
         };
+        let _operation_pins =
+            self.pin_execution_receipt(&bundle.permit().admission, &bundle.grant().idle.admission)?;
         ledger
             .consume(&bundle, execution_clock(clock_uncertainty_seconds)?)
-            .map_err(|_| MError::Conflict("execution admission refused; query status".into()))?;
+            .map_err(super::execution_resources::admission_refused)?;
         let operation_deadline = initial_active.as_ref().map(|(_, _, deadline)| *deadline);
         if let Some((binding, protection, _)) = initial_active {
             ledger
@@ -676,6 +679,7 @@ impl Manager {
                 )
                 .map_err(|_| invalid("consumed operation persistence unresolved"))?;
         }
+        super::execution_resources::warn_journal_capacity(&ledger);
         let in_use = entries
             .iter()
             .map(|e| InUse::new(e.clone()))
@@ -801,6 +805,8 @@ impl Manager {
         // Cleanup of detached work is not inferred from closing this connection.
         drop(conn);
         drop(in_use);
+        #[cfg(test)]
+        crate::machine::tests::after_collected_frame().await;
         journal
             .lock()
             .await

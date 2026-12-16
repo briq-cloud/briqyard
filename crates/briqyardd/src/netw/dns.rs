@@ -1,24 +1,35 @@
 //! The gateway's DNS: answers `<name>.internal` for the namespace whose gateway the query came in
-//! on, and forwards everything else upstream as raw packets, except for the sources whose
-//! egress policy keeps them inside (ADR 0015): they get internal answers only. Packets are
-//! decoded and encoded by hickory-proto (ADR 0033); the names and the policy are ours.
+//! on, and forwards everything else upstream as raw packets, but only for a source registered
+//! as open. A source whose egress policy keeps it inside gets internal answers only (ADR 0015),
+//! and one that is not registered gets none: it is dropped, so the resolver fails closed until
+//! the daemon has registered the machines. Packets are decoded and encoded by hickory-proto
+//! (ADR 0033); the names and the policy are ours.
 
 use anyhow::{Context, Result};
 use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::{rdata::A, RData, Record, RecordType};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
+
+/// How a machine's queries are answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Forwarded upstream.
+    Open,
+    /// Answered from the namespace's names alone.
+    Inside,
+}
 
 #[derive(Clone)]
 pub struct Resolver {
     upstream: Arc<Vec<SocketAddr>>,
     /// gateway → name (lowercase, no trailing dot) → address
     names: Arc<RwLock<HashMap<Ipv4Addr, HashMap<String, Ipv4Addr>>>>,
-    /// gateway → the sources answered from `names` alone
-    internal_only: Arc<RwLock<HashMap<Ipv4Addr, HashSet<Ipv4Addr>>>>,
+    /// gateway → the registered sources; one that is not here is dropped
+    sources: Arc<RwLock<HashMap<Ipv4Addr, HashMap<Ipv4Addr, Source>>>>,
     listeners: Arc<RwLock<HashMap<Ipv4Addr, tokio::task::JoinHandle<()>>>>,
 }
 
@@ -46,7 +57,7 @@ impl Resolver {
         Self {
             upstream: Arc::new(ups),
             names: Default::default(),
-            internal_only: Default::default(),
+            sources: Default::default(),
             listeners: Default::default(),
         }
     }
@@ -60,32 +71,35 @@ impl Resolver {
         self.names.write().unwrap().insert(gateway, names);
     }
 
-    /// Answers `source` on `gateway` from the namespace's names alone; `false` ends that.
-    pub fn internal_only(&self, gateway: Ipv4Addr, source: Ipv4Addr, on: bool) {
-        let mut all = self.internal_only.write().unwrap();
+    /// Registers `source` on `gateway` as `how`, or drops it with `None`.
+    pub fn source(&self, gateway: Ipv4Addr, source: Ipv4Addr, how: Option<Source>) {
+        let mut all = self.sources.write().unwrap();
         let set = all.entry(gateway).or_default();
-        if on {
-            set.insert(source);
-        } else {
-            set.remove(&source);
-            if set.is_empty() {
-                all.remove(&gateway);
+        match how {
+            Some(how) => {
+                set.insert(source, how);
+            }
+            None => {
+                set.remove(&source);
+                if set.is_empty() {
+                    all.remove(&gateway);
+                }
             }
         }
     }
 
-    /// Whether `internal_only` holds `source` on `gateway`.
-    pub fn is_internal_only(&self, gateway: Ipv4Addr, source: Ipv4Addr) -> bool {
-        self.internal_only
+    /// How `source` on `gateway` is answered; `None` if it is not registered.
+    pub fn source_of(&self, gateway: Ipv4Addr, source: Ipv4Addr) -> Option<Source> {
+        self.sources
             .read()
             .unwrap()
             .get(&gateway)
-            .is_some_and(|s| s.contains(&source))
+            .and_then(|s| s.get(&source).copied())
     }
 
     pub fn unset(&self, gateway: Ipv4Addr) {
         self.names.write().unwrap().remove(&gateway);
-        self.internal_only.write().unwrap().remove(&gateway);
+        self.sources.write().unwrap().remove(&gateway);
         if let Some(h) = self.listeners.write().unwrap().remove(&gateway) {
             h.abort();
         }
@@ -134,6 +148,15 @@ impl Resolver {
         }
     }
 
+    /// A source outside the gateway's own /24 machine range (.2 to .254) is dropped: another
+    /// namespace never reads this one's names or reaches its upstream. Within it,
+    /// `<name>.internal` is answered for every source. Any other name is answered NXDOMAIN
+    /// for a source kept inside, never forwarded: not REFUSED, which glibc and Go fail at
+    /// once on but musl ignores and waits out its timeout (5 s; res_msend.c: "ignore all
+    /// other codes such as refusal"), while NXDOMAIN is final for all three. It is forwarded
+    /// for an open source only. A source that is not registered is dropped, with no answer, so
+    /// that a machine the daemon has not registered yet (a start, an activation) retries
+    /// rather than caches a negative answer.
     async fn answer(&self, gateway: Ipv4Addr, source: Ipv4Addr, q: &[u8]) -> Option<Vec<u8>> {
         let octets = source.octets();
         if octets[..3] != gateway.octets()[..3] || !(2..=254).contains(&octets[3]) {
@@ -141,11 +164,8 @@ impl Resolver {
         }
         let query = parse_query(q)?;
         let name = query_name(&query);
-        // A source kept inside gets NXDOMAIN for every name the namespace does not have, never
-        // a forward. Not REFUSED: glibc and Go fail at once on it, but musl ignores it and
-        // waits out its timeout (5 s; res_msend.c: "ignore all other codes such as
-        // refusal"), while NXDOMAIN is final for all three.
-        if self.is_internal_only(gateway, source) || name.ends_with(".internal") {
+        let how = self.source_of(gateway, source);
+        if how == Some(Source::Inside) || name.ends_with(".internal") {
             let ip = self
                 .names
                 .read()
@@ -153,6 +173,9 @@ impl Resolver {
                 .get(&gateway)
                 .and_then(|m| m.get(&name).copied());
             return build_answer(&query, ip);
+        }
+        if how != Some(Source::Open) {
+            return None;
         }
         self.forward(q).await
     }
@@ -400,26 +423,97 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_gateway_rejects_foreign_and_non_machine_sources() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
+    /// The upstream is a socket that answers every query with the same reply and counts them,
+    /// so a forward is seen for what it is.
+    async fn counting_upstream() -> (Resolver, Arc<std::sync::atomic::AtomicUsize>) {
         let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let r = Resolver::new(&[up.local_addr().unwrap().to_string()]);
-        let requests = Arc::new(AtomicUsize::new(0));
-        let observed = requests.clone();
-        let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(async move {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
             let mut buf = [0u8; 512];
             while let Ok((n, from)) = up.recv_from(&mut buf).await {
-                observed.fetch_add(1, Ordering::Relaxed);
-                let mut response = buf[..n].to_vec();
-                response[2] |= 0x80;
-                response.extend_from_slice(b"upstream");
-                up.send_to(&response, from).await.unwrap();
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut resp = buf[..n].to_vec();
+                resp[2] |= 0x80;
+                resp.extend_from_slice(b"upstream");
+                let _ = up.send_to(&resp, from).await;
             }
         });
-        let first = Ipv4Addr::new(10, 64, 1, 1);
+        (r, count)
+    }
+
+    const GW: Ipv4Addr = Ipv4Addr::new(10, 64, 1, 1);
+
+    #[tokio::test]
+    async fn a_source_kept_inside_gets_internal_answers_only() {
+        let (r, forwarded) = counting_upstream().await;
+        let (kept, open) = (Ipv4Addr::new(10, 64, 1, 3), Ipv4Addr::new(10, 64, 1, 4));
+        let db = Ipv4Addr::new(10, 64, 1, 2);
+        r.set(GW, HashMap::from([("db.internal".to_string(), db)]));
+        r.source(GW, kept, Some(Source::Inside));
+        r.source(GW, open, Some(Source::Open));
+        let outside = query("example.com", 1);
+        let from_open = r.answer(GW, open, &outside).await.unwrap();
+        assert!(
+            from_open.ends_with(b"upstream"),
+            "an open source is forwarded"
+        );
+        let from_kept = r.answer(GW, kept, &outside).await.unwrap();
+        assert_eq!(from_kept[3] & 0x0F, 3, "NXDOMAIN");
+        assert!(!from_kept.ends_with(b"upstream"));
+        let inside = r.answer(GW, kept, &query("db.internal", 1)).await.unwrap();
+        assert_eq!(&inside[inside.len() - 4..], &db.octets());
+        // Only on its own gateway: another gateway has not registered it.
+        let other_gw = Ipv4Addr::new(10, 64, 2, 1);
+        assert!(r.answer(other_gw, kept, &outside).await.is_none());
+        // Until it is registered otherwise, or dropped.
+        r.source(GW, kept, Some(Source::Open));
+        assert!(r
+            .answer(GW, kept, &outside)
+            .await
+            .unwrap()
+            .ends_with(b"upstream"));
+        r.source(GW, kept, None);
+        assert!(r.answer(GW, kept, &outside).await.is_none());
+        r.source(GW, open, None);
+        assert!(r.sources.read().unwrap().is_empty());
+        assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A daemon that starts serves every gateway before it has registered the machines, and
+    /// guests keep running through a handover: a source the resolver does not know, whatever
+    /// the old tables held for it, is never forwarded. Internal names are still answered.
+    #[tokio::test]
+    async fn an_unregistered_source_is_never_forwarded() {
+        let (r, forwarded) = counting_upstream().await;
+        let db = Ipv4Addr::new(10, 64, 1, 2);
+        r.set(GW, HashMap::from([("db.internal".to_string(), db)]));
+        let unknown = Ipv4Addr::new(10, 64, 1, 9);
+        assert!(r
+            .answer(GW, unknown, &query("example.com", 1))
+            .await
+            .is_none());
+        let inside = r
+            .answer(GW, unknown, &query("db.internal", 1))
+            .await
+            .unwrap();
+        assert_eq!(&inside[inside.len() - 4..], &db.octets());
+        let missing = r
+            .answer(GW, unknown, &query("no.internal", 1))
+            .await
+            .unwrap();
+        assert_eq!(missing[3] & 0x0F, 3, "NXDOMAIN");
+        assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Only a machine of the gateway's own /24 is answered: another namespace's address, the
+    /// network, the gateway's own address and the broadcast are dropped whatever they ask, and
+    /// nothing is forwarded for them.
+    #[tokio::test]
+    async fn a_gateway_rejects_foreign_and_non_machine_sources() {
+        let (r, forwarded) = counting_upstream().await;
+        let first = GW;
         let second = Ipv4Addr::new(10, 64, 2, 1);
         for gateway in [first, second] {
             let mut ip = gateway.octets();
@@ -428,14 +522,19 @@ mod tests {
                 gateway,
                 HashMap::from([("db.internal".to_string(), Ipv4Addr::from(ip))]),
             );
-            ip[3] = 3;
-            r.internal_only(gateway, Ipv4Addr::from(ip), true);
+            for (host, how) in [(3, Source::Inside), (4, Source::Open), (254, Source::Open)] {
+                ip[3] = host;
+                r.source(gateway, Ipv4Addr::from(ip), Some(how));
+            }
         }
+        // A registration on the wrong gateway does not make a foreign source local.
+        r.source(first, Ipv4Addr::new(10, 64, 2, 9), Some(Source::Open));
         let outside = query("example.com", 1);
         let inside = query("db.internal", 1);
         for (gateway, source) in [
             (first, Ipv4Addr::new(10, 64, 2, 3)),
             (first, Ipv4Addr::new(10, 64, 2, 4)),
+            (first, Ipv4Addr::new(10, 64, 2, 9)),
             (second, Ipv4Addr::new(10, 64, 1, 3)),
             (second, Ipv4Addr::new(10, 64, 1, 4)),
             (first, Ipv4Addr::new(10, 64, 1, 0)),
@@ -451,10 +550,10 @@ mod tests {
                 );
             }
         }
-        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
         for gateway in [first, second] {
             let mut ip = gateway.octets();
-            for host in [2, 4, 254] {
+            for host in [4, 254] {
                 ip[3] = host;
                 assert!(r
                     .answer(gateway, Ipv4Addr::from(ip), &outside)
@@ -463,11 +562,11 @@ mod tests {
                     .ends_with(b"upstream"));
             }
             ip[3] = 3;
-            let refused = r
+            let kept = r
                 .answer(gateway, Ipv4Addr::from(ip), &outside)
                 .await
                 .unwrap();
-            assert_eq!(refused[3] & 0x0F, 3);
+            assert_eq!(kept[3] & 0x0F, 3, "NXDOMAIN");
             let internal = r
                 .answer(gateway, Ipv4Addr::from(ip), &inside)
                 .await
@@ -475,48 +574,37 @@ mod tests {
             ip[3] = 2;
             assert_eq!(&internal[internal.len() - 4..], &ip);
         }
-        assert_eq!(requests.load(Ordering::Relaxed), 6);
+        assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 
+    /// A query that reached the socket under the old tables, from a source the new ones omit,
+    /// is judged by the registration when it is handled: it is dropped, however long it was
+    /// queued; a source registered open meanwhile is forwarded.
     #[tokio::test]
-    async fn a_source_kept_inside_gets_internal_answers_only() {
-        // The upstream is a socket that answers every query with the same reply, so a
-        // forward is seen for what it is.
-        let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let r = Resolver::new(&[up.local_addr().unwrap().to_string()]);
-        tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            while let Ok((n, from)) = up.recv_from(&mut buf).await {
-                let mut resp = buf[..n].to_vec();
-                resp[2] |= 0x80;
-                resp.extend_from_slice(b"upstream");
-                let _ = up.send_to(&resp, from).await;
-            }
-        });
-        let gw = Ipv4Addr::new(10, 64, 1, 1);
-        let (kept, open) = (Ipv4Addr::new(10, 64, 1, 3), Ipv4Addr::new(10, 64, 1, 4));
-        let db = Ipv4Addr::new(10, 64, 1, 2);
-        r.set(gw, HashMap::from([("db.internal".to_string(), db)]));
-        r.internal_only(gw, kept, true);
-        let outside = query("example.com", 1);
-        let from_open = r.answer(gw, open, &outside).await.unwrap();
+    async fn a_queued_query_is_judged_by_its_source_when_handled() {
+        let (r, forwarded) = counting_upstream().await;
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = sock.local_addr().unwrap();
+        let guest = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let guest_ip = Ipv4Addr::LOCALHOST;
+        let queued = query("queued.example.com", 1);
+        guest.send_to(&queued, at).await.unwrap();
+        tokio::spawn(r.clone().serve(GW, sock));
+        let mut buf = [0u8; 512];
         assert!(
-            from_open.ends_with(b"upstream"),
-            "an open source is forwarded"
+            tokio::time::timeout(Duration::from_millis(300), guest.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "no answer for an unregistered source"
         );
-        let from_kept = r.answer(gw, kept, &outside).await.unwrap();
-        assert_eq!(from_kept[3] & 0x0F, 3, "NXDOMAIN");
-        assert!(!from_kept.ends_with(b"upstream"));
-        let inside = r.answer(gw, kept, &query("db.internal", 1)).await.unwrap();
-        assert_eq!(&inside[inside.len() - 4..], &db.octets());
-        let other_gw = Ipv4Addr::new(10, 64, 2, 1);
-        assert!(r.answer(other_gw, kept, &outside).await.is_none());
-        r.internal_only(gw, kept, false);
-        assert!(r
-            .answer(gw, kept, &outside)
+        assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
+        r.source(GW, guest_ip, Some(Source::Open));
+        guest.send_to(&queued, at).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), guest.recv_from(&mut buf))
             .await
-            .unwrap()
-            .ends_with(b"upstream"));
-        assert!(r.internal_only.read().unwrap().is_empty());
+            .expect("an open source is answered")
+            .unwrap();
+        assert!(buf[..n].ends_with(b"upstream"));
+        assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

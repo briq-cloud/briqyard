@@ -1,4 +1,11 @@
 //! Host installation and dispatch on a dedicated opt-in authenticated TLS listener.
+
+pub mod context;
+pub mod guarded;
+#[cfg(test)]
+mod parity_tests;
+#[cfg(test)]
+pub(crate) mod test_fixtures;
 use crate::machine::{
     ExecutionProtectionRequest, ExecutionResourceScope, Manager, RenewableDispatch,
     ScopedCredentials, ScopedExecutionContext,
@@ -62,6 +69,18 @@ pub struct HostExecutionChannel {
 }
 
 impl HostExecutionChannel {
+    #[cfg(test)]
+    async fn hold_ordinary_admission_for_test(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.admission.write().await
+    }
+
+    /// Stops the host journal for good once its lock is free (ADR 0175): every commit and read
+    /// after it fails closed. Call it when the daemon is stopped by SIGTERM, never on a
+    /// hand-over.
+    pub async fn close_journal(&self) -> Result<(), briqyard_api::execution::admission::Error> {
+        self.journal.lock().await.close()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         manager: Manager,
@@ -373,7 +392,7 @@ async fn protect(
     st.journal
         .lock()
         .await
-        .record_protection(
+        .record_protection_after_retirement(
             InstalledProtection {
                 installation: req.installation,
                 generation: req.generation,
@@ -383,6 +402,7 @@ async fn protect(
                 resource_revision: receipt.resource_revision.clone(),
             },
             st.clock()?,
+            receipt.retired_journal_expiry_ms,
         )
         .map_err(|_| StatusCode::CONFLICT)?;
     Ok(Json(ProtectionAck {

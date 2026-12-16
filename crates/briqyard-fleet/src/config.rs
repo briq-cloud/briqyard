@@ -24,6 +24,8 @@ pub struct Config {
     /// none at all on a loopback listener with `tls` unset (ADR 0042).
     pub metrics_token: String,
     pub state_dir: PathBuf,
+    pub retirement_floor: Option<std::collections::BTreeMap<String, String>>,
+    pub initially_withdrawn_hosts: bool,
     /// Hosts you manage yourself: polled, and expected to register with their token.
     pub hosts: Vec<StaticHost>,
     pub placement: Placement,
@@ -119,6 +121,8 @@ impl<'de> Deserialize<'de> for Tls {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Placement {
+    /// Advertise lineage admission only after this release's stored decisions are deployed.
+    pub volume_lineages: bool,
     pub fill_ceiling: f64,
     pub down_after_sec: u64,
     /// How long a placement admission holds capacity for a requirement not dispatched yet (ADR
@@ -130,16 +134,34 @@ pub struct Placement {
     /// How long a placement waits for a fresh read of a busy region's hosts, in milliseconds,
     /// 1 to 1000 (ADR 0130).
     pub busy_read_ms: u64,
+    /// How long the read of the host a new namespace is about to land on waits for its answer, in
+    /// milliseconds, 1 to 5000: a host that does not answer in this time is a suspect (ADR 0169).
+    /// Longer than `busy_read_ms`, since the read often opens a connection.
+    pub suspect_read_ms: u64,
+    /// How often every host the fleet forwards to is read, in milliseconds: 100 to 60000, or 0 for
+    /// never (ADR 0173). A silent host becomes a suspect within this and `suspect_read_ms`.
+    pub probe_ms: u64,
+    /// How long a new connection to a suspect host is given to be accepted before the fleet
+    /// takes the host as unreachable for a vacate, in milliseconds, 100 to 10000 (ADR 0173).
+    pub vacate_connect_ms: u64,
+    /// How long after a plain first create its namespace can be vacated from its host, in
+    /// seconds, 10 to 3600 (ADR 0173).
+    pub vacate_window_sec: u64,
 }
 
 impl Default for Placement {
     fn default() -> Self {
         Self {
+            volume_lineages: false,
             fill_ceiling: 0.85,
             down_after_sec: 60,
             admission_hold_sec: 240,
             spill_waves: 2,
             busy_read_ms: 300,
+            suspect_read_ms: 1000,
+            probe_ms: 1000,
+            vacate_connect_ms: 3000,
+            vacate_window_sec: 600,
         }
     }
 }
@@ -329,6 +351,8 @@ impl Default for Config {
             token: String::new(),
             metrics_token: String::new(),
             state_dir: "/var/lib/briqyard-fleet".into(),
+            retirement_floor: None,
+            initially_withdrawn_hosts: false,
             hosts: vec![],
             placement: Placement::default(),
             bootstrap: Bootstrap::default(),
@@ -343,6 +367,23 @@ impl Config {
     }
 
     fn validate(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            !self.initially_withdrawn_hosts || !self.token.is_empty(),
+            "initially_withdrawn_hosts requires a fleet API token"
+        );
+        if let Some(floor) = &self.retirement_floor {
+            anyhow::ensure!(
+                !self.token.is_empty(),
+                "retirement_floor requires a fleet API token"
+            );
+            for (host, id) in floor {
+                anyhow::ensure!(
+                    briqyard_api::valid_id(host)
+                        && briqyard_api::HostRetirement::valid_retirement_id(id),
+                    "retirement_floor: invalid host or retirement ID for {host:?}"
+                );
+            }
+        }
         if let Some(execution) = &self.execution {
             execution
                 .channel
@@ -378,6 +419,30 @@ impl Config {
             bail!(
                 "placement.busy_read_ms {}: want 1 to 1000, under the second a host is not read twice in",
                 self.placement.busy_read_ms
+            );
+        }
+        if !(1..=5000).contains(&self.placement.suspect_read_ms) {
+            bail!(
+                "placement.suspect_read_ms {}: want 1 to 5000",
+                self.placement.suspect_read_ms
+            );
+        }
+        if self.placement.probe_ms != 0 && !(100..=60_000).contains(&self.placement.probe_ms) {
+            bail!(
+                "placement.probe_ms {}: want 0 (off) or 100 to 60000",
+                self.placement.probe_ms
+            );
+        }
+        if !(100..=10_000).contains(&self.placement.vacate_connect_ms) {
+            bail!(
+                "placement.vacate_connect_ms {}: want 100 to 10000",
+                self.placement.vacate_connect_ms
+            );
+        }
+        if !(10..=3600).contains(&self.placement.vacate_window_sec) {
+            bail!(
+                "placement.vacate_window_sec {}: want 10 to 3600",
+                self.placement.vacate_window_sec
             );
         }
         let b = &self.bootstrap;
@@ -534,7 +599,12 @@ mod tests {
         assert_eq!(cfg.placement.down_after_sec, 60);
         assert_eq!(cfg.placement.admission_hold_sec, 240);
         assert_eq!(cfg.placement.spill_waves, 2);
+        assert!(!cfg.placement.volume_lineages);
         assert_eq!(cfg.placement.busy_read_ms, 300);
+        assert_eq!(cfg.placement.suspect_read_ms, 1000);
+        assert_eq!(cfg.placement.probe_ms, 1000);
+        assert_eq!(cfg.placement.vacate_connect_ms, 3000);
+        assert_eq!(cfg.placement.vacate_window_sec, 600);
         let b = &cfg.bootstrap;
         assert!(!b.enabled);
         assert_eq!(b.ssh_user, "root");
@@ -675,6 +745,55 @@ bootstrap:
         for bad in ["0", "1001"] {
             let err = load(&format!("placement:\n  busy_read_ms: {bad}\n")).unwrap_err();
             assert!(format!("{err:#}").contains("busy_read_ms"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn the_suspect_read_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |text: &str| {
+            let path = write(&dir, text);
+            with_env(&[], || Config::load(Some(&path)))
+        };
+        let cfg = load("placement:\n  suspect_read_ms: 5000\n").unwrap();
+        assert_eq!(cfg.placement.suspect_read_ms, 5000);
+        for bad in ["0", "5001"] {
+            let err = load(&format!("placement:\n  suspect_read_ms: {bad}\n")).unwrap_err();
+            assert!(format!("{err:#}").contains("suspect_read_ms"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn the_probe_and_the_vacate_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |text: &str| {
+            let path = write(&dir, text);
+            with_env(&[], || Config::load(Some(&path)))
+        };
+        let cfg = load("placement:\n  probe_ms: 0\n").unwrap();
+        assert_eq!(cfg.placement.probe_ms, 0);
+        let cfg = load(
+            "placement:\n  probe_ms: 60000\n  vacate_connect_ms: 10000\n  vacate_window_sec: 3600\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                cfg.placement.probe_ms,
+                cfg.placement.vacate_connect_ms,
+                cfg.placement.vacate_window_sec
+            ),
+            (60_000, 10_000, 3600)
+        );
+        for (field, bad) in [
+            ("probe_ms", "99"),
+            ("probe_ms", "60001"),
+            ("vacate_connect_ms", "99"),
+            ("vacate_connect_ms", "10001"),
+            ("vacate_window_sec", "9"),
+            ("vacate_window_sec", "3601"),
+        ] {
+            let err = load(&format!("placement:\n  {field}: {bad}\n")).unwrap_err();
+            assert!(format!("{err:#}").contains(field), "{field} {bad}: {err:#}");
         }
     }
 

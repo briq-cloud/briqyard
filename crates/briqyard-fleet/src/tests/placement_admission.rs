@@ -102,7 +102,7 @@ async fn put_gateway(f: &Fleet, namespace: &str, region: &str, id: &str) -> (Sta
     .await;
     (s, b)
 }
-async fn create_under(
+pub(super) async fn create_under(
     f: &Fleet,
     namespace: &str,
     region: &str,

@@ -61,6 +61,9 @@ enum Cmd {
     /// Machines
     #[command(subcommand, alias = "m")]
     Machine(Box<MachineCmd>),
+    /// Host-local data-volume lineages
+    #[command(subcommand)]
+    Lineage(LineageCmd),
     /// Endpoints: ways in from outside
     #[command(subcommand, alias = "ep")]
     Endpoint(EndpointCmd),
@@ -97,12 +100,18 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// What happened, oldest first: briqyard events [--namespace NAME] [--machine ID] [--since CURSOR] [--watch]
+    /// What happened, oldest first: briqyard events [--namespace NAME] [--machine ID] [--reason A,B] [--host ID] [--since CURSOR] [--watch]
     Events {
         #[arg(long, alias = "tenant")]
         namespace: Option<String>,
         #[arg(long)]
         machine: Option<String>,
+        /// Only these reasons, comma-separated
+        #[arg(long)]
+        reason: Option<String>,
+        /// Through a fleet: that host's events, on its own cursor
+        #[arg(long)]
+        host: Option<String>,
         /// Read on from a previous read's cursor (printed at the end)
         #[arg(long)]
         since: Option<String>,
@@ -120,6 +129,21 @@ enum Cmd {
     },
     /// Check this machine as a briqyard host: KVM, ZFS, nftables, Firecracker, the kernel
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum LineageCmd {
+    /// List lineages on every host.
+    Ls {
+        #[arg(long)]
+        team: Option<String>,
+    },
+    /// Delete a lineage on its host.
+    Rm {
+        id: String,
+        #[arg(long)]
+        host: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -171,6 +195,9 @@ enum MachineCmd {
     #[command(alias = "destroy")]
     Rm {
         id: String,
+        /// Publish this machine's data volume as the lineage's new head.
+        #[arg(long)]
+        publish: Option<String>,
     },
     /// Run a command inside: briqyard machine exec [-it] ID -- cmd... (wakes a sleeping machine)
     Exec {
@@ -407,7 +434,8 @@ struct RunArgs {
     labels: Vec<String>,
     #[arg(long, default_value_t = 1)]
     vcpus: u32,
-    /// CPU-time limit in millicores; omitted is 1000 per guest vCPU
+    /// CPU reserved in millicores (placement and weight; idle CPU above it is usable); omitted
+    /// is 1000 per guest vCPU
     #[arg(long)]
     cpu_millis: Option<u32>,
     /// Memory in MB
@@ -674,6 +702,10 @@ enum NamespaceCmd {
         region: Option<String>,
         #[arg(long)]
         cpu_millis: Option<u32>,
+        /// Put only if the quota is still at this version (`version` of a read): a moved one
+        /// is refused with the quota as it is, a namespace that does not exist is not made
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        if_match: Option<u64>,
     },
 }
 
@@ -683,6 +715,12 @@ enum GatewayCmd {
     Set(Box<GatewaySetArgs>),
     /// Stop and remove it, once no machine runs through it
     Rm { namespace: String },
+    /// Read back the loaded policy of its running gateway for a fresh challenge (64 lowercase hex digits)
+    PolicyStatus {
+        namespace: String,
+        #[arg(long)]
+        challenge: String,
+    },
 }
 
 /// What `namespace gateway set` puts.
@@ -709,6 +747,9 @@ struct GatewaySetArgs {
     /// A start that needs it waits for this probe instead of its port: http:PORT[/PATH], tcp:PORT, exec:CMD ARGS
     #[arg(long, value_parser = probe_arg)]
     readiness: Option<api::Probe>,
+    /// The loaded policy it enforces, as sha256:HEX; fixed for the gateway's life
+    #[arg(long)]
+    policy_digest: Option<String>,
     /// K=V, repeatable
     #[arg(long = "env", short = 'e')]
     envs: Vec<String>,
@@ -749,6 +790,21 @@ enum HostCmd {
         /// 80,443,5432,...), or none; default: the fleet's public_tcp_ports
         #[arg(long)]
         public_tcp_ports: Option<String>,
+        /// Keep this host out of ordinary placement until readmission with this operation ID
+        #[arg(long, value_name = "ENROLLMENT_ID", value_parser = enrollment_id_arg)]
+        initially_withdrawn: Option<String>,
+    },
+    /// Read the committed placement withdrawal for a host
+    Enrollment {
+        #[arg(value_parser = enrollment_host_id_arg)]
+        id: String,
+    },
+    /// Clear the initial withdrawal after external qualification
+    Readmit {
+        #[arg(value_parser = enrollment_host_id_arg)]
+        id: String,
+        #[arg(long, value_parser = enrollment_id_arg)]
+        enrollment_id: String,
     },
     /// Join tokens: a server joins on its own with one (curl <fleet>/install.sh | sh)
     Token {
@@ -788,6 +844,13 @@ enum HostCmd {
     /// Take no new namespace on a host and forget it once nothing runs on it (the server is yours
     /// to give back)
     Retire {
+        id: String,
+        /// Permanently retire a recently seen, already empty host ID
+        #[arg(long)]
+        permanent: bool,
+    },
+    /// Read a committed permanent retirement receipt without changing the fleet
+    Retirement {
         id: String,
     },
     /// Forget a host (its machines are not touched). A host with a pool key is refused unless

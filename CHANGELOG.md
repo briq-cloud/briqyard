@@ -1,5 +1,342 @@
 # Changelog
 
+## 0.2.30 — 2026-12-15
+
+### Upgrade notes
+
+- Daemon only: the change is in `briqyardd`'s gateway resolver and machine networking (#342). The fleet is unchanged. No config field is added, and `journal.json` stays byte-identical to v0.2.29, so there is no migration and a rollback to v0.2.29 needs no fold. Every daemon and fleet version that supports v0.2.29 works with this release.
+- The gateway resolver admits a non-`.internal` lookup upstream only for a source registered open (ADR 0015). Registered Inside (`via`/`none`) sources get NXDOMAIN. Unregistered sources are dropped, including queries queued during the start window.
+  - At daemon start or hand-over, open machines register once the tables are applied. Until then their outside lookups are dropped and retried, while `.internal` names still answer.
+  - A fresh attach or clone activation registers the machine before its link goes live, and undoes that registration if the host refuses it.
+  - The cutoff applies to new admissions. A lookup admitted before a policy tightens may still finish or retry its upstream send.
+- The init is unchanged by this release: nothing #342 changed is compiled into it. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.29 `SHA256SUMS`. They are expected to match, and seeds are not sealed again (ADR 0101).
+
+### Fixes
+
+- forward only for sources registered open, after their rules apply (#342) ([33779997](https://github.com/briq-cloud/briqyard/commit/337799973416abd4134449be5dae8080de8e1577))
+
+## 0.2.29 — 2026-12-14
+
+### Upgrade notes
+
+- Version-only release: the code is identical to v0.2.28 (no commit since its tag besides this version change).
+- No config field is added and `journal.json` stays byte-identical to v0.2.28: no migration, and a rollback to v0.2.28 needs no fold. Every daemon and fleet version that supports v0.2.28 works with this release. The `execution-journal-capabilities` probe still answers `execution-journal-log-v1` only: this release reads append-only journal logs and writes none, like v0.2.28.
+- The init is unchanged by this release (ADR 0101): its crates keep their own version. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.28 `SHA256SUMS`; they are expected to match, and seeds are not sealed again.
+
+## 0.2.28 — 2026-12-11
+
+### Upgrade notes
+
+- No config field is added, and `journal.json` stays byte-identical to v0.2.27: no migration, and a rollback to v0.2.27 needs no fold. Every daemon and fleet version that supports v0.2.27 works with this release.
+- The lean journal commit is the default (ADR 0174, #338): one copy and one serialisation per ordinary commit (installation and compaction commits differ), with the same durability sequence. `BRIQYARD_JOURNAL_COMMIT=legacy` restores the previous path in the authority and the daemon; unset or `lean` is the default, and any other value takes the default with a warning. Each service reads it once at startup and logs the mode it holds (`execution authority journal commit`, `execution host journal commit`). The switch and the legacy path go once a release carrying the lean path has served production hosts.
+- This release reads append-only execution journal logs (ADR 0175, release N, #339) and writes none: the log writer is tested but unreachable in production, and journals stay v1. `briqyardd` and `briqyard-fleet` answer the new `execution-journal-capabilities` probe with `execution-journal-log-v1`; nothing requires it yet, and `scoped-execution-capabilities` is unchanged. New operator verbs: `briqyard-fleet journal read <dir>` (never takes `writer.lock`), `journal repair-tail <dir>` and `journal fold <dir>` (both take the lock; fold writes a stopped v2 journal as v1).
+- The init is unchanged by this release: nothing #338 or #339 changed is compiled into it (the changed `briqyard-api` files sit behind its `execution-admission` feature, which the init does not enable). Compare each architecture's `briqyard-init` digest in the candidate and v0.2.27 `SHA256SUMS`; they are expected to match, and seeds are not sealed again (ADR 0101).
+
+### Features
+
+- read append-only journal logs (ADR 0175, release N) (#339) ([1557bf99](https://github.com/briq-cloud/briqyard/commit/1557bf9995ab87c08d82f07c53f74e4b709d3bf2))
+
+### Performance
+
+- one copy and one serialisation per journal commit (ADR 0174) (#338) ([c00416fc](https://github.com/briq-cloud/briqyard/commit/c00416fc817317865229065925e55c27f5728f78))
+
+## 0.2.27 — 2026-12-10
+
+### Upgrade notes
+
+- Fleet only, no daemon change (ADR 0173, #336): every supported daemon version works, and hosts need no upgrade for this release. The fleet advertises the capability `namespace_vacate_v1`.
+- New optional `placement` settings, so upgrade the fleet before setting them (the placement section rejects unknown fields, so an older fleet refuses them): `placement.probe_ms` (default 1000 ms, 0 turns the probe off, otherwise 100 to 60000), `placement.vacate_window_sec` (default 600 s, 10 to 3600) and `placement.vacate_connect_ms` (default 3000 ms, 100 to 10000). Do not leave them set when booting an older fleet.
+- A fresh namespace created on a host the fleet can prove unreachable can now be vacated and placed again. The fleet also probes `/v1/status` on every host that is not `down` every `placement.probe_ms`; probes are counted in `briqyard_fleet_host_probes_total{result="answered|failed"}`.
+- The init is unchanged by this release: no crate it depends on changed since v0.2.26. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.26 `SHA256SUMS`; they are expected to match, and seeds are not sealed again (ADR 0101).
+
+### Features
+
+- vacate a fresh namespace from an unreachable host (ADR 0173) (#336) ([ef17d020](https://github.com/briq-cloud/briqyard/commit/ef17d020aa7edc9182787bda32a478b929ca22c1))
+
+## 0.2.26 — 2026-12-10
+
+### Upgrade notes
+
+- `host upgrade` now moves the init digests of a host's configuration to the init it installs (ADR 0172): the values of `templates.init_ready_init_sha256` and `templates.sandbox_recipes[*].init_sha256` that equal the digest of the init the host runs now become the installed init's, in the candidate configuration, before `runtime_config`. A host keeps offering `init-ready-v1`, `service-ready-v1` and `sandbox-ready-v1` across a release whose init differs, and nobody edits the configuration of a registered host. Values that are not the running init's digest are left as they are. The upgrade is refused before anything is activated when the running init cannot be read while digests exist, or when `templates` holds an anchor, an alias, a merge key or a duplicate key, or a digest that has to change is not written as a plain or quoted 64-hex scalar.
+- A rollback through the current bootstrap moves the digests back to the older init. Seeds sealed on the previous init are refused at launch (HTTP 400) until they are sealed again; the migration does not clear them (ADR 0101).
+- A fleet-side prediction of a host's configuration digest after an upgrade must apply `runtime_init_digests` before `runtime_config`, with the digest of the target release's init.
+- The init is unchanged by this release: compare each architecture's `briqyard-init` digest in the candidate and v0.2.25 `SHA256SUMS`; they are expected to match.
+
+### Features
+
+- host upgrade moves the configuration's init digests to the installed init (ADR 0172) (#331) ([a107f263](https://github.com/briq-cloud/briqyard/commit/a107f2633095fa74f23958483a993db213651457))
+
+## 0.2.25 — 2026-12-10
+
+### Upgrade notes
+
+- Upgrade the fleet before setting `placement.suspect_read_ms` (optional, default 1000, 1 to 5000 ms): the placement section rejects unknown fields, so an older fleet refuses it. Do not leave it set when booting an older fleet.
+- A host that fails a liveness read or a forward through its own fault is now ranked below every other host for new namespaces. This is a preference, never a refusal: when every host is suspect, placement is unchanged. Any answer or heartbeat clears it. Watch `briqyard_fleet_host_suspect_transitions_total` (`to`, `cause`); each transition also logs `host suspect state`.
+- Read forwards now stop after 30 s without response headers. Creates and execs keep their 900 s bound. A lost host is found through the connection (5 s connect timeout, `TCP_USER_TIMEOUT` of 10 s on the control client, Linux only), which answers 502 `host_unreachable`.
+- The host's execution journal now drops evidence of execs, grants and protections that expired more than an hour ago, so a busy host no longer fills it until every exec fails. No format change and nothing to configure. `execution journal full` is now logged as an error. Registration, highwaters, tombstones and fences are never dropped (ADR 0168).
+- The execution authority logs one `execution_authority_timing` line per operation that waits for the issuer lock. Durations and an outcome class only; behaviour is unchanged.
+- `briqyard-api` changed, which the guest init uses. The x86_64 init digest was identical to v0.2.24 in a local build. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.24 `SHA256SUMS`; reseal seeds only for an architecture whose digest differs (ADR 0101).
+
+### Features
+
+- time the execution authority's issuer lock per operation (#326) ([3914e9eb](https://github.com/briq-cloud/briqyard/commit/3914e9eb3213d2410a8d607848a9baaa28e3d922))
+
+- suspect host preference and fast-failing forwards (ADR 0169) (#329) ([fa407144](https://github.com/briq-cloud/briqyard/commit/fa407144a6eb18740285ee5038c5ed388d25d4cb))
+
+
+### Fixes
+
+- kill the gateway right after a direct probe so an allowed probe falls inside the closed window (#327) ([ccb30384](https://github.com/briq-cloud/briqyard/commit/ccb30384667bdf8617335edb7474744686d5cc73))
+
+- retire host journal evidence by expiry (ADR 0168) (#328) ([442572b6](https://github.com/briq-cloud/briqyard/commit/442572b6ac8ae77648bf0f2705b90d1fd81166e2))
+
+## 0.2.24 — 2026-12-09
+
+### Upgrade notes
+
+- This release has the same code as 0.2.23; only the version changed. It exists to exercise an in-place upgrade between two releases of identical code. Follow the 0.2.23 upgrade notes when upgrading from an earlier release.
+- Compare each architecture's `briqyard-init` digest in the candidate and v0.2.23 `SHA256SUMS`; it is expected to match, and seeds need resealing only for an architecture whose init digest differs (ADR 0101).
+
+### Maintenance
+
+- release v0.2.23's code as v0.2.24 without code changes
+
+## 0.2.23 — 2026-12-05
+
+### Upgrade notes
+
+- Upgrade the fleet before configuring `retirement_floor` or `initially_withdrawn_hosts`; older fleets reject these fields. Keep existing retirement pairs when changing the configuration. Do not remove `retirement_floor` to boot an older binary. Do not downgrade to a fleet that cannot enforce withdrawal, or remove `initially_withdrawn_hosts` to make a downgrade boot: an older fleet could place ordinary workloads on a withdrawn host.
+- Permanent retirement uses `POST /v1/hosts/{id}/retirement`. Prefer `POST /v1/hosts/{id}/retirement/expected` to match the recorded TLS fingerprint and enrollment identity before retiring a host. After an uncertain response, use guarded `GET` on the same path; do not resend the POST or fall back to the unguarded route. `GET /v1/hosts/{id}/retirement/floor` separately confirms the exact retirement pair in the loaded floor.
+- With `initially_withdrawn_hosts` enabled, use `POST /v1/hosts/initially-withdrawn` to enroll a host without opening it to ordinary placement. Read back the enrollment with `GET /v1/hosts/{id}/enrollment`. The exact-host create route `POST /v1/hosts/{id}/machines` checks for an active enrollment, not a caller-supplied enrollment ID. Use `POST /v1/hosts/{id}/readmit` to restore ordinary placement when enrollment is complete.
+- The guest init uses `briqyard-api`, which changed in this release. Compare each architecture’s `briqyard-init` digest in the candidate and v0.2.22 `SHA256SUMS`; reseal seeds for any architecture whose init digest differs.
+
+### Features
+
+- add durable permanent host retirement (#315) ([6c351065](https://github.com/briq-cloud/briqyard/commit/6c351065ed654cdc98d07b449a9e9f3724a57861))
+
+- verify a retirement against the loaded floor (#316) ([f8dcd0c8](https://github.com/briq-cloud/briqyard/commit/f8dcd0c882ba8b515dcec6c22fc8dfdd112ba5ba))
+
+- add hosts with placement initially withdrawn (#317) ([1ed3645c](https://github.com/briq-cloud/briqyard/commit/1ed3645c44cb81cc0d73e67feb950c7584b85866))
+
+- guard permanent retirement with expected predecessor identity (#319) ([aac08482](https://github.com/briq-cloud/briqyard/commit/aac084821ac598db80eb85fe14f9d1e5a963f15b))
+
+
+### Maintenance
+
+- qualify published v0.2.22 at full receipt capacity (#314) ([d15e816b](https://github.com/briq-cloud/briqyard/commit/d15e816b88096c9da90fd1cc4edbca7889d60c6a))
+
+- permanently retire an emptied real-guest host in the two-host KVM fixture (#318) ([20b81423](https://github.com/briq-cloud/briqyard/commit/20b814236365d0050ea2e1423190c826cf0b96e2))
+
+- qualify guarded retirement after real guest enrollment (#320) ([38274c83](https://github.com/briq-cloud/briqyard/commit/38274c837edbebb1f7ff20139252139b582d600b))
+
+## 0.2.22 — 2026-12-03
+
+### Upgrade notes
+
+- **Egress signals are observations, not enforcement** (#307, #309). The daemon measures NAT'd IPv4 internet egress. Flows already open when an older daemon hands over a running machine are not counted. Read the raised-signal snapshot and follow events from its committed cursor, separately for each host. A host with unresolved recovery returns 503 on both reads and omits per-machine measurements; this does not mean zero traffic. The default thresholds are active on recovered hosts, with 10-second windows and two consecutive readings above threshold to raise a warning. Calibrate them against normal workloads before acting on alerts. Destination sampling defaults to off.
+- **Conditional quota writes use a separate route** (#308). Use `PUT /v1/namespaces/{id}/quota/at/{version}` when a write must match the version read. An older server does not serve this route; never retry on the unconditional route. The plain quota PUT now rejects `If-Match` with 400. Quota reads and writes can return 503 `quota_unsynced` while the revision is not durable.
+- **Point the CLI at the final API URL.** It no longer follows HTTP redirects for any command. For event reads through the fleet, rely on `host` and `reason` only after the serving fleet and the target daemon support them: a 0.2.21 fleet can return a fleet-wide page for a host-only read, and a 0.2.21 daemon ignores the reason filter. A 200 response alone does not prove either filter was applied.
+- **Idle-protection receipts can be retired** (#310). A receipt that still protects a machine or has a pending owner is retained. Only after retirement can a fresh authenticated, journaled grant reuse the ID; the expired request stays invalid. The committed-receipt limit remains 4,096. An older compatible daemon can read surviving receipts but will not retire new history (ADR 0162).
+- **Downgrade and guest init.** Remove any explicit `egress_signals` section before starting a 0.2.21 daemon; it does not recognize that configuration. The guest init's own source and toolchain did not change, but its shared dependency `briqyard-api` did. The init digest is expected, not verified, to match 0.2.21: compare both architectures' `briqyard-init` entries in the candidate's `SHA256SUMS` before reusing sealed seeds (ADR 0101).
+
+### Documentation
+
+- record the qualification failure disclosure boundary (#313) ([fc155c8b](https://github.com/briq-cloud/briqyard/commit/fc155c8b6dabe57f74a4142b24029694cd442434))
+
+
+### Features
+
+- conditional tenant quota writes and event filters by reason and host (ADR 0161) (#308) ([89073b7c](https://github.com/briq-cloud/briqyard/commit/89073b7c44f392e59b85c0cbd4ea5264fb0bfd4b))
+
+- egress flow signals per machine (ADR 0161) (#307) ([8864d003](https://github.com/briq-cloud/briqyard/commit/8864d003738f8179a30c8a797d7e94e6f7bada65))
+
+
+### Fixes
+
+- withhold measurements after unresolved startup (#309) ([9dfea66e](https://github.com/briq-cloud/briqyard/commit/9dfea66ee3aba05b473cf122bc3246a5b9b38927))
+
+- retire drained idle-protection receipts (#310) ([6d6a0596](https://github.com/briq-cloud/briqyard/commit/6d6a059614ee6529701892c4c308732eb1674ef7))
+
+
+### Maintenance
+
+- report a fixed failure ID for native qualification (#312) ([766213c2](https://github.com/briq-cloud/briqyard/commit/766213c258f6512b8b33f366b9354f1322b4c01d))
+
+## 0.2.21 — 2026-12-02
+
+### Upgrade notes
+
+- **VMM page cache is throttled before the hard ceiling** (#299, ADR 0160). Every limited VMM leaf now gets `memory.high` 64 MiB below its `memory.max`, at launch and on adoption. A guest writing its disk is throttled and reclaimed before its VMM reaches `memory.max`. ADR 0160 calls this a mitigation, not a guarantee, for guests above about 4.9 GiB.
+  - The bootstrap's cgroup delegation check now requires `memory.high`.
+  - At launch, a failure to write `memory.high` refuses the start.
+  - At adoption, the same failure turns `memory_protection` degraded, and the fleet then places nothing on the host.
+  - A manual `memory.max` change must update `memory.high` as well (`docs/MEMORY-POLICY.md`). Otherwise the band keeps its old value until the next adoption.
+  - Evidence: ADR 0160 records the band's effect with a hand-written band (three 10-guest buffered-write bursts: 9 of 30 guests killed without it, 0 with it) and lists the daemon's own launch and adoption as pending. The daemon-level check of this build on one staging host (launch and adoption read-back, bursts at three sizes, one filled 8 GiB guest, 0 VMM OOMs) is recorded on PR #299, not in the repository. The rollout qualifies the rest.
+- **The daemon suspends every machine when it stops** (#303). A new `host_stopped` event reason names any machine it did not suspend or stop, with that machine's reason. The reason is an additive string value.
+- **A hand-over can wait only for the deadlines of the commands it carries** (#304, ADR 0156). This applies when the outgoing daemon wrote its fence witness and the new one accepts it, which is the `host upgrade` and operator hand-over path. SIGTERM, a crash, a reboot, a hand-over that takes longer than 60 s, or any digest, boot or age mismatch keeps the existing drain (`docs/OPERATIONS.md`). The native hand-over is qualified by the rollout.
+- **The start no longer waits for template verification, and each start phase is timed** (#295, ADR 0157). The verification pass runs in the background. Right after a start, reading a template the background pass hasn't reached hashes it inline. An interrupted pass answers a retryable 409. The start-time saving is not measured.
+- **New region memory alerts** (#300, ADR 0158): a warning above 35 % and a critical above 60 % of a region's committed memory, each held for 10 minutes. Reprovision `hack/monitoring/grafana/alerting.yaml` to load them.
+- **Init digest.** It is expected to be unchanged (ADR 0101). The init links only `briqyard-api`'s files, guest, session and version modules, and the modules that changed (event types, execution clock) are daemon-only. Before publishing, confirm both `briqyard-init-linux-<arch>` lines of the candidate's `SHA256SUMS` against 0.2.20's. If they match, sealed seeds stay valid across this upgrade. If they differ, reseal every host's seeds after its upgrade.
+- **Unchanged:** the root size, the pool guard and the fleet's `placement` defaults (`placement.volume_lineages` still ships off). There's no change to an existing wire format.
+- **Rollback to 0.2.20 is safe.** It ignores the hand-over fence witness file, `host_stopped` is additive, and a leftover `memory.high` is harmless.
+- Roll the fleet and every host in the usual order.
+
+### Features
+
+- a hand-over waits only for the carried command deadlines (reland #297, ADR 0156) (#304) ([5536eb10](https://github.com/briq-cloud/briqyard/commit/5536eb10c6301739cc470700f3128046d1446b78))
+
+- warn at 35 % and page at 60 % of a region's committed memory (ADR 0158) (#300) ([39ef9501](https://github.com/briq-cloud/briqyard/commit/39ef9501bafa44bcaad8818fa742251cacf185b1))
+
+
+### Fixes
+
+- suspend every machine on stop and name the ones left running (reland #294) (#303) ([9f134658](https://github.com/briq-cloud/briqyard/commit/9f13465886361a830cef4395ffb7579e846dfca3))
+
+- throttle VMM page cache before the hard ceiling (#299) ([ad73fbc6](https://github.com/briq-cloud/briqyard/commit/ad73fbc65aa2632820fc703cd1d83b3b8ea97180))
+
+
+### Performance
+
+- time each start phase and verify templates after the listeners open (#295) ([2e99e850](https://github.com/briq-cloud/briqyard/commit/2e99e85088506a8ccc5a3e151795858d41fd5e0f))
+
+## 0.2.20 — 2026-12-02
+
+### Upgrade notes
+
+- **Every host's sealed seeds and named memory templates are invalidated by this upgrade.** `host upgrade` now lifts `root_disk_gb` from absent or `8` to `20` in the candidate configuration (#287, ADR 0155), and the root size is part of every image key. Seal each host's seeds again after its upgrade, and probe them before it takes seeded creates. Machines keep the root they were made with.
+- The same migration adds `conditions.disk_free_pct: 20` where it is absent, so `disk_pressure` starts at 80 % of the pool used (was 90 % by the daemon default). Check each host's pool before the roll: a host already over 80 % used comes up under `disk_pressure`, so the fleet places no new namespace there, and the condition blocks a runtime roll. An existing `disk_free_pct` or any `root_disk_gb` other than `8` is kept. A `conditions` mapping the installer cannot edit safely (flow, empty, anchored, aliased, merge key, duplicate key) refuses the upgrade before anything is activated.
+- The bootstrap holds the kernel and microcode packages (`apt-mark hold`, recorded in `/etc/briqyard/kernel-holds`) on every run, after waiting up to ten minutes for a running unattended-upgrades transaction (#292, ADR 0154). A host gets the hold at this `host upgrade`. A kernel already installed and not yet booted is not held back: the bootstrap warns, and booting it is a planned drain, reboot, `KERNEL_ONLY=hold` and reseal. `KERNEL_ONLY=list|hold|upgrade` is the operator entry point for a planned kernel or microcode move.
+- Volume lineages (#290, ADR 0153): a data volume can start from a lineage (`volume.from`) and be published into it on destroy (`DELETE /v1/machines/{id}?publish=`), with `GET`/`DELETE /v1/lineages` and the `briqyard lineage` CLI. A host advertises `volume_lineage_v1`. The fleet's `placement.volume_lineages` ships **off**, so stored admissions never name a lineage a rolled-back host cannot read. Callers that send neither `from` nor `publish` see no change, and an older daemon ignores the new `VolumeSpec` fields.
+- The pool alert's summary now names the host's `conditions.disk_free_pct`. Reprovision `hack/monitoring/grafana/alerting.yaml` to pick up the wording.
+- The init digest is unchanged since 0.2.19. `briqyard-init` depends on `briqyard-api`, which gained the lineage types, but the x86_64 musl init built at v0.2.19 and at this release with the same toolchain and commit string is byte-identical. Before publishing, confirm both `briqyard-init-linux-<arch>` lines of the candidate's `SHA256SUMS` against 0.2.19's. Seeds are still sealed again for the root size (first note).
+- No change to an existing wire format. Roll the fleet and every host in the usual order.
+
+### Documentation
+
+- volume lineages, a data disk later machines start from (#288) ([a4cfbfc2](https://github.com/briq-cloud/briqyard/commit/a4cfbfc2fc7901ff4f68fb4ff14c0365305f3dc0))
+
+
+### Features
+
+- volume lineages (ADR 0153) (#290) ([36d4c66c](https://github.com/briq-cloud/briqyard/commit/36d4c66cb340c119b236e5014f5f69d80e050845))
+
+- a new host gets a 20 GB root and a pool guard at 80 % (#287) ([ccb4ae4f](https://github.com/briq-cloud/briqyard/commit/ccb4ae4fdfba2e33ee1a6023ba9300267f926d39))
+
+
+### Fixes
+
+- hold the host kernel in the bootstrap (ADR 0154) (#292) ([5e2a2b73](https://github.com/briq-cloud/briqyard/commit/5e2a2b7395819bc412f89f5e141f757ebf6b7cd8))
+
+- timing scripts no longer use date with a sub-second width (#293) ([d1163b36](https://github.com/briq-cloud/briqyard/commit/d1163b361a5353c0a667b5bb8b1ea78f730dec2d))
+
+
+### Maintenance
+
+- compare the rolled-back configuration with the retained one after the disk defaults (#298) ([d0c1bab9](https://github.com/briq-cloud/briqyard/commit/d0c1bab9cd53bfb10c931162a3da338c827b04c3))
+
+## 0.2.19 — 2026-11-30
+
+### Upgrade notes
+
+- Exec on a machine whose guest floods its disk waits out a slow vsock handshake instead of failing: `guestc::dial` waits up to 15 s (was 5 s) for the `OK` on its one connection, and the machine dispatch routes (exec, session, ping, and the `/files/...` stream and its capability ping) are bounded at 20 s per step (was 10 s); the exec stream route pings for the capability first and then dispatches, each step bounded at 20 s, so it can take up to about 40 s (was about 20 s). A silent handshake reports its own error (#284, ADR 0152; validation on real hosts is pending). Resets before the `OK` are still retried, and nothing is written before it, so a request is never sent twice.
+- Scoped and guarded execution keep their 10 s bounds; their handshake is now cut at 10 s instead of 5 s. Control exchanges (freeze, thaw, sync, destination control) stay at 10 s. The probe kill path bounds its guest shutdown at 5 s, so it does not hold the machine lock longer.
+- Pings with no outer bound (assigned-run settle, adoption, bind, template sealing and template start) now wait up to 15 s per handshake attempt for a silent handshake instead of 5 s. A reset is retried, up to four attempts in all, each with its own wait, so a stalled guest's worst case for those steps goes from about 20 s to about 60 s.
+- API clients that bound a synchronous exec at command timeout + 15 s must allow more than 20 s beyond the command timeout; briq's provider margin is raised with this release (ADR 0152).
+- Daemon-only change: the fleet, the CLI, the bootstrap and `briqyard-api` are unchanged since 0.2.18. Guest-init code, its dependencies' code and the toolchain are unchanged; confirm the candidate init checksum against 0.2.18 before reusing existing seeds.
+- No wire format change. Roll the fleet and every host in the usual order.
+
+### Fixes
+
+- wait out a slow vsock handshake under guest disk load (#284) ([0a276dac](https://github.com/briq-cloud/briqyard/commit/0a276dac811dcd0985e349a8bd4f51e0c648dc4e))
+
+## 0.2.18 — 2026-11-30
+
+### Upgrade notes
+
+- Machines no longer get a `cpu.max` ceiling. The jailer sets only `cpu.weight` (millis / 10, at least 1): a machine can use idle CPU above its reservation, and a busy host still shares CPU by reservation (#281, ADR 0150). Placement, admission and quotas still count `cpu_millis`, now documented as a reservation. A running machine keeps its old `cpu.max` until its next start. No API or wire field changes, only descriptions.
+- Install and activate run a new `cpu_performance` step in `host_provision`. It turns boost on (`cpufreq/boost=1` on AMD, `intel_pstate/no_turbo=0` on Intel), sets every cpufreq policy to the `performance` governor, writes `/etc/tmpfiles.d/briqyard-cpu.conf` so every boot applies both again, and prints what it applied. The policy is host-wide and applies at install, before activation, so machines still on the old runtime run under it too. A setting the kernel refuses prints a warning and the install goes on: amd-pstate refuses boost for the whole boot when the firmware started with `HWCR.CpbDis` set; such a host needs Core Performance Boost enabled in firmware and a drained reboot (OPERATIONS.md). Record each host's output when it activates.
+- The fleet writes the churn of creates and deletes (namespaces, pins, machines, endpoints, versions and floor, replay routes, admissions, each host's namespace list) to the registry backup at most every ten minutes. Host identity, tokens, TLS pins, pool keys and state, retired keys, join tokens and namespace moves are still written at once; telemetry alone still waits an hour (#282, ADR 0151). Expect about 144 versions a day instead of about 1,430. This slows version growth but does not stop it: if the bucket's non-current expiry rule is not expiring (ADR 0151), prune old versions with the owner key and check the lifecycle rule.
+- A restore from the newest object can miss up to ten minutes of create/delete state. `briqyard-fleet restore` now raises `namespace_version_floor` a million past every version it reads, and the runbook says to let every host report before admitting creates.
+- New metrics `briqyard_fleet_registry_backup_latest_puts_total` and `briqyard_fleet_registry_backup_latest_put_bytes_total`, and two warnings: "Registry backup writing too fast" and "Registry backup failing". The warnings fire only once `hack/monitoring/grafana/alerting.yaml` is provisioned to Grafana.
+- The CLI's machine view says `CPU reserved` where it said `CPU limit`.
+- Guest-init code, its dependencies' code and the toolchain are unchanged since 0.2.17 (comment-only edits in briqyard-api). Confirm the candidate init checksum against 0.2.17 before reusing existing seeds.
+- No wire format change. Roll the fleet and every host in the usual order.
+
+### Fixes
+
+- write the churn of creates and deletes to the registry backup every ten minutes (#282) ([f01bbd1a](https://github.com/briq-cloud/briqyard/commit/f01bbd1ae65cb66f4e835602ce30f6b5909451c9))
+
+
+### Performance
+
+- CPU burst without cpu.max; hosts boost at the performance governor (#281) ([c8542156](https://github.com/briq-cloud/briqyard/commit/c8542156e828dd1f906cfe9ed0d95e1681fdcf4f))
+
+## 0.2.17 — 2026-11-27
+
+### Upgrade notes
+
+- The authority now retires operation, delegation, protection and allocation evidence 1 h after its last expiry. Registration, ownership, invalidation, revocation and discovery intents, and the `ownership:*` and `delegation:*` highwater entries, retire once the host's registration generation has moved past them; `registration:*` highwater stays (#278, ADR 0149). The journal stays format v1, and the 0.2.11, 0.2.14 and 0.2.16 readers open a retired journal (tested against their sources).
+- Nothing is swept at open. A journal that is already full recovers at the host's first registration at the next generation after the upgrade, with no hand edits.
+- New signals with target `execution_journal`: WARN `execution journal near capacity after retirement` at 75 % or more after an authority action, and ERROR `execution journal full` when an installation is refused. Residue within one registration generation is reclaimed only by the control plane's registration rollover (OPERATIONS.md).
+- The sealed v3.1 primitives (#275) add only refusal-only `briqyardd sealed-guard` and `sealed-custodian` commands; ordinary behavior is unchanged and nothing activates sealed execution.
+- Guest-init source and toolchain are unchanged. Confirm the candidate init checksum against 0.2.16 before reusing existing seeds.
+- No wire format change. Roll the fleet and every host in the usual order.
+
+### Features
+
+- add sealed v3.1 native primitives (#275) ([72ad4d93](https://github.com/briq-cloud/briqyard/commit/72ad4d93a2f3a00b133a0c0c54e627839e58d876))
+
+
+### Fixes
+
+- retire authority journal evidence by expiry and registration generation (#278) ([804ee402](https://github.com/briq-cloud/briqyard/commit/804ee4024063b37720b3f8e1c6e3e1726e0ff60c))
+
+
+### Maintenance
+
+- sample the gate every 20 ms across the daemon kill (#279) ([7fb82413](https://github.com/briq-cloud/briqyard/commit/7fb82413d669286ae597e6aad5150c8dad39cef3))
+
+## 0.2.16 — 2026-11-23
+
+### Upgrade notes
+
+- The authority now compacts fully acknowledged, expired raw credentials on qualified writes, which keeps journal headroom (#274). The on-disk journal stays format v1, and its read-only projection is `authority journal-project`. 0.2.14 and 0.2.15 binaries still read a compacted journal, but they don't maintain headroom.
+- Cold-born loaded-policy admission for hostname allowlists (#272) is available only where the deployment opts into gateway policy; otherwise behavior is unchanged.
+- Guest-init source, dependencies and toolchain are unchanged. Confirm the candidate init checksum against 0.2.15 before reusing existing seeds.
+- No wire format change. Roll the fleet and every host in the usual order.
+
+### Features
+
+- cold-born loaded-policy admission for hostname allowlists (#272) ([caec5d3e](https://github.com/briq-cloud/briqyard/commit/caec5d3e852a8b163c173b827b88091ffcec76e8))
+
+- compact expired authority credentials (#274) ([e7e39ab9](https://github.com/briq-cloud/briqyard/commit/e7e39ab9ca7fd37954867c36a1e8de8df26ed27b))
+
+
+### Fixes
+
+- qualify candidate seals before restoring source authority (#269) ([ee3a1900](https://github.com/briq-cloud/briqyard/commit/ee3a19007078c0ffb3d2b913068e40acf3fbc4c4))
+
+
+### Maintenance
+
+- qualify requests during fleet-first native upgrades (#262) ([13ec930b](https://github.com/briq-cloud/briqyard/commit/13ec930b5fa5be8c1799aed8ecaf0cba75fa0a7f))
+
+- cover single-host mixed-version traffic and admission (#263) ([2d481037](https://github.com/briq-cloud/briqyard/commit/2d4810372d9a7e7e8c69df491d3ac3115e393439))
+
+- qualify two-host fleet-first mixed routing (#264) ([64d69178](https://github.com/briq-cloud/briqyard/commit/64d69178f36509738047ef991139b5934e6e6682))
+
+- qualify nested guests in exact-artifact mixed upgrades (#265) ([ee39f0ac](https://github.com/briq-cloud/briqyard/commit/ee39f0acce22669c1dad4e927cec561bf16c6f8e))
+
+- qualify independent mixed-version admission charges (#266) ([19993b90](https://github.com/briq-cloud/briqyard/commit/19993b909b5cb332bc51f7f26be6e6dbaa7d4b56))
+
+- qualify physical admission in mixed-version upgrades (#268) ([3baf0398](https://github.com/briq-cloud/briqyard/commit/3baf03986c39720cc05e403ddf0e957f4b9974c4))
+
+- qualify mixed-version standalone authority (#267) ([6c47105d](https://github.com/briq-cloud/briqyard/commit/6c47105d46a8276a2b80c3fe72434f2f636fbb97))
+
+- verify mixed admission dispatch resources (#270) ([713eadd7](https://github.com/briq-cloud/briqyard/commit/713eadd7525fe31d1876c39c6b224ee00a72382c))
+
+- select a subset of suites on dispatch (#273) ([91cafe8f](https://github.com/briq-cloud/briqyard/commit/91cafe8fa0498fbffd124f950e0ef84e134812de))
+
 ## 0.2.15 — 2026-11-16
 
 ### Upgrade notes

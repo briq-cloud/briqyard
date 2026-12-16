@@ -596,11 +596,11 @@ fn the_jailer_is_told_the_cgroup_parent_and_the_limits() {
             CGROUP_PARENT,
             "--new-pid-ns",
             "--cgroup",
-            "cpu.max=200000 100000",
-            "--cgroup",
             "cpu.weight=200",
             "--cgroup",
             "memory.max=805306368",
+            "--cgroup",
+            "memory.high=738197504",
             "--cgroup",
             "memory.oom.group=1",
             "--cgroup",
@@ -615,6 +615,50 @@ fn the_jailer_is_told_the_cgroup_parent_and_the_limits() {
     };
     let args = jailer_args(&free, "m_abc123", Path::new("/fc"));
     assert!(!args.iter().any(|a| a == "--cgroup"), "{args:?}");
+}
+
+#[test]
+fn every_guest_size_reclaims_before_its_hard_ceiling() {
+    for guest_mb in [
+        128, 256, 384, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144,
+    ] {
+        let jail = Jail {
+            jailer: "/jailer".into(),
+            base: "/jail".into(),
+            uid: 100_002,
+            gid: 100_002,
+            cpu_millis: 0,
+            memory_mb: guest_mb + 256,
+        };
+        let args: Vec<String> = jailer_args(&jail, "m_owned", Path::new("/firecracker"))
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let limits: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--cgroup")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            limits,
+            [
+                format!("memory.max={}", (guest_mb as u64 + 256) << 20),
+                format!("memory.high={}", (guest_mb as u64 + 192) << 20),
+                "memory.oom.group=1".into(),
+                "memory.swap.max=0".into(),
+            ],
+            "guest MiB: {guest_mb}"
+        );
+    }
+}
+
+#[test]
+fn a_ceiling_without_room_for_the_band_gets_no_high() {
+    assert_eq!(memory::high_mb(0), None);
+    assert_eq!(memory::high_mb(63), None);
+    assert_eq!(memory::high_mb(64), None);
+    assert_eq!(memory::high_mb(65), Some(1));
+    assert_eq!(memory::high_mb(384), Some(320));
 }
 
 #[test]
@@ -787,24 +831,31 @@ fn firecracker_logs_warnings_to_its_own_pipe_after_the_one_separator_the_jailer_
 }
 
 #[test]
-fn fractional_cpu_quota_respects_kernel_granularity() {
-    assert_eq!(cpu_quota(250), (25000, 100000));
-    assert_eq!(cpu_quota(1), (1000, 1000000));
-    assert_eq!(cpu_quota(10), (1000, 100000));
-    let jail = Jail {
-        jailer: "jailer".into(),
-        base: "/tmp/jail".into(),
-        uid: 1,
-        gid: 1,
-        cpu_millis: 250,
-        memory_mb: 128,
-    };
-    let args: Vec<_> = jailer_args(&jail, "m_abc123", Path::new("firecracker"))
-        .into_iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    assert!(args.iter().any(|a| a == "cpu.max=25000 100000"));
-    assert!(args.iter().any(|a| a == "cpu.weight=25"));
+fn cpu_has_a_weight_by_size_and_no_ceiling() {
+    for (millis, weight) in [
+        (250, "cpu.weight=25"),
+        (1, "cpu.weight=1"),
+        (4000, "cpu.weight=400"),
+    ] {
+        let jail = Jail {
+            jailer: "jailer".into(),
+            base: "/tmp/jail".into(),
+            uid: 1,
+            gid: 1,
+            cpu_millis: millis,
+            memory_mb: 128,
+        };
+        let args: Vec<_> = jailer_args(&jail, "m_abc123", Path::new("firecracker"))
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == weight), "{millis}m: {args:?}");
+        // Idle CPU above the size is the machine's to use (ADR 0150).
+        assert!(
+            !args.iter().any(|a| a.starts_with("cpu.max")),
+            "{millis}m: {args:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 # ADR 0142: DNS queries stay in their source namespace
 
-2026-11-17 · Status: accepted
+2026-11-17 · Status: accepted · Rebased on the open-source registry 2026-12-16
 
 ## Context
 
@@ -24,9 +24,12 @@ and address shape, not allocation or live membership. A guest cannot claim a dif
 to pass this check because its TAP has an address and MAC pin. Trusted host-origin traffic is
 not authenticated by this check.
 
-**Do not use published names as an admission registry.** Discovery publication can be withheld
-during assignment or clone activation. A valid source need not have a published name to use
-its own resolver. No second ownership map or lifecycle hook is added.
+**Check the range, not the registry.** Since the open-source registry (a lookup is forwarded
+only for a source registered open), a foreign source is never forwarded. But `<name>.internal`
+is still answered for any source, because a machine of the namespace that is not registered
+yet (a start, an activation) must resolve its peers. The range check is what keeps another
+namespace from reading this one's names. It is evaluated first, before the registry and the
+name tables, and it adds no ownership map or lifecycle hook.
 
 ## Consequences
 

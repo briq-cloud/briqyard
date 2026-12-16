@@ -46,6 +46,11 @@
 # BRIQYARD_KEY_FILE (/etc/briqyard/pool.key, 0600). Swap is turned off for good: guest memory
 # paged out would reach a disk in clear.
 #
+# The host's kernel and microcode packages are held (ADR 0154): a memory template is refused under
+# another host kernel or microcode. KERNEL_ONLY=list prints them, hold holds them again, and
+# upgrade moves them to the newest, then holds them again; it changes nothing else and does not
+# reboot (OPERATIONS.md, A host kernel change).
+#
 # BRIQYARD_RUNTIME_CLASSES=nested (x86_64, with BRIQYARD_RELEASE; set it on every run) makes the
 # host serve the `nested` runtime class (ADR 0088): the release's kernel and modules go to
 # /var/lib/briqyard/classes/nested, the class is written into the config, and KVM keeps `nested`
@@ -67,6 +72,7 @@ WIREGUARD_PEERS_SET=${WIREGUARD_PEERS+set}
 WIREGUARD_PEERS=${WIREGUARD_PEERS:-}
 WIREGUARD_PORT=${WIREGUARD_PORT:-51820}
 WIREGUARD_ONLY=${WIREGUARD_ONLY:-}
+KERNEL_ONLY=${KERNEL_ONLY:-}
 FLEET_ADDRESS=${FLEET_ADDRESS:-}
 if [ -n "$PRIVATE_ADDRESS" ]; then LISTEN=${LISTEN:-${PRIVATE_ADDRESS%/*}:7420}; else LISTEN=${LISTEN:-0.0.0.0:7420}; fi
 ALLOWED_CLIENTS=${ALLOWED_CLIENTS:-}
@@ -354,6 +360,213 @@ fetch() {
   mv "$tmp" "$dest"
 }
 
+# A memory template records the host kernel it was sealed under (the boot identity's
+# `host_kernel`) and the CPU's microcode (its fingerprint), and a clone from it is refused when
+# either differs (ADR 0154). A kernel or a microcode package installed by an update, and booted
+# at the next reboot, would refuse every template on the host. So the packages that move either
+# are held, and changing them is a step the operator takes (OPERATIONS.md, A host kernel
+# change). A hold lives in dpkg's state: apt, apt-get and unattended-upgrades all leave a held
+# package alone, and the other updates (firmware, libraries) still land. The hold keeps these
+# packages where they are; it does not make a reboot safe (firmware can change the microcode,
+# and the VMM and guest kernel digests are in the identity too).
+#
+# `kernel_packages RELEASE` prints the installed packages that select a kernel or microcode, one
+# per line: the `linux-` packages that depend on a versioned kernel package (`linux-image-<release>`,
+# `linux-image-unsigned-`, `linux-modules-`, `linux-modules-extra-` or `linux-headers-`), directly or
+# through another one of them, whatever their flavour or name (`linux-generic`, `linux-image-virtual`
+# that depends on a `-generic` image, `-hwe-`, `-edge`); the running release's own packages of
+# those kinds; and the microcode packages. A package that merely builds against the kernel
+# (`zfs-dkms`) is not one. It is the only list: the hold, KERNEL_ONLY=list and KERNEL_ONLY=upgrade
+# all read it.
+kernel_packages() {
+  local installed
+  installed=$(dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Depends}\n') || fail "dpkg-query cannot list the installed packages"
+  awk -F'\t' -v release="$1" '
+    function versioned(name) { return name ~ /^linux-(image|image-unsigned|modules|modules-extra|headers)-[0-9]/ }
+    $1 != "installed" { next }
+    $2 == "intel-microcode" || $2 == "amd64-microcode" { out[$2] = 1; next }
+    versioned($2) {
+      if ($2 == ("linux-image-" release) || $2 == ("linux-image-unsigned-" release) || $2 == ("linux-modules-" release) ||
+          $2 == ("linux-modules-extra-" release) || $2 == ("linux-headers-" release)) out[$2] = 1
+      next
+    }
+    $2 ~ /^linux-/ {
+      deps = $3
+      gsub(/\([^)]*\)/, "", deps)
+      gsub(/[,|]/, " ", deps)
+      gsub(/:[a-z0-9]+/, "", deps)
+      meta[$2] = deps
+    }
+    END {
+      do {
+        changed = 0
+        for (name in meta) {
+          if (name in chosen) continue
+          n = split(meta[name], words, " ")
+          for (i = 1; i <= n; i++) if (versioned(words[i]) || (words[i] in chosen)) { chosen[name] = 1; changed = 1; break }
+        }
+      } while (changed)
+      for (name in chosen) out[name] = 1
+      for (name in out) print name
+    }' <<< "$installed" | sort
+}
+
+# An update already running planned its transaction before any hold, and would install a kernel
+# through it: wait for the unattended-upgrades run (apt-daily-upgrade.service) to end. One that
+# starts after this check reads the holds; one that starts in between is not prevented, and the
+# pending-kernel warning at the end of a run is what detects it.
+kernel_wait_updater() {
+  local i state
+  for i in $(seq 1 120); do
+    state=$(systemctl show --value --property=ActiveState apt-daily-upgrade.service) || fail "systemctl cannot read apt-daily-upgrade.service"
+    case $state in
+      activating|active|reloading) sleep 5 ;;
+      *) return 0 ;;
+    esac
+  done
+  fail "apt-daily-upgrade.service is still running after 10 minutes: its update may install a kernel. Run this again once it has ended"
+}
+
+# Holds them, and checks that each one is held. Holding a held package changes nothing. The
+# names this run or an earlier one held are kept in KERNEL_HOLDS: the next run releases the ones
+# it no longer selects (the packages of the release that ran before), so old kernels can be
+# removed. A package held before the bootstrap came, by the operator, is not recorded and never
+# released; one the operator holds after it was recorded looks like ours, and is kept by deleting
+# its line from KERNEL_HOLDS.
+KERNEL_HOLDS=/etc/briqyard/kernel-holds
+kernel_theirs=""
+kernel_hold() {
+  local packages before held name stale="" owned=""
+  kernel_wait_updater
+  packages=$(kernel_packages "$1") || exit 1
+  if [ -z "$packages" ]; then
+    echo "   no kernel package to hold: nothing here installs a newer kernel"
+    return 0
+  fi
+  before=$(apt-mark showhold) || fail "apt-mark showhold failed"
+  apt-mark hold $packages >/dev/null || fail "apt-mark hold failed"
+  held=$(apt-mark showhold) || fail "apt-mark showhold failed"
+  for name in $packages; do
+    grep -qx "$name" <<< "$held" || fail "$name is not held after apt-mark hold"
+  done
+  # Ours: held by an earlier run, or not held until now. One the operator held first stays theirs,
+  # an upgrade that unholds and holds it again included (kernel_theirs remembers it).
+  for name in $packages; do
+    if grep -qx "$name" <<< "$before" && ! { [ -e "$KERNEL_HOLDS" ] && grep -qxF "$name" "$KERNEL_HOLDS"; }; then
+      kernel_theirs+=" $name"
+    fi
+    case "$kernel_theirs " in *" $name "*) ;; *) owned+="$name"$'\n' ;; esac
+  done
+  if [ -e "$KERNEL_HOLDS" ]; then
+    stale=$(grep -vxF -f <(echo "$packages") "$KERNEL_HOLDS" || true)
+    [ -z "$stale" ] || apt-mark unhold $stale >/dev/null || fail "apt-mark unhold failed"
+  fi
+  mkdir -p "$(dirname "$KERNEL_HOLDS")"
+  printf '%s' "$owned" > "$KERNEL_HOLDS.new"
+  mv -f "$KERNEL_HOLDS.new" "$KERNEL_HOLDS"
+  echo "   held at $1: $(echo $packages)"
+  [ -z "$stale" ] || echo "   released the holds this host no longer needs: $(echo $stale)"
+}
+
+# The kernel the next reboot boots: the highest one installed in `$1`, the directory of kernels.
+kernel_next() {
+  local files
+  files=$(ls "$1") || fail "cannot read $1"
+  { sed -n 's/^vmlinuz-//p' <<< "$files" | grep -v '\.signed$' | sort -V | tail -n1; } || true
+}
+
+# Warns when the next reboot boots another kernel than the running one `$1`.
+kernel_pending() {
+  local next
+  next=$(kernel_next "$2") || exit 1
+  [ -z "$next" ] || [ "$next" = "$1" ] || echo "   warning: kernel $next is installed and the next reboot boots it: every memory template sealed under $1 would be refused. Boot it as a planned step (OPERATIONS.md, A host kernel change)"
+}
+
+# KERNEL_ONLY, on a host already installed: `list` prints kernel_packages (and what is running
+# and booted next on stderr); `hold` holds them, and releases the holds of the release that ran
+# before (KERNEL_HOLDS); `upgrade` lets them move (unholds, installs them by name, newest) and
+# holds them again whatever happens, a failure included. `$1` is the mode, `$2` the running
+# release, `$3` the directory of kernels.
+kernel_only() {
+  local packages next
+  kernel_release=$2
+  case $1 in
+    list)
+      next=$(kernel_next "$3") || exit 1
+      kernel_packages "$2"
+      echo "running $2, next boot $next" >&2
+      ;;
+    hold)
+      kernel_hold "$2"
+      kernel_pending "$2" "$3"
+      ;;
+    upgrade)
+      packages=$(kernel_packages "$2") || exit 1
+      [ -n "$packages" ] || fail "no kernel package is installed: nothing to upgrade"
+      kernel_hold "$2"
+      trap 'kernel_hold "$kernel_release"' EXIT
+      apt-mark unhold $packages >/dev/null || fail "apt-mark unhold failed"
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq $packages >/dev/null
+      kernel_hold "$2"
+      trap - EXIT
+      next=$(kernel_next "$3") || exit 1
+      echo "   running $2, the next reboot boots $next"
+      ;;
+    *) fail "KERNEL_ONLY=$1: list, hold or upgrade" ;;
+  esac
+}
+if [ -n "$KERNEL_ONLY" ]; then
+  case $KERNEL_ONLY in
+    hold|upgrade)
+      runtime_install_lock /etc/briqyard
+      [ ! -e /etc/briqyard/prepared-upgrade ] && [ ! -L /etc/briqyard/prepared-upgrade ] || fail "prepared upgrade owns host mutation"
+      ;;
+  esac
+  kernel_only "$KERNEL_ONLY" "$(uname -r)" /boot
+  exit 0
+fi
+# Each core boosts, and every policy runs the performance governor (ADR 0150): a briq's vCPU is a
+# host thread, so the host's frequency policy is its speed. A tmpfiles rule sets both again at
+# every boot. A setting the host refuses is a warning, never a failed install: amd-pstate refuses
+# boost for the whole boot when the firmware started with it disabled (HWCR.CpbDis), and only the
+# firmware can change that. `$1` is the sysfs root, `$2` the rule file; a host without cpufreq
+# gets no rule.
+cpu_performance() {
+  local sys=$1 conf=$2 rules="" policy boost=n/a governor=n/a
+  local knob=$sys/devices/system/cpu/cpufreq/boost turbo=$sys/devices/system/cpu/intel_pstate/no_turbo
+  if [ -e "$knob" ]; then
+    { echo 1 > "$knob"; } 2>/dev/null || true
+    if [ "$(cat "$knob" 2>/dev/null)" = 1 ]; then boost=on; else
+      boost=off
+      echo "   warning: the kernel refuses boost (firmware started with Core Performance Boost off): enable it in the firmware, then reboot"
+    fi
+    rules+="w /sys/devices/system/cpu/cpufreq/boost - - - - 1"$'\n'
+  fi
+  if [ -e "$turbo" ]; then
+    { echo 0 > "$turbo"; } 2>/dev/null || true
+    if [ "$(cat "$turbo" 2>/dev/null)" = 0 ]; then [ "$boost" = off ] || boost=on; else
+      boost=off
+      echo "   warning: the kernel refuses turbo: enable Turbo Boost in the firmware, then reboot"
+    fi
+    rules+="w /sys/devices/system/cpu/intel_pstate/no_turbo - - - - 0"$'\n'
+  fi
+  for policy in "$sys"/devices/system/cpu/cpufreq/policy*/scaling_governor; do
+    [ -e "$policy" ] || continue
+    { echo performance > "$policy"; } 2>/dev/null || true
+    if [ "$(cat "$policy" 2>/dev/null)" = performance ]; then
+      [ "$governor" = mixed ] || governor=performance
+    else
+      governor=mixed
+      echo "   warning: $policy refuses the performance governor"
+    fi
+    [[ "$rules" = *scaling_governor* ]] || rules+="w /sys/devices/system/cpu/cpufreq/policy*/scaling_governor - - - - performance"$'\n'
+  done
+  mkdir -p "$(dirname "$conf")"
+  if [ -n "$rules" ]; then printf '%s' "$rules" > "$conf"; else rm -f "$conf"; fi
+  echo "   boost $boost, governor $governor"
+}
+
 host_provision() {
 # Read-only safety checks before maintenance which could reclaim host memory.
 # Memory ancestor policy preflight.
@@ -378,7 +591,7 @@ done
   probe=/sys/fs/cgroup/briqyard-memory-check-$$
   mkdir "$probe" || fail "cannot verify memory cgroup controls"
   trap 'rmdir "$probe" 2>/dev/null || true' EXIT
-  for control in memory.max memory.oom.group memory.swap.max memory.events.local; do
+  for control in memory.max memory.high memory.oom.group memory.swap.max memory.events.local; do
     [ -e "$probe/$control" ] || fail "missing memory cgroup control: $control"
   done
 )
@@ -396,6 +609,9 @@ $nrconf{override_rc}{qr(^briqyardd\.service$)} = 0;
 $nrconf{override_rc}{qr(^briqyard-fleet\.service$)} = 0;
 EOF
 echo "   needrestart leaves briqyardd and briqyard-fleet running"
+echo "== kernel"
+kernel_hold "$(uname -r)"
+kernel_pending "$(uname -r)" /boot
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq zfsutils-linux nftables conntrack e2fsprogs gdisk curl jq ca-certificates python3 python3-yaml >/dev/null
@@ -490,6 +706,9 @@ if [ -e /sys/kernel/mm/ksm/run ]; then
   mkdir -p /etc/tmpfiles.d
   echo 'w /sys/kernel/mm/ksm/run - - - - 0' > /etc/tmpfiles.d/briqyard-memory.conf
 fi
+
+echo "== cpu performance"
+cpu_performance /sys /etc/tmpfiles.d/briqyard-cpu.conf
 
 echo "== no crash dumps"
 # A kernel crash dump is the whole memory, guests' included, written to /var/crash in clear.
@@ -901,6 +1120,199 @@ Path(path).write_bytes(text.encode("utf-8"))
 PYCLASS
 }
 
+# One-time migration of the disk defaults (ADR 0155) in a candidate configuration: `root_disk_gb`
+# becomes 20 when absent or 8, and `conditions.disk_free_pct` 20 when absent. Any other value is the
+# operator's and stays. Nothing else changes; a shape it cannot edit safely is refused.
+runtime_disk_defaults() {
+  python3 - "$1" <<'PYDISK'
+from pathlib import Path
+import sys
+import yaml
+
+path = Path(sys.argv[1])
+text = path.read_bytes().decode("utf-8")
+try:
+    config = yaml.compose(text)
+    tokens = list(yaml.scan(text))
+except yaml.YAMLError:
+    raise SystemExit("cannot parse runtime configuration") from None
+if not isinstance(config, yaml.MappingNode) or config.flow_style:
+    raise SystemExit("disk defaults require a block configuration mapping")
+found = {}
+for key, value in config.value:
+    if not isinstance(key, yaml.ScalarNode):
+        raise SystemExit("runtime configuration has a complex mapping key")
+    if key.value == "<<":
+        raise SystemExit("disk defaults cannot be applied through a root merge")
+    if key.value in ("root_disk_gb", "conditions"):
+        if key.value in found:
+            raise SystemExit("duplicate " + key.value + " in configuration")
+        found[key.value] = (key, value)
+edits = []
+appended = ""
+if "root_disk_gb" not in found:
+    appended += "root_disk_gb: 20\n"
+else:
+    key, value = found["root_disk_gb"]
+    start, end = value.start_mark.index, value.end_mark.index
+    if isinstance(value, yaml.ScalarNode) and value.style is None and value.value == "8":
+        if start <= key.end_mark.index or text[start:end] != "8":
+            raise SystemExit("root_disk_gb is anchored or aliased: edit it by hand")
+        edits.append((start, end, "20"))
+if "conditions" not in found:
+    appended += "conditions:\n  disk_free_pct: 20\n"
+else:
+    key, value = found["conditions"]
+    if not isinstance(value, yaml.MappingNode) or value.flow_style or value.start_mark.index <= key.end_mark.index:
+        raise SystemExit("conditions must be a block mapping to receive disk_free_pct: edit it by hand")
+    names = []
+    for name, _ in value.value:
+        if not isinstance(name, yaml.ScalarNode) or name.value == "<<":
+            raise SystemExit("conditions has a merge or a complex key: edit disk_free_pct by hand")
+        names.append(name.value)
+    first = value.value[0][0].start_mark
+    if any(isinstance(t, (yaml.AnchorToken, yaml.AliasToken)) and key.end_mark.index <= t.start_mark.index < first.index
+           for t in tokens):
+        raise SystemExit("conditions is anchored or aliased: edit disk_free_pct by hand")
+    if "disk_free_pct" not in names:
+        line = first.index - first.column
+        edits.append((line, line, " " * first.column + "disk_free_pct: 20\n"))
+if appended:
+    end = next((t.start_mark.index for t in tokens if isinstance(t, yaml.DocumentEndToken)), len(text))
+    edits.append((end, end, ("" if end == 0 or text[end - 1] == "\n" else "\n") + appended))
+for start, end, replacement in sorted(edits, reverse=True):
+    text = text[:start] + replacement + text[end:]
+try:
+    yaml.compose(text)
+except yaml.YAMLError:
+    raise SystemExit("cannot preserve runtime configuration syntax") from None
+path.write_bytes(text.encode("utf-8"))
+PYDISK
+}
+
+# One-time migration of the init digests (ADR 0172) in a candidate configuration: a value of
+# `templates.init_ready_init_sha256` or of a `templates.sandbox_recipes[*].init_sha256` that equals the
+# digest of the init the host runs now (the file at the candidate's `init:` path, read before
+# runtime_config rewrites it) becomes <new init sha256>. Any other value is not bound to the host's init
+# and stays. The caller passes the digest of the init it installs; equal digests change nothing.
+runtime_init_digests() {
+  python3 - "$1" "$2" <<'PYINIT'
+import hashlib
+from pathlib import Path
+import re
+import sys
+import yaml
+
+path = Path(sys.argv[1])
+new = sys.argv[2]
+if not re.fullmatch(r"[0-9a-f]{64}", new):
+    raise SystemExit("invalid init digest")
+text = path.read_bytes().decode("utf-8")
+try:
+    config = yaml.compose(text)
+    tokens = list(yaml.scan(text))
+except yaml.YAMLError:
+    raise SystemExit("cannot parse runtime configuration") from None
+if not isinstance(config, yaml.MappingNode) or config.flow_style:
+    raise SystemExit("init digests require a block configuration mapping")
+NULL = "tag:yaml.org,2002:null"
+
+
+def entries(node, names, what):
+    found = {}
+    for key, value in node.value:
+        if not isinstance(key, yaml.ScalarNode):
+            raise SystemExit(what + " has a complex mapping key")
+        if key.value == "<<":
+            raise SystemExit("init digests cannot be updated through a merge in " + what)
+        if key.value in names:
+            if key.value in found:
+                raise SystemExit("duplicate " + key.value + " in configuration")
+            found[key.value] = (key, value)
+    return found
+
+
+def unaliased(after, node):
+    # A node that starts before the key or the list it sits under is an alias of an earlier one.
+    if node.start_mark.index < after:
+        raise SystemExit("an init digest is reached through an alias: edit the init digests by hand")
+    return node
+
+
+def mapping(value, what):
+    if isinstance(value, yaml.MappingNode):
+        return value
+    raise SystemExit(what + " must be a mapping")
+
+
+root = entries(config, ("init", "templates"), "runtime configuration")
+targets = []
+seen = set()
+span = (0, 0)
+if "templates" in root:
+    key, templates = root["templates"]
+    if not (isinstance(templates, yaml.ScalarNode) and templates.tag == NULL):
+        span = (key.start_mark.index, templates.end_mark.index)
+        found = entries(mapping(unaliased(key.end_mark.index, templates), "templates"), ("init_ready_init_sha256", "sandbox_recipes"), "templates")
+        if "init_ready_init_sha256" in found:
+            targets.append(found["init_ready_init_sha256"])
+        if "sandbox_recipes" in found:
+            recipes = unaliased(found["sandbox_recipes"][0].end_mark.index, found["sandbox_recipes"][1])
+            if not (isinstance(recipes, yaml.ScalarNode) and recipes.tag == NULL):
+                if not isinstance(recipes, yaml.SequenceNode):
+                    raise SystemExit("sandbox_recipes must be a list")
+                for recipe in recipes.value:
+                    if id(recipe) in seen:
+                        raise SystemExit("a sandbox recipe is aliased: edit the init digests by hand")
+                    seen.add(id(unaliased(recipes.start_mark.index, recipe)))
+                    inner = entries(mapping(recipe, "a sandbox recipe"), ("init_sha256",), "a sandbox recipe")
+                    if "init_sha256" in inner:
+                        targets.append(inner["init_sha256"])
+if targets and any(isinstance(t, (yaml.AnchorToken, yaml.AliasToken)) and span[0] <= t.start_mark.index < span[1]
+                   for t in tokens):
+    # An edit would change every place that shares the anchored text.
+    raise SystemExit("templates holds an anchor or an alias: edit the init digests by hand")
+scalars = []
+for key, value in targets:
+    if not isinstance(value, yaml.ScalarNode) or id(value) in seen or value.start_mark.index < key.end_mark.index:
+        raise SystemExit("an init digest must be an unaliased scalar: edit it by hand")
+    seen.add(id(value))
+    scalars.append((key, value))
+if not scalars:
+    sys.exit(0)
+init = root.get("init")
+try:
+    if init is None or not isinstance(init[1], yaml.ScalarNode):
+        raise ValueError
+    binary = Path(init[1].value)
+    if not binary.is_absolute() or binary.is_symlink() or not binary.is_file():
+        raise ValueError
+    old = hashlib.sha256(binary.read_bytes()).hexdigest()
+except (OSError, ValueError):
+    raise SystemExit("cannot read the init the host runs, so its recipe digests cannot be migrated") from None
+if old == new:
+    sys.exit(0)
+edits = []
+for key, value in scalars:
+    if value.value != old:
+        continue
+    start, end = value.start_mark.index, value.end_mark.index
+    shown = text[start:end]
+    if shown not in (old, "'" + old + "'", '"' + old + '"'):
+        raise SystemExit("an init digest is written in a style that cannot be edited safely: edit it by hand")
+    edits.append((start, end, shown.replace(old, new)))
+if not edits:
+    sys.exit(0)
+for start, end, replacement in sorted(edits, reverse=True):
+    text = text[:start] + replacement + text[end:]
+try:
+    yaml.compose(text)
+except yaml.YAMLError:
+    raise SystemExit("cannot preserve runtime configuration syntax") from None
+path.write_bytes(text.encode("utf-8"))
+PYINIT
+}
+
 runtime_kernel() {
   python3 - "$1" <<'PYKERNEL'
 from pathlib import Path
@@ -1297,7 +1709,9 @@ firecracker: $firecracker
 jailer: $jailer
 kernel: $kernel
 init: $init
-root_disk_gb: 8
+root_disk_gb: 20
+conditions:
+  disk_free_pct: 20
 storage:
   backend: zfs
   pool: $POOL
@@ -1320,7 +1734,11 @@ EOF
   fi
 fi
 # One candidate contains all changed launch paths. Validate it with the staged daemon.
+init_sha256=$(sha256sum "$init" | awk '{print $1}') || fail "cannot hash the init"
+# Before runtime_config: it reads the init the host runs now from the candidate's `init:` path (ADR 0172).
+runtime_init_digests "$candidate" "$init_sha256" || fail "the init digests of the configuration cannot be migrated: nothing activated"
 runtime_config "$candidate" "$firecracker" "$jailer" "$kernel" "$init"
+runtime_disk_defaults "$candidate"
 [ "$NESTED" = 0 ] || runtime_class "$candidate" nested "$class_kernel" "$class_modules" "$class_release" "$class_versions"
 chmod 0600 "$candidate"
 daemon_sha=$(sha256sum "$new/briqyardd" | awk '{print $1}')
@@ -1431,4 +1849,5 @@ activation_pending=0
 systemctl start briqyardd
 sleep 1
 systemctl --no-pager --lines=2 status briqyardd | grep -E "Active|listening" || true
+kernel_pending "$(uname -r)" /boot
 echo "== done: $(/usr/local/bin/briqyardd --version)"

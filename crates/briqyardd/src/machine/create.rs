@@ -98,6 +98,21 @@ impl Manager {
         req: api::CreateMachineRequest,
         role: Option<Role>,
     ) -> Result<(Arc<Entry>, Make), MError> {
+        self.check_cold_born_request(&req, false)?;
+        let template = match (&req.sandbox_seed, &req.fork) {
+            (Some(seed), _) => Some((&seed.machine_id, &seed.snapshot)),
+            (None, Some(fork)) => fork.snapshot.as_ref().map(|s| (&fork.machine_id, s)),
+            (None, None) => None,
+        };
+        // An accepted seed create replays without reading the source, so only a request with no
+        // receipt needs its template verified (ADR 0117), and only while the pass runs.
+        if let Some((source, snapshot)) = template {
+            if self.unverified_template(source, snapshot).is_some()
+                && matches!(templates::sandbox::replay(self, &req), Ok(None))
+            {
+                self.verify_template_now(source, snapshot).await?;
+            }
+        }
         let (exclusive, _warm) = match &req.sandbox_seed {
             Some(seed) => {
                 let (exclusive, held) = self.seed_warm_admission(seed).await;
@@ -169,6 +184,7 @@ impl Manager {
         // A seed create holds both locks exclusively and may take an unbound slot.
         exclusive: bool,
     ) -> Result<(Arc<Entry>, Make), MError> {
+        self.check_cold_born_request(&req, warm_slot.is_some() || unbound_factory)?;
         req.check_sandbox_seed().map_err(invalid)?;
         // The request's turn, to the end of the record: a retry waits for the durable writes,
         // then replays the machine they made.
@@ -192,6 +208,27 @@ impl Manager {
             ));
         }
         check_namespace_id(&req.namespace)?;
+        if req.volume.as_ref().is_some_and(|volume| {
+            volume
+                .from
+                .as_ref()
+                .is_some_and(|from| !api::valid_id(&from.lineage))
+        }) {
+            return Err(invalid("volume.from.lineage is not a valid id"));
+        }
+        if req
+            .volume
+            .as_ref()
+            .is_some_and(|volume| volume.from.is_some())
+            && (req.fork.is_some()
+                || req.restore.is_some()
+                || req.sandbox_seed.is_some()
+                || req.template_build.is_some()
+                || matches!(req.backup, Some(Some(_))))
+        {
+            return Err(invalid("volume.from cannot combine with a fork, restore, seed, template build or backup policy"));
+        }
+
         let requested_class = classes::normalized(&req.runtime_class);
         if !requested_class.is_empty()
             && (req.template_build.is_some() || req.sandbox_seed.is_some() || warm_slot.is_some())
@@ -262,12 +299,16 @@ impl Manager {
             size: req.size,
             runtime_class: requested_class.to_string(),
             volume: req.volume.clone(),
+            volume_from: None,
+            publishing: None,
             ports: req.ports.clone(),
             sleep: sleep_setting(&req.sleep),
             restart,
             probes: req.probes.clone().unwrap_or_default(),
             egress: req.egress.clone().unwrap_or_default(),
+            gateway_policy: req.gateway_policy.clone().filter(|_| role.is_some()),
             limits: req.limits.clone().unwrap_or_default(),
+            egress_tag: None,
             disk_limits: req.disk_limits.clone().unwrap_or_default(),
             metadata: req.metadata.clone(),
             state: state::CREATING.into(),
@@ -314,6 +355,13 @@ impl Manager {
             snapshots: Vec::new(),
             restoring: None,
         };
+        if rec
+            .volume
+            .as_ref()
+            .is_some_and(|volume| volume.from.is_some())
+        {
+            rec.backup = Schedule::default();
+        }
         if let Some(birth) = template_birth {
             let service = birth.is_service();
             rec.template_birth = Some(birth);
@@ -346,6 +394,7 @@ impl Manager {
             let key = self.backup_key(&b, rs).await?;
             let was: Record = serde_json::from_value(backups::spec_of(&b, key.as_deref())?)
                 .map_err(|e| invalid(format!("backup {}: machine record: {e}", b.id)))?;
+            self.check_policy_source(&was)?;
             // The request says what it says; the backup fills the rest.
             inherit_run_config(&mut rec, &was);
             // A restore writes the backup's boot files again; a disk fork keeps the copied disk's.
@@ -403,6 +452,7 @@ impl Manager {
                 other => other,
             })?;
             let sr = s.snapshot();
+            self.check_policy_source(&sr)?;
             rec.runtime_class = classes::inherited(
                 &req.runtime_class,
                 &sr.runtime_class,
@@ -447,12 +497,14 @@ impl Manager {
             src = Some((s, fork.clone()));
         } else if let Some(seed) = &req.sandbox_seed {
             let source = self.own_entry(&seed.machine_id)?;
+            self.check_policy_source(&source.snapshot())?;
             let fork = self.sandbox_clone_spec(&req, &mut rec, &source.snapshot())?;
             src = Some((source, fork));
         } else {
             rec.image = req.image.clone();
         }
         self.served_class(&rec.runtime_class)?;
+        self.check_policy_ownership(rec.is_cold_born(), &rec.egress, &rec.namespace)?;
         if let (true, Some(class)) = (
             req.fork.as_ref().is_some_and(|f| f.snapshot.is_some()),
             self.memory_refusal(&rec),
@@ -478,7 +530,19 @@ impl Manager {
             self.room_on_pool(v.size_gb).await?;
         }
         let t = self.ensure_namespace(&req.namespace).await?;
-        let (e, publication) = self.add_machine(rec, &t)?;
+        // A cold-born machine routed through a gateway is admitted under the namespace's turn,
+        // which a gateway introduction or replacement also holds: what it was checked against is
+        // what the gateway keeps until the machine's record is gone (ADR 0143).
+        let (e, publication) = {
+            let _turn = match rec.egress.mode == api::egress::VIA && rec.is_cold_born() {
+                true => Some(t.lock.lock().await),
+                false => None,
+            };
+            if rec.egress.gateway_policy.is_some() {
+                self.check_egress(&rec.egress, &rec.namespace, &rec.id)?;
+            }
+            self.add_machine(rec, &t)?
+        };
         self.persist_sandbox_assignment(&e)?;
         if let Some(origin) = e.snapshot().clone_origin {
             let reserved = self
@@ -530,10 +594,15 @@ impl Manager {
         }
         self.freeze_sandbox_assignment(&e)?;
         let ip = e.snapshot().ip;
-        let counted = self.inner.net.count(&ip).await.context("usage counters");
+        let counted = match self.inner.net.count(&ip).await {
+            Ok(()) => self.reserve_lineage(&e).await,
+            Err(error) => Err(MError::Other(error.context("usage counters"))),
+        };
         // Written before the answer: a machine the caller was told of survives a restart, and
         // a restart finds it `creating` and fails it (`recover`).
-        if let Err(err) = counted.and_then(|()| self.save_execution_publication(&e)) {
+        if let Err(err) =
+            counted.and_then(|()| self.save_execution_publication(&e).map_err(MError::from))
+        {
             if req.sandbox_seed.is_some() {
                 e.set_state(state::ERROR, |r| {
                     r.error = "sandbox assignment setup failed".into();
@@ -546,14 +615,18 @@ impl Manager {
                 self.finish_execution_mutation(&publication)?;
                 return Ok((e, Make::Existing));
             }
+            if let Err(error) = self.release_lineage_reader(&e.snapshot()).await {
+                tracing::warn!(machine = ip, %error, "lineage reader rollback");
+            }
             self.remove_machine(&e);
             let _ = self.inner.net.uncount(&ip).await;
             let _ = self.inner.store.delete("machines", &e.snapshot().id);
-            return Err(err.into());
+            return Err(err);
         }
         let how = match (restore_from, src) {
             (Some((b, key)), _) => Make::Restore(Box::new(b), key),
             (None, Some((s, fork))) => Make::Fork(s, fork),
+            (None, None) if e.snapshot().volume_from.is_some() => Make::Lineage,
             (None, None) => Make::Image,
         };
         self.finish_execution_mutation(&publication)?;
@@ -623,7 +696,7 @@ impl Manager {
         }
         let reference = e.snapshot().image;
         let image = match how {
-            Make::Image => {
+            Make::Image | Make::Lineage => {
                 let pulling = || {
                     e.note(
                         Ev::normal(reason::PULLING, format!("pulling {reference}"))
@@ -668,7 +741,7 @@ impl Manager {
         let made = match &how {
             Make::Restore(b, key) => self.receive_disks(e, b, key.as_deref()).await,
             Make::Fork(src, fork) => self.make_disks(e, Some(src.as_ref()), Some(fork)).await,
-            Make::Image => self.make_disks(e, None, None).await,
+            Make::Image | Make::Lineage => self.make_disks(e, None, None).await,
             Make::Existing | Make::Assigned => return Ok(()),
         };
         // A fork's or a restore's volume larger than its source's: its disk grows to it (ADR
@@ -705,6 +778,10 @@ impl Manager {
                 .data(json!({ "from": from, "fork": r.fork }))
             }
             Make::Existing | Make::Assigned => return Ok(()),
+            Make::Lineage => Ev::normal(
+                reason::CREATED,
+                "created with a fresh root and its lineage's data disk",
+            ),
             Make::Image => Ev::normal(reason::CREATED, format!("created from {}", r.image))
                 .data(json!({ "image": r.image, "digest": r.image_digest })),
         };
@@ -793,7 +870,7 @@ impl Manager {
     /// Gives the machine an address and registers it, within its namespace's quota (ADR 0025):
     /// a machine and its volume, and when its create starts it its size, which the host's
     /// memory must hold too (ADR 0048). Nothing on disk yet.
-    fn add_machine(
+    pub(super) fn add_machine(
         &self,
         mut rec: Record,
         t: &Namespace,
@@ -814,6 +891,10 @@ impl Manager {
                 t.rec.id
             )));
         }
+        if rec.is_gateway() && rec.gateway_policy.is_some() {
+            self.check_policy_dependents(&machines, &rec.namespace, Some(&rec.id))?;
+        }
+        self.check_policy_ownership_in(&machines, rec.is_cold_born(), &rec.egress, &rec.namespace)?;
         if self
             .inner
             .warm_names
@@ -845,12 +926,12 @@ impl Manager {
                 used.push(r.host_num as u32);
             }
         }
-        let held = self.namespace_use(&machines, &rec.namespace);
-        if let Some(x) = over_quota(
+        if let Some(x) = self.quota_over(
+            &machines,
             &rec.namespace,
-            &t.rec.quota,
-            &held,
+            &api::Size::default(),
             &quota_need(&rec, false),
+            t.rec.quota,
         ) {
             drop(machines);
             let ev = x.event(format!("create of {} refused: {x}", rec.name));
@@ -1030,6 +1111,14 @@ impl Manager {
             .await?;
         }
         if let Some(v) = &r.volume {
+            if let Some(generation) = r
+                .volume_from
+                .as_ref()
+                .and_then(|from| from.generation.as_deref())
+            {
+                self.clone_lineage_volume(&r, generation).await?;
+                return Ok(());
+            }
             let dev = z
                 .create(&r.data_dataset(), (v.size_gb as u64) << 30)
                 .await?;

@@ -37,7 +37,7 @@ pub(super) async fn status(State(st): S) -> Json<serde_json::Value> {
     };
     let (mut machines, mut ready) = (0, 0);
     for h in reg.hosts.values() {
-        if h.state == "ready" {
+        if h.placement_state() == "ready" {
             ready += 1;
             cap.memory_mb += h.capacity.memory_mb;
             cap.cpu_millis = Some(cap.cpu_millis().saturating_add(h.capacity.cpu_millis()));
@@ -50,7 +50,7 @@ pub(super) async fn status(State(st): S) -> Json<serde_json::Value> {
     }
     // The daemon's Status, plus what only a fleet knows.
     Json(serde_json::json!({
-        "version": briqyard_version::VERSION, "host_id": "fleet", "egress_siblings_v1": true, "placement_admission_v1": true, "placement_spill_v1": true,
+        "version": briqyard_version::VERSION, "host_id": "fleet", "egress_siblings_v1": true, "gateway_policy_v1": true, "quota_version_v1": true, "placement_admission_v1": true, "placement_spill_v1": true, "namespace_vacate_v1": true, "volume_lineage_v1": st.cfg.placement.volume_lineages,
         "prepared_upgrade_v1": st.cfg.bootstrap.script.as_os_str().is_empty(),
         "observation": st.observation,
         "capacity": cap, "used": used, "machines": machines, "running": machines,
@@ -386,6 +386,7 @@ pub(super) async fn register_host(
     headers: HeaderMap,
     Json(req): Json<api::RegisterHostRequest>,
 ) -> Result<Response, Refusal> {
+    let observed = std::time::Instant::now();
     let now = Utc::now();
     let caller = Caller::of(&st, info, &headers);
     {
@@ -437,6 +438,7 @@ pub(super) async fn register_host(
             HostRec {
                 egress_siblings_v1: req.egress_siblings_v1,
                 named_memory_fork_v1: req.named_memory_fork_v1,
+                volume_lineage_v1: req.volume_lineage_v1,
                 named_memory_profiles: req.named_memory_profiles,
                 warm_pool_profiles: req.warm_pool_profiles,
                 runtime_classes: req.runtime_classes,
@@ -456,7 +458,11 @@ pub(super) async fn register_host(
                 used: req.used,
                 memory_policy: req.memory_policy,
                 machines: req.machines,
-                namespaces: req.namespaces,
+                retirement_observation: Some(registry::RetirementObservation {
+                    started: observed,
+                    empty: req.machines == 0 && req.namespaces.as_ref().is_some_and(Vec::is_empty),
+                }),
+                namespaces: req.namespaces.unwrap_or_default(),
                 last_seen: now,
                 version: req.version,
                 disk_free_mb: req.disk_free_mb,
@@ -471,7 +477,9 @@ pub(super) async fn register_host(
                 labels: Default::default(),
                 join_token: String::new(),
                 unknown: Default::default(),
+                enrollment: None,
                 holds: Vec::new(),
+                suspect: false,
             },
             now,
         );
@@ -509,6 +517,7 @@ pub(super) async fn set_host_state(
     {
         let mut reg = st.reg.lock().unwrap();
         match reg.hosts.get_mut(id) {
+            Some(h) if h.withdrawn() => return Err(enrollment::held()),
             Some(h) if h.state == "upgrading" || !from(&h.state) => {
                 return Err(err(
                     StatusCode::CONFLICT,
@@ -534,17 +543,7 @@ pub(super) async fn add_host(
     let h = new_added_host(&st.cfg.bootstrap, req, Utc::now())?;
     {
         let mut reg = st.reg.lock().unwrap();
-        if let Some(other) = reg.hosts.values().find(|o| {
-            o.id == h.id
-                || (!o.url.is_empty() && url_host(&o.url) == url_host(&h.url))
-                || (!h.ssh.is_empty() && o.ssh == h.ssh)
-        }) {
-            return Err(err(
-                StatusCode::CONFLICT,
-                "conflict",
-                format!("host {} is already at {}", other.id, url_host(&other.url)),
-            ));
-        }
+        check_new_host(&reg, &h)?;
         reg.hosts.insert(h.id.clone(), h.clone());
     }
     st.save().await.map_err(registry_error)?;
@@ -557,10 +556,26 @@ pub(super) async fn add_host(
     Ok((StatusCode::ACCEPTED, Json(h.to_api())).into_response())
 }
 
+pub(super) fn check_new_host(reg: &Registry, h: &HostRec) -> Result<(), Refusal> {
+    retirement::allow_enrollment(reg, &h.id)?;
+    if let Some(other) = reg.hosts.values().find(|o| {
+        o.id == h.id
+            || (!o.url.is_empty() && url_host(&o.url) == url_host(&h.url))
+            || (!h.ssh.is_empty() && o.ssh == h.ssh)
+    }) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "conflict",
+            format!("host {} is already at {}", other.id, url_host(&other.url)),
+        ));
+    }
+    Ok(())
+}
+
 /// The id a host is given: the one asked for, else `h_` and its address.
 pub(super) fn host_id(asked: String, ip: std::net::Ipv4Addr) -> Result<String, Refusal> {
     let id = if asked.is_empty() {
-        format!("h_{}", ip.to_string().replace(['.', ':'], "-"))
+        api::AddHostRequest::default_id(ip)
     } else {
         asked
     };
@@ -629,6 +644,7 @@ pub(super) fn new_added_host(
         memory_policy: None,
         egress_siblings_v1: false,
         named_memory_fork_v1: false,
+        volume_lineage_v1: false,
         named_memory_profiles: Vec::new(),
         warm_pool_profiles: Vec::new(),
         runtime_classes: Vec::new(),
@@ -649,6 +665,7 @@ pub(super) fn new_added_host(
         machines: 0,
         namespaces: vec![],
         last_seen: now,
+        retirement_observation: None,
         version: String::new(),
         disk_free_mb: None,
         boots_at_once: None,
@@ -662,7 +679,9 @@ pub(super) fn new_added_host(
         labels: Default::default(),
         join_token: String::new(),
         unknown: Default::default(),
+        enrollment: None,
         holds: Vec::new(),
+        suspect: false,
     })
 }
 
@@ -673,6 +692,7 @@ pub(super) async fn retire_host(State(st): S, Path(id): Path<String>) -> Result<
     let host = {
         let mut reg = st.reg.lock().unwrap();
         match reg.hosts.get_mut(&id) {
+            Some(h) if h.withdrawn() => return Err(enrollment::held()),
             Some(h) if h.state == "upgrading" => {
                 return Err(err(
                     StatusCode::CONFLICT,
@@ -708,6 +728,10 @@ pub(super) async fn retired(st: &AppState, h: &HostRec) -> Result<api::Host> {
     {
         let mut reg = st.reg.lock().unwrap();
         anyhow::ensure!(
+            !reg.hosts.get(&h.id).is_some_and(HostRec::withdrawn),
+            "host now has an enrollment withdrawal"
+        );
+        anyhow::ensure!(
             !crate::create_replay::host_unresolved(&reg, &h.id),
             "host has an unresolved sandbox dispatch"
         );
@@ -739,6 +763,9 @@ pub(super) async fn forget_host(
 ) -> Result<Response, Refusal> {
     {
         let mut reg = st.reg.lock().unwrap();
+        if reg.hosts.get(&id).is_some_and(HostRec::withdrawn) {
+            return Err(enrollment::held());
+        }
         if crate::create_replay::host_unresolved(&reg, &id) {
             return Err(err(
                 StatusCode::CONFLICT,
@@ -771,15 +798,42 @@ pub(super) async fn get_json<T: serde::de::DeserializeOwned>(
     h: &HostRec,
     path: &str,
 ) -> Option<T> {
-    let mut r = st
-        .client(h)
-        .ok()?
+    match read_json(st, h, path).await {
+        Read::Answered(answer) => answer,
+        Read::Silent => None,
+    }
+}
+
+/// What a read of a host came to: it answered (with the document, or with a status or a body
+/// that is none), or it could not be reached.
+pub(super) enum Read<T> {
+    Answered(Option<T>),
+    Silent,
+}
+
+/// `get_json`, telling a host that answered with anything from one that could not be reached
+/// (a connection that failed, a certificate refused, no answer): only the latter is a suspect.
+pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
+    st: &AppState,
+    h: &HostRec,
+    path: &str,
+) -> Read<T> {
+    let Ok(client) = st.client(h) else {
+        return Read::Answered(None);
+    };
+    let mut r = client
         .get(format!("{}{}", h.url.trim_end_matches('/'), path))
         .timeout(FORWARD_TIMEOUT);
     if !h.token.is_empty() {
         r = r.bearer_auth(&h.token);
     }
-    r.send().await.ok()?.json::<T>().await.ok()
+    let Ok(reply) = r.send().await else {
+        return Read::Silent;
+    };
+    if !reply.status().is_success() {
+        return Read::Answered(None);
+    }
+    Read::Answered(reply.json::<T>().await.ok())
 }
 
 /// Static hosts send no heartbeat of their own; the fleet asks them.
@@ -796,26 +850,42 @@ pub(super) async fn poll_static_hosts_once(st: &AppState) -> bool {
     // From the configuration, not the registry: a static host forgotten through the API
     // is back on the next poll; it leaves the fleet by leaving the configuration.
     let now = Utc::now();
-    let hosts: Vec<HostRec> = st.cfg.hosts.iter().map(|h| static_host(h, now)).collect();
+    let hosts: Vec<HostRec> = {
+        let reg = st.reg.lock().unwrap();
+        st.cfg
+            .hosts
+            .iter()
+            .map(|h| static_host(h, now))
+            .filter(|h| !reg.retirements.contains_key(&h.id))
+            .collect()
+    };
     let mut unseen = false;
     for h in hosts {
+        let started = std::time::Instant::now();
         if let Some(s) = get_json::<api::Status>(st, &h, "/v1/status").await {
             // The deprecated path, which every daemon serves (ADR 0055): a host not yet upgraded
             // has no /v1/namespaces. A host that does not answer keeps the namespaces it had,
             // since a heartbeat's list is the truth and an empty one would drop their pins.
-            let namespaces: Vec<String> =
+            let (namespaces, empty): (Vec<String>, _) =
                 match get_json::<Vec<api::Namespace>>(st, &h, "/v1/tenants").await {
-                    Some(list) => list.into_iter().map(|t| t.id).collect(),
+                    Some(list) => {
+                        let empty = s.machines == 0 && list.is_empty();
+                        (list.into_iter().map(|t| t.id).collect(), empty)
+                    }
                     None => {
                         let reg = st.reg.lock().unwrap();
-                        reg.hosts
-                            .get(&h.id)
-                            .map(|prev| prev.namespaces.clone())
-                            .unwrap_or_default()
+                        (
+                            reg.hosts
+                                .get(&h.id)
+                                .map(|prev| prev.namespaces.clone())
+                                .unwrap_or_default(),
+                            false,
+                        )
                     }
                 };
             let now = Utc::now();
             let mut rec = h.clone();
+            rec.retirement_observation = Some(registry::RetirementObservation { started, empty });
             rec.egress_siblings_v1 = s.egress_siblings_v1;
             rec.named_memory_fork_v1 = s.named_memory_fork_v1;
             rec.named_memory_profiles = s.named_memory_profiles;
@@ -833,9 +903,14 @@ pub(super) async fn poll_static_hosts_once(st: &AppState) -> bool {
             rec.conditions = s.conditions;
             rec.started = s.started;
             st.reg.lock().unwrap().heartbeat(rec, now);
-        } else if h.capacity.memory_mb == 0 {
-            // Never answered yet (it may be starting with us): ask again soon.
-            unseen = true;
+        } else {
+            if let Some(rec) = st.reg.lock().unwrap().hosts.get_mut(&h.id) {
+                rec.observe_retirement(registry::RetirementObservation {
+                    started,
+                    empty: false,
+                });
+            }
+            unseen |= h.capacity.memory_mb == 0;
         }
     }
     st.reg.lock().unwrap().sweep(&st.policy, Utc::now());

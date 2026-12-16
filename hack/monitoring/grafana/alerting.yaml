@@ -100,7 +100,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "The pool of host {{ .Labels.host }} is over 80 % used; disk_pressure starts under 10 % free."
+          summary: "The pool of host {{ .Labels.host }} is over 80 % used; disk_pressure starts when its free space falls under the host's conditions.disk_free_pct (10 % by the daemon default, 20 % the bootstrap default; an existing value is kept)."
       - uid: briqyard-crash-loop
         title: "Machine in a crash loop"
         condition: C
@@ -191,6 +191,68 @@ groups:
         annotations:
           summary: "{{ .Labels.instance }} has not published its registry backup for three hours: no new pool key is handed out and a lost registry is not recoverable."
           description: "The fleet's log has `registry backup` at error with the store's answer; see the runbook's table."
+      - uid: briqyard-registry-backup-failing
+        title: "Registry backup failing"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              # The fleet retries a minute after each attempt, and a write that times out takes 30
+              # seconds, so a store that refuses fails every 60 to 90 seconds: more than five in
+              # fifteen minutes is a store that refuses, long before the three hours the last ack
+              # takes to read stale.
+              expr: 'sum by (instance, job) (increase(briqyard_fleet_registry_backup_caller_outcomes_total{outcome="failed"}[15m]))'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [5] }
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ .Labels.instance }} has failed to write its registry backup in most of the last fifteen minutes."
+          description: "The fleet's log has registry backup at error with the store's answer; a 400 BadRequest on fleet/registry.json.age is the object's version limit (the runbook)."
+      - uid: briqyard-registry-backup-write-rate
+        title: "Registry backup writing too fast"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              # 1 when the fleet acknowledged over 400 writes (a counter alone is written every
+              # ten minutes: about 144 a day) or over 100 MiB of them in a day, 0 otherwise. Each
+              # write is a version of one object in a bucket that keeps them and refuses writes
+              # to an object that holds too many. A fleet without a backup reads 0.
+              expr: '((increase(briqyard_fleet_registry_backup_latest_puts_total[24h]) > bool 400) + (increase(briqyard_fleet_registry_backup_latest_put_bytes_total[24h]) > bool 104857600)) * on(instance, job) briqyard_fleet_registry_backup_configured'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ .Labels.instance }} wrote its registry backup far more often than expected in a day: the object's versions are filling."
+          description: "Count the object's versions with the bucket's owner key and prune the old ones (the runbook); then find what changes the registry so often. The counters measure writes since the fleet started, not the versions the bucket holds."
       - uid: briqyard-out-of-room
         title: "Creates refused: no room"
         condition: C
@@ -269,3 +331,55 @@ groups:
           severity: warning
         annotations:
           summary: "The largest machine region {{ .Labels.region }} still takes is under @LARGEST_SLOT_MB@ MB of memory."
+      - uid: briqyard-region-memory-warning
+        title: "Region memory over 35 %"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'sum by (region) (briqyard_memory_mb{kind="used"}) / sum by (region) (briqyard_memory_mb{kind="capacity"})'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0.35] }
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Region {{ .Labels.region }} has over 35 % of its hosts' memory committed to machines. A runtime roll of its hosts may be refused: free memory or add a host before the next roll."
+      - uid: briqyard-region-memory-critical
+        title: "Region memory over 60 %"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'sum by (region) (briqyard_memory_mb{kind="used"}) / sum by (region) (briqyard_memory_mb{kind="capacity"})'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0.6] }
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Region {{ .Labels.region }} has over 60 % of its hosts' memory committed to machines: more than the others hold at the fill ceiling when one host is out. Free memory or add a host now."

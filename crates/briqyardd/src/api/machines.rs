@@ -59,10 +59,9 @@ pub(super) fn if_match(headers: &HeaderMap) -> Result<Option<u64>, AppError> {
     let text = v.to_str().unwrap_or("").trim().trim_matches('"');
     match text.parse() {
         Ok(n) => Ok(Some(n)),
-        Err(_) => Err(MError::Invalid(format!(
-            "If-Match {text:?}: want a machine's version, a number"
-        ))
-        .into()),
+        Err(_) => {
+            Err(MError::Invalid(format!("If-Match {text:?}: want a version, a number")).into())
+        }
     }
 }
 
@@ -84,11 +83,19 @@ pub(super) async fn destroy_machine(
     State(st): S,
     Path(id): Path<String>,
     headers: HeaderMap,
-) -> Result<StatusCode, AppError> {
+    RawQuery(query): RawQuery,
+) -> Result<Response, AppError> {
     let at = if_match(&headers)?;
+    let publish = url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .find_map(|(key, value)| (key == "publish").then(|| value.into_owned()));
+    let wants_publish = publish.is_some();
     let m = st.mgr.clone();
-    detached(async move { m.destroy(&id, at).await }).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let result = detached(async move { m.destroy_with_publish(&id, at, publish).await }).await?;
+    if wants_publish {
+        Ok(Json(result).into_response())
+    } else {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
 }
 
 pub(super) async fn start_machine(
@@ -182,6 +189,7 @@ pub(super) async fn sandbox_request_lookup(
                 request_id: String::new(),
                 machine: None,
                 oldest: None,
+                quota: None,
             }),
         )
             .into_response()),

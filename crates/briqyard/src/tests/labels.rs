@@ -66,6 +66,7 @@ fn labels_regions_and_quotas_from_the_command_line() {
             disk_gb,
             region,
             cpu_millis: None,
+            if_match: None,
         }) => {
             assert_eq!(id, "t1");
             assert_eq!(
@@ -83,6 +84,32 @@ fn labels_regions_and_quotas_from_the_command_line() {
         fails(&["namespace", "quota", "t1", "--machines", "-1"]),
         ErrorKind::UnknownArgument
     );
+    assert_eq!(
+        fails(&[
+            "namespace",
+            "quota",
+            "t1",
+            "--machines",
+            "1",
+            "--if-match",
+            "0"
+        ]),
+        ErrorKind::ValueValidation
+    );
+    match parse(&[
+        "namespace",
+        "quota",
+        "t1",
+        "--machines",
+        "1",
+        "--if-match",
+        "41",
+    ])
+    .cmd
+    {
+        Cmd::Namespace(NamespaceCmd::Quota { if_match, .. }) => assert_eq!(if_match, Some(41)),
+        _ => panic!("not a quota"),
+    }
     match parse(&[
         "namespace",
         "gateway",

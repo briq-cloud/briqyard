@@ -58,6 +58,10 @@ pub(super) fn prerouting() -> &'static str {
      \t\tiifname . arp saddr ether != @mac_pins drop\n\
      \t\tiifname . arp saddr ip != @pins drop\n\
      \t\tiifname . ip saddr != @pins drop\n\
+     \t\tip saddr @gateway_gate meta ibrname . ip daddr @members drop\n\
+     \t\tip daddr @gateway_gate meta ibrname . ip saddr @members drop\n\
+     \t\tarp saddr ip @gateway_gate meta ibrname . arp daddr ip @members drop\n\
+     \t\tarp daddr ip @gateway_gate meta ibrname . arp saddr ip @members drop\n\
      \t\tip saddr @via_sources jump via_ipv4\n\
      \t\tarp saddr ip @via_sources jump via_arp\n\
      \t\tiifname . arp saddr ip @pins accept\n\
@@ -65,19 +69,20 @@ pub(super) fn prerouting() -> &'static str {
      \t}\n"
 }
 
-/// Admission and revocation include pins, membership and policy in one nft transaction.
+/// Bridge membership, pins and policy for an attachment, with its tag on admission.
 pub fn attachment_elements(
     verb: &str,
     tap: &str,
     bridge: &str,
     ip: &str,
     policy: Option<&Policy>,
+    egress_tag: Option<u32>,
 ) -> String {
     // `add` keeps an existing element/object. Ensure every item exists, then remove all
     // of them in the same transaction: idempotent even after partial external damage.
     // No temporary permission is visible between operations in one nft batch.
     let mut script = if verb == "delete" {
-        attachment_elements("add", tap, bridge, ip, policy)
+        attachment_elements("add", tap, bridge, ip, policy, None)
     } else {
         String::new()
     };
@@ -92,5 +97,38 @@ pub fn attachment_elements(
     if let Some(policy) = policy {
         script += &policy.elements(verb);
     }
+    if verb == "add" {
+        if let Some(tag) = egress_tag {
+            let marked = tag | EGRESS_MARK;
+            script += &format!("add element inet briqyard egress_tags {{ {ip} : {marked} }}\n");
+            script += &egress_counter_elements("add", marked);
+        }
+    }
     script
+}
+
+pub(super) fn revocation_elements(
+    tap: &str,
+    bridge: &str,
+    ip: &str,
+    policy: Option<&Policy>,
+    owned_mark: Option<u32>,
+) -> String {
+    let mut script = String::new();
+    if let Some(mark) = owned_mark {
+        script += &egress_counter_elements("add", mark);
+    }
+    script += &attachment_elements("delete", tap, bridge, ip, policy, None);
+    script += &format!("delete element inet briqyard egress_tags {{ {ip} }}\n");
+    if let Some(mark) = owned_mark {
+        script += &egress_counter_elements("delete", mark);
+    }
+    script
+}
+
+fn egress_counter_elements(verb: &str, mark: u32) -> String {
+    EGRESS_COUNTERS
+        .iter()
+        .map(|set| format!("{verb} element inet briqyard {set} {{ {mark} }}\n"))
+        .collect()
 }

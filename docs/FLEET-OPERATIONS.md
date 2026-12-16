@@ -137,7 +137,8 @@ docker compose up -d
 ```
 
 A configuration field new in a release goes into `fleet.yaml` after the upgrade, and a rollback
-is the older tag (see "Upgrade").
+is the older tag (see "Upgrade"), unless it cannot enforce the configured retirement floor.
+Do not strip `retirement_floor` to boot an older image.
 
 What a container loses against the unit (ADR 0051):
 
@@ -172,7 +173,10 @@ non-current versions (a day), because a store refuses a write to an object that 
 (1,000 on some, a `400 BadRequest` that stops the backup for good). The fleet
 writes `fleet/registry.json.age` once a minute when the registry changed, and
 `fleet/registry-<day>.json.age` with the last of each day; a change that is only heartbeat
-telemetry (`last_seen`, `used`, free disk, conditions) waits for the hour; a host's pool key is served only once
+telemetry (`last_seen`, `used`, free disk, conditions) waits for the hour, and one that is only
+the churn of creates and deletes (namespaces and their pins, machines, endpoints, versions, replay
+routes and admissions) waits ten minutes (ADR 0151), so `restore` raises the version floor past every
+version it reads; a host's pool key is served only once
 the store holds it (503 `backup` otherwise). A failed write is `registry backup` at `error`.
 
 To restore, on the fleet's host: stop the fleet, move `registry.json` aside if there is one,
@@ -186,9 +190,21 @@ briqyard-fleet restore --identity fleet-backup.key        # --from fleet/registr
 which writes the registry (`0600`), refuses to write over one, and prints what the fleet will
 trust: each host's id, url, pin prefix, token and pool key there or not, and the newest
 heartbeat in the backup. Check them, then start the fleet and remove the identity from the
-host. From the backup's last minute, a restore does not bring back an added host not yet
+host. A backup can be up to ten minutes behind on pins, so let every host report (`briqyard host ls`
+shows each one ready) before you admit creates, and treat a host that stays silent as holding
+namespaces the fleet does not know. From the backup's last minute, a restore does not bring back an added host not yet
 keyed (add it again), a rotated token (put it in the record), a drain, or a forget. Placements made since the backup come back from the hosts' heartbeats.
 `age -d -i fleet-backup.key registry.json.age | zstd -dcf` reads a backup without us (the sealed plaintext is zstd-compressed JSON since 0.2.11; `-f` passes an older, plain one through).
+
+If permanent retirement is enabled, refresh `retirement_floor` from the trusted off-fleet
+record **before restoring or starting a replacement fleet**. Both commands refuse a registry
+missing any exact floor entry or containing a live record for a tombstoned ID. If the latest
+backup predates the floor, recover a newer registry; do not lower the floor, invent a
+tombstone, or start an older fleet with a different configuration.
+
+Before restoring or downgrading a fleet that has accepted an initially withdrawn host,
+keep it off the serving path and follow the [external enrollment check](#enroll-a-host-with-placement-withdrawn-adr-0166).
+The retirement floor does not check enrollment state.
 
 Where the fleet terminates the connection (its `tls`, or plain on loopback), a host's
 heartbeat and key request must come from the address in its `url`: a host is listed by its
@@ -285,6 +301,13 @@ A quota `PUT` with the id is checked the same way and consumes no requirement.
 `DELETE` on the route cancels the admission and releases its holds, only before any dispatch
 (409 after, the gateway's included). The pin stays and follows the heartbeat's rule.
 
+- **Lineages (ADR 0153).** `placement.volume_lineages` (default `false`) controls the
+  `volume_lineage_v1` capability in `GET /v1/status`. Enable it after every fleet in the rollout
+  reads `volume_from` in stored placement admissions; this release retains that compatibility.
+  A nonempty `volume.from` create needs the matching placement admission. An explicit
+  `empty: true` is also accepted for an admitted capability miss. While disabled, a new
+  admission that names `volume_from` is 400 and stores nothing; a stored decision still replays.
+
 - **Spill (ADR 0130).** A body with `"spill_when_busy": true` accepts a later region when the
   first is queueing boots. `GET /v1/status` says the fleet takes the field
   (`placement_spill_v1: true`); an older fleet answers 400 to it, so send it only to a fleet that
@@ -354,6 +377,113 @@ The host is `bootstrapped` once the script succeeds and `ready` at its first hea
 that cannot be installed after `max_attempts` is `failed`, with the last error in its note.
 Without the bootstrap, run the script yourself with `FLEET_URL`, `ADVERTISE` and the
 `BRIQYARD_TOKEN` the fleet holds for the host (an entry under `hosts:`).
+
+#### Enroll a host with placement withdrawn (ADR 0166)
+
+Set `initially_withdrawn_hosts: true` in the fleet config, with ordinary SSH bootstrap enabled
+and the shared fleet API bearer configured. Use the authoritative fleet endpoint and its trusted
+TLS configuration. Unflagged `host add` still admits the host as soon as it is ready.
+
+1. Choose an explicit stable host ID and a new operation ID of exactly 32 lower-case hex
+   digits. Record the fleet identity, host ID, add parameters and operation ID outside the
+   registry and its backups before sending the add. The operation ID is not secret.
+
+   ```bash
+   briqyard host add 192.0.2.11 --id h_new --region gra --initially-withdrawn "$enrollment_id"
+   briqyard host enrollment h_new
+   ```
+
+2. Read enrollment from the same fleet. Match `host_id` and `enrollment_id` and require
+   `withdrawn: true` before qualifying the host. This is a local registry commit, not a
+   bootstrap, readiness, remote backup or qualification receipt. Bootstrap and heartbeat do
+   not clear withdrawal. Do not use ordinary `host undrain` to release it.
+3. Run your external qualification and clean up its workloads. For exact-host machine
+   creates while withdrawn, the trusted operator uses the private fleet route
+   `POST /v1/hosts/{id}/machines`, with the regular `CreateMachineRequest` body and the configured
+   shared fleet API bearer. Set `x-briqyard-placement-request-id` to the stable ID of that
+   request; the ID is not authority. This is not a public machine-create host pin. Creates on this
+   path are sequential while withdrawal is active. An already-dispatched ID returns a conflict,
+   not another machine. Observe the target and workload rather than resending. If the fleet
+   never validated the daemon's acceptance, finding a name or getting an empty listing cannot
+   settle its intent. The host remains withdrawn and requires operator investigation.
+   There is no command to override an unresolved dispatch or replay it after an error.
+4. Only after the external checks pass, release the matching withdrawal:
+
+   ```bash
+   briqyard host readmit h_new --enrollment-id "$enrollment_id"
+   briqyard host enrollment h_new
+   ```
+
+   Require the matching IDs and `withdrawn: false`. The fleet compares the operation ID
+   with its record; it does not authenticate an enrollment holder or verify a downstream
+   signature. A shared fleet administrator can use the same API. Withdrawal is a placement
+   guard, not blanket isolation, and does not restrict a daemon administrator.
+
+On a lost, failed or unreadable add or readmit reply, read enrollment before doing anything else.
+Do not blindly retry, switch to the ordinary add or undrain route, or change IDs. A matching
+record tells you the current withdrawal state; a missing or conflicting record does not prove
+the earlier attempt never ran. Stop and reconcile from the authoritative fleet and your
+external record. Only replay an add as the identical operation after reconciliation.
+
+Before serving from a restored registry, compare its enrollment records and unresolved
+dispatch state against the external record for every affected host. Do not serve with a
+missing, stale or ambiguous record. Do not downgrade to a fleet that cannot enforce the
+withdrawal or interpret the registry. Do not remove the config setting to get an older fleet
+to start.
+
+#### Permanently retire a host ID (ADR 0165)
+
+Enable `retirement_floor: {}` in the fleet config only if no permanent retirements have been
+accepted. This requires the fleet's API `token`; an older fleet refuses this config. Keep
+the field on fleet upgrades and do not downgrade to a fleet that ignores tombstones.
+Use the authoritative fleet's trusted URL and TLS configuration.
+
+1. Drain the host, move or remove its workloads, and wait for the fleet to see it empty.
+   A static host must have an explicit valid ID. A host bound to this fleet's execution
+   listener must first be removed from that listener's configuration.
+2. Run `briqyard host retire <id> --permanent`. It requires a fresh heartbeat or a
+   successful status and namespace poll since this fleet started. It refuses indexed or
+   reported machines or namespaces, holds, moves, unresolved dispatches and pending or
+   running upgrades. It does not wait for drain, touch the host's disks, or cancel work
+   already delivered.
+3. If the result is uncertain, read `briqyard host retirement <id>`; do not fall back to an
+   ordinary retire. This local receipt does not confirm the floor.
+4. Retain the exact `host_id` → `retirement_id` in the trusted fleet configuration
+   outside the registry and its backups, preserving every previously accepted pair.
+   Activate that configuration through the usual release procedure. A fresh authenticated
+   `GET /v1/hosts/{id}/retirement/floor` on the pinned fleet must return 200 with
+   `retirement_floor_version: 1`, `member: false` and the expected IDs and host pin
+   (when recorded). Do not accept a cached reply or use the local receipt as a fallback.
+
+To require a specific predecessor, use the fleet API's
+`POST /v1/hosts/{id}/retirement/expected` (ADR 0167) instead of step 2. Send
+`{"tls_fingerprint":"<64 lowercase hex digits>","enrollment_id":"<32 lowercase hex digits>"}`.
+Omit `enrollment_id` only if the member has no enrollment. For an enrolled plain-HTTP
+host, send `""` for the pin. The fleet compares both fields in the retirement
+transaction. A mismatch returns `409 predecessor_mismatch` and retires nothing.
+Do not retry against the unguarded route if the guarded route is unavailable.
+If the guarded POST result is uncertain, use
+`GET /v1/hosts/{id}/retirement/expected?tls_fingerprint=<pin>&enrollment_id=<id>`.
+Pass the same expected fields as in the POST. This read cannot retire a live
+member, and only a matching durable tombstone returns a receipt. A valid read
+against a member returns `409 host_member`: proof that the route is supported,
+not that the member's identity matches. A legacy tombstone without enrollment
+evidence returns `409 predecessor_unknown`. Neither this GET nor the ordinary
+receipt confirms the loaded floor; use step 4 for that.
+
+The read describes the serving process, not future recovery. Before relying on it,
+the activation and restore procedure must pin the permitted fleet binary and trusted
+configuration independently of the registry, including on rollback. Never admit
+traffic to an older binary/configuration pair or use a registry backup to lower the floor.
+On the trusted config, startup and restore reject a registry missing any accepted pair;
+this is not a freshness check on unrelated registry data. An operator who boots both
+old state and old configuration bypasses the guard.
+
+The old ID cannot be enrolled again, even by stale static configuration. Remove its config
+entry and never assign its credential to a replacement: give the replacement a new ID,
+token and pin. The retired pool key remains available only through the existing backup
+restore path. Registry backup includes the tombstone on its usual schedule; a receipt
+confirms the local save, not publication of a new backup.
 
 #### A server that joins on its own (ADR 0059)
 
@@ -441,3 +571,26 @@ the host, for a host that is down for good or a pin left on a full host. A names
 while it still has machines on a host is pinned back there by the host's next heartbeat, and a
 machine created in between lands on another host, where it cannot reach the others: unpin
 once the namespace has nothing left on the host, or mean to abandon what is there.
+
+### Vacating a fresh namespace from a host the fleet cannot reach
+
+A create sent to a host that vanished stays pinned to it, and every retry goes back there (ADR 0173).
+`POST /v1/namespaces/{id}/vacate` with `{"host": "<host>"}` takes such a namespace off the host so its next
+machine is placed on another host of the region, with the same ids. The fleet advertises
+`namespace_vacate_v1` in its status. It answers `200 {"vacated": true, "host": …}`, or `409` and changes
+nothing:
+
+| Code | Why |
+|---|---|
+| `not_vacatable` | The namespace is not pinned to that host, its first create was not plain (a placement admission, seed, volume source, fork, restore, template, gateway policy or move), something touched it since (a later create, a gateway, a quota, a move), it is older than `placement.vacate_window_sec`, or a request on it is in flight |
+| `host_reachable` | The host is not a suspect (no read or call of it failed lately), or a new TCP connection to it works now. Only a refused, unreachable or unanswered connection within `placement.vacate_connect_ms` is proof; a slow read is not |
+| `vacated_elsewhere` | The namespace was vacated from another host that is not cleaned yet |
+
+A repeat for the same host answers `200` again. The fleet then refuses to place the namespace on that host
+(creates, gateway, quota, moves, admissions), ignores what the host reports of it, leaves it out of every
+list, never asks the host about it, and answers `410 vacated` for the machine ids it knew there. When the
+host answers a read of the fleet again, the fleet deletes the namespace's machines on it and the namespace;
+the record is dropped once a report from the host, received after that, no longer lists the namespace and
+15 minutes have passed since the vacate, or when the host is forgotten. A namespace the host lists again is cleaned again. If the host was cut off rather than dead, the first boot of the image may have run
+there until then. `placement.probe_ms` (1000; 0 turns it off) reads every host that takes calls,
+`briqyard_fleet_host_probes_total{result}` counts the reads.

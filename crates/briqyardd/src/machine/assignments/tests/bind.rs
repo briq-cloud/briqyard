@@ -51,7 +51,7 @@ async fn invalid_complete_frame_never_reserves_or_consumes_a_pristine_slot() {
             .m
             .destination_assignment_owns(&entry.snapshot().id)
             .unwrap());
-        assert_eq!(h.m.quota("destination").unwrap().used.machines, 0);
+        assert_eq!(h.m.quota("destination").await.unwrap().used.machines, 0);
         assert!(model::eligible(&entry.snapshot()));
     }
 }
@@ -190,7 +190,7 @@ async fn lost_resume_or_full_bind_ack_replays_identical_frozen_payload_on_the_sa
         assert!(!calls
             .iter()
             .any(|call| call.starts_with("assigned_resume paused")));
-        assert_eq!(h.m.quota("destination").unwrap().used.machines, 1);
+        assert_eq!(h.m.quota("destination").await.unwrap().used.machines, 1);
     }
 }
 
@@ -255,7 +255,7 @@ async fn uncertain_configuring_reader_write_keeps_stage_journal_and_cannot_resum
         h.host_calls().is_empty(),
         "restart has no fresh original owned handle"
     );
-    assert_eq!(h.m.quota("destination").unwrap().used.machines, 1);
+    assert_eq!(h.m.quota("destination").await.unwrap().used.machines, 1);
 }
 
 #[tokio::test]
@@ -325,7 +325,7 @@ async fn exact_process_proof_is_required_before_and_after_assigned_api_operation
             .iter()
             .any(|call| call.starts_with("destination_bind_v1")));
         no_activation(&calls);
-        assert_eq!(h.m.quota("destination").unwrap().used.machines, 1);
+        assert_eq!(h.m.quota("destination").await.unwrap().used.machines, 1);
         assert!(h
             .pool
             .zfs

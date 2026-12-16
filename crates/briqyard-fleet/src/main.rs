@@ -9,6 +9,8 @@ mod bootstrap;
 mod config;
 mod create;
 mod create_replay;
+mod enrollment;
+mod enrollment_dispatch;
 // Only the explicitly configured execution listener mounts these internal services.
 mod execution_continuation;
 #[allow(dead_code)]
@@ -19,9 +21,11 @@ mod execution_install;
 mod execution_operation;
 #[allow(dead_code)]
 mod execution_service;
+mod execution_timing;
 mod forward;
 mod hosts;
 mod join;
+mod journal;
 mod lists;
 mod locate;
 mod moves;
@@ -29,11 +33,13 @@ mod namespaces;
 mod observation;
 mod registry;
 mod restores;
+mod retirement;
 mod sandbox_admissions;
 mod scrape;
 mod signals;
 mod upgrade;
 mod upgrade_timing;
+mod vacate;
 mod warm;
 
 use anyhow::{anyhow, Context, Result};
@@ -70,9 +76,45 @@ struct Args {
 }
 
 #[derive(Subcommand)]
+enum AuthorityCmd {
+    /// Print aggregate capacity evidence from an authority journal without opening its writer.
+    JournalProject {
+        /// Existing authority journal.json; it is only read, never rotated or replaced.
+        journal: PathBuf,
+        /// A caller-supplied qualified absolute epoch lower bound in milliseconds.
+        #[arg(value_name = "QUALIFIED_LOWER_BOUND_MS")]
+        lower_bound_ms: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum JournalCmd {
+    /// Print a journal directory as its folded v1 state, credentials digested, with `seq`,
+    /// `log_bytes`, `bytes` and `incomplete_tail`. Never takes `writer.lock`; run it as root or
+    /// as the owner of the directory.
+    Read { directory: PathBuf },
+    /// Archive the incomplete last frame of a stopped journal's log into
+    /// `journal.tail-<seq>-<unix time>` and truncate it. Run it as the owner of the directory.
+    RepairTail { directory: PathBuf },
+    /// Write a stopped v2 journal back as v1, as a clean stop does: the step before a rollback
+    /// to a runtime older than this one. Run it as the owner of the directory.
+    Fold { directory: PathBuf },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Read or repair an execution journal directory (ADR 0175).
+    Journal {
+        #[command(subcommand)]
+        command: JournalCmd,
+    },
+    /// Print the journal log format this build reads; an older build does not know the command.
+    ExecutionJournalCapabilities,
     /// Serve only the scoped authority listener, using a separate strict configuration.
-    Authority,
+    Authority {
+        #[command(subcommand)]
+        command: Option<AuthorityCmd>,
+    },
     /// Make an age identity for the registry's backup (ADR 0032): written to OUT (0600), its
     /// recipient printed, for `backup.recipient`. Keep OUT off the fleet's host.
     Keygen {
@@ -98,9 +140,11 @@ struct AppState {
     policy: Policy,
     /// The client to hosts on plain HTTP.
     http: reqwest::Client,
+    /// The same for streams, with no `TCP_USER_TIMEOUT` (`Link::Stream`).
+    http_stream: reqwest::Client,
     /// A client per pinned certificate (fingerprint → client), each accepting that one
     /// certificate and nothing else (ADR 0020).
-    pinned: Mutex<HashMap<String, reqwest::Client>>,
+    pinned: Mutex<HashMap<(String, Link), reqwest::Client>>,
     state_path: PathBuf,
     /// Held by the host upgrade under way: one at a time (ADR 0027).
     upgrade: Arc<tokio::sync::Mutex<()>>,
@@ -111,6 +155,8 @@ struct AppState {
     key_turn: tokio::sync::Mutex<()>,
     /// How long a host has to answer a list built from several (`LIST_TIMEOUT`).
     list_timeout: std::time::Duration,
+    /// What a host is given to start answering a read (`forward::answer_bound`).
+    answer_timeout: std::time::Duration,
     /// Restores forwarded and not over: what a backup's key is served for (ADR 0035).
     restores: restores::Restores,
     /// Creates refused for want of room, for an external scaler (ADR 0042).
@@ -122,8 +168,8 @@ struct AppState {
     busy_reads: Mutex<HashMap<String, std::time::Instant>>,
     /// The registry file's writes take turns (ADR 0043); the digest of what the last one wrote.
     written: Arc<tokio::sync::Mutex<Option<[u8; 32]>>>,
-    /// The registry's change count when the last write was encoded (ADR 0119). Read and set only
-    /// while holding the turn in `written`.
+    /// The change count covered by the last durable write (ADR 0119). Advanced only while
+    /// holding the turn in `written`.
     written_rev: Arc<std::sync::atomic::AtomicU64>,
     /// How many times a write encoded the registry (ADR 0119).
     encodes: std::sync::atomic::AtomicU64,
@@ -167,28 +213,95 @@ fn write_registry_with_sync(
 }
 
 /// A host that does not even accept the connection is given five seconds. No deadline for
-/// the whole call here: each call sets its own (`FORWARD_TIMEOUT`), a watch none.
+/// the whole call here: each call sets its own (`FORWARD_TIMEOUT`), a watch none. A connection
+/// idle for ten seconds is not kept (a host that vanished leaves none to be reused, ADR 0169), and
+/// an idle one that stops answering keep-alive probes is closed after about fifteen.
 fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5))
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .pool_idle_timeout(std::time::Duration::from_secs(10))
+        .tcp_keepalive(std::time::Duration::from_secs(10))
+        .tcp_keepalive_interval(std::time::Duration::from_secs(5))
+        .tcp_keepalive_retries(3)
+}
+
+/// `client_builder` for calls that send little and wait for an answer: written data left
+/// unacknowledged for ten seconds closes the connection (Linux's `TCP_USER_TIMEOUT`, which
+/// keep-alive does not cover: it probes only a connection with nothing in flight). Not for a
+/// stream, which a peer may stop reading for longer without being gone (a guest that stalls
+/// a file's writes): the peer's zero window would end it.
+fn control_client_builder() -> reqwest::ClientBuilder {
+    let builder = client_builder();
+    #[cfg(target_os = "linux")]
+    let builder = builder.tcp_user_timeout(std::time::Duration::from_secs(10));
+    builder
+}
+
+/// Which clients a call goes through: the one of `control_client_builder`, or the one of a
+/// stream (a file transfer, a session, a watch).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Link {
+    Control,
+    Stream,
+}
+
+impl Link {
+    fn builder(self) -> reqwest::ClientBuilder {
+        match self {
+            Link::Control => control_client_builder(),
+            Link::Stream => client_builder(),
+        }
+    }
 }
 
 impl AppState {
     /// The client for a host: the one of its pinned certificate, or the plain one when it has
     /// none. A pinned client speaks https only, so a pin never goes out in clear.
     fn client(&self, h: &HostRec) -> reqwest::Result<reqwest::Client> {
+        self.client_over(h, Link::Control)
+    }
+
+    fn client_over(&self, h: &HostRec, link: Link) -> reqwest::Result<reqwest::Client> {
         if h.tls_fingerprint.is_empty() {
-            return Ok(self.http.clone());
+            return Ok(match link {
+                Link::Control => self.http.clone(),
+                Link::Stream => self.http_stream.clone(),
+            });
         }
         let mut pinned = self.pinned.lock().unwrap();
-        if let Some(c) = pinned.get(&h.tls_fingerprint) {
+        let key = (h.tls_fingerprint.clone(), link);
+        if let Some(c) = pinned.get(&key) {
             return Ok(c.clone());
         }
-        let c = client_builder()
+        let c = link
+            .builder()
             .use_preconfigured_tls(api::tls::pinned_client(&h.tls_fingerprint))
             .https_only(true)
             .build()?;
-        pinned.insert(h.tls_fingerprint.clone(), c.clone());
+        pinned.insert(key, c.clone());
         Ok(c)
+    }
+
+    /// A client for a host that follows no redirect, for a write that must go where it was sent.
+    fn client_without_redirects(&self, h: &HostRec) -> reqwest::Result<reqwest::Client> {
+        self.client_without_redirects_over(h, Link::Control)
+    }
+
+    fn client_without_redirects_over(
+        &self,
+        h: &HostRec,
+        link: Link,
+    ) -> reqwest::Result<reqwest::Client> {
+        let mut b = link.builder().redirect(reqwest::redirect::Policy::none());
+        if h.withdrawn() {
+            b = b.no_proxy().retry(reqwest::retry::never());
+        }
+        if h.tls_fingerprint.is_empty() {
+            return b.build();
+        }
+        b.use_preconfigured_tls(api::tls::pinned_client(&h.tls_fingerprint))
+            .https_only(true)
+            .build()
     }
 
     /// Writes the registry (ADR 0043, 0119). Writes take turns, and each encodes the registry
@@ -272,20 +385,49 @@ type S = State<Arc<AppState>>;
 /// What a stop gives the calls in flight (ADR 0051): what arrives meanwhile waits in the
 /// kernel's queue for the next process.
 const DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a stop waits for an action that holds the execution journal, to fold it (ADR 0175).
+const JOURNAL_CLOSE: std::time::Duration = std::time::Duration::from_secs(5);
 const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 /// What a host is given to answer a list the fleet puts together from several hosts: one that
 /// takes longer is listed as unreachable, so a single host never holds the list.
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// What a host is given to start answering a read every supported daemon answers promptly. One
+/// that stays silent longer is unreachable.
+const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn authority_projection(args: &Args) -> Option<(&std::path::Path, u64)> {
+    if let Some(Cmd::Authority {
+        command:
+            Some(AuthorityCmd::JournalProject {
+                journal,
+                lower_bound_ms,
+            }),
+    }) = &args.cmd
+    {
+        Some((journal.as_path(), *lower_bound_ms))
+    } else {
+        None
+    }
+}
 
 fn main() {
     let args = Args::parse();
     let filter = tracing_subscriber::EnvFilter::try_from_env("BRIQYARD_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
+    let diagnostics = tracing_subscriber::fmt()
         .json()
         .with_env_filter(filter)
-        .with_target(false)
-        .init();
+        .with_target(false);
+    if authority_projection(&args).is_some()
+        || matches!(
+            args.cmd,
+            Some(Cmd::Journal { .. } | Cmd::ExecutionJournalCapabilities)
+        )
+    {
+        diagnostics.with_writer(std::io::stderr).init();
+    } else {
+        diagnostics.init();
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -301,6 +443,7 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         memory_policy: None,
         egress_siblings_v1: false,
         named_memory_fork_v1: false,
+        volume_lineage_v1: false,
         named_memory_profiles: Vec::new(),
         warm_pool_profiles: Vec::new(),
         runtime_classes: Vec::new(),
@@ -321,6 +464,7 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         machines: 0,
         namespaces: vec![],
         last_seen: now,
+        retirement_observation: None,
         version: String::new(),
         disk_free_mb: None,
         boots_at_once: None,
@@ -334,12 +478,24 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         labels: Default::default(),
         join_token: String::new(),
         unknown: Default::default(),
+        enrollment: None,
         holds: Vec::new(),
+        suspect: false,
     }
 }
 
 async fn run(args: Args) -> Result<()> {
-    if matches!(args.cmd, Some(Cmd::Authority)) {
+    if matches!(args.cmd, Some(Cmd::ExecutionJournalCapabilities)) {
+        println!("{}", api::execution::admission::JOURNAL_LOG_CAPABILITY);
+        return Ok(());
+    }
+    if let Some(Cmd::Journal { command }) = &args.cmd {
+        return journal::run(command);
+    }
+    if let Some((journal, lower_bound_ms)) = authority_projection(&args) {
+        return authority::project(journal, lower_bound_ms);
+    }
+    if matches!(args.cmd, Some(Cmd::Authority { command: None })) {
         return authority::run(&args.config).await;
     }
     let path = if args.config.exists() {
@@ -359,7 +515,12 @@ async fn run(args: Args) -> Result<()> {
         Some(Cmd::Restore { identity, from }) => {
             return restore(&cfg, &state_path, &identity, &from).await
         }
-        Some(Cmd::Authority) => unreachable!("authority dispatched before fleet configuration"),
+        Some(Cmd::Authority { .. }) => {
+            unreachable!("authority dispatched before fleet configuration")
+        }
+        Some(Cmd::Journal { .. } | Cmd::ExecutionJournalCapabilities) => {
+            unreachable!("journal commands dispatched before fleet configuration")
+        }
         None => {}
     }
     // The registry holds every host's token and pool key: the fleet's alone.
@@ -369,23 +530,18 @@ async fn run(args: Args) -> Result<()> {
         std::fs::set_permissions(&cfg.state_dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("mode of {}", cfg.state_dir.display()))?;
     }
-    let mut reg = Registry::load(&state_path)?;
-    let now = Utc::now();
-    for h in &cfg.hosts {
-        reg.heartbeat(static_host(h, now), now);
-    }
-    upgrade::interrupted(&mut reg);
-    // What an earlier fleet kept past its use (ADR 0119) goes before the first request.
-    reg.prune(now);
+    let reg = load_registry(&cfg, &state_path)?;
     let policy = Policy {
         require_egress_siblings: false,
         require_named_memory: false,
+        require_volume_lineage: false,
         named_memory_profile: "init-ready-v1".into(),
         runtime_class: String::new(),
         fill_ceiling: cfg.placement.fill_ceiling,
         down_after: Duration::seconds(cfg.placement.down_after_sec as i64),
         admission_hold: Duration::seconds(cfg.placement.admission_hold_sec as i64),
         spill_waves: cfg.placement.spill_waves,
+        vacate_window: Duration::seconds(cfg.placement.vacate_window_sec as i64),
     };
     let acks_file = cfg.state_dir.join("published-keys.json");
     let published = backup::Backup::open(&cfg.backup)?;
@@ -399,13 +555,15 @@ async fn run(args: Args) -> Result<()> {
         policy,
         // A host that does not even accept the connection is given five seconds; each call
         // has its own deadline (`FORWARD_TIMEOUT`, none for a watch).
-        http: client_builder().build()?,
+        http: control_client_builder().build()?,
+        http_stream: client_builder().build()?,
         pinned: Mutex::new(HashMap::new()),
         state_path,
         upgrade: Default::default(),
         backup: published.map(|b| b.with_acks(acks_file)),
         key_turn: Default::default(),
         list_timeout: LIST_TIMEOUT,
+        answer_timeout: ANSWER_TIMEOUT,
         restores: Default::default(),
         refusals: Default::default(),
         spills: Default::default(),
@@ -416,11 +574,23 @@ async fn run(args: Args) -> Result<()> {
         durable_observed_valid: Default::default(),
     });
     // The registry as pruned reaches the disk now, not with the first heartbeat's write.
-    state.save_after_host().await;
+    if state
+        .reg
+        .lock()
+        .unwrap()
+        .hosts
+        .values()
+        .any(|h| h.enrollment.is_some())
+    {
+        state.save().await?;
+    } else {
+        state.save_after_host().await;
+    }
     tokio::spawn(backup::run(state.clone()));
     tokio::spawn(poll_static_hosts(state.clone()));
     tokio::spawn(forget_retired(state.clone()));
     tokio::spawn(bootstrap::run(state.clone()));
+    tokio::spawn(vacate::run(state.clone()));
     // The peer address is what a host's own calls are checked against (`the_host`).
     let execution = if let Some(execution) = &cfg.execution {
         Some(provision_execution(&state, execution)?)
@@ -439,7 +609,7 @@ async fn run(args: Args) -> Result<()> {
         .with_context(|| format!("listen {}", cfg.listen))?;
     listener.set_nonblocking(true)?;
     let execution = execution
-        .map(|(tls, router)| -> Result<_> {
+        .map(|(tls, router, service)| -> Result<_> {
             let listener = listeners.tcp(
                 "execution",
                 cfg.execution
@@ -449,7 +619,7 @@ async fn run(args: Args) -> Result<()> {
                     .listen,
             )?;
             listener.set_nonblocking(true)?;
-            Ok((listener, tls, router))
+            Ok((listener, tls, router, service))
         })
         .transpose()?;
     if let Err(e) = listeners.release_unused() {
@@ -499,7 +669,7 @@ async fn run(args: Args) -> Result<()> {
         }
         Ok::<(), anyhow::Error>(())
     };
-    if let Some((listener, tls, router)) = execution {
+    if let Some((listener, tls, router, service)) = execution {
         let scoped = async {
             axum_server::from_tcp_rustls(listener, tls)
                 .handle(handle)
@@ -508,6 +678,8 @@ async fn run(args: Args) -> Result<()> {
                 .map_err(anyhow::Error::from)
         };
         tokio::try_join!(admin, scoped)?;
+        // Stopped by SIGTERM or Ctrl-C: the journal ends as a v1 file (ADR 0175).
+        close_journal(&service).await;
     } else {
         admin.await?;
     }
@@ -515,10 +687,25 @@ async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
+/// Folds the execution journal of a service that is stopping, as far as the bound allows.
+async fn close_journal(service: &execution_service::Service) {
+    match tokio::time::timeout(JOURNAL_CLOSE, service.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the execution journal was not folded at stop")
+        }
+        Err(_) => tracing::warn!("the execution journal was busy at stop: left as it is"),
+    }
+}
+
 fn provision_execution(
     state: &Arc<AppState>,
     execution: &config::Execution,
-) -> Result<(axum_server::tls_rustls::RustlsConfig, Router)> {
+) -> Result<(
+    axum_server::tls_rustls::RustlsConfig,
+    Router,
+    Arc<execution_service::Service>,
+)> {
     let host = state
         .reg
         .lock()
@@ -532,6 +719,19 @@ fn provision_execution(
         execution_host::TrustedHost::from(&host),
         briqyard_api::execution::provision::digest(&state.cfg.token),
     )
+}
+
+fn load_registry(cfg: &config::Config, path: &std::path::Path) -> Result<Registry> {
+    let mut reg = Registry::load(path)?;
+    retirement::verify_floor(cfg, &reg)?;
+    enrollment::verify_config(cfg, &reg)?;
+    let now = Utc::now();
+    for h in &cfg.hosts {
+        reg.heartbeat(static_host(h, now), now);
+    }
+    upgrade::interrupted(&mut reg);
+    reg.prune(now);
+    Ok(reg)
 }
 
 /// `briqyard-fleet restore`: the registry from its backup, written where the fleet keeps it,
@@ -553,7 +753,10 @@ async fn restore(
             state_path.display()
         ));
     }
-    let reg = b.fetch(from, &backup::identity(identity)?).await?;
+    let mut reg = b.fetch(from, &backup::identity(identity)?).await?;
+    retirement::verify_floor(cfg, &reg)?;
+    enrollment::verify_config(cfg, &reg)?;
+    reg.raise_floor_after_restore();
     std::fs::create_dir_all(&cfg.state_dir)?;
     write_registry(state_path, &backup::encode(&reg))
         .with_context(|| format!("write {}", state_path.display()))?;
@@ -635,8 +838,16 @@ fn namespace_routes(prefix: &str) -> Router<Arc<AppState>> {
             put(set_gateway).delete(delete_gateway),
         )
         .route(
+            &format!("{prefix}/:id/gateway/policy-status"),
+            post(gateway_policy_status),
+        )
+        .route(
             &format!("{prefix}/:id/quota"),
             get(get_quota).put(set_quota),
+        )
+        .route(
+            &format!("{prefix}/:id/quota/at/:version"),
+            put(set_quota_at),
         )
         .route(&format!("{prefix}/:id/warm-pools"), get(warm_pools))
         .route(&format!("{prefix}/:id/warm-catalog"), get(warm_catalog))
@@ -653,6 +864,10 @@ fn namespace_routes(prefix: &str) -> Router<Arc<AppState>> {
             post(claim_warm_pool),
         )
         .route(&format!("{prefix}/:id/unpin"), post(unpin_namespace))
+        .route(
+            &format!("{prefix}/:id/vacate"),
+            post(vacate::vacate_namespace),
+        )
 }
 
 fn app(state: Arc<AppState>) -> Router {
@@ -662,6 +877,14 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/v1/metrics/targets", get(scrape::targets))
         .route("/v1/status", get(status))
         .route("/v1/hosts", get(list_hosts).post(add_host))
+        .route(
+            "/v1/hosts/initially-withdrawn",
+            post(enrollment::add)
+                .delete(|st, q| forget_host(st, Path("initially-withdrawn".into()), q)),
+        )
+        .route("/v1/hosts/:id/enrollment", get(enrollment::status))
+        .route("/v1/hosts/:id/readmit", post(enrollment::readmit))
+        .route("/v1/hosts/:id/machines", post(create_machine_on_host))
         .route("/v1/hosts/register", post(register_host))
         .route("/v1/hosts/key", post(host_key))
         .route("/v1/hosts/join", post(join_host))
@@ -685,14 +908,26 @@ fn app(state: Arc<AppState>) -> Router {
             }),
         )
         .route("/v1/hosts/:id/retire", post(retire_host))
+        .route(
+            "/v1/hosts/:id/retirement",
+            get(retirement::get).post(retirement::post),
+        )
+        .route(
+            "/v1/hosts/:id/retirement/expected",
+            get(retirement::get_expected).post(retirement::post_expected),
+        )
+        .route("/v1/hosts/:id/retirement/floor", get(retirement::floor))
         .route("/v1/hosts/:id/metrics", get(scrape::host_metrics))
         .route("/v1/hosts/:id", axum::routing::delete(forget_host))
         .route("/v1/machines", get(list_machines).post(create_machine))
+        .route("/v1/lineages", get(list_lineages))
+        .route("/v1/lineages/:id", any(by_lineage))
         .route("/v1/endpoints", get(list_endpoints))
         .route("/v1/usage", get(usage))
         .route("/v1/backups", get(all_backups))
         .route("/v1/top", get(top))
         .route("/v1/events", get(events))
+        .route("/v1/egress-signals", get(egress_signals))
         .merge(namespace_routes("/v1/namespaces"))
         // The former name (ADR 0055), answered until the control plane has moved.
         .merge(namespace_routes("/v1/tenants"))
@@ -712,6 +947,10 @@ fn app(state: Arc<AppState>) -> Router {
         )
         .route("/v1/machines/:id/*rest", any(by_machine))
         .route("/v1/endpoints/:id", any(by_endpoint))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            vacate::gone,
+        ))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
 }
@@ -753,6 +992,7 @@ impl IntoResponse for Refusal {
             request_id: String::new(),
             machine: None,
             oldest: None,
+            quota: None,
         })
         .expect("ApiError serializes");
         if let (Some(fields), Some(map)) = (self.extra, body.as_object_mut()) {

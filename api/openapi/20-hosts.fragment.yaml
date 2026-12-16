@@ -46,6 +46,7 @@
       properties:
         namespace: { type: string }
         quota: { $ref: "#/components/schemas/Quota" }
+        version: { type: integer, minimum: 0, description: "the version compared by `PUT /v1/namespaces/{id}/quota/at/{version}` (ADR 0161): moved by every write of the quota, and never the same for a namespace deleted and made again; 0 from a host that predates it" }
         used:
           type: object
           required: [machines, memory_mb, vcpus, disk_gb]
@@ -68,6 +69,47 @@
         volume_gb: { type: integer, minimum: 1, description: "a data volume at `/data`, fixed for the gateway's life" }
         probes: { allOf: [{ $ref: "#/components/schemas/Probes" }], description: "as a machine's; with a startup or readiness probe, a start that needs the gateway waits for its `ready`, not its port" }
         start: { type: boolean, default: false, description: "start it now and answer once its port accepts (or it is ready); a running one is left as is. Nothing then keeps it running: the daemon stops it until a `via: gateway` machine starts" }
+        policy: { allOf: [{ $ref: "#/components/schemas/GatewayPolicyBinding" }], description: "the loaded policy the gateway enforces (ADR 0143): every start that needs it reads it back from the running process before the namespace's machines can reach it. Fixed at the gateway's creation: a put with another policy, or none, is refused until the gateway is deleted. Requires the `gateway_policy_v1` capability; absent is the legacy gateway" }
+    GatewayPolicyBinding:
+      type: object
+      additionalProperties: false
+      required: [policy_format, policy_digest, enforcement_version]
+      properties:
+        policy_format: { type: integer, enum: [1] }
+        policy_digest: { type: string, pattern: "^sha256:[0-9a-f]{64}$" }
+        enforcement_version: { type: integer, enum: [1] }
+    GatewayPolicyStatusRequest:
+      type: object
+      additionalProperties: false
+      required: [challenge]
+      properties:
+        challenge: { type: string, pattern: "^[0-9a-f]{64}$", description: "chosen by the caller for this one question" }
+    GatewayPolicyStatus:
+      type: object
+      additionalProperties: false
+      required: [namespace, machine_id, native_incarnation, report]
+      properties:
+        namespace: { type: string }
+        machine_id: { type: string, description: "the gateway's machine; not a process identity: a replacement keeps it" }
+        native_incarnation:
+          type: object
+          additionalProperties: false
+          required: [pid, start_ticks, host_boot_id]
+          description: "the process the daemon observed for the gateway's machine, from its own record and never the guest's"
+          properties:
+            pid: { type: integer }
+            start_ticks: { type: integer }
+            host_boot_id: { type: string }
+        report:
+          type: object
+          additionalProperties: false
+          required: [challenge, policy_format, policy_digest, enforcement_version, ready]
+          properties:
+            challenge: { type: string }
+            policy_format: { type: integer }
+            policy_digest: { type: string }
+            enforcement_version: { type: integer }
+            ready: { type: boolean }
     GatewayView:
       type: object
       properties:
@@ -76,6 +118,7 @@
         port: { type: integer }
         machine_id: { type: string, description: "`GET /v1/machines/{id}` and its `/logs` answer for it" }
         error: { type: string, description: why it last failed to come up }
+        policy: { allOf: [{ $ref: "#/components/schemas/GatewayPolicyBinding" }], description: "the loaded policy it is bound to (ADR 0143); absent for a legacy gateway" }
     MemoryPolicy:
       type: object
       required: [version, vmm_overhead_mb]
@@ -122,7 +165,7 @@
         seq: { type: integer, description: "one more per event on its host, never reused; a folded readiness flip takes one no line carries (its machine's version)" }
         at: { type: string, format: date-time }
         type: { type: string, enum: [normal, warning] }
-        reason: { type: string, enum: [created, forked, pulling, pull_failed, create_failed, restored, moved, starting, started, resumed, ready, not_ready, stopping, stopped, suspended, exited, restarting, crash_loop, liveness_failed, startup_failed, boot_failed, start_failed, clone_hook_failed, updated, applied, egress_changed, backed_up, backup_failed, backup_deleted, snapshot_taken, snapshot_deleted, destroyed, gateway_started, gateway_stopped, image_pulled, host_started, adopted, host_condition, image_removed, quota_exceeded, session_opened], description: "ADR 0019's table says when each happens, ADR 0021's for the host's conditions and images, ADR 0022's for the probes and `crash_loop`, ADR 0023's for backups, ADR 0024's for `applied`, ADR 0025's for `quota_exceeded`, ADR 0029's for `session_opened`, ADR 0031's for snapshots and a restore to one, ADR 0048's for a create's `pulling`, `pull_failed` and `create_failed`, ADR 0056's for `moved`" }
+        reason: { type: string, enum: [created, forked, pulling, pull_failed, create_failed, restored, moved, starting, started, resumed, ready, not_ready, stopping, stopped, suspended, exited, restarting, crash_loop, liveness_failed, startup_failed, boot_failed, start_failed, clone_hook_failed, updated, applied, egress_changed, backed_up, backup_failed, backup_deleted, snapshot_taken, snapshot_deleted, destroyed, gateway_started, gateway_stopped, image_pulled, host_started, host_stopped, adopted, host_condition, image_removed, quota_exceeded, session_opened, egress_signal, egress_signal_cleared], description: "ADR 0019's table says when each happens, ADR 0021's for the host's conditions and images, ADR 0022's for the probes and `crash_loop`, ADR 0023's for backups, ADR 0024's for `applied`, ADR 0025's for `quota_exceeded`, ADR 0029's for `session_opened`, ADR 0031's for snapshots and a restore to one, ADR 0048's for a create's `pulling`, `pull_failed` and `create_failed`, ADR 0056's for `moved`" }
         message: { type: string, description: for a person; at most 1 KB }
         machine_id: { type: string }
         namespace: { type: string }
@@ -140,6 +183,23 @@
       properties:
         events: { type: array, items: { $ref: "#/components/schemas/Event" } }
         next: { type: string, description: "the `since` to read on from: the last event returned when the page is full, else the host's last seq; through the fleet without a namespace or machine, `<host>:<seq>,…`" }
+    RaisedEgressSignal:
+      type: object
+      required: [machine_id, namespace, signal, raised_seq, raised_at, data]
+      properties:
+        machine_id: { type: string }
+        namespace: { type: string }
+        signal: { type: string, enum: [new_flows, packets, distinct_addresses, distinct_ports] }
+        raised_seq: { type: integer, description: the egress_signal event's seq in this log }
+        raised_at: { type: string, format: date-time, description: the original egress_signal event's timestamp }
+        data: { type: object, description: "signal, value, threshold, window_sec, reading (exact or lower_bound), and the first-seen destination sample (empty by default)" }
+    EgressSignals:
+      type: object
+      required: [log_id, seq, raised]
+      properties:
+        log_id: { type: string, description: "the event log's identity; a cursor from another log means nothing here" }
+        seq: { type: integer, description: the last committed event's seq at this cut }
+        raised: { type: array, items: { $ref: "#/components/schemas/RaisedEgressSignal" } }
     RuntimeClass:
       type: object
       description: "A runtime class a host serves (ADR 0088): a kernel its machines boot, written in the daemon's `runtime_classes`"
@@ -170,10 +230,25 @@
         role: { type: string, enum: [gateway, consumer] }
         size: { $ref: "#/components/schemas/Size" }
         volume_gb: { type: integer }
+        volume_from: { $ref: "#/components/schemas/PlacementVolumeSource" }
         runtime_class: { type: string }
         memory_profile: { type: string }
         egress_siblings: { type: boolean }
         sandbox_seeds: { type: array, items: { $ref: "#/components/schemas/PlacementSeed" }, description: "`consumer` only: a seed that is on a host of a region walked and passes its check is used there, else the placement is `cold`" }
+    PlacementVolumeSource:
+      type: object
+      additionalProperties: false
+      required: [lineage, host]
+      properties:
+        lineage: { type: string, description: "lineage identifier on `host`" }
+        host: { type: string, description: "host of that lineage" }
+    PlacementVolumeDecision:
+      type: object
+      additionalProperties: false
+      required: [hit]
+      properties:
+        hit: { type: boolean, description: "whether the chosen host has the lineage" }
+        reason: { type: string, enum: [capacity, busy, host_unavailable, namespace], description: "why the preferred lineage host was missed" }
     PlacementSeed:
       type: object
       additionalProperties: false
@@ -191,6 +266,7 @@
         binding: { type: string, enum: [new, existing], description: "`new`: the admission pinned the namespace; `existing`: it already was" }
         mode: { type: string, enum: [cold, sandbox-seed] }
         seed: { $ref: "#/components/schemas/PlacementSeed" }
+        volume: { $ref: "#/components/schemas/PlacementVolumeDecision" }
         regions:
           type: array
           description: "the outcome of each region walked: evidence, not a promise"
@@ -208,10 +284,14 @@
           allOf: [{ $ref: "#/components/schemas/RuntimeObservation" }]
           description: "Serving daemon or central-fleet identity; loaded input hash is captured at startup, not reread from disk. Absent on older runtimes or unresolved daemon recovery. Not a maintenance permit."
         egress_siblings_v1: { type: boolean, default: false, description: "explicit support for via-mode sibling access; absent means unsupported, never inferred from version" }
+        gateway_policy_v1: { type: boolean, default: false, description: "explicit support for gateway loaded-policy readback and the bound-machine fence (ADR 0143); absent means unsupported, never inferred from version. A daemon without it ignores the new fields, so a caller MUST require true before sending `policy` or `egress.gateway_policy`" }
+        quota_version_v1: { type: boolean, default: false, description: "the host serves `PUT /v1/namespaces/{id}/quota/at/{version}` and returns a `version` with the quota (ADR 0161); absent means unsupported, never inferred from version. The fleet refuses a conditional write to a host that does not say it, 409 `capability_unsupported`, without forwarding the write" }
         prepared_upgrade_v1: { type: boolean, default: false, description: "fleet with embedded bootstrap only: upgrade prepares with unchanged admission, withdraws only at activation, honors stay_draining on success and checks require_ready at ownership (ADR 0136). Callers MUST require true before sending stay_draining; older fleets ignore unknown request fields" }
         placement_admission_v1: { type: boolean, default: false, description: "fleet: it serves `/v1/namespaces/{namespace}/admissions/{request_id}` (ADR 0128); absent means the route is not there (404), never capacity" }
         placement_spill_v1: { type: boolean, default: false, description: "fleet: the admission body accepts `spill_when_busy` (ADR 0130); absent means it does not, and the body is refused" }
+        namespace_vacate_v1: { type: boolean, default: false, description: "fleet: it serves `POST /v1/namespaces/{id}/vacate` (ADR 0173); absent means the route is not there" }
         named_memory_fork_v1: { type: boolean, default: false, description: "explicit availability of configured named memory cloning; supported profiles are listed separately; absent or stale reports are unsupported" }
+        volume_lineage_v1: { type: boolean, default: false, description: "support for volume lineage clones, durable readers, publish-on-destroy, tidy, tombstones and lineage admission; absent or stale reports are unsupported" }
         named_memory_profiles: { type: array, items: { type: string, enum: [init-ready-v1] }, description: "implemented configured profiles; init-ready does not clone already-running services" }
         warm_pool_profiles: { type: array, items: { type: string }, description: "implemented configured paused-pool profiles; absent means unsupported" }
         runtime_classes: { type: array, items: { $ref: "#/components/schemas/RuntimeClass" }, description: "the runtime classes it serves besides `default`, which every host serves (ADR 0088); a create naming one is placed only on a host that lists it" }
@@ -302,6 +382,7 @@
       properties:
         egress_siblings_v1: { type: boolean, default: false, description: "explicit support for via-mode sibling access; absent means unsupported, never inferred from version" }
         named_memory_fork_v1: { type: boolean, default: false, description: "explicit availability of configured named memory cloning; supported profiles are listed separately; absent or stale reports are unsupported" }
+        volume_lineage_v1: { type: boolean, default: false, description: "support for volume lineage clones, durable readers, publish-on-destroy, tidy, tombstones and lineage admission; absent or stale reports are unsupported" }
         named_memory_profiles: { type: array, items: { type: string, enum: [init-ready-v1] }, description: "implemented configured profiles; init-ready does not clone already-running services" }
         warm_pool_profiles: { type: array, items: { type: string }, description: "implemented configured paused-pool profiles; absent means unsupported" }
         runtime_classes: { type: array, items: { $ref: "#/components/schemas/RuntimeClass" }, description: "the runtime classes it serves besides `default`, which every host serves (ADR 0088); a create naming one is placed only on a host that lists it" }
@@ -310,7 +391,7 @@
         ssh: { type: string, description: "where the fleet reaches the server over SSH, when not at the API's address (its API on the private network); absent otherwise" }
         region: { type: string }
         provider: { type: string, description: "how the host came: `static` (the fleet's `hosts:`), `manual` (`POST /v1/hosts`) or `join` (`POST /v1/hosts/join`)" }
-        state: { type: string, enum: [ready, draining, retiring, upgrading, down, provisioning, bootstrapped, joining, failed, retired], description: "`draining` takes no new namespace; `retiring` neither, and is forgotten once empty (`retired` in the answer to the retire that forgets it); `upgrading` while `host upgrade` runs; `joining` from the join until the host's first heartbeat" }
+        state: { type: string, enum: [ready, withdrawn, draining, retiring, upgrading, down, provisioning, bootstrapped, joining, failed, retired], description: "`withdrawn` is operational but not eligible for ordinary placement; the enrollment withdrawal also remains in force in other lifecycle states. `draining` takes no new namespace; `retiring` neither, and is forgotten once empty (`retired` in the answer to the retire that forgets it); `upgrading` while `host upgrade` runs; `joining` from the join until the host's first heartbeat" }
         memory_policy: { $ref: "#/components/schemas/MemoryPolicy" }
         capacity: { $ref: "#/components/schemas/Capacity" }
         used: { $ref: "#/components/schemas/Capacity" }
@@ -327,6 +408,22 @@
         public_tcp_ports: { type: array, items: { type: integer }, description: "ports its public interface takes besides SSH, from its bootstrap (ADR 0028); absent: none" }
         conditions: { type: array, items: { $ref: "#/components/schemas/Condition" }, description: from its last heartbeat }
         started: { $ref: "#/components/schemas/DaemonStart" }
+    HostRetirement:
+      type: object
+      required: [host_id, retirement_id, retired_at, member]
+      properties:
+        host_id: { type: string, pattern: '^[a-z0-9_-]{1,64}$' }
+        retirement_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        retired_at: { type: string, format: date-time }
+        tls_fingerprint: { type: string, pattern: '^[0-9a-f]{64}$', description: "the retired host's pinned API certificate, if recorded" }
+        member: { type: boolean, enum: [false], description: "the host ID is not a member of this fleet" }
+    HostRetirementFloor:
+      allOf:
+        - $ref: "#/components/schemas/HostRetirement"
+        - type: object
+          required: [retirement_floor_version]
+          properties:
+            retirement_floor_version: { type: integer, enum: [1] }
     AddHostRequest:
       type: object
       required: [ssh]
@@ -336,6 +433,31 @@
         region: { type: string }
         id: { type: string, description: "default: `h_` and the address, dots as dashes" }
         public_tcp_ports: { type: array, items: { type: integer }, description: "ports its public interface takes besides SSH, and its machines reach on it (an edge's on the host); absent: the fleet's `bootstrap.public_tcp_ports`, empty: none. Kept on the host for every later bootstrap" }
+    EnrollmentId:
+      type: string
+      minLength: 32
+      maxLength: 32
+      pattern: '^[0-9a-f]{32}$'
+      description: "caller-chosen, non-secret enrollment operation ID; not an authorization credential"
+    AddWithdrawnHostRequest:
+      allOf:
+        - { $ref: "#/components/schemas/AddHostRequest" }
+        - type: object
+          required: [enrollment_id]
+          properties:
+            enrollment_id: { $ref: "#/components/schemas/EnrollmentId" }
+    ReadmitHostRequest:
+      type: object
+      required: [enrollment_id]
+      properties:
+        enrollment_id: { $ref: "#/components/schemas/EnrollmentId" }
+    HostEnrollment:
+      type: object
+      required: [host_id, enrollment_id, withdrawn]
+      properties:
+        host_id: { type: string, minLength: 1, maxLength: 64, pattern: '^[a-z0-9_-]+$' }
+        enrollment_id: { $ref: "#/components/schemas/EnrollmentId" }
+        withdrawn: { type: boolean, description: "whether the initial placement withdrawal is active; false does not certify readiness or qualification" }
     CreateJoinTokenRequest:
       type: object
       properties:
@@ -391,6 +513,7 @@
       properties:
         egress_siblings_v1: { type: boolean, default: false, description: "explicit support for via-mode sibling access; absent means unsupported, never inferred from version" }
         named_memory_fork_v1: { type: boolean, default: false, description: "explicit availability of configured named memory cloning; supported profiles are listed separately; absent or stale reports are unsupported" }
+        volume_lineage_v1: { type: boolean, default: false, description: "support for volume lineage clones, durable readers, publish-on-destroy, tidy, tombstones and lineage admission; absent or stale reports are unsupported" }
         named_memory_profiles: { type: array, items: { type: string, enum: [init-ready-v1] }, description: "implemented configured profiles; init-ready does not clone already-running services" }
         warm_pool_profiles: { type: array, items: { type: string }, description: "implemented configured paused-pool profiles; absent means unsupported" }
         runtime_classes: { type: array, items: { $ref: "#/components/schemas/RuntimeClass" }, description: "the runtime classes it serves besides `default`, which every host serves (ADR 0088); a create naming one is placed only on a host that lists it" }
@@ -401,7 +524,7 @@
         capacity: { $ref: "#/components/schemas/Capacity" }
         used: { $ref: "#/components/schemas/Capacity" }
         machines: { type: integer }
-        namespaces: { type: array, items: { type: string } }
+        namespaces: { type: array, items: { type: string }, description: "explicitly empty when the host reports no namespaces; omission does not prove emptiness for permanent retirement" }
         version: { type: string }
         disk_free_mb: { type: integer, description: "free space in the pool, in MB; absent when the host cannot read it (0 is a full pool)" }
         boots_at_once: { type: integer, minimum: 1, description: "how many boots the host runs at once (ADR 0129); absent from a daemon older than ADR 0130" }
@@ -425,12 +548,16 @@
       type: object
       properties:
         error: { type: string }
-        code: { type: string, enum: [invalid, path_refused, pool_empty, not_found, conflict, not_running, not_ready, bad_state, boot_failed, capacity, quota, namespace_in_use, namespace_protected, gateway_in_use, gateway, other_host, gone, unauthorized, unknown_host, tls_mismatch, host_unreachable, host_down, registry, pool_key, backup, internal, timeout] }
+        code: { type: string, enum: [invalid, path_refused, pool_empty, not_found, conflict, not_running, not_ready, bad_state, boot_failed, capacity, quota, namespace_in_use, namespace_protected, gateway_in_use, gateway, other_host, gone, unauthorized, unknown_host, tls_mismatch, host_unreachable, host_down, registry, pool_key, backup, internal, timeout, capability_unsupported, quota_unsynced, vacated, not_vacatable, host_reachable, vacated_elsewhere] }
         request_id: { type: string }
+        host: { type: string, description: "fleet: with `host_unreachable` and `host_down`, the host that did not answer (ADR 0173)" }
         machine:
           allOf: [{ $ref: "#/components/schemas/Machine" }]
           description: "with `boot_failed`, the machine left in state `error`; with `conflict` on a stale `If-Match`, the machine as it is"
         oldest: { type: integer, description: "with `gone`: the oldest event seq kept" }
+        quota:
+          allOf: [{ $ref: "#/components/schemas/NamespaceQuota" }]
+          description: "with `conflict` when the version in a quota `PUT` path is stale: the quota as it is"
     LoadedConfigIdentity:
       oneOf:
         - type: object

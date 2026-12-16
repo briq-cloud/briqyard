@@ -52,6 +52,7 @@ pub(crate) async fn move_machine(
                 "namespace generation exhausted",
             ));
         }
+        crate::vacate::refuse_vacated(&reg, &req.namespace, &host.id)?;
         reg.pin(&req.namespace, &host.id);
         reg.note_namespace_create(&req.namespace);
         let fence = serde_json::to_string(&(&req.namespace, reg.namespace_version(&req.namespace)))

@@ -7,6 +7,8 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod sealed_entry;
+
 /// jemalloc: freed memory goes back to the system after a few seconds, so the daemon's RSS
 /// follows what it holds rather than its peak (ADR 0052).
 #[cfg(target_os = "linux")]
@@ -27,6 +29,8 @@ const SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The exit status of a hand-over: the unit restarts on it (`RestartForceExitStatus=`) and
 /// counts it a success (`SuccessExitStatus=`), and systemd keeps its store across a restart.
 const HANDED_OVER: i32 = 75;
+/// How long a stop waits for an action that holds the host execution journal.
+const JOURNAL_CLOSE: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Parser)]
 #[command(
@@ -44,10 +48,17 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Enter the sealed daemon startup guard, without legacy recovery.
+    SealedGuard(sealed_entry::Options),
+    /// Enter sealed custody for exactly one resource, without starting a service.
+    SealedCustodian(sealed_entry::Options),
     /// Validate configuration and print only its loaded identity, without opening host state.
     CheckConfig,
     /// Print retained scoped execution protection support without opening host state.
     ScopedExecutionCapabilities,
+    /// Print the journal log format this build reads (ADR 0175); an older build does not know
+    /// the command, which is how a caller tells it apart.
+    ExecutionJournalCapabilities,
     /// Print the SHA-256 of the API's certificate, making the certificate if there is none
     /// yet; nothing when the API is plain HTTP. What the fleet pins (ADR 0020).
     TlsFingerprint,
@@ -66,6 +77,11 @@ enum Cmd {
 fn main() {
     one_malloc_arena();
     let args = Args::parse();
+    match args.cmd.as_ref() {
+        Some(Cmd::SealedGuard(options)) => options.refuse(sealed_entry::Mode::Guard),
+        Some(Cmd::SealedCustodian(options)) => options.refuse(sealed_entry::Mode::Custodian),
+        _ => {}
+    }
     // This path validates only configuration: no runtime, host state, TLS or listeners.
     if matches!(args.cmd, Some(Cmd::CheckConfig)) {
         let checked = config_path(&args.config).and_then(config::Config::load);
@@ -127,6 +143,13 @@ fn config_path(path: &std::path::Path) -> Result<Option<&std::path::Path>> {
 async fn run(args: Args) -> Result<()> {
     if matches!(args.cmd, Some(Cmd::ScopedExecutionCapabilities)) {
         println!("scoped-execution-v2");
+        return Ok(());
+    }
+    if matches!(args.cmd, Some(Cmd::ExecutionJournalCapabilities)) {
+        println!(
+            "{}",
+            briqyard_api::execution::admission::JOURNAL_LOG_CAPABILITY
+        );
         return Ok(());
     }
     if matches!(args.cmd, Some(Cmd::StateCapabilities)) {
@@ -282,6 +305,7 @@ async fn run(args: Args) -> Result<()> {
         .tcp("api", addr)
         .with_context(|| format!("listen {}", cfg.listen))?;
     listener.set_nonblocking(true)?;
+    let mut execution_channel = None;
     let execution = if let Some(execution) = &cfg.execution {
         let (credentials, keys, tls) = execution.load().map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
@@ -299,6 +323,7 @@ async fn run(args: Args) -> Result<()> {
             &cfg.state_dir(),
             briqyardd::assignment_compatibility::Requirement::ScopedExecution,
         )?;
+        journal_commit_path();
         let journal = briqyard_api::execution::admission::Journal::open(
             &execution.journal,
             briqyard_api::execution::admission::Role::Host(mgr.host_id().into()),
@@ -317,7 +342,9 @@ async fn run(args: Args) -> Result<()> {
         .map_err(|_| anyhow!("invalid execution channel"))?;
         let listener = listeners.tcp("execution", execution.listen)?;
         listener.set_nonblocking(true)?;
-        Some((listener, tls, api::execution::router(Arc::new(channel))))
+        let channel = Arc::new(channel);
+        execution_channel = Some(channel.clone());
+        Some((listener, tls, api::execution::router(channel)))
     } else {
         None
     };
@@ -462,6 +489,7 @@ async fn run(args: Args) -> Result<()> {
     // the machines come first.
     ing.stop_accepting();
     mgr.close_backup_admission();
+    mgr.stop_template_verification();
     mgr.events().close();
     handle.graceful_shutdown(Some(DRAIN));
     let drain = async {
@@ -500,6 +528,9 @@ async fn run(args: Args) -> Result<()> {
             // What was not done by then: the next daemon finds those machines as a crash
             // leaves them.
             tracing::warn!(hand_over, "the shutdown ran past 60 s: ending without it");
+            if !hand_over {
+                mgr.report_left_running();
+            }
             None
         }
     };
@@ -507,10 +538,23 @@ async fn run(args: Args) -> Result<()> {
         // A hand-over ends the process here, every machine's lock held when it got them: no
         // transition begins in what is left of it (ADR 0027). Its status has the unit start
         // the next daemon at once, which keeps the listeners in systemd's store (ADR 0051).
+        // Every machine's lock is held, so the fence can be vouched for until the exit.
+        let _fence = held.as_ref().map(|_| mgr.write_handover_witness());
         if held.is_some() {
             tracing::info!("handed over");
         }
         std::process::exit(HANDED_OVER);
+    }
+    // Stopped by SIGTERM or Ctrl-C: the host journal ends as a v1 file. A hand-over never gets
+    // here, and a journal killed mid-way is replayed by the next open.
+    if let Some(channel) = execution_channel {
+        match tokio::time::timeout(JOURNAL_CLOSE, channel.close_journal()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the host execution journal was not folded at stop")
+            }
+            Err(_) => tracing::warn!("the host execution journal was busy at stop: left as it is"),
+        }
     }
     Ok(())
 }
@@ -548,4 +592,20 @@ async fn terminated() {
 /// The API's certificate, made on the first call, and its fingerprint.
 fn api_certificate(cfg: &config::Config) -> Result<String> {
     tls::ensure(&cfg.tls_cert(), &cfg.tls_key(), &cfg.tls_names())
+}
+
+/// `BRIQYARD_JOURNAL_COMMIT`, read once before the journal opens: `lean` (the default) or
+/// `legacy`, the commit path of v0.2.27 (ADR 0174). A value it does not know takes the
+/// default, with a warning. Every journal of the process follows the one choice.
+fn journal_commit_path() {
+    if let Err(value) = briqyard_api::execution::admission::CommitPath::from_env() {
+        tracing::warn!(
+            value,
+            "unknown BRIQYARD_JOURNAL_COMMIT, using the lean journal commit"
+        );
+    }
+    tracing::info!(
+        commit = briqyard_api::execution::admission::CommitPath::selected().as_str(),
+        "execution host journal commit"
+    );
 }
