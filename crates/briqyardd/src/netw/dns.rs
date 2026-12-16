@@ -585,11 +585,13 @@ mod tests {
         let (r, forwarded) = counting_upstream().await;
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let at = sock.local_addr().unwrap();
-        let guest = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let guest_ip = Ipv4Addr::LOCALHOST;
+        // The gateway's own /24 on loopback: the socket at .1, the guest a machine at .2.
+        let gw = Ipv4Addr::LOCALHOST;
+        let guest = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        let guest_ip = Ipv4Addr::new(127, 0, 0, 2);
         let queued = query("queued.example.com", 1);
         guest.send_to(&queued, at).await.unwrap();
-        tokio::spawn(r.clone().serve(GW, sock));
+        tokio::spawn(r.clone().serve(gw, sock));
         let mut buf = [0u8; 512];
         assert!(
             tokio::time::timeout(Duration::from_millis(300), guest.recv_from(&mut buf))
@@ -598,7 +600,7 @@ mod tests {
             "no answer for an unregistered source"
         );
         assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
-        r.source(GW, guest_ip, Some(Source::Open));
+        r.source(gw, guest_ip, Some(Source::Open));
         guest.send_to(&queued, at).await.unwrap();
         let (n, _) = tokio::time::timeout(Duration::from_secs(5), guest.recv_from(&mut buf))
             .await
