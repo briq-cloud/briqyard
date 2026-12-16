@@ -301,6 +301,12 @@ A quota `PUT` with the id is checked the same way and consumes no requirement.
 `DELETE` on the route cancels the admission and releases its holds, only before any dispatch
 (409 after, the gateway's included). The pin stays and follows the heartbeat's rule.
 
+- **Policy forks (ADR 0176).** `placement.policy_forks` (default `false`) controls the fleet's
+  `policy_fork_v1`. On, `PUT /v1/namespaces/{id}/gateway?source_machine=<id>` places a policy
+  fork's gateway on that machine's host only (404 unknown machine, 409 `other_host`,
+  `host_unavailable` or `capability_unsupported`, 503 `capacity`: never another host; the answer's `host` is the source's), and a
+  create with `fork.policy_proof` goes only there, into a namespace already pinned to it. Each
+  forward asks the host's own `policy_fork_v1` first. Off refuses both; nothing else changes.
 - **Lineages (ADR 0153).** `placement.volume_lineages` (default `false`) controls the
   `volume_lineage_v1` capability in `GET /v1/status`. Enable it after every fleet in the rollout
   reads `volume_from` in stored placement admissions; this release retains that compatibility.

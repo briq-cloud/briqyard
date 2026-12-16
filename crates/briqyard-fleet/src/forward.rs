@@ -192,6 +192,11 @@ pub(super) async fn forward_with(
             return refusal.into_response();
         }
     }
+    if needs.policy_fork {
+        if let Err(refusal) = require_policy_fork(st, host).await {
+            return refusal.into_response();
+        }
+    }
     let bound = answer_bound(st.answer_timeout, &method, path);
     let req = match to_host(st, host, method, path, headers) {
         Ok(r) => r.body(body).timeout(FORWARD_TIMEOUT),
@@ -389,6 +394,11 @@ pub(super) async fn require_quota_version(st: &AppState, host: &HostRec) -> Resu
 /// The host's own word, asked now: a status that says `gateway_policy_v1: true`.
 pub(super) async fn require_gateway_policy(st: &AppState, host: &HostRec) -> Result<(), Refusal> {
     require_status_flag(st, host, "gateway_policy_v1", "gateway loaded policies").await
+}
+
+/// The host's own word, asked now: a status that says `policy_fork_v1: true` (ADR 0176).
+pub(super) async fn require_policy_fork(st: &AppState, host: &HostRec) -> Result<(), Refusal> {
+    require_status_flag(st, host, "policy_fork_v1", "policy forks").await
 }
 
 /// The host's own word, asked now: a status that says `<flag>: true`. Missing, false,

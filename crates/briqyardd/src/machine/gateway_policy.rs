@@ -70,18 +70,19 @@ impl Manager {
                     }))
     }
 
-    /// Refuses a machine that is not cold-born and depends on a gateway loaded policy: its own
-    /// binding, or a route through its namespace's policy gateway (by `gateway` or by its machine
-    /// id). Nothing is claimed, stopped or moved by the caller before this answers.
+    /// Refuses a machine a loaded policy may not serve (`admissible`: `Record::policy_admissible`,
+    /// ADR 0176) that depends on one: its own binding, or a route through its namespace's policy
+    /// gateway (by `gateway` or by its machine id). Nothing is claimed, stopped or moved by the
+    /// caller before this answers.
     pub(super) fn check_policy_ownership(
         &self,
-        cold_born: bool,
+        admissible: bool,
         egress: &api::Egress,
         namespace: &str,
     ) -> Result<(), MError> {
         self.check_policy_ownership_in(
             &self.inner.machines.lock().unwrap(),
-            cold_born,
+            admissible,
             egress,
             namespace,
         )
@@ -92,11 +93,11 @@ impl Manager {
     pub(super) fn check_policy_ownership_in(
         &self,
         machines: &HashMap<String, Arc<Entry>>,
-        cold_born: bool,
+        admissible: bool,
         egress: &api::Egress,
         namespace: &str,
     ) -> Result<(), MError> {
-        if cold_born {
+        if admissible {
             return Ok(());
         }
         if egress.gateway_policy.is_some() {
@@ -135,12 +136,16 @@ impl Manager {
     }
 
     /// What the raw request already says, before any replay, lock or claim: a request for a derived
-    /// machine carries no binding and does not route through a policy gateway.
+    /// machine carries no binding and does not route through a policy gateway, unless it is a
+    /// policy fork (ADR 0176), whose own rules apply instead.
     pub(super) fn check_cold_born_request(
         &self,
         req: &api::CreateMachineRequest,
         internal: bool,
     ) -> Result<(), MError> {
+        if req.fork.as_ref().is_some_and(|f| f.policy_proof.is_some()) {
+            return self.check_policy_fork_request(req, internal);
+        }
         let derived = internal
             || req.fork.is_some()
             || req.restore.is_some()
@@ -154,7 +159,7 @@ impl Manager {
     }
 
     /// A gateway with a loaded policy is refused while the namespace holds a machine, or a retained
-    /// assignment target, that is not cold-born and routes through its gateway.
+    /// assignment target, that a loaded policy may not serve and routes through its gateway.
     pub(super) fn check_policy_dependents(
         &self,
         machines: &HashMap<String, Arc<Entry>>,
@@ -164,7 +169,7 @@ impl Manager {
         let depends = |r: &Record| {
             r.namespace == namespace
                 && !r.is_gateway()
-                && !r.is_cold_born()
+                && !r.policy_admissible()
                 && routes_through_gateway(&r.egress, gateway_id)
         };
         match machines.values().any(|e| depends(&e.rec.lock().unwrap()))
@@ -178,8 +183,9 @@ impl Manager {
         }
     }
 
-    /// Stored records (and retained assignment targets) that are not cold-born yet carry a
-    /// binding or route through a policy gateway. Recovery withholds them and everything of theirs.
+    /// Stored records (and retained assignment targets) that a loaded policy may not serve yet
+    /// carry a binding, the policy-fork marker or a route through a policy gateway. Recovery
+    /// withholds them and everything of theirs; a policy fork's teardown only finishes.
     pub(super) fn unsupported_policy_records(&self) -> Vec<String> {
         let held: Vec<Record> = self
             .inner
@@ -193,8 +199,10 @@ impl Manager {
         let mut ids: Vec<String> = held
             .iter()
             .filter(|r| {
-                !r.is_cold_born()
+                !r.policy_admissible()
+                    && !r.policy_fork_teardown()
                     && (r.egress.gateway_policy.is_some()
+                        || r.policy_fork.is_some()
                         || depends_on_policy_gateway(&r.egress, &r.namespace, &held))
             })
             .map(|r| r.id.clone())

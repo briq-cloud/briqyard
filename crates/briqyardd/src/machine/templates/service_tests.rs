@@ -60,6 +60,7 @@ fn clone_request(builder: &str, name: &str) -> api::CreateMachineRequest {
         namespace: "t1".into(),
         name: name.into(),
         fork: Some(api::ForkSpec {
+            policy_proof: None,
             consistency: None,
             machine_id: builder.into(),
             copy: String::new(),

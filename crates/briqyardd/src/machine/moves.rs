@@ -303,6 +303,9 @@ impl Manager {
             }
             used.push(o.host_num as u32);
         }
+        let mut arriving = r.clone();
+        arriving.namespace = t.rec.id.clone();
+        self.check_fork_namespace(machines, &arriving)?;
         if let Some(x) = self.quota_over(
             machines,
             &t.rec.id,

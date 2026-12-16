@@ -491,6 +491,15 @@ pub(super) fn describe(m: &api::Machine, evs: &[api::Event]) -> String {
     if let Some(binding) = &m.egress.gateway_policy {
         lines.push(("Gateway policy", binding.policy_digest.clone()));
     }
+    if let Some(p) = &m.policy_fork {
+        lines.push((
+            "Policy fork",
+            format!(
+                "of {} in {} ({})",
+                p.source_machine, p.source_namespace, p.source_policy.policy_digest
+            ),
+        ));
+    }
     // What runs it (ADR 0027): the init its root disk carries, the VMM of its last boot.
     if !m.init_version.is_empty() || !m.vmm_version.is_empty() {
         let or_unknown = |v: &str| {

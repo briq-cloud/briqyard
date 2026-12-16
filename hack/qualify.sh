@@ -52,6 +52,13 @@ fleet(){ BRIQYARD_URL=$FLEET_URL briqyard "$@"; }
 on()   { briqyard machine exec --timeout 120s "$1" -- sh -c "$2"; }
 mstate(){ briqyard machine get "$1" | jq -r .state; }
 daemon_pid() { systemctl show -p MainPID --value briqyardd; }
+# The daemon's process as pid:start_ticks, empty when none runs: a restart changes it.
+daemon_identity() {
+  local p st; p=$(daemon_pid)
+  [ -n "$p" ] && [ "$p" != 0 ] || return 0
+  st=$(sudo sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $20}') && [ -n "$st" ] && echo "$p:$st"
+  return 0
+}
 fleet_pid()  { systemctl show -p MainPID --value briqyard-fleet; }
 id_dash() { echo "${1//_/-}"; }
 leaf() { echo "/sys/fs/cgroup/firecracker/$(id_dash "$1")"; }
@@ -111,16 +118,23 @@ wait_api() {
   fi
 }
 # SIGKILL to the daemon alone (a systemctl kill would take the machines with it), then a start
-# now rather than after RestartSec.
+# now rather than after RestartSec. CRASH_CONFIRMED is set only when this call's kill landed on
+# a running daemon and another daemon process answers after it.
 crash_daemon() {
-  local pid i; pid=$(daemon_pid)
+  local pid i before killed=; pid=$(daemon_pid); before=$(daemon_identity)
+  CRASH_CONFIRMED=
+  # No daemon: pid 0 would be a kill of the process group, an empty pid is refused.
+  [ "$pid" != 0 ] || pid=
   RECOVERY_SINCE=$(date +%s)
-  sudo kill -9 "$pid" && KILLED_AT=$(now_ms)
+  sudo kill -9 "$pid" && KILLED_AT=$(now_ms) && killed=1
   for i in $(seq 1 50); do [ "$(daemon_pid)" != "$pid" ] && break; sleep 0.1; done
   # A `zfs send` paused by a check outlives the daemon; it must be gone before recovery runs.
   sudo pkill -KILL -f '[z]fs send -w' || true
   sudo systemctl start briqyardd
-  wait_api
+  wait_api || return
+  local after; after=$(daemon_identity)
+  if [ -n "$killed" ] && [ -n "$before" ] && [ -n "$after" ] && [ "$after" != "$before" ]; then CRASH_CONFIRMED=1; fi
+  return 0
 }
 # Nothing in motion: every machine out of creating, starting, stopping and destroying.
 settle() {
@@ -516,7 +530,7 @@ GWP=$(mktemp -d /tmp/qual-gwp-XXXXXX); chmod 700 "$GWP"
 GWP_OBS=$GWP/observations.jsonl; : >"$GWP_OBS"
 # The section's diagnostics, uploaded: every row from the helper's writer (gq diag), never text.
 GWP_DIAG=$LOGS/gateway-policy-diag.jsonl; : >"$GWP_DIAG"
-GWP_NS=$T-gp; GWP_NSM=$T-gpm; GWP_NSL=$T-gpl
+GWP_NS=$T-gp; GWP_NSM=$T-gpm; GWP_NSL=$T-gpl; GWP_NSF=$T-gpf
 # Public test names only. The allowed host serves HTTPS; the unlisted one too, so that its
 # denial is the gateway's and not the target's.
 GWP_ALLOWED=example.com; GWP_UNLISTED=one.one.one.one; GWP_LITERAL=1.1.1.1; GWP_SSH=github.com
@@ -524,7 +538,8 @@ GWP_ALLOWED=example.com; GWP_UNLISTED=one.one.one.one; GWP_LITERAL=1.1.1.1; GWP_
 GWP_TOKEN=qual-synthetic-gateway-token; GWP_TEAM=qual-team
 # The daemon's refusal of a gateway whose loaded policy is not its binding (gateway_policy.rs).
 GWP_MISMATCH_REFUSAL="gateway loaded policy not verified: the loaded policy is not the gateway's binding"
-gwp_policy() { printf '{"policy_format":1,"namespace":"%s","team_id":"%s","briq_id":"qual-briq","hosts":["%s"]}' "$1" "$GWP_TEAM" "$2"; }
+# gwp_policy NAMESPACE HOST [BRIQ_ID]: a policy of one listed host for that identity.
+gwp_policy() { printf '{"policy_format":1,"namespace":"%s","team_id":"%s","briq_id":"%s","hosts":["%s"]}' "$1" "$GWP_TEAM" "${3:-qual-briq}" "$2"; }
 gq() { python3 -I "$GWQ" "$@"; }
 obs() { local c=$1 k=$2 cls=$3 role=$4 b=$5; shift 5; gq obs --file "$GWP_OBS" --check "$c" --criterion "$k" --cls "$cls" --role "$role" --batch "$b" "$@"; }
 mark() { obs "mark.$1" "$([ "$1" = boot ] && echo C2 || echo C5)" mark sample "$1" --set "value=$2" --set "t0=${3:-$(now_ms)}"; }
@@ -558,6 +573,22 @@ readback() { briqyard namespace gateway policy-status "$1" --challenge "$2"; }
 readback_refusal() { case "$(printf '%s' "$1" | gq classify cause --rc "$2" --ignore "$T gp-")" in policy) echo true;; ok) echo false;; *) echo null;; esac; }
 inc_of() { jq -r '.native_incarnation | "\(.pid):\(.start_ticks):\(.host_boot_id)"' <<<"$1" 2>/dev/null; }
 live_inc() { local p=${1%%:*} rest=${1#*:}; local st=${rest%%:*}; [ -n "$1" ] && [ "$(sudo sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $20}')" = "$st" ] && [ "${rest#*:}" = "$(cat /proc/sys/kernel/random/boot_id)" ]; }
+# pf_probe allowed|denied: from the policy fork's child through its own gateway, the listed
+# host reached (200, rc 0) or an unlisted one refused by the gateway (CONNECT 403).
+pf_probe() {
+  local r; r=$(probe "$FC" "--proxy http://$(gw_view "$GWP_NSF" ip):3128 -k https://$([ "$1" = allowed ] && echo "$GWP_ALLOWED" || echo "$GWP_UNLISTED")/")
+  case $1 in allowed) [ "$(awk '{print $1, $5}' <<<"$r")" = "200 0" ];; *) [ "$(awk '{print $2}' <<<"$r")" = 403 ];; esac
+}
+# pf_direct: a direct HTTPS connection from the child to the listed host's address, no proxy,
+# denied (rc 7 or 28, never connected), while the open machine's same connection gets through.
+pf_direct() {
+  local d c; [ -n "$FC" ] && [ -n "$U" ] && [ -n "$ALLOWED_IP" ] || return 1
+  c=$(probe "$U" "--noproxy '*' --resolve $GWP_ALLOWED:443:$ALLOWED_IP https://$GWP_ALLOWED/")
+  d=$(probe "$FC" "--noproxy '*' --resolve $GWP_ALLOWED:443:$ALLOWED_IP https://$GWP_ALLOWED/")
+  echo "   policy fork direct: child $d, control $c"
+  awk '{exit !($5 == 0 || $4 + 0 > 0)}' <<<"$c" && awk '{exit !(($5 == 7 || $5 == 28) && $4 + 0 == 0)}' <<<"$d"
+}
+pf_held() { [ -n "$FC" ] && wait_for 30 'pf_probe allowed' 1 && wait_for 30 'pf_probe denied' 1 && pf_direct; }
 api_mark() { jq -r --arg ev "$1" --arg peer "$2" 'select(.event == $ev and .method == "PUT" and .peer == $peer) | .t' "$GWP/api.jsonl" 2>/dev/null | tail -1; }
 api_count() { jq -r --arg ev "$1" --arg peer "$2" 'select(.event == $ev and .method == "PUT" and .peer == $peer) | .t' "$GWP/api.jsonl" 2>/dev/null | wc -l | tr -d ' '; }
 api_config_after() { jq -r --arg p "$1" --argjson t "$2" 'select(.event == "done" and .method == "GET" and .peer == $p and .t > $t) | .t' "$GWP/api.jsonl" 2>/dev/null | wc -l | tr -d ' '; }
@@ -654,7 +685,7 @@ gwargs() {
 # gateway's ten seconds for an unknown address. Synthetic ids, no secret.
 gwp_config() {
   local m ip e=
-  for m in $BC $LC; do
+  for m in $BC $LC $FC; do
     ip=$(briqyard machine get "$m" 2>/dev/null | jq -r '.ip // empty')
     [ -n "$ip" ] && e="${e:+$e,}{\"id\":\"qual-$(id_dash "$m" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-40)\",\"host\":\"$ip\"}"
   done
@@ -786,7 +817,7 @@ lc_step() { "$@" >/dev/null 2>&1 && briqyard machine wait --for running "$BC" >/
 
 gateway_policy() {
   local t_start; t_start=$(date +%s)
-  U=; UL=; UM=; BC=; LC=; GWIP=; GWID=; MGWIP=; LGWIP=; ALLOWED_IP=; SSH_IP=; BIND0=; br=; brl=; PX=
+  U=; UL=; UM=; BC=; LC=; FC=; GWIP=; GWID=; MGWIP=; LGWIP=; ALLOWED_IP=; SSH_IP=; BIND0=; br=; brl=; PX=
   GWP_T0=$(now_ms); GWP_DIAG_PENDING=1; GWP_UPLINK=failed; : >"$GWP/gw-ids"
   # The fake control API on host_ports (9443), the only host port a guest reaches, and only at
   # an address outside network.range (the input chain's accept, ADR 0028): the host's uplink
@@ -1061,6 +1092,28 @@ gateway_policy() {
   fi
   judged c5.isolation_unconfirmed
 
+  # -- ADR 0176: a disk fork of the bound consumer into a namespace of its own, whose gateway
+  # carries the same host under the child's identity: that gateway read back with the target's
+  # digest, its rules held in the child, then through the parent's destroy (C7 below) and a
+  # daemon kill (after C7). The child has the parent's CA file, not its gateway's: curl -k.
+  local pfrb='' pfc=''
+  POLF=$(gwp_policy "$GWP_NSF" "$GWP_ALLOWED" qual-briq-child); DIGF=$(gq digest "$POLF")
+  jq -n --arg h "$GWP_ALLOWED" --arg s "$GWP_NS" --arg t "$GWP_NSF" --arg team "$GWP_TEAM" \
+    '{proof_format: 1, policy_format: 1, hosts: [$h], source: {namespace: $s, team_id: $team, briq_id: "qual-briq"},
+      target: {namespace: $t, team_id: $team, briq_id: "qual-briq-child"}}' >"$GWP/proof.json"
+  if [ -n "$BC" ]; then
+    gwargs "$GWP_NSF" "$POLF" "$DIGF"; gstep set_fork fork timeout 900 "${GWA[@]}" >"$GWP/set-fork.out" 2>&1
+    FC=$(gstep fork fork timeout 300 briqyard machine fork "$BC" --name gpf-child --policy-proof "$GWP/proof.json" --policy-digest "$DIGF" 2>/dev/null | jq -r '.id // empty')
+    [ -z "$FC" ] || briqyard machine wait --for running "$FC" >/dev/null 2>&1
+    gwp_config
+  fi
+  echo "   policy fork $DIGF: child ${FC:-none}"
+  QUAL_CASE=security_checks check "policy fork: the child runs in its own namespace, bound to the target's digest, its source named" \
+    '[ -n "$FC" ] && [ "$(briqyard machine get "$FC" | jq -r "[.state, .namespace, .egress.gateway_policy.policy_digest, .policy_fork.source_machine] | join(\" \")")" = "running $GWP_NSF $DIGF $BC" ]'
+  QUAL_CASE=security_checks check "policy fork: its own gateway reads back the target's digest for a fresh challenge" \
+    'pfc=$(challenge); pfrb=$(readback "$GWP_NSF" "$pfc") && [ "$(jq -r "[.report.challenge, .report.policy_digest, .namespace] | join(\" \")" <<<"$pfrb")" = "$pfc $DIGF $GWP_NSF" ]'
+  QUAL_CASE=security_checks check "policy fork: the child reaches the listed host, its gateway refuses an unlisted one, a direct connection is denied" 'pf_held'
+
   # -- C7 again: a stopped bound record still holds the gateway; once destroyed, rm succeeds
   briqyard machine stop "$BC" >/dev/null 2>&1
   refused c7.rm_stopped C7 "" briqyard namespace gateway rm "$GWP_NS"
@@ -1072,13 +1125,25 @@ gateway_policy() {
   obs c7.rm_after_destroy C7 assert subject "" --set "value=$(if [ "$rc" != 0 ]; then echo false; elif [ "$nsrc" = 0 ] && jq -e . >/dev/null 2>&1 <<<"$nsv"; then [ -z "$(jq -r '.gateway.machine_id // empty' <<<"$nsv")" ] && echo true || echo false; elif grep -qiE 'not found|404|no such' <<<"$nsv"; then echo true; else echo null; fi)"
   judged c7.rm_after_destroy
   fi
+  QUAL_CASE=security_checks check "policy fork: the child outlives its parent's destroy, its rules unchanged" \
+    '[ -n "$FC" ] && ! briqyard machine get "$BC" >/dev/null 2>&1 && [ "$(briqyard machine get "$FC" | jq -r .state)" = running ] && pf_held'
+  local pfkill=
+  if [ -n "$FC" ]; then
+    KILLED_AT=; WAIT_API_RETURN=1 crash_daemon || echo "   the daemon did not recover: the policy fork's checks stay unproven"
+    pfkill=$CRASH_CONFIRMED
+  fi
+  QUAL_CASE=security_checks check "policy fork: the daemon was killed and another daemon process answers" '[ -n "$pfkill" ] && [ -n "$KILLED_AT" ]'
+  pfrb=; [ -z "$pfkill" ] || wait_for 120 'pfrb=$(readback "$GWP_NSF" "$(challenge)" 2>/dev/null)' 1
+  QUAL_CASE=security_checks check "policy fork: after the daemon kill, the child is running and its gateway reads back the target's digest" \
+    '[ -n "$pfkill" ] && [ "$(briqyard machine get "$FC" | jq -r .state)" = running ] && [ "$(jq -r .report.policy_digest <<<"$pfrb")" = "$DIGF" ]'
+  QUAL_CASE=security_checks check "policy fork: after the daemon kill, its rules hold and a direct connection is denied" '[ -n "$pfkill" ] && pf_held'
 
   # Teardown, whatever happened above: consumers first, then the gateways, then the proof.
   local m ns ms gv cv=true
-  for m in $BC $LC $U $UL $UM; do briqyard machine rm "$m" >/dev/null 2>&1; done
+  for m in $FC $BC $LC $U $UL $UM; do briqyard machine rm "$m" >/dev/null 2>&1; done
   local nr
-  for nr in "$GWP_NS main" "$GWP_NSL legacy" "$GWP_NSM mismatch"; do gstep rm_teardown "${nr#* }" timeout 300 briqyard namespace gateway rm "${nr%% *}" >/dev/null 2>&1; done
-  for ns in $GWP_NS $GWP_NSL $GWP_NSM; do
+  for nr in "$GWP_NS main" "$GWP_NSL legacy" "$GWP_NSM mismatch" "$GWP_NSF fork"; do gstep rm_teardown "${nr#* }" timeout 300 briqyard namespace gateway rm "${nr%% *}" >/dev/null 2>&1; done
+  for ns in $GWP_NS $GWP_NSL $GWP_NSM $GWP_NSF; do
     if gv=$(briqyard namespace get "$ns" 2>&1); then
       [ -z "$(jq -r '.gateway.machine_id // empty' <<<"$gv" 2>/dev/null)" ] || cv=false
     elif ! grep -qiE 'not found|404|no such' <<<"$gv"; then

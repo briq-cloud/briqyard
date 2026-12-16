@@ -26,6 +26,7 @@ fn clone_of(builder: &api::Machine, snapshot: &str, name: &str) -> api::CreateMa
         namespace: "t1".into(),
         name: name.into(),
         fork: Some(api::ForkSpec {
+            policy_proof: None,
             consistency: None,
             machine_id: builder.id.clone(),
             copy: String::new(),

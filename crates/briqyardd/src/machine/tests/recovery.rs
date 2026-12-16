@@ -327,6 +327,7 @@ impl Harness {
         let mut req = self.request(name);
         req.image = String::new();
         req.fork = Some(api::ForkSpec {
+            policy_proof: None,
             consistency: None,
             snapshot: None,
             machine_id: src.into(),
@@ -693,6 +694,7 @@ fn forked(src: &str, name: &str, h: &Harness) -> api::CreateMachineRequest {
         image: String::new(),
         start: Some(false),
         fork: Some(api::ForkSpec {
+            policy_proof: None,
             consistency: None,
             snapshot: None,
             machine_id: src.into(),

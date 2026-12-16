@@ -899,3 +899,47 @@ async fn stay_draining_requires_exact_fleet_capability_before_dispatch() {
         serde_json::json!({"release":"0.2.0","stay_draining":true,"require_ready":true,"runtime_classes":["nested"]})
     );
 }
+
+#[tokio::test]
+async fn policy_fork_mutations_require_the_live_server_capability() {
+    let proof = serde_json::json!({
+        "proof_format": 1, "policy_format": 1, "hosts": [],
+        "source": {"namespace": "a", "team_id": "t", "briq_id": "b1"},
+        "target": {"namespace": "b", "team_id": "t", "briq_id": "b2"}
+    });
+    let fork = serde_json::json!({"fork": {"machine_id": "m_source", "policy_proof": proof}});
+    let gateway = serde_json::json!({"image": "i", "port": 1});
+    let path = crate::client::gateway_put_path("ns", None, Some("m_source"));
+    assert_eq!(path, "/v1/namespaces/ns/gateway?source_machine=m_source");
+    let mutations = [
+        (reqwest::Method::POST, "/v1/machines".to_string(), fork),
+        (reqwest::Method::PUT, path, gateway),
+    ];
+    for (method, path, body) in &mutations {
+        let (url, seen) = stub(vec![
+            (StatusCode::OK, JSON.to_vec(), r#"{"policy_fork_v1":false}"#),
+            (StatusCode::OK, JSON.to_vec(), r#"{}"#),
+        ])
+        .await;
+        let error = client(&url, None)
+            .call::<serde_json::Value>(method.clone(), path, Some(body))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "server does not support policy forks");
+        assert_eq!(
+            seen.seen.lock().unwrap().len(),
+            1,
+            "{method} {path} was sent"
+        );
+        let (url, seen) = stub(vec![
+            (StatusCode::OK, JSON.to_vec(), r#"{"policy_fork_v1":true}"#),
+            (StatusCode::OK, JSON.to_vec(), r#"{"accepted":true}"#),
+        ])
+        .await;
+        client(&url, None)
+            .call::<serde_json::Value>(method.clone(), path, Some(body))
+            .await
+            .unwrap();
+        assert_eq!(seen.seen.lock().unwrap().len(), 2);
+    }
+}

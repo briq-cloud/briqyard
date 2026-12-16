@@ -163,7 +163,12 @@ async fn create(
     req.size
         .check()
         .map_err(|why| err(StatusCode::BAD_REQUEST, "invalid", why))?;
+    let policy_fork = req.fork.as_ref().is_some_and(|f| f.policy_proof.is_some());
+    if policy_fork {
+        refuse_policy_fork_shape(&st, &headers, exact.is_some())?;
+    }
     let needs = request_body::Capabilities {
+        policy_fork,
         siblings: req.egress.as_ref().is_some_and(|e| e.siblings),
         gateway_policy: req
             .egress
@@ -292,6 +297,27 @@ async fn create(
                         .as_ref()
                         .and_then(|s| reg.host_of_machine(&s.machine_id).map(|h| h.id.clone()))
                 });
+            // A policy fork goes to its source's host only, into the namespace its gateway placed
+            // there first, never anywhere else (ADR 0176).
+            if policy_fork {
+                let Some(src) = &source else {
+                    return Err(err(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        "the policy fork's source machine is not known to the fleet",
+                    ));
+                };
+                if reg.namespaces.get(&req.namespace) != Some(src) {
+                    return Err(err(
+                        StatusCode::CONFLICT,
+                        "other_host",
+                        format!(
+                            "namespace {} is not placed on host {src}, the policy fork's source's: put its gateway with source_machine first",
+                            req.namespace
+                        ),
+                    ));
+                }
+            }
             // A fork is made on its source's host: into a namespace of another host it cannot be
             // (ADR 0056).
             if let (Some(src), Some(pinned)) = (&source, reg.namespaces.get(&req.namespace)) {
@@ -1058,4 +1084,28 @@ async fn check_selector(
         ));
     }
     Ok(host.id)
+}
+
+/// A policy fork takes no enrollment host and no placement admission, on a fleet that places
+/// policy forks (ADR 0176).
+fn refuse_policy_fork_shape(
+    st: &AppState,
+    headers: &HeaderMap,
+    exact: bool,
+) -> Result<(), Refusal> {
+    if !st.cfg.placement.policy_forks {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "capability_unsupported",
+            "this fleet does not place policy forks (placement.policy_forks)",
+        ));
+    }
+    if exact || crate::sandbox_admissions::header_id(headers)?.is_some() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "a policy fork goes to its source's host: no enrollment host or placement admission",
+        ));
+    }
+    Ok(())
 }

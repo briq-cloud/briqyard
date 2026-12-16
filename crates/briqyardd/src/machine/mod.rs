@@ -43,6 +43,7 @@ mod execution_resources;
 mod gateway;
 mod gateway_policy;
 mod handover_witness;
+mod policy_fork;
 pub use handover_witness::HandoverFence;
 mod idle_protection;
 mod launch_identity;
@@ -156,6 +157,12 @@ pub enum MError {
     /// message names the reason and never carries what the guest said.
     #[error("{0}")]
     GatewayPolicy(String),
+    /// A policy fork's proof does not match its source or its target (ADR 0176).
+    #[error("{0}")]
+    PolicyFork(String),
+    /// A capability this host's configuration leaves off.
+    #[error("{0}")]
+    Unsupported(String),
     /// A call that would change or run something in a namespace's gateway through the machine
     /// routes: the namespace's route owns it.
     #[error("the namespace's gateway: use /v1/namespaces/{0}/gateway")]
@@ -366,6 +373,10 @@ pub struct Record {
     pub suspend_synced: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<api::ForkOrigin>,
+    /// Made by a policy-bound disk fork (ADR 0176): written with the first `creating` record,
+    /// fixed for its life.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_fork: Option<Box<policy_fork::PolicyForkOrigin>>,
     /// What this machine's backups take in the store.
     #[serde(default)]
     pub backup_bytes: u64,

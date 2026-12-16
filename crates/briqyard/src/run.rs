@@ -323,8 +323,22 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                 name,
                 namespace,
                 snapshot,
+                policy_proof,
+                policy_digest,
                 id,
             } => {
+                let policy_proof = policy_proof
+                    .map(|path| -> Result<api::PolicyForkProof> {
+                        let text = std::fs::read_to_string(&path)
+                            .with_context(|| format!("--policy-proof {path}"))?;
+                        let proof: api::PolicyForkProof = serde_json::from_str(&text)
+                            .with_context(|| format!("--policy-proof {path}"))?;
+                        proof
+                            .check()
+                            .map_err(|why| anyhow::anyhow!("--policy-proof: {why}"))?;
+                        Ok(proof)
+                    })
+                    .transpose()?;
                 let src: api::Machine = c.call(GET, &format!("/v1/machines/{id}"), NONE).await?;
                 let named = snapshot.is_some();
                 let mut req = api::CreateMachineRequest {
@@ -338,6 +352,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                     limits: Some(src.limits.clone()),
                     disk_limits: Some(src.disk_limits.clone()),
                     fork: Some(api::ForkSpec {
+                        policy_proof: policy_proof.clone().map(Box::new),
                         consistency: None,
                         snapshot,
                         machine_id: id,
@@ -345,6 +360,23 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                     }),
                     ..Default::default()
                 };
+                if let Some(proof) = &policy_proof {
+                    let binding = api::GatewayPolicyBinding {
+                        policy_format: api::GATEWAY_POLICY_FORMAT,
+                        policy_digest: policy_digest.unwrap_or_default(),
+                        enforcement_version: api::GATEWAY_POLICY_ENFORCEMENT,
+                    };
+                    binding
+                        .check()
+                        .map_err(|why| anyhow::anyhow!("--policy-digest: {why}"))?;
+                    req.namespace = proof.target.namespace.clone();
+                    req.egress = Some(api::Egress {
+                        mode: api::egress::VIA.into(),
+                        via: Some(api::egress::GATEWAY.into()),
+                        siblings: false,
+                        gateway_policy: Some(binding),
+                    });
+                }
                 if named {
                     req.size = api::Size::default();
                     req.ports.clear();
@@ -611,6 +643,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                     port,
                     readiness,
                     policy_digest,
+                    source_machine,
                     envs,
                     files,
                     cmd,
@@ -652,7 +685,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                 print_json(
                     &c.call::<api::Namespace>(
                         PUT,
-                        &namespace_put_path(&namespace, "gateway", region.as_deref()),
+                        &gateway_put_path(&namespace, region.as_deref(), source_machine.as_deref()),
                         Some(&spec),
                     )
                     .await?,

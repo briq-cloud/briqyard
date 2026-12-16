@@ -24,6 +24,7 @@ async fn activated_clone_egress_binding_survives_failed_revoke_until_destroy() {
             namespace: "t1".into(),
             name: "clone".into(),
             fork: Some(api::ForkSpec {
+                policy_proof: None,
                 consistency: None,
                 machine_id: builder.id,
                 copy: String::new(),
@@ -68,6 +69,7 @@ async fn pending() -> (Harness, Arc<Entry>, String) {
         namespace: "t1".into(),
         name: "interrupted".into(),
         fork: Some(api::ForkSpec {
+            policy_proof: None,
             consistency: None,
             machine_id: builder.id,
             copy: String::new(),
@@ -150,6 +152,7 @@ async fn exact_registered_incarnation_is_settled_without_guest_activation() {
             namespace: "t1".into(),
             name: "interrupted".into(),
             fork: Some(api::ForkSpec {
+                policy_proof: None,
                 consistency: None,
                 machine_id: builder.id.clone(),
                 copy: String::new(),
