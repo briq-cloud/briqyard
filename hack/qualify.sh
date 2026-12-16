@@ -52,6 +52,13 @@ fleet(){ BRIQYARD_URL=$FLEET_URL briqyard "$@"; }
 on()   { briqyard machine exec --timeout 120s "$1" -- sh -c "$2"; }
 mstate(){ briqyard machine get "$1" | jq -r .state; }
 daemon_pid() { systemctl show -p MainPID --value briqyardd; }
+# The daemon's process as pid:start_ticks, empty when none runs: a restart changes it.
+daemon_identity() {
+  local p st; p=$(daemon_pid)
+  [ -n "$p" ] && [ "$p" != 0 ] || return 0
+  st=$(sudo sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $20}') && [ -n "$st" ] && echo "$p:$st"
+  return 0
+}
 fleet_pid()  { systemctl show -p MainPID --value briqyard-fleet; }
 id_dash() { echo "${1//_/-}"; }
 leaf() { echo "/sys/fs/cgroup/firecracker/$(id_dash "$1")"; }
@@ -111,16 +118,22 @@ wait_api() {
   fi
 }
 # SIGKILL to the daemon alone (a systemctl kill would take the machines with it), then a start
-# now rather than after RestartSec.
+# now rather than after RestartSec. CRASH_CONFIRMED is set only when this call's kill landed on
+# a running daemon and another daemon process answers after it.
 crash_daemon() {
-  local pid i; pid=$(daemon_pid)
+  local pid i before; pid=$(daemon_pid); before=$(daemon_identity)
+  CRASH_CONFIRMED=
   RECOVERY_SINCE=$(date +%s)
-  sudo kill -9 "$pid" && KILLED_AT=$(now_ms)
+  local killed=
+  [ -n "$pid" ] && [ "$pid" != 0 ] && sudo kill -9 "$pid" && KILLED_AT=$(now_ms) && killed=1
   for i in $(seq 1 50); do [ "$(daemon_pid)" != "$pid" ] && break; sleep 0.1; done
   # A `zfs send` paused by a check outlives the daemon; it must be gone before recovery runs.
   sudo pkill -KILL -f '[z]fs send -w' || true
   sudo systemctl start briqyardd
-  wait_api
+  wait_api || return
+  local after; after=$(daemon_identity)
+  if [ -n "$killed" ] && [ -n "$before" ] && [ -n "$after" ] && [ "$after" != "$before" ]; then CRASH_CONFIRMED=1; fi
+  return 0
 }
 # Nothing in motion: every machine out of creating, starting, stopping and destroying.
 settle() {
@@ -565,7 +578,16 @@ pf_probe() {
   local r; r=$(probe "$FC" "--proxy http://$(gw_view "$GWP_NSF" ip):3128 -k https://$([ "$1" = allowed ] && echo "$GWP_ALLOWED" || echo "$GWP_UNLISTED")/")
   case $1 in allowed) [ "$(awk '{print $1, $5}' <<<"$r")" = "200 0" ];; *) [ "$(awk '{print $2}' <<<"$r")" = 403 ];; esac
 }
-pf_held() { [ -n "$FC" ] && wait_for 30 'pf_probe allowed' 1 && wait_for 30 'pf_probe denied' 1; }
+# pf_direct: a direct HTTPS connection from the child to the listed host's address, no proxy,
+# denied (rc 7 or 28, never connected), while the open machine's same connection gets through.
+pf_direct() {
+  local d c; [ -n "$FC" ] && [ -n "$U" ] && [ -n "$ALLOWED_IP" ] || return 1
+  c=$(probe "$U" "--noproxy '*' --resolve $GWP_ALLOWED:443:$ALLOWED_IP https://$GWP_ALLOWED/")
+  d=$(probe "$FC" "--noproxy '*' --resolve $GWP_ALLOWED:443:$ALLOWED_IP https://$GWP_ALLOWED/")
+  echo "   policy fork direct: child $d, control $c"
+  awk '{exit !($5 == 0 || $4 + 0 > 0)}' <<<"$c" && awk '{exit !(($5 == 7 || $5 == 28) && $4 + 0 == 0)}' <<<"$d"
+}
+pf_held() { [ -n "$FC" ] && wait_for 30 'pf_probe allowed' 1 && wait_for 30 'pf_probe denied' 1 && pf_direct; }
 api_mark() { jq -r --arg ev "$1" --arg peer "$2" 'select(.event == $ev and .method == "PUT" and .peer == $peer) | .t' "$GWP/api.jsonl" 2>/dev/null | tail -1; }
 api_count() { jq -r --arg ev "$1" --arg peer "$2" 'select(.event == $ev and .method == "PUT" and .peer == $peer) | .t' "$GWP/api.jsonl" 2>/dev/null | wc -l | tr -d ' '; }
 api_config_after() { jq -r --arg p "$1" --argjson t "$2" 'select(.event == "done" and .method == "GET" and .peer == $p and .t > $t) | .t' "$GWP/api.jsonl" 2>/dev/null | wc -l | tr -d ' '; }
@@ -1089,7 +1111,7 @@ gateway_policy() {
     '[ -n "$FC" ] && [ "$(briqyard machine get "$FC" | jq -r "[.state, .namespace, .egress.gateway_policy.policy_digest, .policy_fork.source_machine] | join(\" \")")" = "running $GWP_NSF $DIGF $BC" ]'
   QUAL_CASE=security_checks check "policy fork: its own gateway reads back the target's digest for a fresh challenge" \
     'pfc=$(challenge); pfrb=$(readback "$GWP_NSF" "$pfc") && [ "$(jq -r "[.report.challenge, .report.policy_digest, .namespace] | join(\" \")" <<<"$pfrb")" = "$pfc $DIGF $GWP_NSF" ]'
-  QUAL_CASE=security_checks check "policy fork: the child reaches the listed host and its gateway refuses an unlisted one" 'pf_held'
+  QUAL_CASE=security_checks check "policy fork: the child reaches the listed host, its gateway refuses an unlisted one, a direct connection is denied" 'pf_held'
 
   # -- C7 again: a stopped bound record still holds the gateway; once destroyed, rm succeeds
   briqyard machine stop "$BC" >/dev/null 2>&1
@@ -1104,11 +1126,16 @@ gateway_policy() {
   fi
   QUAL_CASE=security_checks check "policy fork: the child outlives its parent's destroy, its rules unchanged" \
     '[ -n "$FC" ] && ! briqyard machine get "$BC" >/dev/null 2>&1 && [ "$(briqyard machine get "$FC" | jq -r .state)" = running ] && pf_held'
-  if [ -n "$FC" ]; then KILLED_AT=; WAIT_API_RETURN=1 crash_daemon || echo "   the daemon did not recover: the policy fork's checks stay unproven"; fi
-  pfrb=; [ -z "$FC" ] || wait_for 120 'pfrb=$(readback "$GWP_NSF" "$(challenge)" 2>/dev/null)' 1
-  QUAL_CASE=security_checks check "policy fork: after a daemon kill, the child is running and its gateway reads back the target's digest" \
-    '[ -n "$FC" ] && [ "$(briqyard machine get "$FC" | jq -r .state)" = running ] && [ "$(jq -r .report.policy_digest <<<"$pfrb")" = "$DIGF" ]'
-  QUAL_CASE=security_checks check "policy fork: after the daemon kill, its rules hold" 'pf_held'
+  local pfkill=
+  if [ -n "$FC" ]; then
+    KILLED_AT=; WAIT_API_RETURN=1 crash_daemon || echo "   the daemon did not recover: the policy fork's checks stay unproven"
+    pfkill=$CRASH_CONFIRMED
+  fi
+  QUAL_CASE=security_checks check "policy fork: the daemon was killed and another daemon process answers" '[ -n "$pfkill" ] && [ -n "$KILLED_AT" ]'
+  pfrb=; [ -z "$pfkill" ] || wait_for 120 'pfrb=$(readback "$GWP_NSF" "$(challenge)" 2>/dev/null)' 1
+  QUAL_CASE=security_checks check "policy fork: after the daemon kill, the child is running and its gateway reads back the target's digest" \
+    '[ -n "$pfkill" ] && [ "$(briqyard machine get "$FC" | jq -r .state)" = running ] && [ "$(jq -r .report.policy_digest <<<"$pfrb")" = "$DIGF" ]'
+  QUAL_CASE=security_checks check "policy fork: after the daemon kill, its rules hold and a direct connection is denied" '[ -n "$pfkill" ] && pf_held'
 
   # Teardown, whatever happened above: consumers first, then the gateways, then the proof.
   local m ns ms gv cv=true

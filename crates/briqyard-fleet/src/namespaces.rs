@@ -399,6 +399,7 @@ pub(super) async fn set_gateway(
                 "source_machine is not known to the fleet",
             )
         })?;
+        source_host_ready(&host)?;
         crate::forward::require_policy_fork(&st, &host).await?;
     }
     let need = (
@@ -548,6 +549,19 @@ pub(super) async fn unpin_namespace(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// A policy fork's source host takes its gateway only while it is ready: never withdrawn,
+/// draining, retiring, upgrading or down, nor with its memory policy unresolved.
+fn source_host_ready(host: &HostRec) -> Result<(), Refusal> {
+    if host.memory_policy_unresolved() || host.placement_state() != "ready" {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "host_unavailable",
+            format!("host {} does not take new namespaces now", host.id),
+        ));
+    }
+    Ok(())
+}
+
 /// The host of a policy fork's source, for its gateway's namespace, and no other: a namespace
 /// pinned elsewhere, a host not taking namespaces or without room is a refusal, never a spill
 /// (ADR 0176). Pins a new namespace there.
@@ -579,13 +593,7 @@ fn source_bound(
             ));
         }
     }
-    if host.memory_policy_unresolved() || host.placement_state() != "ready" {
-        return Err(err(
-            StatusCode::CONFLICT,
-            "host_unavailable",
-            format!("host {} does not take new namespaces now", host.id),
-        ));
-    }
+    source_host_ready(&host)?;
     if reg.namespaces.contains_key(namespace) {
         return Ok(host.id);
     }

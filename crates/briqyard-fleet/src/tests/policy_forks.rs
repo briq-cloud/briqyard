@@ -172,3 +172,16 @@ async fn a_pinned_namespace_on_a_draining_source_host_is_refused() {
         .iter()
         .all(|d| d.stub.calls().iter().all(|c| !c.contains("/gateway"))));
 }
+
+/// A source host marked down is unavailable, said before its capability is asked: the ADR's
+/// refusal, not one read from a status it could not give.
+#[tokio::test]
+async fn a_down_source_host_is_unavailable_before_its_capability_is_asked() {
+    let (f, ds) = forks_fleet(true).await;
+    set_state(&f.st, "d1", "down");
+    let (status, _, body) = call(&f.st, "PUT", PUT, "api", Some(gateway())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(json(&body)["code"], "host_unavailable", "{body}");
+    assert!(!f.st.reg.lock().unwrap().namespaces.contains_key("child"));
+    assert!(ds.iter().all(|d| d.stub.calls().is_empty()));
+}

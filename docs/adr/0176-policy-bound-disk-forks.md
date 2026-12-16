@@ -187,7 +187,7 @@ fleet's index gives for that machine, and only there:
 | The machine is not in the index | 404 `not_found` (never placed elsewhere) |
 | A `region` is given and is not the host's | 400 `invalid` |
 | The namespace is pinned to another host | 409 `other_host` |
-| The host is withdrawn, draining, retiring, upgrading or down, the namespace already pinned there included | 409 `host_unavailable` |
+| The host is withdrawn, draining, retiring, upgrading or down, the namespace already pinned there included; checked before the capability is asked | 409 `host_unavailable` |
 | The host does not say `policy_fork_v1: true`, asked now | 409 `capability_unsupported` |
 | The namespace is vacated from that host (ADR 0173) | as `refuse_vacated` |
 | No room on that host, or it takes no new namespace for its fill or a condition | 503 `capacity`, as every capacity refusal; no other host is tried |
@@ -293,13 +293,16 @@ create and is reported as such, never as a copy.
   its gateway, a namespace pinned elsewhere, no room (no spill) and a host without the
   capability refused; both refused and the status flag false with the fleet's flag off;
   `source_machine` on both quota routes refused with the flag on and off, nothing pinned; a
-  namespace pinned to a draining source host refused.
+  namespace pinned to a draining source host refused; a source host marked down refused as
+  `host_unavailable` before its capability is asked.
 - **Native** (the flags on in `hack/native-ci.sh`, `hack/native-ci-two-hosts.sh` and the dev
   configs): `hack/qualify.sh`, in the gateway-policy section, forks the bound consumer with the
   real credential gateway: the child bound to the target's digest with its source named, its
   own gateway read back with that digest, the listed host reached and an unlisted one refused
-  (CONNECT 403) from the child, the same after the parent's destroy and after a daemon kill
-  (4 + 2 checks). `hack/fleet-two-hosts.sh`: the source's host draining refuses the gateway and
+  (CONNECT 403) from the child, a direct connection from the child denied while the open
+  machine's same connection gets through; the same after the parent's destroy and after a
+  daemon kill, counted only once the kill is confirmed (the kill landed and another daemon
+  process, by pid and start time, answers). 7 checks. `hack/fleet-two-hosts.sh`: the source's host draining refuses the gateway and
   nothing is placed on the other host (2 checks). Both must pass before any host turns the flag
   on.
 
