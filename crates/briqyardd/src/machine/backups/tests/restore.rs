@@ -257,6 +257,7 @@ async fn a_promoted_fork_backs_up_whole_from_its_own_snapshots_only() {
     let sb = h.m.backup(&src.id).await.unwrap();
     let mut req = h.request("fork");
     req.fork = Some(api::ForkSpec {
+        policy_proof: None,
         consistency: None,
         snapshot: None,
         machine_id: src.id.clone(),

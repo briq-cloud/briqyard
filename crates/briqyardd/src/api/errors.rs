@@ -47,6 +47,8 @@ fn status_of(e: &MError) -> (StatusCode, &'static str) {
         MError::NamespaceProtected(_) => (StatusCode::CONFLICT, "namespace_protected"),
         MError::GatewayInUse => (StatusCode::CONFLICT, "gateway_in_use"),
         MError::GatewayPolicy(_) => (StatusCode::CONFLICT, "gateway_policy_unverified"),
+        MError::PolicyFork(_) => (StatusCode::CONFLICT, "policy_fork_mismatch"),
+        MError::Unsupported(_) => (StatusCode::CONFLICT, "capability_unsupported"),
         MError::Gateway(_) => (StatusCode::CONFLICT, "gateway"),
         MError::Other(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     }

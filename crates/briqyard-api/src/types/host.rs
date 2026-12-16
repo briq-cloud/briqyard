@@ -418,6 +418,10 @@ pub struct Status {
     /// is false, never inferred from a version.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub gateway_policy_v1: bool,
+    /// Admits a disk fork of a policy-bound machine on its equivalence proof (ADR 0176); absent
+    /// is false. Off by configuration until rollout.
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub policy_fork_v1: bool,
     /// Serves `PUT /v1/namespaces/{id}/quota/at/{version}` and returns a version with the quota
     /// (ADR 0161). Absent means unsupported; never infer support from the host version.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]

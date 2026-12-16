@@ -110,6 +110,14 @@ async fn fleet_with_daemons(n: usize) -> (Fleet, Vec<Running>) {
 
 /// A fleet in front of a stub daemon in each region given, `d1` in the first.
 async fn fleet_in_regions(regions: &[&str]) -> (Fleet, Vec<Running>) {
+    fleet_in_regions_with(regions, |_| {}).await
+}
+
+/// The same, on a configuration `f` changes.
+async fn fleet_in_regions_with(
+    regions: &[&str],
+    f: impl FnOnce(&mut config::Config),
+) -> (Fleet, Vec<Running>) {
     let mut daemons = Vec::new();
     let mut cfg = config::Config {
         token: "api".into(),
@@ -126,6 +134,7 @@ async fn fleet_in_regions(regions: &[&str]) -> (Fleet, Vec<Running>) {
         });
         daemons.push(d);
     }
+    f(&mut cfg);
     let f = fleet(cfg);
     poll_static_hosts_once(&f.st).await;
     (f, daemons)
@@ -269,6 +278,7 @@ mod placement_lineage;
 mod placement_seed_spill;
 mod placement_spill;
 mod placement_suspect;
+mod policy_forks;
 mod regions;
 mod retention;
 mod retirement;

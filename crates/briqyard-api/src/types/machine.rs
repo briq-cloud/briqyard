@@ -159,6 +159,10 @@ pub struct ForkSpec {
     /// A sealed named memory snapshot; strict restore, without cold fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+    /// A disk fork of a machine bound to a gateway loaded policy, into a namespace whose own
+    /// gateway carries the same rules (ADR 0176).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_proof: Option<Box<PolicyForkProof>>,
 }
 
 /// Last process exit: 255 when no guest report confirms it or the host forced termination.
@@ -308,6 +312,9 @@ pub struct Machine {
     pub suspended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<ForkOrigin>,
+    /// Made by a policy-bound disk fork (ADR 0176): its source and the source's binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_fork: Option<PolicyFork>,
     /// Its backup schedule (ADR 0023); absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupPolicy>,

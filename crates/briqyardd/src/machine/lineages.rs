@@ -578,6 +578,7 @@ mod tests {
             match extra {
                 Extra::Fork | Extra::Snapshot => {
                     r.fork = Some(api::ForkSpec {
+                        policy_proof: None,
                         consistency: None,
                         machine_id: "m_source".into(),
                         copy: "disk".into(),

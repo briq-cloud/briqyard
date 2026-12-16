@@ -4,6 +4,7 @@
 use super::mock::PolicyReply;
 use super::*;
 
+mod forks;
 mod moves;
 mod ownership;
 
@@ -804,6 +805,7 @@ async fn derived_requests_are_refused_before_any_claim_or_mutation() {
     let held = h.m.inner.machines.lock().unwrap().len();
     h.host.calls();
     let fork = || api::ForkSpec {
+        policy_proof: None,
         consistency: None,
         machine_id: source.id.clone(),
         copy: String::new(),
@@ -866,6 +868,7 @@ async fn a_bound_source_is_never_forked_whatever_the_request_overrides() {
     fork.egress = Some(api::Egress::default());
     fork.image = String::new();
     fork.fork = Some(api::ForkSpec {
+        policy_proof: None,
         consistency: None,
         machine_id: source.id,
         copy: String::new(),

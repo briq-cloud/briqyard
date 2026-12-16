@@ -72,6 +72,8 @@ enum Cmd {
     AssignedRunLifecycleCapabilities,
     /// Print assigned update schema support without opening host state.
     AssignedUpdateCapabilities,
+    /// Print policy fork support (ADR 0176) without opening host state.
+    PolicyForkCapabilities,
 }
 
 fn main() {
@@ -170,6 +172,10 @@ async fn run(args: Args) -> Result<()> {
     }
     if matches!(args.cmd, Some(Cmd::AssignedUpdateCapabilities)) {
         println!("assigned-update-v3");
+        return Ok(());
+    }
+    if matches!(args.cmd, Some(Cmd::PolicyForkCapabilities)) {
+        println!("policy-fork-v1");
         return Ok(());
     }
     // Capture before an installer replaces this path; /proc/self/exe later names old bytes.

@@ -123,6 +123,9 @@ impl<'de> Deserialize<'de> for Tls {
 pub struct Placement {
     /// Advertise lineage admission only after this release's stored decisions are deployed.
     pub volume_lineages: bool,
+    /// Place a policy fork's gateway and the fork on its source's host (ADR 0176), advertised
+    /// as `policy_fork_v1`.
+    pub policy_forks: bool,
     pub fill_ceiling: f64,
     pub down_after_sec: u64,
     /// How long a placement admission holds capacity for a requirement not dispatched yet (ADR
@@ -153,6 +156,7 @@ impl Default for Placement {
     fn default() -> Self {
         Self {
             volume_lineages: false,
+            policy_forks: false,
             fill_ceiling: 0.85,
             down_after_sec: 60,
             admission_hold_sec: 240,

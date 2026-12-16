@@ -29,6 +29,7 @@ pub(super) async fn status(State(st): S) -> Json<api::Status> {
         memory_policy: Some(api::MemoryPolicy::CURRENT),
         egress_siblings_v1: true,
         gateway_policy_v1: true,
+        policy_fork_v1: st.mgr.policy_fork_v1(),
         quota_version_v1: true,
         volume_lineage_v1: st.mgr.volume_lineage_v1(),
         named_memory_fork_v1: !st.mgr.named_memory_profiles().is_empty(),

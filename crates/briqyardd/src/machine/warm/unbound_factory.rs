@@ -45,6 +45,7 @@ impl Manager {
             }),
             sleep: "never".into(),
             fork: Some(api::ForkSpec {
+                policy_proof: None,
                 consistency: None,
                 machine_id: pool.source_machine.clone(),
                 snapshot: Some(pool.snapshot.clone()),

@@ -47,6 +47,11 @@ impl Manager {
         let waiting_restart = r.state == state::STOPPED && r.stopped_reason == stop::EXIT;
         api::Machine {
             fork: r.fork.clone(),
+            policy_fork: r.policy_fork.as_ref().map(|p| api::PolicyFork {
+                source_machine: p.source_machine.clone(),
+                source_namespace: p.proof.source.namespace.clone(),
+                source_policy: p.source_policy.clone(),
+            }),
             template_profile: r.template_birth.as_ref().map(|b| b.profile.clone()),
             memory_origin: r.clone_origin.as_ref().map(|o| api::MemoryOrigin {
                 source_machine: o.source_machine.clone(),

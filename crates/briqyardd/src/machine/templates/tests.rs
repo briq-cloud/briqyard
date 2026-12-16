@@ -200,6 +200,7 @@ async fn a_named_fork_is_verified_before_the_create_takes_admission_or_a_ticket(
         namespace: "t1".into(),
         name: "clone".into(),
         fork: Some(api::ForkSpec {
+            policy_proof: None,
             consistency: None,
             machine_id: builder.id.clone(),
             copy: String::new(),
@@ -499,6 +500,7 @@ async fn reviewed_builder_seals_and_named_clone_crosses_identity_before_network_
         namespace: "t1".into(),
         name: "clone".into(),
         fork: Some(api::ForkSpec {
+            policy_proof: None,
             consistency: None,
             machine_id: builder.id.clone(),
             copy: String::new(),
@@ -560,6 +562,7 @@ async fn clone_never_boots_cold_when_backing_disappears_after_reservation() {
         namespace: "t1".into(),
         name: "broken".into(),
         fork: Some(api::ForkSpec {
+            policy_proof: None,
             consistency: None,
             machine_id: builder.id,
             copy: String::new(),

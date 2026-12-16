@@ -32,6 +32,7 @@ impl Manager {
             &intent.target.egress,
             &intent.target.namespace,
         )?;
+        self.check_fork_namespace(&machines, &intent.target)?;
         anyhow::ensure!(
             machines
                 .get(&intent.source.id)
@@ -190,6 +191,7 @@ impl Manager {
                 &intent.target.egress,
                 &intent.target.namespace,
             )?;
+            self.check_fork_namespace(&machines, &intent.target)?;
             self.verify_assignment_process(&intent, &live)?;
             let records = self.assignment_records(&machines)?;
             let ticket = self.begin_execution_mutation(

@@ -120,6 +120,9 @@ pub struct Network {
     /// TCP ports of the host's own services (an edge beside the daemon, ADR 0028) that
     /// machines with open egress reach at the host's addresses, as the internet does.
     pub host_ports: Vec<u16>,
+    /// Admit new disk forks of policy-bound machines on their equivalence proof (ADR 0176),
+    /// advertised as `policy_fork_v1`. Off: new ones are refused; existing ones keep working.
+    pub policy_forks: bool,
 }
 
 /// Limits on a machine's internet traffic, every field set: the host's defaults, and what a
@@ -392,6 +395,7 @@ impl Default for Network {
             upstream_dns: vec![],
             egress: String::new(),
             host_ports: vec![],
+            policy_forks: false,
         }
     }
 }

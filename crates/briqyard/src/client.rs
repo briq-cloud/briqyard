@@ -236,9 +236,10 @@ impl Client {
     ) -> Result<reqwest::Response> {
         let machine_mutation = (method == reqwest::Method::POST && path == "/v1/machines")
             || (method == reqwest::Method::PATCH && path.starts_with("/v1/machines/"));
+        let route = path.split('?').next().unwrap_or(path);
         let gateway_update = method == reqwest::Method::PUT
-            && path.starts_with("/v1/namespaces/")
-            && path.ends_with("/gateway");
+            && route.starts_with("/v1/namespaces/")
+            && route.ends_with("/gateway");
         if machine_mutation || gateway_update {
             if let Some(body) = body {
                 let document = serde_json::to_value(body)?;
@@ -248,7 +249,10 @@ impl Client {
                     || inherited;
                 let siblings =
                     machine_mutation && (document["egress"]["siblings"] == true || inherited);
-                if gateway_policy || siblings {
+                let policy_fork = (machine_mutation
+                    && document["fork"]["policy_proof"].is_object())
+                    || (gateway_update && path.contains("source_machine="));
+                if gateway_policy || siblings || policy_fork {
                     let mut check = self
                         .http
                         .get(format!("{}/v1/status", self.base))
@@ -269,6 +273,9 @@ impl Client {
                     }
                     if siblings && status["egress_siblings_v1"] != true {
                         bail!("server does not support egress.siblings");
+                    }
+                    if policy_fork && status["policy_fork_v1"] != true {
+                        bail!("server does not support policy forks");
                     }
                 }
             }
@@ -471,6 +478,21 @@ pub(super) fn namespace_put_path(namespace: &str, what: &str, region: Option<&st
     match region {
         Some(r) => format!("/v1/namespaces/{namespace}/{what}?region={r}"),
         None => format!("/v1/namespaces/{namespace}/{what}"),
+    }
+}
+
+/// A gateway's PUT path; through a fleet, `source_machine` places a policy fork's gateway on
+/// that machine's host (ADR 0176).
+pub(super) fn gateway_put_path(
+    namespace: &str,
+    region: Option<&str>,
+    source_machine: Option<&str>,
+) -> String {
+    let path = namespace_put_path(namespace, "gateway", region);
+    match source_machine {
+        Some(m) if path.contains('?') => format!("{path}&source_machine={m}"),
+        Some(m) => format!("{path}?source_machine={m}"),
+        None => path,
     }
 }
 

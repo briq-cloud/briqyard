@@ -85,6 +85,7 @@ pub(crate) fn gateway(body: &[u8]) -> Result<api::GatewaySpec, Refusal> {
 pub(crate) struct Capabilities {
     pub siblings: bool,
     pub gateway_policy: bool,
+    pub policy_fork: bool,
 }
 
 pub(crate) fn capabilities(

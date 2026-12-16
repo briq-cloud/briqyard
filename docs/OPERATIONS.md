@@ -238,6 +238,7 @@ grep "mirror failed"`); `image_pulled` events say `through <mirror>` when it ser
 | `network.range` | `10.64.0.0/10` | Namespace subnets, one /24 each (16,384 namespaces) |
 | `network.upstream_dns` | the host's, then `1.1.1.1` | Where the gateway forwards DNS |
 | `network.egress` | the default route's interface | Where machines reach the internet |
+| `network.policy_forks` | `false` | Admit disk forks of policy-bound machines on their equivalence proof, advertised as `policy_fork_v1` (ADR 0176). Off refuses new ones only; existing ones keep every lifecycle path. Turning it off is not a rollback clearance: see [Upgrade](#upgrade) |
 | `network.host_ports` | none | TCP ports of the host's own services (an edge beside the daemon, ADR 0028) that machines with egress `open` reach at the host's addresses, as the internet does; never at a namespace's `.1`. Not the daemon's ports, nor 53 |
 | `egress_limits.blocked_ports` | `[25]` | Destination ports no machine reaches on the internet, TCP and UDP (ADR 0018). A machine's own `limits` override each field |
 | `egress_limits.new_connections_per_minute` | `0` (none) | New internet connections a machine may open a minute, as many at once |
@@ -361,6 +362,8 @@ what a failed destroy or a crash left. A `.next` dataset is a restore under way.
 ## Upgrade
 
 Before a warm-catalog change, `briqyard warm-maintenance` against the source daemon reports its loaded configuration identity and conservative eligibility (ADR 0123). An observation is not a permit. SIGUSR2 takes warm then namespace admission and checks again, retaining both through exit. Desired pools, warm machines (including claimed/failed slots), holds, pending assignments or run authority refuse handover even with a compatible replacement. Settle ownership through its normal lifecycle; never remove records or owner workloads to force eligibility. Malformed, inaccessible, over-budget or inconsistent state is unknown and refuses. Older daemons do not enforce this check during their own replacement.
+
+A host that holds a policy fork's record, in any state, hands over only to a daemon that answers `briqyardd policy-fork-capabilities` with `policy-fork-v1` (ADR 0176): an older release is refused (`handover refused; daemon remains serving`), and so is a machine inventory that cannot be read. The way out is `network.policy_forks: false` and a roll forward; removing the key does not clear the records. Never stop, swap and start the daemon outside the hand-over on such a host: an older daemon withholds the forks and refuses to serve the host.
 
 Through the fleet, one host or every host, machines running (ADR 0027). The fleet first, then
 the hosts: a host is never newer than its fleet.

@@ -248,6 +248,13 @@ enum MachineCmd {
         /// The namespace the copy joins: this machine's by default (made when it does not exist)
         #[arg(long)]
         namespace: Option<String>,
+        /// A disk fork of a policy-bound machine (ADR 0176): a JSON file with the proof (the
+        /// canonical hosts, the source's and the target's identities); needs --policy-digest
+        #[arg(long, requires = "policy_digest")]
+        policy_proof: Option<String>,
+        /// With --policy-proof: the target's binding, sha256:HEX, which its namespace's gateway carries
+        #[arg(long, requires = "policy_proof")]
+        policy_digest: Option<String>,
         id: String,
     },
     /// Put the machine in another namespace: briqyard machine move ID --namespace T. Alone in its
@@ -750,6 +757,9 @@ struct GatewaySetArgs {
     /// The loaded policy it enforces, as sha256:HEX; fixed for the gateway's life
     #[arg(long)]
     policy_digest: Option<String>,
+    /// Through a fleet: a policy fork's gateway, placed on this machine's host only (ADR 0176)
+    #[arg(long, requires = "policy_digest")]
+    source_machine: Option<String>,
     /// K=V, repeatable
     #[arg(long = "env", short = 'e')]
     envs: Vec<String>,

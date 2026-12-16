@@ -175,6 +175,9 @@ pub(super) struct PlaceQuery {
     pub(super) region: String,
     #[serde(default)]
     pub(super) placement_request_id: Option<String>,
+    /// A policy fork's gateway: placed on this machine's host and nowhere else (ADR 0176).
+    #[serde(default)]
+    pub(super) source_machine: Option<String>,
 }
 
 /// A PUT on a namespace that the namespace's host answers: one with no host yet is placed as its
@@ -248,14 +251,25 @@ pub(super) async fn put_on_namespace(
         let bound = reg.namespaces.get(id).cloned();
         refuse_outside(&reg, bound.as_deref(), id, region)?;
         refuse_under_pressure(st, &reg, bound.as_deref(), &ask)?;
-        let chosen = reg.place(
-            id,
-            region,
-            need_mb,
-            need_disk_mb,
-            need_cpu_millis,
-            &st.policy,
-        );
+        let chosen = match placement.source_machine.as_deref() {
+            Some(source) => Some(source_bound(
+                st,
+                &mut reg,
+                id,
+                source,
+                region,
+                (need_mb, need_disk_mb, need_cpu_millis),
+                &ask,
+            )?),
+            None => reg.place(
+                id,
+                region,
+                need_mb,
+                need_disk_mb,
+                need_cpu_millis,
+                &st.policy,
+            ),
+        };
         let Some(host) = chosen.and_then(|h| reg.hosts.get(&h).cloned()) else {
             return Err(no_room(st, &reg, &ask));
         };
@@ -355,6 +369,31 @@ pub(super) async fn set_gateway(
     spec.size()
         .check()
         .map_err(|why| err(StatusCode::BAD_REQUEST, "invalid", why))?;
+    if let Some(source) = &q.source_machine {
+        if !st.cfg.placement.policy_forks {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "capability_unsupported",
+                "this fleet does not place policy forks (placement.policy_forks)",
+            ));
+        }
+        if spec.policy.is_none() || q.placement_request_id.is_some() {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "source_machine places a policy fork's gateway: a spec with a policy, no placement_request_id",
+            ));
+        }
+        let host = st.reg.lock().unwrap().host_of_machine(source).cloned();
+        let host = host.ok_or_else(|| {
+            err(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "source_machine is not known to the fleet",
+            )
+        })?;
+        crate::forward::require_policy_fork(&st, &host).await?;
+    }
     let need = (
         spec.size().memory_mb,
         disk_need(spec.volume_gb),
@@ -500,4 +539,65 @@ pub(super) async fn unpin_namespace(
     }
     st.save().await.map_err(registry_error)?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// The host of a policy fork's source, for its gateway's namespace, and no other: a namespace
+/// pinned elsewhere, a host not taking namespaces or without room is a refusal, never a spill
+/// (ADR 0176). Pins a new namespace there.
+fn source_bound(
+    st: &AppState,
+    reg: &mut Registry,
+    namespace: &str,
+    source: &str,
+    region: &str,
+    (need_mb, need_disk_mb, need_cpu_millis): (u32, u64, u32),
+    ask: &Ask,
+) -> Result<String, Refusal> {
+    let host = reg.host_of_machine(source).cloned().ok_or_else(|| {
+        err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "source_machine is not known to the fleet",
+        )
+    })?;
+    if let Some(pinned) = reg.namespaces.get(namespace) {
+        if *pinned != host.id {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "other_host",
+                format!(
+                    "namespace {namespace} is on host {pinned}, the source machine on host {}",
+                    host.id
+                ),
+            ));
+        }
+        return Ok(host.id);
+    }
+    if !region.is_empty() && host.region != region {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            format!("the source machine's host is in region {}", host.region),
+        ));
+    }
+    if host.memory_policy_unresolved() || host.placement_state() != "ready" {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "host_unavailable",
+            format!("host {} does not take new namespaces now", host.id),
+        ));
+    }
+    crate::vacate::refuse_vacated(reg, namespace, &host.id)?;
+    let room = host.takes_new_namespaces(&st.policy)
+        && host
+            .reservation_mb(need_mb)
+            .is_some_and(|need| host.has_room(need, need_disk_mb, need_cpu_millis));
+    if !room {
+        return Err(crate::create::no_room(st, reg, ask));
+    }
+    reg.namespaces
+        .insert(namespace.to_string(), host.id.clone());
+    reg.pinned_at
+        .insert(namespace.to_string(), chrono::Utc::now());
+    Ok(host.id)
 }

@@ -68,7 +68,7 @@ impl Manager {
         // back.
         let egress_source = req.egress.as_ref().and_then(|egress| {
             let r = e.snapshot();
-            let derived = !r.is_cold_born();
+            let derived = !r.policy_admissible();
             ((derived && (r.egress.mode == api::egress::VIA || egress.mode == api::egress::VIA))
                 || r.egress.gateway_policy.is_some()
                 || egress.gateway_policy.is_some()
@@ -156,10 +156,11 @@ impl Manager {
         }
         let verify = {
             let record = e.snapshot();
-            self.check_policy_ownership(record.is_cold_born(), &record.egress, &record.namespace)?;
+            let admissible = record.policy_admissible();
+            self.check_policy_ownership(admissible, &record.egress, &record.namespace)?;
             match &req.egress {
                 Some(egress) => {
-                    self.check_policy_ownership(record.is_cold_born(), egress, &record.namespace)?;
+                    self.check_policy_ownership(admissible, egress, &record.namespace)?;
                     if egress.gateway_policy != record.egress.gateway_policy {
                         return Err(invalid(
                             "egress.gateway_policy is fixed for the machine's life: destroy it and create another",

@@ -130,6 +130,26 @@
         machine_id: { type: string }
         copy: { type: string, enum: [disk, config], default: disk }
         snapshot: { type: string, description: "sealed named memory snapshot ID or name; strict same-owner/source-host restore without cold fallback; config copy and workload overrides are refused" }
+        policy_proof: { $ref: "#/components/schemas/PolicyForkProof" }
+    PolicyIdentity:
+      type: object
+      additionalProperties: false
+      required: [namespace, team_id, briq_id]
+      properties:
+        namespace: { type: string, pattern: "^[A-Za-z0-9_-]{1,128}$" }
+        team_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,128}$" }
+        briq_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,128}$" }
+    PolicyForkProof:
+      type: object
+      additionalProperties: false
+      required: [proof_format, policy_format, hosts, source, target]
+      description: "a disk fork of a machine bound to a gateway loaded policy, into a namespace of its own whose gateway carries the same rules (ADR 0176). The daemon rebuilds the source's and the target's commitments (SHA-256 of the gateway's canonical policy for each identity) and requires them equal to the source's `egress.gateway_policy` and the request's. Only a plain disk fork, `egress: {mode: via, via: gateway, gateway_policy}` with no siblings, into a namespace holding nothing but its gateway, on a host with `policy_fork_v1`. Identities: different namespaces and briq ids, one team. The digest proves identities and rules, not authorization"
+      properties:
+        proof_format: { type: integer, enum: [1] }
+        policy_format: { type: integer, enum: [1] }
+        hosts: { type: array, maxItems: 100, items: { type: string }, description: "the canonical list exactly: lowercase exact hostnames, strictly ascending; empty denies everything. A list that is not already canonical is refused" }
+        source: { $ref: "#/components/schemas/PolicyIdentity" }
+        target: { $ref: "#/components/schemas/PolicyIdentity" }
     Egress:
       type: object
       description: "where the machine's traffic may go, enforced on the host (ADR 0015); a refusal names the field"
@@ -137,7 +157,7 @@
         mode: { type: string, enum: [open, via, none], default: open, description: "open: its namespace and the internet; via: only the `via` machine (any port) and its gateway's DNS; none: its namespace, no internet. Under via and none, DNS answers internal names only (NXDOMAIN for the rest)" }
         via: { type: string, description: "for `via` only: a machine of the same namespace, not this one, or `gateway`: the namespace's gateway, started before this machine and kept running while it runs" }
         siblings: { type: boolean, default: false, description: "via mode only: also permit current pinned members of this exact namespace. Requires egress_siblings_v1 capability. False or absent remains strict via. Namespace membership is a trust boundary; members can proxy for each other (ADR 0064)" }
-        gateway_policy: { allOf: [{ $ref: "#/components/schemas/GatewayPolicyBinding" }], description: "`via: gateway` only, no siblings: the loaded policy this machine requires its namespace's gateway to enforce, equal to the gateway's own binding. Only a machine created fresh may carry it: a fork, restore, seed, template or warm start is refused. Fixed for the machine's life: it is not added, removed or changed by a PATCH. Requires the `gateway_policy_v1` capability; absent is the legacy gateway route, nothing verified (ADR 0143)" }
+        gateway_policy: { allOf: [{ $ref: "#/components/schemas/GatewayPolicyBinding" }], description: "`via: gateway` only, no siblings: the loaded policy this machine requires its namespace's gateway to enforce, equal to the gateway's own binding. Only a machine created fresh, or a disk fork with `fork.policy_proof` (ADR 0176), may carry it: any other fork, a restore, seed, template or warm start is refused. Fixed for the machine's life: it is not added, removed or changed by a PATCH. Requires the `gateway_policy_v1` capability; absent is the legacy gateway route, nothing verified (ADR 0143)" }
     EgressLimits:
       type: object
       description: "limits on the machine's internet traffic, through the host's NAT, enforced on the host (ADR 0018); `via` and `none` machines never reach it. In a request an absent field keeps the machine's value (on create, the host's `egress_limits`); in a machine, every field is there: the values in force"
@@ -235,6 +255,13 @@
             machine_id: { type: string }
             consistency: { type: string, enum: [filesystem, synced, unsynced] }
             consistency_reason: { type: string }
+        policy_fork:
+          type: object
+          description: "made by a policy-bound disk fork (ADR 0176)"
+          properties:
+            source_machine: { type: string }
+            source_namespace: { type: string }
+            source_policy: { $ref: "#/components/schemas/GatewayPolicyBinding" }
         id: { type: string }
         namespace: { type: string }
         name: { type: string }

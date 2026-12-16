@@ -157,6 +157,7 @@ impl Manager {
             },
             None => None,
         };
+        Self::check_policy_fork_start(&rec)?;
         // Resolved before anything moves: a `via` whose machine is gone refuses the start.
         let policy = self.policy_for(&rec)?;
         if e.egress_attachment.lock().unwrap().owned().is_some() {

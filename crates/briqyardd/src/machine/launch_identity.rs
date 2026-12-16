@@ -276,6 +276,12 @@ impl Manager {
             deadline,
         )
         .await?;
+        crate::assignment_compatibility::check_policy_fork_candidate(
+            &self.inner.cfg.state_dir(),
+            executable,
+            deadline,
+        )
+        .await?;
         Ok(admission)
     }
 

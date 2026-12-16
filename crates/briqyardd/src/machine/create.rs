@@ -278,7 +278,7 @@ impl Manager {
         // A cheap early answer, before a fork's or a restore's lookups; `add_machine` checks
         // again under the map's lock, where it counts.
         if let Some(e) = self.named(&req.namespace, &req.name) {
-            return Err(MError::NameTaken(Box::new(self.view(&e))));
+            return Err(self.name_taken_by(&e, &req));
         }
         let now = Utc::now();
         let mut rec = Record {
@@ -336,6 +336,7 @@ impl Manager {
             suspended: false,
             suspend_synced: false,
             fork: None,
+            policy_fork: None,
             backup_bytes: 0,
             backup: backups::schedule_of(&req.backup, &self.inner.cfg.backup, now)?,
             version: 0,
@@ -452,7 +453,7 @@ impl Manager {
                 other => other,
             })?;
             let sr = s.snapshot();
-            self.check_policy_source(&sr)?;
+            rec.policy_fork = self.fork_source_policy(fork, &sr, &rec)?;
             rec.runtime_class = classes::inherited(
                 &req.runtime_class,
                 &sr.runtime_class,
@@ -504,7 +505,7 @@ impl Manager {
             rec.image = req.image.clone();
         }
         self.served_class(&rec.runtime_class)?;
-        self.check_policy_ownership(rec.is_cold_born(), &rec.egress, &rec.namespace)?;
+        self.check_policy_ownership(rec.policy_admissible(), &rec.egress, &rec.namespace)?;
         if let (true, Some(class)) = (
             req.fork.as_ref().is_some_and(|f| f.snapshot.is_some()),
             self.memory_refusal(&rec),
@@ -530,11 +531,12 @@ impl Manager {
             self.room_on_pool(v.size_gb).await?;
         }
         let t = self.ensure_namespace(&req.namespace).await?;
-        // A cold-born machine routed through a gateway is admitted under the namespace's turn,
-        // which a gateway introduction or replacement also holds: what it was checked against is
-        // what the gateway keeps until the machine's record is gone (ADR 0143).
+        // A cold-born machine or a policy fork routed through a gateway is admitted under the
+        // namespace's turn, which a gateway introduction or replacement also holds: what it was
+        // checked against is what the gateway keeps until the machine's record is gone (ADR
+        // 0143, 0176).
         let (e, publication) = {
-            let _turn = match rec.egress.mode == api::egress::VIA && rec.is_cold_born() {
+            let _turn = match rec.egress.mode == api::egress::VIA && rec.policy_admissible() {
                 true => Some(t.lock.lock().await),
                 false => None,
             };
@@ -894,7 +896,12 @@ impl Manager {
         if rec.is_gateway() && rec.gateway_policy.is_some() {
             self.check_policy_dependents(&machines, &rec.namespace, Some(&rec.id))?;
         }
-        self.check_policy_ownership_in(&machines, rec.is_cold_born(), &rec.egress, &rec.namespace)?;
+        self.check_policy_ownership_in(
+            &machines,
+            rec.policy_admissible(),
+            &rec.egress,
+            &rec.namespace,
+        )?;
         if self
             .inner
             .warm_names
@@ -917,8 +924,13 @@ impl Manager {
         });
         if let Some(e) = taken.cloned() {
             drop(machines);
-            return Err(MError::NameTaken(Box::new(self.view(&e))));
+            let asked = rec
+                .policy_fork
+                .as_ref()
+                .map(|o| (&o.proof, o.source_machine.as_str(), Some(&rec.egress)));
+            return Err(self.name_taken(&e, asked));
         }
+        self.check_fork_namespace(&machines, &rec)?;
         let mut used = self.held_addresses(t.rec.subnet_index);
         for e in machines.values() {
             let r = e.rec.lock().unwrap();
@@ -1076,6 +1088,9 @@ impl Manager {
                     return Ok(());
                 }
             } else {
+                if let Some(origin) = &r.policy_fork {
+                    Self::recheck_policy_fork_source(origin, &s)?;
+                }
                 let snap = format!("fork-{}", r.id);
                 let mut datasets = vec![s.root_dataset()];
                 if r.volume.is_some() && z.exists(&s.data_dataset()).await? {

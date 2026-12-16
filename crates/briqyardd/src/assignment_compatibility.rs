@@ -275,6 +275,58 @@ pub async fn check_required_candidate(
     .await?;
     Ok(())
 }
+pub const POLICY_FORK_CAPABILITY: &[u8] = b"policy-fork-v1\n";
+
+/// A replacement must keep policy forks (ADR 0176) while any record of one exists, in any
+/// state; state that cannot be read is not taken as none.
+pub async fn check_policy_fork_candidate(
+    root: &Path,
+    executable: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    if !policy_forks_present(root)? {
+        return Ok(());
+    }
+    probe(
+        executable,
+        "policy-fork-capabilities",
+        POLICY_FORK_CAPABILITY,
+        deadline,
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("replacement cannot keep the policy forks this host holds"))
+}
+
+/// Whether a stored machine record carries the policy-fork marker. Never opens the store.
+pub fn policy_forks_present(root: &Path) -> Result<bool> {
+    let dir = root.join("machines");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(
+                std::fs::symlink_metadata(&dir).is_err(),
+                "dangling machine state directory"
+            );
+            return Ok(false);
+        }
+        Err(error) => return Err(error).context("inspect machine records for policy forks"),
+    };
+    for entry in entries {
+        let entry = entry.context("inspect machine records for policy forks")?;
+        if entry.path().extension().is_none_or(|s| s != "json") {
+            continue;
+        }
+        let bytes = std::fs::read(entry.path()).context("read a machine record")?;
+        let value: Value =
+            serde_json::from_slice(&bytes).context("a machine record is not JSON")?;
+        anyhow::ensure!(value.is_object(), "a machine record is not an object");
+        if value.get("policy_fork").is_some_and(|v| !v.is_null()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn probe(
     executable: &Path,
     command: &str,

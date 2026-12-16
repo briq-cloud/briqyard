@@ -686,7 +686,8 @@ impl Manager {
                     }
                     _ => {}
                 }
-                if !rec.from_source {
+                // A policy fork is never taken up from its image, whatever else it says (ADR 0176).
+                if !rec.from_source && rec.policy_fork.is_none() {
                     let child_scope = match self.inner.zfs.io_scope() {
                         Ok(scope) => scope,
                         Err(error) => {

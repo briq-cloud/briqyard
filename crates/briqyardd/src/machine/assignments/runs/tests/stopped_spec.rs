@@ -201,7 +201,7 @@ async fn stopped_env_coalescing_clear_cancel_and_uncertain_write_recover() {
     let before = entry.snapshot();
     let id = before.id.clone();
     let replacement = BTreeMap::from([("NEW".into(), "value".into())]);
-    h.m.update(&id, patch(None, replacement, None), None)
+    Box::pin(h.m.update(&id, patch(None, replacement, None), None))
         .await
         .unwrap();
     let blocked =
@@ -210,17 +210,17 @@ async fn stopped_env_coalescing_clear_cancel_and_uncertain_write_recover() {
             .dir("machines")
             .join(format!("{id}.json.tmp"));
     std::fs::create_dir(&blocked).unwrap();
-    assert!(h
-        .m
-        .update(&id, patch(None, BTreeMap::new(), None), None)
-        .await
-        .is_err());
+    assert!(
+        Box::pin(h.m.update(&id, patch(None, BTreeMap::new(), None), None))
+            .await
+            .is_err()
+    );
     let outstanding: UpdateIntent = h.m.inner.store.get(UPDATES, &id).unwrap().unwrap();
-    assert!(h
-        .m
-        .update(&id, patch(None, before.env.clone(), None), None)
-        .await
-        .is_err());
+    assert!(
+        Box::pin(h.m.update(&id, patch(None, before.env.clone(), None), None))
+            .await
+            .is_err()
+    );
     let retained: UpdateIntent = h.m.inner.store.get(UPDATES, &id).unwrap().unwrap();
     assert_eq!(outstanding.digest().unwrap(), retained.digest().unwrap());
     std::fs::remove_dir(blocked).unwrap();
@@ -236,18 +236,18 @@ async fn stopped_env_coalescing_clear_cancel_and_uncertain_write_recover() {
         Some(BTreeMap::new())
     );
     // Cancel back to the original environment through the same journal.
-    h.m.update(&id, patch(None, before.env.clone(), None), None)
+    Box::pin(h.m.update(&id, patch(None, before.env.clone(), None), None))
         .await
         .unwrap();
     restart(&h).unwrap();
     assert!(h.m.entry(&id).unwrap().snapshot().pending.is_none());
-    h.m.start(&id, None).await.unwrap();
+    Box::pin(h.m.start(&id, None)).await.unwrap();
     assert_eq!(h.m.entry(&id).unwrap().snapshot().env, before.env);
-    assert!(h
-        .m
-        .update(&id, patch(None, BTreeMap::new(), None), None)
-        .await
-        .is_err());
+    assert!(
+        Box::pin(h.m.update(&id, patch(None, BTreeMap::new(), None), None))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
