@@ -148,6 +148,8 @@ impl Resolver {
         }
     }
 
+    /// A source outside the gateway's own /24 machine range (.2 to .254) is dropped: another
+    /// namespace never reads this one's names or reaches its upstream. Within it,
     /// `<name>.internal` is answered for every source. Any other name is answered NXDOMAIN
     /// for a source kept inside, never forwarded: not REFUSED, which glibc and Go fail at
     /// once on but musl ignores and waits out its timeout (5 s; res_msend.c: "ignore all
@@ -156,6 +158,10 @@ impl Resolver {
     /// that a machine the daemon has not registered yet (a start, an activation) retries
     /// rather than caches a negative answer.
     async fn answer(&self, gateway: Ipv4Addr, source: Ipv4Addr, q: &[u8]) -> Option<Vec<u8>> {
+        let octets = source.octets();
+        if octets[..3] != gateway.octets()[..3] || !(2..=254).contains(&octets[3]) {
+            return None;
+        }
         let query = parse_query(q)?;
         let name = query_name(&query);
         let how = self.source_of(gateway, source);
@@ -501,6 +507,76 @@ mod tests {
         assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// Only a machine of the gateway's own /24 is answered: another namespace's address, the
+    /// network, the gateway's own address and the broadcast are dropped whatever they ask, and
+    /// nothing is forwarded for them.
+    #[tokio::test]
+    async fn a_gateway_rejects_foreign_and_non_machine_sources() {
+        let (r, forwarded) = counting_upstream().await;
+        let first = GW;
+        let second = Ipv4Addr::new(10, 64, 2, 1);
+        for gateway in [first, second] {
+            let mut ip = gateway.octets();
+            ip[3] = 2;
+            r.set(
+                gateway,
+                HashMap::from([("db.internal".to_string(), Ipv4Addr::from(ip))]),
+            );
+            for (host, how) in [(3, Source::Inside), (4, Source::Open), (254, Source::Open)] {
+                ip[3] = host;
+                r.source(gateway, Ipv4Addr::from(ip), Some(how));
+            }
+        }
+        // A registration on the wrong gateway does not make a foreign source local.
+        r.source(first, Ipv4Addr::new(10, 64, 2, 9), Some(Source::Open));
+        let outside = query("example.com", 1);
+        let inside = query("db.internal", 1);
+        for (gateway, source) in [
+            (first, Ipv4Addr::new(10, 64, 2, 3)),
+            (first, Ipv4Addr::new(10, 64, 2, 4)),
+            (first, Ipv4Addr::new(10, 64, 2, 9)),
+            (second, Ipv4Addr::new(10, 64, 1, 3)),
+            (second, Ipv4Addr::new(10, 64, 1, 4)),
+            (first, Ipv4Addr::new(10, 64, 1, 0)),
+            (first, Ipv4Addr::new(10, 64, 1, 1)),
+            (first, Ipv4Addr::new(10, 64, 1, 255)),
+            (first, Ipv4Addr::UNSPECIFIED),
+            (first, Ipv4Addr::LOCALHOST),
+        ] {
+            for question in [&outside, &inside] {
+                assert!(
+                    r.answer(gateway, source, question).await.is_none(),
+                    "gateway {gateway} answered source {source}"
+                );
+            }
+        }
+        assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
+        for gateway in [first, second] {
+            let mut ip = gateway.octets();
+            for host in [4, 254] {
+                ip[3] = host;
+                assert!(r
+                    .answer(gateway, Ipv4Addr::from(ip), &outside)
+                    .await
+                    .unwrap()
+                    .ends_with(b"upstream"));
+            }
+            ip[3] = 3;
+            let kept = r
+                .answer(gateway, Ipv4Addr::from(ip), &outside)
+                .await
+                .unwrap();
+            assert_eq!(kept[3] & 0x0F, 3, "NXDOMAIN");
+            let internal = r
+                .answer(gateway, Ipv4Addr::from(ip), &inside)
+                .await
+                .unwrap();
+            ip[3] = 2;
+            assert_eq!(&internal[internal.len() - 4..], &ip);
+        }
+        assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
     /// A query that reached the socket under the old tables, from a source the new ones omit,
     /// is judged by the registration when it is handled: it is dropped, however long it was
     /// queued; a source registered open meanwhile is forwarded.
@@ -509,11 +585,13 @@ mod tests {
         let (r, forwarded) = counting_upstream().await;
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let at = sock.local_addr().unwrap();
-        let guest = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let guest_ip = Ipv4Addr::LOCALHOST;
+        // The gateway's own /24 on loopback: the socket at .1, the guest a machine at .2.
+        let gw = Ipv4Addr::LOCALHOST;
+        let guest = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        let guest_ip = Ipv4Addr::new(127, 0, 0, 2);
         let queued = query("queued.example.com", 1);
         guest.send_to(&queued, at).await.unwrap();
-        tokio::spawn(r.clone().serve(GW, sock));
+        tokio::spawn(r.clone().serve(gw, sock));
         let mut buf = [0u8; 512];
         assert!(
             tokio::time::timeout(Duration::from_millis(300), guest.recv_from(&mut buf))
@@ -522,7 +600,7 @@ mod tests {
             "no answer for an unregistered source"
         );
         assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
-        r.source(GW, guest_ip, Some(Source::Open));
+        r.source(gw, guest_ip, Some(Source::Open));
         guest.send_to(&queued, at).await.unwrap();
         let (n, _) = tokio::time::timeout(Duration::from_secs(5), guest.recv_from(&mut buf))
             .await
