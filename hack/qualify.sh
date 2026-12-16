@@ -121,11 +121,12 @@ wait_api() {
 # now rather than after RestartSec. CRASH_CONFIRMED is set only when this call's kill landed on
 # a running daemon and another daemon process answers after it.
 crash_daemon() {
-  local pid i before; pid=$(daemon_pid); before=$(daemon_identity)
+  local pid i before killed=; pid=$(daemon_pid); before=$(daemon_identity)
   CRASH_CONFIRMED=
+  # No daemon: pid 0 would be a kill of the process group, an empty pid is refused.
+  [ "$pid" != 0 ] || pid=
   RECOVERY_SINCE=$(date +%s)
-  local killed=
-  [ -n "$pid" ] && [ "$pid" != 0 ] && sudo kill -9 "$pid" && KILLED_AT=$(now_ms) && killed=1
+  sudo kill -9 "$pid" && KILLED_AT=$(now_ms) && killed=1
   for i in $(seq 1 50); do [ "$(daemon_pid)" != "$pid" ] && break; sleep 0.1; done
   # A `zfs send` paused by a check outlives the daemon; it must be gone before recovery runs.
   sudo pkill -KILL -f '[z]fs send -w' || true
