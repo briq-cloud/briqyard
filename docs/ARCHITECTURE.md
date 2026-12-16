@@ -235,7 +235,7 @@ env and boot files, a port) makes a machine of the daemon (`role: gateway` on it
 from the namespace's listing and counts, destroyed with the namespace. `via: gateway` names it. A
 start of such a machine (a wake too) first starts the gateway and waits for its port, under the
 namespace's lock, held until the machine is `starting`; the sleeper stops the gateway once no such
-machine runs or starts. A gateway that does not come up fails that start with `boot_failed`,
+machine runs or starts, a policy gateway not before 30 s after it started (ADR 0177). A gateway that does not come up fails that start with `boot_failed`,
 the machine unmoved, the gateway's reason and console in its `error`. Its program is restarted
 whenever it ends on its own (`restart: always`), and a daemon start that adopts a machine
 needing it starts it again. The PUT's `start` runs it before anything needs it (a program that

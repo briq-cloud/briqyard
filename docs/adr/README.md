@@ -184,3 +184,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0174: A journal commit copies and serialises the state once](0174-lean-journal-commit.md)
 - [0175: Append-only execution journals](0175-append-only-execution-journals.md)
 - [0176: A disk fork of a policy-bound machine, behind its own gateway with the same rules](0176-policy-bound-disk-forks.md)
+- [0177: A new policy gateway is kept running for a start grace](0177-policy-gateway-start-grace.md)

@@ -940,8 +940,9 @@ gateway_policy() {
   # booted and served (its config fetched).
   [ -z "$msetpid" ] || { wait "$msetpid" 2>/dev/null; msrc=$?; }
   obs c2.mismatch_gateway_refused C2 assert subject "" --set "value=$(if [ -z "$MGWIP" ] || [ -z "$msrc" ]; then echo null; elif [ "$msrc" = 0 ]; then echo false; elif grep -qF "$GWP_MISMATCH_REFUSAL" "$GWP/set-mismatch.out" 2>/dev/null && [ "$(api_config_after "$MGWIP" 0)" -ge 1 ]; then echo true; else echo null; fi)"
-  # Nothing is admitted through it, so the sleeper stops it at its next tick (ADR 0016, every
-  # 15 s, gateway.rs sleep_gateway): the readback and the probes run in a window where it is
+  # Nothing is admitted through it, so the sleeper stops it at its first tick past its start
+  # grace (ADR 0016 and 0177: ticks every 15 s, a grace of 30 s from each time it runs again):
+  # the readback and the probes run in a window where it is
   # put again (refused again) and seen running with its gate closed before and after them.
   # Each pair is read gate first: a stopped gateway's address leaves the gate set.
   for mtry in 1 2 3 4 5 6; do
@@ -971,7 +972,7 @@ gateway_policy() {
     obs mark.mismatch C2 mark sample mismatch --set value=create --set "rc=$rc" --set "t0=$(now_ms)"
     destroy_named "$GWP_NSM" gpm-bound
     # Then stopped, readably, and never seen open while it ran.
-    wait_set mismatch_sleep 45 "" 'mg=$(gate_read "$MGWIP"); mend=$(gw_view "$GWP_NSM" state); [ "$mg:$mend" != false:running ] || mopen=1; [ "$mend" != running ] && [ "$mend" != starting ] && [ "$mend" != stopping ]' true 1
+    wait_set mismatch_sleep 90 "" 'mg=$(gate_read "$MGWIP"); mend=$(gw_view "$GWP_NSM" state); [ "$mg:$mend" != false:running ] || mopen=1; [ "$mend" != running ] && [ "$mend" != starting ] && [ "$mend" != stopping ]' true 1
   fi
   obs c2.mismatch_gateway_stopped C2 assert subject "" --set "value=$(if [ -n "$mopen" ]; then echo false; elif [ -z "$MGWIP" ]; then echo null; elif [ "$mend" = stopped ]; then echo true; elif [ "$mend" = running ] || [ "$mend" = starting ]; then echo false; else echo null; fi)"
   gq derive --file "$GWP_OBS" --phase mismatch

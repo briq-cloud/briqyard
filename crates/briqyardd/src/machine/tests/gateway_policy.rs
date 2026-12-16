@@ -961,3 +961,32 @@ async fn unsupported_stored_records_are_withheld_and_never_pinned() {
         .iter()
         .all(|c| !c.starts_with("kill ") && !c.starts_with("recover-stopped ")));
 }
+
+/// A policy gateway put with `start` and no consumer yet: the sweeper's next tick leaves it
+/// running through the start grace (ADR 0177), so the caller's readback finds it; past the grace,
+/// still with no consumer, the tick sleeps it.
+#[tokio::test]
+async fn a_new_policy_gateway_is_not_slept_within_its_start_grace() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    let b = binding("ab");
+    let gw = h.with_bound_gateway(&b).await;
+    let mut spec = bound_spec(&b);
+    spec.start = true;
+    h.m.set_gateway("t1", spec).await.unwrap();
+    assert_eq!(h.m.get(&gw).unwrap().state, state::RUNNING);
+    h.m.tick().await;
+    assert_eq!(h.m.get(&gw).unwrap().state, state::RUNNING);
+    let ask = api::GatewayPolicyStatusRequest {
+        challenge: challenge(),
+    };
+    h.m.gateway_policy_status("t1", ask).await.unwrap();
+    h.m.entry(&gw).unwrap().rec.lock().unwrap().state_changed_at -=
+        chrono::Duration::from_std(crate::machine::gateway::GATEWAY_START_GRACE).unwrap()
+            + chrono::Duration::seconds(1);
+    h.m.tick().await;
+    let g = h.m.get(&gw).unwrap();
+    assert_eq!(
+        (g.state.as_str(), g.stopped_reason.as_str()),
+        (state::STOPPED, stop::IDLE)
+    );
+}

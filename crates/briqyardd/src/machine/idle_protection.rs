@@ -478,6 +478,9 @@ impl Manager {
         if !r.is_gateway() {
             return self.idle_due(r, now);
         }
+        if r.in_gateway_start_grace(now) {
+            return false;
+        }
         let protection = self.inner.idle_protection.lock().unwrap();
         if protection.poisoned {
             return false;

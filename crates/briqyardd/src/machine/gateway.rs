@@ -449,6 +449,23 @@ impl Manager {
     }
 }
 
+/// How long a policy gateway that has just started is kept running with nothing sending through
+/// it: its caller reads its loaded policy back, then creates the first consumer (ADR 0177).
+pub(super) const GATEWAY_START_GRACE: Duration = Duration::from_secs(30);
+
+impl Record {
+    /// A policy gateway that entered `running` less than the grace ago, by its stored record, so
+    /// a daemon restart keeps the grace and never extends it. A wall clock that went back does
+    /// not hold it up.
+    pub(super) fn in_gateway_start_grace(&self, now: DateTime<Utc>) -> bool {
+        let since = now - self.state_changed_at;
+        self.gateway_policy.is_some()
+            && self.state == state::RUNNING
+            && since >= chrono::Duration::zero()
+            && chrono::Duration::from_std(GATEWAY_START_GRACE).is_ok_and(|grace| since < grace)
+    }
+}
+
 /// Whether a machine of `namespace` that sends through its gateway is running or starting: what
 /// keeps the gateway up.
 fn gateway_needed(
