@@ -448,6 +448,54 @@ async fn an_interrupted_marked_create_fails_and_is_never_resumed_from_its_image(
     }
 }
 
+/// A policy fork whose create failed before its copy, its destroy cut short after it wrote
+/// `destroying`: the next daemon finishes the destroy and serves every other machine. The
+/// record stays inadmissible meanwhile: it never starts again.
+#[tokio::test]
+async fn a_failed_fork_cut_short_in_its_destroy_is_finished_after_a_restart() {
+    let h = forks_harness(true).await;
+    let source = source_and_target(&h).await;
+    h.namespace("t3");
+    let mut other = h.request("other");
+    other.namespace = "t3".into();
+    let other = h.m.create_made(other).await.unwrap();
+    let (e, how) =
+        h.m.record(fork_request(&h, &source.id, proof()), None)
+            .await
+            .unwrap();
+    let src = h.m.entry(&source.id).unwrap();
+    src.rec.lock().unwrap().namespace = "t9".into();
+    let child_scope = h.m.inner.zfs.io_scope().unwrap();
+    assert!(h.m.make_admitted(child_scope, &e, how).await.is_err());
+    src.rec.lock().unwrap().namespace = "t1".into();
+    let child = e.snapshot().id;
+    assert!(e.snapshot().fork.is_none());
+    // The destroy's first write, and nothing after it.
+    e.set_state(state::DESTROYING, |_| None);
+    // Teardown is for a record whose provenance holds, and only that one.
+    let good = e.snapshot();
+    let mut broken = good.clone();
+    broken.from_source = false;
+    *e.rec.lock().unwrap() = broken;
+    assert_eq!(h.m.unsupported_policy_records(), vec![child.clone()]);
+    *e.rec.lock().unwrap() = good;
+    h.m.save(&e).unwrap();
+    h.m.load_backing_at_start().await.unwrap();
+    assert!(h.m.recovery_fault().is_none());
+    assert!(h.m.unsupported_policy_records().is_empty());
+    assert!(!h.m.entry(&child).unwrap().snapshot().policy_admissible());
+    h.m.recover_and_sweep_at_start().await.unwrap();
+    assert!(h.m.recovery_fault().is_none());
+    assert!(h.m.start(&child, None).await.is_err());
+    h.m.tick().await;
+    assert!(matches!(h.m.get(&child), Err(MError::NotFound)));
+    assert!(h.stored(&child).is_none());
+    assert_eq!(h.m.get(&other.id).unwrap().state, state::RUNNING);
+    let mut next = h.request("next");
+    next.namespace = "t3".into();
+    h.m.create_made(next).await.unwrap();
+}
+
 #[tokio::test]
 async fn startup_and_hand_over_withhold_a_marked_record_missing_from_source() {
     let h = forks_harness(true).await;

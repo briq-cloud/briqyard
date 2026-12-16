@@ -185,7 +185,7 @@ impl Manager {
 
     /// Stored records (and retained assignment targets) that a loaded policy may not serve yet
     /// carry a binding, the policy-fork marker or a route through a policy gateway. Recovery
-    /// withholds them and everything of theirs.
+    /// withholds them and everything of theirs; a policy fork's teardown only finishes.
     pub(super) fn unsupported_policy_records(&self) -> Vec<String> {
         let held: Vec<Record> = self
             .inner
@@ -200,6 +200,7 @@ impl Manager {
             .iter()
             .filter(|r| {
                 !r.policy_admissible()
+                    && !r.policy_fork_teardown()
                     && (r.egress.gateway_policy.is_some()
                         || r.policy_fork.is_some()
                         || depends_on_policy_gateway(&r.egress, &r.namespace, &held))

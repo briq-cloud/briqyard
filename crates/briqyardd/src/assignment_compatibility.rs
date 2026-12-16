@@ -297,7 +297,8 @@ pub async fn check_policy_fork_candidate(
     .map_err(|_| anyhow::anyhow!("replacement cannot keep the policy forks this host holds"))
 }
 
-/// Whether a stored machine record carries the policy-fork marker. Never opens the store.
+/// Whether a stored machine record carries the policy-fork marker. Never opens the store. Every
+/// record is read: one that cannot be is an error wherever the directory lists it.
 pub fn policy_forks_present(root: &Path) -> Result<bool> {
     let dir = root.join("machines");
     let entries = match std::fs::read_dir(&dir) {
@@ -311,6 +312,7 @@ pub fn policy_forks_present(root: &Path) -> Result<bool> {
         }
         Err(error) => return Err(error).context("inspect machine records for policy forks"),
     };
+    let mut present = false;
     for entry in entries {
         let entry = entry.context("inspect machine records for policy forks")?;
         if entry.path().extension().is_none_or(|s| s != "json") {
@@ -320,11 +322,9 @@ pub fn policy_forks_present(root: &Path) -> Result<bool> {
         let value: Value =
             serde_json::from_slice(&bytes).context("a machine record is not JSON")?;
         anyhow::ensure!(value.is_object(), "a machine record is not an object");
-        if value.get("policy_fork").is_some_and(|v| !v.is_null()) {
-            return Ok(true);
-        }
+        present |= value.get("policy_fork").is_some_and(|v| !v.is_null());
     }
-    Ok(false)
+    Ok(present)
 }
 
 async fn probe(
@@ -368,6 +368,28 @@ async fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A record that cannot be read is an error wherever the directory lists it, before or
+    /// after a policy fork's.
+    #[test]
+    fn an_unreadable_record_is_never_hidden_by_a_policy_fork() {
+        let marked = serde_json::json!({"id": "m_child", "policy_fork": {}}).to_string();
+        for round in 0..16 {
+            let dir = tempfile::tempdir().unwrap();
+            let machines = dir.path().join("machines");
+            std::fs::create_dir(&machines).unwrap();
+            let mut files = [
+                (format!("m_child{round}.json"), marked.as_bytes()),
+                (format!("m_broken{round}.json"), b"{".as_slice()),
+            ];
+            if round % 2 == 1 {
+                files.reverse();
+            }
+            for (name, bytes) in files {
+                std::fs::write(machines.join(name), bytes).unwrap();
+            }
+            assert!(policy_forks_present(dir.path()).is_err(), "round {round}");
+        }
+    }
     #[test]
     fn ordinary_namespace_fences_preserve_default_compatibility() {
         let dir = tempfile::tempdir().unwrap();

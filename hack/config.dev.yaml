@@ -24,6 +24,8 @@ network:
   range: 10.64.0.0/10
   # A host port nothing listens on: e2e reads a refusal at once as reached, a drop as not.
   host_ports: [9443]
+  # Policy-bound disk forks (ADR 0176): qualify.sh forks a bound machine.
+  policy_forks: true
 ingress:
   tcp_ports: 30000-32767
   http: 0.0.0.0:8080

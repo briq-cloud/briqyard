@@ -71,7 +71,28 @@ impl Record {
         }
     }
 
+    /// A policy fork whose create failed before its copy and whose destroy was cut short: its
+    /// provenance holds and no disk of the source's was copied. Recovery lets its destroy
+    /// finish; it is never admissible, so nothing starts, forks or serves it.
+    pub(super) fn policy_fork_teardown(&self) -> bool {
+        self.state == state::DESTROYING
+            && self.fork.is_none()
+            && self
+                .policy_fork
+                .as_ref()
+                .is_some_and(|origin| self.policy_fork_provenance(origin))
+    }
+
     fn valid_policy_fork(&self, origin: &PolicyForkOrigin) -> bool {
+        self.policy_fork_provenance(origin)
+            // The copy fills `fork`; a record with disks has had its copy.
+            && match &self.fork {
+                Some(fork) => fork.machine_id == origin.source_machine,
+                None => !self.has_disks(),
+            }
+    }
+
+    fn policy_fork_provenance(&self, origin: &PolicyForkOrigin) -> bool {
         self.from_source
             && origin.verifies(self)
             && self.egress.mode == api::egress::VIA
@@ -84,11 +105,6 @@ impl Record {
             && self.launch_identity.is_none()
             && self.assigned_run.is_none()
             && self.volume_from.is_none()
-            // The copy fills `fork`; a record with disks has had its copy.
-            && match &self.fork {
-                Some(fork) => fork.machine_id == origin.source_machine,
-                None => !self.has_disks(),
-            }
     }
 }
 

@@ -121,3 +121,54 @@ async fn a_fleet_with_policy_forks_off_refuses_both() {
     assert_eq!(json(&body)["policy_fork_v1"], false);
     assert!(ds.iter().all(|d| d.stub.calls().is_empty()));
 }
+
+/// `source_machine` places a policy fork's gateway only: on a quota PUT it is refused before
+/// any placement or hold, whatever the flag says.
+#[tokio::test]
+async fn a_quota_put_refuses_source_machine_before_placing() {
+    for on in [true, false] {
+        let (f, ds) = forks_fleet(on).await;
+        let quota = serde_json::json!({"memory_mb": 1024});
+        for path in [
+            "/v1/namespaces/child/quota?source_machine=m_source",
+            "/v1/namespaces/child/quota/at/1?source_machine=m_source",
+        ] {
+            let (status, _, body) = call(&f.st, "PUT", path, "api", Some(quota.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{on} {path}: {body}");
+            assert_eq!(json(&body)["code"], "invalid", "{on} {path}: {body}");
+        }
+        f.st.reg
+            .lock()
+            .unwrap()
+            .namespaces
+            .insert("child".into(), "d2".into());
+        let path = "/v1/namespaces/child/quota/at/1?source_machine=m_source";
+        let (status, _, body) = call(&f.st, "PUT", path, "api", Some(quota.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{on} pinned: {body}");
+        let reg = f.st.reg.lock().unwrap();
+        assert_eq!(reg.namespaces.len(), 1, "{on}");
+        assert_eq!(reg.namespaces["child"], "d2", "{on}");
+        drop(reg);
+        assert!(ds.iter().all(|d| d.stub.calls().is_empty()), "{on}");
+    }
+}
+
+/// A namespace already pinned to the source's host is placed there only while the host takes
+/// new namespaces: a draining host refuses the gateway.
+#[tokio::test]
+async fn a_pinned_namespace_on_a_draining_source_host_is_refused() {
+    let (f, ds) = forks_fleet(true).await;
+    f.st.reg
+        .lock()
+        .unwrap()
+        .namespaces
+        .insert("child".into(), "d1".into());
+    set_state(&f.st, "d1", "draining");
+    let (status, _, body) = call(&f.st, "PUT", PUT, "api", Some(gateway())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(json(&body)["code"], "host_unavailable", "{body}");
+    assert_eq!(f.st.reg.lock().unwrap().namespaces["child"], "d1");
+    assert!(ds
+        .iter()
+        .all(|d| d.stub.calls().iter().all(|c| !c.contains("/gateway"))));
+}

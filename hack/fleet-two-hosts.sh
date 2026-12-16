@@ -37,16 +37,17 @@ as_second() {
 }
 # Run on any exit, a failed check, Ctrl-C or a kill included: the second host is started again
 # when the run stopped it, what it made is destroyed, the second host's config put back.
-STOPPED=
+STOPPED=; DRAINED=
 cleanup() {
   local rc=$?
   # Every step best-effort: one that fails leaves the others to run and the exit status as it was.
   set +e
+  [ -z "$DRAINED" ] || briqyard host undrain "$DRAINED" >/dev/null 2>&1 || true
   if [ -n "$STOPPED" ]; then
     eval "$SECOND_HOST_START" || true
     for i in $(seq 1 45); do [ "$(hosts | jq -r ".[] | select(.id == \"$HB\") | .state")" = ready ] && break; sleep 2; done
   fi
-  for t in "$T-a" "$T-b" "$T-fork" "$T-p1" "$T-p2" "$T-p3"; do
+  for t in "$T-a" "$T-b" "$T-fork" "$T-pf" "$T-p1" "$T-p2" "$T-p3"; do
     for id in $(briqyard machine ls --namespace "$t" 2>/dev/null | awk 'NR>1{print $1}'); do briqyard machine destroy "$id" >/dev/null 2>&1 || true; done
     briqyard namespace rm "$t" >/dev/null 2>&1 || true
   done
@@ -178,6 +179,17 @@ check "a fork into a new namespace lands on its source's host" '[ "$(briqyard ma
 # A move across hosts is not supported yet: refused before anything happens, naming both hosts.
 out=$(briqyard machine move "$A2" --namespace "$T-b" 2>&1 || true)
 check "a move into a namespace on the other host is refused, the machine untouched" 'echo "$out" | grep -q "not supported yet" && echo "$out" | grep -q "$HB" && [ "$(briqyard machine get "$A2" | jq -r "[.state, .host, .namespace] | join(\" \")")" = "running $HA $T-a" ]'
+echo "== a policy fork's gateway: its source's host or none (ADR 0176)"
+# Both hosts and the fleet have policy forks on. The fleet refuses before any host is asked to
+# make the gateway, so no policy gateway image is needed: the source's host draining refuses it,
+# and the other host, ready and with room, gets nothing.
+PFD=sha256:$(printf '%064d' 0 | tr 0 a)
+DRAINED=$HA; briqyard host drain "$HA" >/dev/null
+out=$(briqyard namespace gateway set "$T-pf" --image alpine:3.20 --port 3128 --policy-digest "$PFD" --source-machine "$A2" 2>&1 || true)
+briqyard host undrain "$HA" >/dev/null; DRAINED=
+echo "       $(echo "$out" | tail -1 | cut -c1-200)"
+check "the source's host draining: the gateway is refused, the host named" 'echo "$out" | grep -q "host $HA does not take new namespaces"'
+check "and nothing is placed on the other host" '[ "$(curl -s -o /dev/null -w "%{http_code}" ${auth[@]+"${auth[@]}"} "$BRIQYARD_URL/v1/namespaces/$T-pf")" = 404 ]'
 # The two regions are the ones the hosts hold unless the caller names others: a and b are on
 # different hosts, and a harness that gives those hosts distinct regions needs to set nothing.
 region_of() { hosts | jq -r ".[] | select(.id == \"$1\") | .region"; }

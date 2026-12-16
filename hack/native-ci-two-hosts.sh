@@ -59,6 +59,7 @@ p=Path('/etc/briqyard/config.yaml'); c=yaml.safe_load(p.read_text())
 c['backup']={'store':'file:///var/lib/briqyard/backups'}
 c['registry_mirrors']={'docker.io':'http://10.0.2.2:7440'}
 c['api_tls']=False
+c['network']['policy_forks']=True
 c['listen']='0.0.0.0:7420'
 c['ingress']['bind']='0.0.0.0'
 c['ingress']['http']='0.0.0.0:8080'

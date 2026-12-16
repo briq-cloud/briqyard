@@ -648,7 +648,8 @@ Every test and suite ends what it starts, however it ends (ADR 0049):
   measure, not a suite: it prints counts and passes nothing.
 - `hack/qualify.sh`: includes real-helper SIGKILL recovery, timeout endpoint availability,
   automatic restart and a SIGUSR2 drain control with bounded create acceptance (ADR 0102),
-  then chaos, isolation and OOM on a disposable host only (it kills every Firecracker and
+  a policy fork of a bound machine behind its own gateway through its parent's destroy and a
+  daemon kill (ADR 0176), then chaos, isolation and OOM on a disposable host only (it kills every Firecracker and
   fills the pool); native CI job `qualification`. Recovery readiness requires a non-null
   current runtime observation and a successful protected machine list within 90 seconds;
   unrelated host conditions do not delay it. Failure ends dependent checks before cleanup
@@ -698,7 +699,8 @@ Every test and suite ends what it starts, however it ends (ADR 0049):
   second host itself, as the fleet checks a host's calls by its address; and a move into a
   namespace on the other host (refused, the machine untouched; not supported yet) and a fork
   across hosts (refused into a namespace of the other host, on its source's host into a new
-  one; ADR 0056). 29 checks.
+  one; ADR 0056); a policy fork's gateway refused while its source's host drains, nothing on
+  the other (ADR 0176; fc2 needs `network.policy_forks: true`). 31 checks.
 - `hack/fleet-restore.sh` (from the Mac, `FLEET_SH="limactl shell fc sudo" SECOND_HOST_SH="limactl
   shell fc2 sudo"`): the dev fleet backed up to `file:///var/lib/briqyard-fleet-backup` for the
   run (an identity in `/etc/briqyard/fleet-backup.key` on fc, development only), the backup

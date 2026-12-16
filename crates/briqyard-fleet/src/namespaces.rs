@@ -201,6 +201,13 @@ pub(super) async fn put_on_namespace(
             "namespace must be a-z, 0-9, _ or -, at most 64 characters",
         ));
     }
+    if placement.source_machine.is_some() && what != "gateway" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "source_machine places a policy fork's gateway only",
+        ));
+    }
     let region = placement.region.as_str();
     let ask = Ask {
         namespace: id,
@@ -571,6 +578,15 @@ fn source_bound(
                 ),
             ));
         }
+    }
+    if host.memory_policy_unresolved() || host.placement_state() != "ready" {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "host_unavailable",
+            format!("host {} does not take new namespaces now", host.id),
+        ));
+    }
+    if reg.namespaces.contains_key(namespace) {
         return Ok(host.id);
     }
     if !region.is_empty() && host.region != region {
@@ -578,13 +594,6 @@ fn source_bound(
             StatusCode::BAD_REQUEST,
             "invalid",
             format!("the source machine's host is in region {}", host.region),
-        ));
-    }
-    if host.memory_policy_unresolved() || host.placement_state() != "ready" {
-        return Err(err(
-            StatusCode::CONFLICT,
-            "host_unavailable",
-            format!("host {} does not take new namespaces now", host.id),
         ));
     }
     crate::vacate::refuse_vacated(reg, namespace, &host.id)?;

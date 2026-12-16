@@ -150,6 +150,13 @@ source_policy}` is set when the record is built, so the first `creating` record 
   ends in `error` (`create_failed`) for the caller to destroy by id; its source is left alone.
   A marked record is never taken up from its image: `recover_create` asks for the marker as
   well as `from_source`. A marked record without `from_source` is invalid and withheld.
+- **Teardown only.** A destroy writes `destroying` before its cleanup, and `has_disks()` is true
+  from then on. A policy fork whose create failed before its copy (no `fork`) and whose destroy
+  was then cut short would fail the disk-copy rule and fault the whole host at the next start.
+  Such a record, `destroying` with no `fork` and the rest of the predicate holding
+  (`policy_fork_teardown()`), is left out of `unsupported_policy_records`; the tick finishes its
+  destroy. It stays inadmissible: `destroying` never starts, forks or serves, and nothing reads
+  it as admissible. Any other shape in `destroying` is withheld as before.
 - **Withheld.** A record with `policy_fork` whose proof no longer verifies or whose shape fails
   the predicate is in `unsupported_policy_records`: kept with its backing, never adopted,
   published, pinned or cleared, and the daemon serves its diagnostic refusal (ADR 0143).
@@ -176,10 +183,11 @@ fleet's index gives for that machine, and only there:
 |---|---|
 | The fleet's `placement.policy_forks` is off | 409 `capability_unsupported` |
 | The spec has no `policy`, or `placement_request_id` is also given | 400 `invalid` |
+| `source_machine` on any other namespace `PUT` (quota, quota at a version) | 400 `invalid`, before placement or hold, whatever the flag |
 | The machine is not in the index | 404 `not_found` (never placed elsewhere) |
 | A `region` is given and is not the host's | 400 `invalid` |
 | The namespace is pinned to another host | 409 `other_host` |
-| The host is withdrawn, draining, retiring, upgrading or down | 409 `host_unavailable` |
+| The host is withdrawn, draining, retiring, upgrading or down, the namespace already pinned there included | 409 `host_unavailable` |
 | The host does not say `policy_fork_v1: true`, asked now | 409 `capability_unsupported` |
 | The namespace is vacated from that host (ADR 0173) | as `refuse_vacated` |
 | No room on that host, or it takes no new namespace for its fill or a condition | 503 `capacity`, as every capacity refusal; no other host is tried |
@@ -257,7 +265,7 @@ create and is reported as such, never as a copy.
   `briqyardd policy-fork-capabilities` and requires `policy-fork-v1`; an older binary does not
   answer it and the hand-over is refused (`handover refused; daemon remains serving`). An
   inventory that cannot be read (a record that is not JSON, an unreadable directory) refuses
-  as well. A stop, a binary swap and a start outside the hand-over bypass this guard; the
+  as well, whichever order the directory lists it in: every record is read. A stop, a binary swap and a start outside the hand-over bypass this guard; the
   runbook forbids it on such a host.
 - **The way out** is to turn `network.policy_forks` off (no new admissions) and roll forward.
   Removing the config keys is not clearance: existing records keep the guard until the
@@ -275,18 +283,25 @@ create and is reported as such, never as a copy.
   records (no `from_source`, copied without `fork`, `fork` of another machine, no binding,
   another namespace, a tampered source binding) withheld; an interrupted marked create failed,
   never taken up from its image, with or without `from_source`; startup after a hand-over
-  withholding a marked record without `from_source`; the hand-over guard (an older replacement
-  refused while a record exists, failed records included, an unreadable inventory refused).
+  withholding a marked record without `from_source`; a create failed before its copy, its
+  destroy cut short, then a restart: no host fault, the destroy finished, other machines served,
+  and the same shape without `from_source` still withheld; the hand-over guard (an older
+  replacement refused while a record exists, failed records included, an unreadable inventory
+  refused) and the scan, which finds an unreadable record before or after a marked one.
 - **Unit (fleet, `tests/policy_forks.rs`):** gateway and child on the source's host when another
   has more room; an unknown source, a spec without policy, a placement admission, a fork before
   its gateway, a namespace pinned elsewhere, no room (no spill) and a host without the
-  capability refused; both refused and the status flag false with the fleet's flag off.
-- **Native, not run in this change:** `hack/e2e.sh` (a policy fork behind its own gateway, a bad
-  proof refused, a daemon restart, the parent deleted); `hack/fleet-two-hosts.sh` (gateway and
-  child on the source's host, no spill when it is full); `hack/gateway-policy-qual.py` under
-  `hack/qualify.sh` (the child reaches only its gateway; the gate closed after a crash between
-  create and clone and through a hand-over until the readback). These must pass before any host
-  turns the flag on.
+  capability refused; both refused and the status flag false with the fleet's flag off;
+  `source_machine` on both quota routes refused with the flag on and off, nothing pinned; a
+  namespace pinned to a draining source host refused.
+- **Native** (the flags on in `hack/native-ci.sh`, `hack/native-ci-two-hosts.sh` and the dev
+  configs): `hack/qualify.sh`, in the gateway-policy section, forks the bound consumer with the
+  real credential gateway: the child bound to the target's digest with its source named, its
+  own gateway read back with that digest, the listed host reached and an unlisted one refused
+  (CONNECT 403) from the child, the same after the parent's destroy and after a daemon kill
+  (4 + 2 checks). `hack/fleet-two-hosts.sh`: the source's host draining refuses the gateway and
+  nothing is placed on the other host (2 checks). Both must pass before any host turns the flag
+  on.
 
 ## Not claimed
 
