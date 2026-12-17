@@ -21,8 +21,8 @@ capability read and its readback at 5 s each.
 
 ## Decision
 
-**A policy gateway is not idle-stopped within 30 s of entering `running`**
-(`GATEWAY_START_GRACE`, `Record::in_gateway_start_grace`). The rule is in
+**A policy gateway is not idle-stopped within 30 s of its run's first verified readback**
+(`GATEWAY_START_GRACE`, `Record::in_gateway_start_grace`, `gateway_verified_at` on the record). The rule is in
 `idle_stop_allowed`, the one gate every idle stop of a gateway passes, the sleeper's and the
 stop's own admission under the record lock alike. `gateway_needed` is unchanged: it still says
 only whether a consumer needs the gateway.
@@ -30,9 +30,11 @@ only whether a consumer needs the gateway.
 | Question | Answer |
 |---|---|
 | Which gateways | Those with `gateway_policy`; no readback follows a plain gateway's put, and a consumer's start wakes it |
-| From when | The record's `state_changed_at` on entering `running`: an introduction, a replacement, a restart by `restart: always` or a wake by a consumer's start |
+| From when | The first readback of a run that the daemon verifies and commits (`verify_gateway`), still under the namespace's lock, so the caller's `PUT` answer comes after it: a readiness wait of any length (up to `boot_timeout_sec`) leaves the full grace. Not from `running`, which the start writes before readiness. A run is an introduction, a replacement, a restart by `restart: always` or a wake by a consumer's start |
+| Later readbacks | A consumer's start or an adoption's readback in the same run (`gateway_verified_at` not older than `state_changed_at`) leave it as it is |
 | The number | 30 s: three times the caller's own bound between the `PUT` and the readback (5 s + 5 s), and two sleeper ticks. An unused gateway lives at most 30 s plus one tick (45 s) longer than before |
-| Daemon restart | The grace reads the stored record: an adopted gateway keeps what is left of its grace, never a new one |
+| Daemon restart | `gateway_verified_at` is saved with the record: an adopted gateway keeps what is left of its grace, never a new one. A record without it (written before this change) has none |
+| Before the readback | The `PUT` holds the namespace's lock while it waits for readiness and reads back; the sweeper skips a namespace whose lock is held (ADR 0016) |
 | Wall clock | Elapsed time below zero (a clock that went back) is no grace: the gateway is stopped as before, never held |
 | What it does not change | A stop for any other reason (user, host, destroy, replacement); idle protection (`idle_protection.rs`); a gateway's start for a consumer |
 
@@ -51,10 +53,14 @@ state.
 
 ## Tests
 
-- Unit (`machine/tests/gateway_policy.rs`,
-  `a_new_policy_gateway_is_not_slept_within_its_start_grace`): a policy gateway put with
-  `start`, no consumer: the next tick leaves it running and the readback answers; past the grace,
-  the next tick stops it (`idle`). Without the rule, the first tick stops it.
+- Unit (`machine/tests/gateway_policy.rs`):
+  `a_new_policy_gateway_is_not_slept_within_its_start_grace`: a policy gateway put with
+  `start`, no consumer, its `running` written longer ago than the grace (a long readiness wait):
+  the next tick leaves it running, the readback answers, the stored record carries the grace;
+  past the grace from its verification, the next tick stops it (`idle`). Without the rule the
+  first tick stops it; with the grace counted from `running`, too.
+  `only_the_first_verification_of_a_run_starts_the_grace`: a second readback in the same run
+  keeps the start; a new run starts a new one; a clock that went back gives none.
 - Native: `hack/qualify.sh`'s gateway-policy section reads each policy gateway back after its
   put and waits for the unused mismatch gateway to sleep, now past its grace (90 s, was 45 s:
   30 s of grace and a 15 s tick from the gateway's last start, with room); `hack/e2e.sh` keeps

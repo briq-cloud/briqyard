@@ -439,6 +439,9 @@ impl Manager {
             *stored = None;
             return Err(unverified("verification owner lost"));
         }
+        drop(stored);
+        gw.rec.lock().unwrap().note_gateway_verified(Utc::now());
+        let _ = self.save(gw);
         Ok(())
     }
 

@@ -137,6 +137,7 @@ pub(in crate::machine) fn record() -> Record {
         launch_identity: None,
         assigned_run: None,
         gateway_policy: None,
+        gateway_verified_at: None,
         stopped_updates: BTreeMap::new(),
         rest: Default::default(),
         snapshots: Vec::new(),
