@@ -558,6 +558,9 @@ dnsq() { { on "$1" "timeout 20 nslookup ${3:-$GWP_ALLOWED} $2 2>&1; echo rc=\$?"
 # ARP and ICMP from a machine to IP, at once, classified: ARP-ICMP, each reached, blocked or unknown.
 l2probe() { on "$1" "d=\$(ls /sys/class/net | grep -v '^lo\$' | head -1); arping -c 2 -w 3 -I \$d $2 2>&1 & ping -c 2 -W 2 $2 2>&1 & wait" 2>/dev/null | gq classify l2; }
 gate_read() { local s; s=$(sudo nft list set bridge briqyard gateway_gate 2>/dev/null) || { echo null; return; }; grep -qwF "$1" <<<"$s" && echo true || echo false; }
+# gw_stops NAMESPACE MACHINE: how many gateway_stopped events (the sleeper's) the gateway has,
+# empty when they cannot be read.
+gw_stops() { api "/v1/events?namespace=$1&machine=$2&limit=5000" 2>/dev/null | jq -er '[(if type == "array" then . else (.events // []) end)[] | select(.reason == "gateway_stopped") | (.count // 1)] | add // 0' 2>/dev/null; }
 gw_view() { briqyard namespace get "$1" 2>/dev/null | jq -r ".gateway.$2 // empty"; }
 # Every process naming the machine, as pid:start_ticks:boot_id (the daemon's incarnation fields).
 incarnations() {
@@ -1115,8 +1118,20 @@ gateway_policy() {
   QUAL_CASE=security_checks check "policy fork: the child reaches the listed host, its gateway refuses an unlisted one, a direct connection is denied" 'pf_held'
 
   # -- C7 again: a stopped bound record still holds the gateway; once destroyed, rm succeeds
+  # With its last consumer stopped, nothing needs the gateway: the sleeper stops it at a tick
+  # (ADR 0016, every 15 s), then writes its gateway_stopped event after the state. The stop and
+  # that event are waited for first, so the refusal's listing compares a namespace at rest and
+  # not the sleeper's own writes; without them the check fails as its precondition unmet.
+  local c7gw c7stops
+  c7gw=$(gw_view "$GWP_NS" machine_id); c7stops=$(gw_stops "$GWP_NS" "$c7gw")
   briqyard machine stop "$BC" >/dev/null 2>&1
-  refused c7.rm_stopped C7 "" briqyard namespace gateway rm "$GWP_NS"
+  if [ -n "$c7gw" ] && [ -n "$c7stops" ] && wait_set c7_gateway_asleep 90 "" \
+      '[ "$(gw_view "$GWP_NS" state)" = stopped ] && [ "$(gw_stops "$GWP_NS" "$c7gw")" -gt "$c7stops" ]' true 1; then
+    refused c7.rm_stopped C7 "" briqyard namespace gateway rm "$GWP_NS"
+  else
+    echo "   c7.rm_stopped: the gateway's idle stop and its event were not seen within 90 s"
+    obs c7.rm_stopped C7 assert subject "" --set value=null
+  fi
   judged c7.rm_stopped
   briqyard machine rm "$BC" >/dev/null 2>&1
   out=$(gstep rm_after_destroy main timeout 300 briqyard namespace gateway rm "$GWP_NS" 2>&1); rc=$?
