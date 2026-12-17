@@ -1115,7 +1115,11 @@ gateway_policy() {
   QUAL_CASE=security_checks check "policy fork: the child reaches the listed host, its gateway refuses an unlisted one, a direct connection is denied" 'pf_held'
 
   # -- C7 again: a stopped bound record still holds the gateway; once destroyed, rm succeeds
+  # With its last consumer stopped, nothing needs the gateway: the sleeper stops it at a tick
+  # (ADR 0016, every 15 s). That stop is waited for first, so the refusal's listing compares a
+  # namespace at rest and not the sleeper's own events.
   briqyard machine stop "$BC" >/dev/null 2>&1
+  wait_set c7_gateway_asleep 90 "" '[ "$(gw_view "$GWP_NS" state)" = stopped ]' true 1
   refused c7.rm_stopped C7 "" briqyard namespace gateway rm "$GWP_NS"
   judged c7.rm_stopped
   briqyard machine rm "$BC" >/dev/null 2>&1
