@@ -2,6 +2,7 @@ use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 
 fn clock() -> Clock {
@@ -544,6 +545,32 @@ fn allocation_fence_refuses_delayed_old_epoch_and_repeated_install_preserves_deb
         .fence("authority-1", "old-epoch", &instance, clock())
         .is_err());
 }
+/// A forked test child, ended and reaped when the test unwinds before it is waited for.
+struct Reaped(libc::pid_t);
+
+impl Reaped {
+    fn wait(self) -> libc::c_int {
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(self.0, &mut status, 0) },
+            self.0,
+            "the forked child must end"
+        );
+        std::mem::forget(self);
+        status
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let mut status = 0;
+        unsafe {
+            libc::kill(self.0, libc::SIGKILL);
+            libc::waitpid(self.0, &mut status, 0);
+        }
+    }
+}
+
 /// A child forked while a journal is open holds a copy of its lock's descriptor until it execs
 /// or exits, as any child of a process that spawns does. Once the journal is dropped, a reopen
 /// is not refused for that copy.
@@ -554,25 +581,33 @@ fn a_reopen_is_not_refused_for_a_lock_a_forked_child_still_holds() {
     let f = Fixture::new("epoch");
     let j = host(&path, &f);
     let mut fds = [0; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    let (read_end, write_end) =
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let (read_fd, write_fd) = (read_end.as_raw_fd(), write_end.as_raw_fd());
     let child = unsafe { libc::fork() };
     if child == 0 {
         // Between fork and exec: every descriptor of the parent, async-signal-safe calls only,
-        // until the parent closes its end of the pipe or exits.
-        let mut byte = 0u8;
+        // until the parent closes its end of the pipe, or 30 seconds pass.
+        let mut wait = libc::pollfd {
+            fd: read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         unsafe {
-            libc::close(fds[1]);
-            libc::read(fds[0], (&mut byte as *mut u8).cast(), 1);
+            libc::close(write_fd);
+            while libc::poll(&mut wait, 1, 30_000) < 0 && *libc::__errno_location() == libc::EINTR {
+            }
             libc::_exit(0);
         }
     }
     assert!(child > 0);
-    unsafe { libc::close(fds[0]) };
+    let child = Reaped(child);
+    drop(read_end);
     drop(j);
     let reopened = Journal::open(&path, Role::Host("host-1".into()));
-    unsafe { libc::close(fds[1]) };
-    let mut status = 0;
-    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    drop(write_end);
+    assert_eq!(child.wait(), 0);
     assert!(reopened.is_ok(), "{:?}", reopened.err());
 }
 
