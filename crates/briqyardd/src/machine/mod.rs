@@ -308,6 +308,10 @@ pub struct Record {
     /// A gateway's loaded policy (ADR 0143), fixed for its life; absent: a legacy gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_policy: Option<api::GatewayPolicyBinding>,
+    /// When a policy gateway's current run was first read back and verified: its start grace
+    /// counts from here (ADR 0177).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_verified_at: Option<DateTime<Utc>>,
     /// Its own limits on its internet traffic, over the host's (ADR 0018).
     #[serde(default)]
     pub limits: api::EgressLimits,

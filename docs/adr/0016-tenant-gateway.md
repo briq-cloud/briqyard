@@ -24,6 +24,8 @@ A common design is one shared injector on the host. We keep one per tenant: a pr
 
 *Built:* the tenant's lock is held until the consumer is `starting`, and the sleeper counts `starting` as well as `running`: otherwise a tick between the gateway's port answering and the consumer's reservation stops the gateway under it. The sleeper skips a tenant whose lock is held. The `boot_failed` body's `machine` is the consumer, unmoved (`stopped` or `created`), the gateway's reason in its `error`: the provider destroys the machine a failed create names, which must not be the gateway. A gateway whose port does not answer within `boot_timeout_sec` after its boot is ended and left in `error`, like a boot that fails; the next consumer start tries again. A PATCH to `via: gateway` on a running machine runs the gateway before the policy changes. The gateway runs with `restart: always`, so a program that dies while consumers run comes back. A daemon start that adopts a running consumer starts its gateway again if the gateway's process did not survive.
 
+*Amended 2026-12-17 ([ADR 0177](0177-policy-gateway-start-grace.md)):* a policy gateway is not stopped as idle within 30 s of its run's first verified readback, so its loaded policy can be read back before its first consumer exists.
+
 **The program is the tenant's choice.** The daemon knows nothing of credentials: briq passes its credential-gateway image and token; another operator may run any forward proxy.
 
 ## Consequences

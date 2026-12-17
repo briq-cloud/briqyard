@@ -961,3 +961,60 @@ async fn unsupported_stored_records_are_withheld_and_never_pinned() {
         .iter()
         .all(|c| !c.starts_with("kill ") && !c.starts_with("recover-stopped ")));
 }
+
+/// A policy gateway put with `start` and no consumer yet: the sweeper's next tick leaves it
+/// running through the start grace (ADR 0177), counted from its first verified readback and not
+/// from `running`, so a readiness wait longer than the grace still leaves the caller its own;
+/// past the grace, still with no consumer, the tick sleeps it.
+#[tokio::test]
+async fn a_new_policy_gateway_is_not_slept_within_its_start_grace() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    let b = binding("ab");
+    let gw = h.with_bound_gateway(&b).await;
+    let mut spec = bound_spec(&b);
+    spec.start = true;
+    h.m.set_gateway("t1", spec).await.unwrap();
+    let e = h.m.entry(&gw).unwrap();
+    assert_eq!(e.snapshot().state, state::RUNNING);
+    let grace = chrono::Duration::from_std(crate::machine::gateway::GATEWAY_START_GRACE).unwrap();
+    let past = grace + chrono::Duration::seconds(1);
+    // Its readiness took longer than the grace: `running` was written before it.
+    e.rec.lock().unwrap().state_changed_at -= past;
+    h.m.tick().await;
+    assert_eq!(e.snapshot().state, state::RUNNING);
+    let ask = api::GatewayPolicyStatusRequest {
+        challenge: challenge(),
+    };
+    h.m.gateway_policy_status("t1", ask).await.unwrap();
+    // The grace is in the stored record, for a daemon that adopts the gateway.
+    assert!(h.stored(&gw).unwrap().gateway_verified_at.is_some());
+    *e.rec.lock().unwrap().gateway_verified_at.as_mut().unwrap() -= past;
+    h.m.tick().await;
+    let g = h.m.get(&gw).unwrap();
+    assert_eq!(
+        (g.state.as_str(), g.stopped_reason.as_str()),
+        (state::STOPPED, stop::IDLE)
+    );
+}
+
+/// The grace starts at a run's first verification: a later one in the same run (a consumer's
+/// start, an adoption's readback) keeps it; a new run starts a new one.
+#[test]
+fn only_the_first_verification_of_a_run_starts_the_grace() {
+    let t0 = Utc::now();
+    let mut r = record();
+    r.state = state::RUNNING.into();
+    r.state_changed_at = t0;
+    r.gateway_policy = Some(binding("ab"));
+    let first = t0 + chrono::Duration::seconds(40);
+    r.note_gateway_verified(first);
+    r.note_gateway_verified(first + chrono::Duration::seconds(20));
+    assert_eq!(r.gateway_verified_at, Some(first));
+    assert!(!r.in_gateway_start_grace(first + chrono::Duration::seconds(31)));
+    assert!(!r.in_gateway_start_grace(first - chrono::Duration::seconds(1)));
+    r.state_changed_at = first + chrono::Duration::seconds(60);
+    let again = first + chrono::Duration::seconds(61);
+    r.note_gateway_verified(again);
+    assert_eq!(r.gateway_verified_at, Some(again));
+    assert!(r.in_gateway_start_grace(again + chrono::Duration::seconds(29)));
+}
