@@ -5,11 +5,11 @@
 ### Upgrade notes
 
 - **New config fields, both off by default:** `network.policy_forks` (daemon) and `placement.policy_forks` (fleet), ADR 0176. With them unset or false, nothing changes: a fork of a machine bound to a gateway policy is still refused. An older binary refuses either field, so take it out before rolling such a host back.
-- **Rollback stays possible until a policy fork exists.** Machine records gain `policy_fork`, written only for a policy-bound fork, so `journal.json` and every machine record without one stay byte-identical to v0.2.30, apart from `gateway_verified_at` below. A rollback to v0.2.30 needs no fold while no such record exists.
+- **Rollback stays possible until a policy fork exists.** Machine records gain `policy_fork`, written only for a policy-bound fork, so `journal.json` and every machine record without one keep v0.2.30's on-disk format, apart from `gateway_verified_at` below. A rollback to v0.2.30 needs no fold while no such record exists.
   - Once a host holds one, in any state, a hand-over to a daemon that does not answer `policy-fork-v1` is refused.
   - With such a record present, the way back is to set `network.policy_forks: false` and roll forward. Removing the field is not enough.
 - **Fleet:** `PUT /v1/namespaces/{ns}/gateway?source_machine=` places a policy fork's gateway on its source's host, or refuses it without spilling to another host. A quota PUT with `source_machine` is refused.
-- **Start grace for a new policy gateway (#346, ADR 0177).** An idle stop of a policy gateway is refused for 30 s after its run's first verified readback. Before this, a sweeper tick between the readback and the first consumer could stop the gateway, and the readback answered `409 gateway_policy_unverified`.
+- **Start grace for a new policy gateway (#346, ADR 0177).** An idle stop of a policy gateway is refused for 30 s after the daemon first verifies the run's loaded policy, during the PUT that starts it. Before this, a sweeper tick after the PUT and before the caller's readback could stop the gateway, and the readback answered `409 gateway_policy_unverified`.
   - A policy gateway's record gains `gateway_verified_at`, written only once it is verified. v0.2.30 ignores the field and drops it on its next write, so a rollback needs no fold.
   - A gateway adopted at hand-over keeps what is left of its grace. A record from v0.2.30 or earlier gets one 30 s grace at its first readback after the upgrade.
   - No config field. `gateway_needed` is unchanged: a gateway still stops once its grace has passed and no consumer needs it.
