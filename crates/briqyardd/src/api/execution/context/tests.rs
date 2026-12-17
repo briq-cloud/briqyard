@@ -8,12 +8,8 @@ use briqyard_api::execution::admission::{
 };
 use briqyard_api::execution::{Permit, PublicResource};
 use std::{
-    fs::DirBuilder,
     io::{Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{fs::DirBuilderExt, process::CommandExt},
-    },
+    os::{fd::AsRawFd, unix::process::CommandExt},
 };
 use tokio::sync::Barrier;
 
@@ -99,20 +95,11 @@ pub(crate) fn reserve(
     (owner, lease)
 }
 
-/// A restart reads the durable journal bytes under a lock nobody has held. Reopening the
-/// dropped journal's own directory is not a barrier: a process another test thread forks
-/// meanwhile holds a copy of the old lock until it execs.
-fn restart_from_durable_image(path: &std::path::Path) -> (tempfile::TempDir, Journal) {
-    let image = tempfile::tempdir().unwrap();
-    let root = image.path().join("journal");
-    DirBuilder::new().mode(0o700).create(&root).unwrap();
-    std::fs::copy(path.join("journal.json"), root.join("journal.json")).unwrap();
-    let journal = Journal::open(&root, Role::Host(HOST.into())).unwrap();
-    (image, journal)
-}
-
+/// A child another thread forks holds a copy of the journal lock's descriptor until it execs;
+/// the dropped journal's unlock releases the lock for that copy too, so its own directory
+/// reopens at once.
 #[test]
-fn restart_image_opens_while_a_forked_child_still_holds_the_old_journal_lock() {
+fn a_reopen_succeeds_while_a_forked_child_still_holds_the_old_journal_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal");
     let journal = Journal::open(&path, Role::Host(HOST.into())).unwrap();
@@ -132,16 +119,10 @@ fn restart_image_opens_while_a_forked_child_still_holds_the_old_journal_lock() {
     });
     forked.read_exact(&mut [0]).unwrap();
     drop(journal);
-    assert!(matches!(
-        Journal::open(&path, Role::Host(HOST.into())),
-        Err(briqyard_api::execution::admission::Error::Ownership)
-    ));
-    let (_image, restarted) = restart_from_durable_image(&path);
-    assert_eq!(restarted.role(), &Role::Host(HOST.into()));
+    let reopened = Journal::open(&path, Role::Host(HOST.into()));
     drop(release);
     assert!(child.join().unwrap().success());
-    drop(restarted);
-    Journal::open(&path, Role::Host(HOST.into())).unwrap();
+    assert_eq!(reopened.unwrap().role(), &Role::Host(HOST.into()));
 }
 
 #[tokio::test]
@@ -368,7 +349,7 @@ async fn retired_owner_can_fsync_only_its_collected_intent_and_cancel_cannot_fin
         assert_eq!(ledger.status(&admission).unwrap(), Some(status));
         drop(turns);
         drop(ledger);
-        let (_image, reopened) = restart_from_durable_image(&path);
+        let reopened = Journal::open(&path, Role::Host(HOST.into())).unwrap();
         let phase = if cancel {
             ActivePhase::Recovered
         } else {

@@ -544,6 +544,23 @@ fn allocation_fence_refuses_delayed_old_epoch_and_repeated_install_preserves_deb
         .fence("authority-1", "old-epoch", &instance, clock())
         .is_err());
 }
+/// A child forked while a journal is open holds a copy of its lock's descriptor until it execs
+/// or exits, as any child of a process that spawns does. A duplicate descriptor is that copy: it
+/// shares the open file description, so it keeps the `flock` as the child does. Once the journal
+/// is dropped, a reopen is not refused for it.
+#[test]
+fn a_reopen_is_not_refused_for_a_lock_a_forked_child_still_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host");
+    let f = Fixture::new("epoch");
+    let j = host(&path, &f);
+    let copy = j.fence.lock.file().try_clone().unwrap();
+    drop(j);
+    let reopened = Journal::open(&path, Role::Host("host-1".into()));
+    assert!(reopened.is_ok(), "{:?}", reopened.err());
+    drop(copy);
+}
+
 #[test]
 fn exclusive_lock_wrong_role_symlink_and_replaced_inode_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
