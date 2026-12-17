@@ -459,7 +459,25 @@ impl Journal {
 pub(super) struct Locked {
     pub(super) root: PathBuf,
     pub(super) directory: File,
-    pub(super) lock: File,
+    pub(super) lock: WriterLock,
+}
+
+/// A journal directory's `writer.lock`, held with `flock`. A child the process forks holds a
+/// copy of the descriptor until it execs or exits, and the lock lives as long as any copy: a
+/// close alone could leave it held after its owner is gone. Its drop unlocks, which releases it
+/// for every copy.
+pub(super) struct WriterLock(File);
+
+impl WriterLock {
+    pub(super) fn file(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// The directory of a journal, checked as a writer needs it, and its `writer.lock` taken.
@@ -496,7 +514,7 @@ pub(super) fn lock_directory(root: &Path) -> Result<Locked, Error> {
     Ok(Locked {
         root,
         directory,
-        lock,
+        lock: WriterLock(lock),
     })
 }
 

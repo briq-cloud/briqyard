@@ -279,7 +279,7 @@ pub struct Journal {
 struct Fence {
     root: PathBuf,
     directory: File,
-    lock: File,
+    lock: storage::WriterLock,
     poisoned: AtomicBool,
     closed: AtomicBool,
 }
@@ -1062,7 +1062,7 @@ impl JournalView {
                 && !b.file_type().is_symlink())
         };
         if !same(&fence.directory, &fence.root)?
-            || !same(&fence.lock, &fence.root.join("writer.lock"))?
+            || !same(fence.lock.file(), &fence.root.join("writer.lock"))?
         {
             return Err(Error::Ownership);
         }

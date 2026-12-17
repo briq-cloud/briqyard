@@ -544,6 +544,38 @@ fn allocation_fence_refuses_delayed_old_epoch_and_repeated_install_preserves_deb
         .fence("authority-1", "old-epoch", &instance, clock())
         .is_err());
 }
+/// A child forked while a journal is open holds a copy of its lock's descriptor until it execs
+/// or exits, as any child of a process that spawns does. Once the journal is dropped, a reopen
+/// is not refused for that copy.
+#[test]
+fn a_reopen_is_not_refused_for_a_lock_a_forked_child_still_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host");
+    let f = Fixture::new("epoch");
+    let j = host(&path, &f);
+    let mut fds = [0; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        // Between fork and exec: every descriptor of the parent, async-signal-safe calls only,
+        // until the parent closes its end of the pipe or exits.
+        let mut byte = 0u8;
+        unsafe {
+            libc::close(fds[1]);
+            libc::read(fds[0], (&mut byte as *mut u8).cast(), 1);
+            libc::_exit(0);
+        }
+    }
+    assert!(child > 0);
+    unsafe { libc::close(fds[0]) };
+    drop(j);
+    let reopened = Journal::open(&path, Role::Host("host-1".into()));
+    unsafe { libc::close(fds[1]) };
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(reopened.is_ok(), "{:?}", reopened.err());
+}
+
 #[test]
 fn exclusive_lock_wrong_role_symlink_and_replaced_inode_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
