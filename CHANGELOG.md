@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.2.31 — 2026-12-17
+
+### Upgrade notes
+
+- **New config fields, both off by default:** `network.policy_forks` (daemon) and `placement.policy_forks` (fleet), ADR 0176. With them unset or false, nothing changes: a fork of a machine bound to a gateway policy is still refused. An older binary refuses either field, so take it out before rolling such a host back.
+- **Rollback stays possible until a policy fork exists.** Machine records gain `policy_fork`, written only for a policy-bound fork, so `journal.json` and every machine record without one keep v0.2.30's on-disk format, apart from `gateway_verified_at` below. A rollback to v0.2.30 needs no fold while no such record exists.
+  - Once a host holds one, in any state, a hand-over to a daemon that does not answer `policy-fork-v1` is refused.
+  - With such a record present, the way back is to set `network.policy_forks: false` and roll forward. Removing the field is not enough.
+- **Fleet:** `PUT /v1/namespaces/{ns}/gateway?source_machine=` places a policy fork's gateway on its source's host, or refuses it without spilling to another host. A quota PUT with `source_machine` is refused.
+- **Start grace for a new policy gateway (#346, ADR 0177).** An idle stop of a policy gateway is refused for 30 s after the daemon first verifies the run's loaded policy, during the PUT that starts it. Before this, a sweeper tick after the PUT and before the caller's readback could stop the gateway, and the readback answered `409 gateway_policy_unverified`.
+  - A policy gateway's record gains `gateway_verified_at`, written only once it is verified. v0.2.30 ignores the field and drops it on its next write, so a rollback needs no fold.
+  - A gateway adopted at hand-over keeps what is left of its grace. A record from v0.2.30 or earlier gets one 30 s grace at its first readback after the upgrade.
+  - No config field. `gateway_needed` is unchanged: a gateway still stops once its grace has passed and no consumer needs it.
+- **The DNS fix (#271)** answers `.internal` only to sources in the gateway's own /24.
+- **The init is unchanged by this release.** An x86_64 musl build of v0.2.30 and of the candidate before #346, which changes only `briqyardd`, gives the same digest, `82592dc1…26d3`. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.30 `SHA256SUMS`. They are expected to match, so seeds are not sealed again (ADR 0101).
+
+### Features
+
+- policy-bound disk forks (ADR 0176) (#344) ([25c86fca](https://github.com/briq-cloud/briqyard/commit/25c86fca16480dac1bde5fdae5a06477f3cbbe44))
+
+
+### Fixes
+
+- reject queries from other namespaces (#271) ([e04738b7](https://github.com/briq-cloud/briqyard/commit/e04738b7ceb10067a94926dcc2d0ab24cfb2c1ab))
+
+- keep a new policy gateway running for a start grace (#346) ([2b8b8120](https://github.com/briq-cloud/briqyard/commit/2b8b8120ab097f543ec37cdec183eed33724b1e9))
+
+
+### Maintenance
+
+- wait for the gateway's sleep before c7.rm_stopped (#347) ([4a88ca52](https://github.com/briq-cloud/briqyard/commit/4a88ca52055b24c71d6eec261ff8004e668458ef))
+
 ## 0.2.30 — 2026-12-15
 
 ### Upgrade notes
