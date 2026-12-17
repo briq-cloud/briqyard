@@ -33,7 +33,8 @@ only whether a consumer needs the gateway.
 | From when | The first readback of a run that the daemon verifies and commits (`verify_gateway`), still under the namespace's lock, so the caller's `PUT` answer comes after it: a readiness wait of any length (up to `boot_timeout_sec`) leaves the full grace. Not from `running`, which the start writes before readiness. A run is an introduction, a replacement, a restart by `restart: always` or a wake by a consumer's start |
 | Later readbacks | A consumer's start or an adoption's readback in the same run (`gateway_verified_at` not older than `state_changed_at`) leave it as it is |
 | The number | 30 s: three times the caller's own bound between the `PUT` and the readback (5 s + 5 s), and two sleeper ticks. An unused gateway lives at most 30 s plus one tick (45 s) longer than before |
-| Daemon restart | `gateway_verified_at` is saved with the record: an adopted gateway keeps what is left of its grace, never a new one. A record without it (written before this change) has none |
+| Daemon restart | `gateway_verified_at` is saved with the record: an adopted gateway keeps what is left of its grace, never a new one |
+| Upgrade | A gateway record written before this change has no `gateway_verified_at`: the new daemon's startup readback of the adopted gateway is that run's first verification, so it gets one 30 s grace, once. Bounded, and the next verifications leave it |
 | Before the readback | The `PUT` holds the namespace's lock while it waits for readiness and reads back; the sweeper skips a namespace whose lock is held (ADR 0016) |
 | Wall clock | Elapsed time below zero (a clock that went back) is no grace: the gateway is stopped as before, never held |
 | What it does not change | A stop for any other reason (user, host, destroy, replacement); idle protection (`idle_protection.rs`); a gateway's start for a consumer |
