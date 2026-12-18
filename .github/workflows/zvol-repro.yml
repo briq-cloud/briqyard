@@ -46,11 +46,11 @@ jobs:
               encoding: b64
               content: $(base64 -w0 "$GITHUB_WORKSPACE/hack/zvol-repro/stage1.sh")
             - path: /etc/repro-kernel
-              content: ${{ matrix.kernel }}
+              content: "${{ matrix.kernel }}"
             - path: /etc/repro-duration
               content: "1500"
             - path: /etc/repro-blkmq
-              content: ${{ matrix.blkmq }}
+              content: "${{ matrix.blkmq }}"
           runcmd:
             - [bash, /root/stage1.sh]
           UD
