@@ -399,6 +399,12 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
     different == 0
 }
 
+/// What this binary's authority does, for an installer that must not send work an older
+/// binary would only keep. An older binary answers `404` for the action.
+/// `invalidate_retires_v1`: a confirmed Invalidate retires the installation's ownership and
+/// discovery intents (ADR 0178).
+const CAPABILITIES: [&str; 1] = ["invalidate_retires_v1"];
+
 async fn handle(
     State(service): State<Arc<Service>>,
     Path(action): Path<String>,
@@ -408,6 +414,7 @@ async fn handle(
     let installer_role = matches!(
         action.as_str(),
         "identity"
+            | "capabilities"
             | "authorization_clock"
             | "register"
             | "discover"
@@ -527,6 +534,10 @@ async fn run(
     }
     if action == "exec" {
         return execute(service, parse(body)?).await;
+    }
+    if action == "capabilities" {
+        let _: Empty = parse(body)?;
+        return value(serde_json::json!({ "capabilities": CAPABILITIES }));
     }
     if action == "identity" {
         let _: Empty = parse(body)?;

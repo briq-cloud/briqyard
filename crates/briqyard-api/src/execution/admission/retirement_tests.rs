@@ -376,10 +376,20 @@ fn one_registration_generation_keeps_only_its_unanchored_residue() {
     let before = file_size(&path);
     run_cycles_from(&path, &mut journal, 10, 40, RETENTION_SECONDS + 100);
     let per_installation = (file_size(&path) - before) / 30;
-    // Ownership, discovery, revocation, invalidation and two fences per installation.
-    assert!(per_installation <= 3 * 1024, "{per_installation} bytes");
+    // The confirmed revocation and invalidation and two fences per installation. Its
+    // ownership and discovery went when the invalidation was confirmed (ADR 0178).
+    eprintln!("residue {per_installation} bytes per installation");
+    assert!(per_installation <= 1024, "{per_installation} bytes");
     let state = &journal.state;
-    assert_eq!(state.discovery_intents.len(), 40);
+    assert!(state.discovery_intents.len() <= 1);
+    assert_eq!(
+        state
+            .authority_intents
+            .values()
+            .filter(|i| matches!(i.payload, AuthorityPayload::Ownership(_)))
+            .count(),
+        1
+    );
     assert_eq!(state.delegation_intents.len(), 1);
     assert_eq!(state.operation_intents.len(), 1);
 }
@@ -586,6 +596,141 @@ fn a_pending_removal_stays_until_the_registration_moves_on() {
         .state
         .authority_highwater
         .contains_key("delegation:grant-0"));
+}
+
+/// Invalidation of installation `i`, confirmed by the host unless `confirm` is false.
+fn invalidate(journal: &mut Journal, generation: u64, i: u64, now: u64, confirm: bool) {
+    let instance = instance(generation);
+    let id = format!("invalidate-{i}");
+    journal
+        .begin_authority_intent(
+            &id,
+            "host",
+            &instance,
+            AuthorityPayload::Invalidate {
+                installation: format!("install-{i}"),
+                generation: 2,
+            },
+            at(now),
+        )
+        .unwrap();
+    if confirm {
+        journal
+            .confirm_authority_instance(&id, &instance, at(now))
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_confirmed_invalidation_retires_the_ownership_and_discovery_inside_the_generation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority");
+    let mut journal = open(&path);
+    register(&mut journal, 1, 10_000);
+    install(&mut journal, 1, 0, 10_000, true);
+    install(&mut journal, 1, 1, 10_000, true);
+    invalidate(&mut journal, 1, 0, 10_060, true);
+    let at_first = State::clone(&journal.state);
+    // A delegation still names the ownership: the chain waits for its expiry.
+    let (kept, _) = retire(&at_first, 10_100 * 1000);
+    assert!(kept.authority_intents.contains_key("ownership-0"));
+    assert!(kept.discovery_intents.contains_key("discovery-0"));
+    let later = 10_000 + RETENTION_SECONDS + 100;
+    install(&mut journal, 1, 2, later, true);
+    let state = &journal.state;
+    for gone in ["ownership-0", "discovery-0", "ownership-1", "discovery-1"] {
+        let found = state.authority_intents.contains_key(gone)
+            || state.discovery_intents.contains_key(gone);
+        assert_eq!(found, gone.ends_with('1'), "{gone}");
+    }
+    assert!(state.authority_intents.contains_key("invalidate-0"));
+    assert!(state
+        .authority_highwater
+        .contains_key("ownership:install-0"));
+    assert!(state.authority_intents.contains_key("ownership-2"));
+    assert!(!journal.authority_intent_ready("ownership-0").unwrap());
+    assert!(journal.authority_intent_ready("ownership-2").unwrap());
+    let AuthorityPayload::Ownership(mut owner) =
+        state.authority_intents["ownership-2"].payload.clone()
+    else {
+        unreachable!()
+    };
+    owner.installation = "install-0".into();
+    assert!(matches!(
+        journal.begin_authority_intent(
+            "ownership-again",
+            "host",
+            &instance(1),
+            AuthorityPayload::Ownership(owner),
+            at(later)
+        ),
+        Err(Error::Binding)
+    ));
+    assert!(journal.authority_intent("invalidate-0").unwrap().is_some());
+    register(&mut journal, 2, later + 10);
+    assert!(!journal.state.authority_intents.contains_key("invalidate-0"));
+    assert!(!journal
+        .state
+        .authority_highwater
+        .contains_key("ownership:install-0"));
+}
+
+#[test]
+fn a_pending_invalidation_retires_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority");
+    let mut journal = open(&path);
+    register(&mut journal, 1, 10_000);
+    install(&mut journal, 1, 0, 10_000, true);
+    invalidate(&mut journal, 1, 0, 10_060, false);
+    install(&mut journal, 1, 1, 10_000 + RETENTION_SECONDS + 100, true);
+    let state = &journal.state;
+    assert!(state.authority_intents.contains_key("ownership-0"));
+    assert!(state.discovery_intents.contains_key("discovery-0"));
+}
+
+#[test]
+fn a_discovery_of_a_later_generation_stays_with_an_ended_installation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority");
+    let mut journal = open(&path);
+    register(&mut journal, 1, 10_000);
+    install(&mut journal, 1, 0, 10_000, true);
+    let discovery = journal.state.discovery_intents["discovery-0"].clone();
+    let mut control = discovery.control.clone();
+    control.generation = 2;
+    let clock = at(10_050);
+    journal
+        .begin_discovery_intent("discovery-next", "host", "registration-1", control, clock)
+        .unwrap();
+    journal
+        .acknowledge_discovery_intent("discovery-next", discovery.receipt.clone().unwrap(), clock)
+        .unwrap();
+    invalidate(&mut journal, 1, 0, 10_060, true);
+    install(&mut journal, 1, 1, 10_000 + RETENTION_SECONDS + 100, true);
+    let state = &journal.state;
+    assert!(!state.discovery_intents.contains_key("discovery-0"));
+    assert!(state.discovery_intents.contains_key("discovery-next"));
+}
+
+#[test]
+fn an_invalidation_retires_the_same_in_place_and_by_copy() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority");
+    let mut journal = open(&path);
+    register(&mut journal, 1, 10_000);
+    install(&mut journal, 1, 0, 10_000, true);
+    invalidate(&mut journal, 1, 0, 10_060, true);
+    let state = State::clone(&journal.state);
+    let later = (10_000 + RETENTION_SECONDS + 100) * 1000;
+    let (copied, removed) = retire(&state, later);
+    let mut in_place = state.clone();
+    assert_eq!(retire_in_place(&mut in_place, later), removed);
+    assert!(!copied.authority_intents.contains_key("ownership-0"));
+    assert_eq!(
+        serde_json::to_vec(&copied).unwrap(),
+        serde_json::to_vec(&in_place).unwrap()
+    );
 }
 
 #[test]

@@ -12,6 +12,78 @@ use super::*;
 /// late status read finds it. Safety rests on the expiries, not on this margin.
 pub(super) const RETENTION_SECONDS: u64 = 3_600;
 
+/// Authority records of installations the control plane ended: an Ownership or Discovery
+/// intent whose installation holds an Invalidate that its host instance confirmed
+/// (ADR 0178). Both are read only by a delegation, a protection or a later ownership of
+/// that installation, and the confirmed Invalidate and the `ownership:*` highwater, which
+/// stay to the registration frontier, refuse every one of them.
+struct Ended<'a> {
+    ownerships: BTreeSet<&'a str>,
+    discoveries: BTreeSet<&'a str>,
+}
+
+fn ended(state: &State) -> Ended<'_> {
+    let mut invalidated: BTreeMap<(&str, &str, &str), u64> = BTreeMap::new();
+    for intent in state.authority_intents.values() {
+        if let AuthorityPayload::Invalidate {
+            installation,
+            generation,
+        } = &intent.payload
+        {
+            if intent.instance_confirmed {
+                let key = (
+                    intent.host.as_str(),
+                    intent.host_instance.as_str(),
+                    installation.as_str(),
+                );
+                let high = invalidated.entry(key).or_insert(0);
+                *high = (*high).max(*generation);
+            }
+        }
+    }
+    let mut ended = Ended {
+        ownerships: BTreeSet::new(),
+        discoveries: BTreeSet::new(),
+    };
+    if invalidated.is_empty() {
+        return ended;
+    }
+    for (id, intent) in &state.authority_intents {
+        if let AuthorityPayload::Ownership(owner) = &intent.payload {
+            let key = (
+                intent.host.as_str(),
+                intent.host_instance.as_str(),
+                owner.installation.as_str(),
+            );
+            if invalidated
+                .get(&key)
+                .is_some_and(|generation| *generation >= owner.generation)
+            {
+                ended.ownerships.insert(id);
+            }
+        }
+    }
+    for (id, discovery) in &state.discovery_intents {
+        let Some(receipt) = &discovery.receipt else {
+            continue;
+        };
+        let key = (
+            discovery.host.as_str(),
+            receipt.host_instance.as_str(),
+            discovery.control.installation.as_str(),
+        );
+        // A discovery of a generation the Invalidate did not pass is for an ownership that
+        // may still come.
+        if invalidated
+            .get(&key)
+            .is_some_and(|generation| *generation > discovery.control.generation)
+        {
+            ended.discoveries.insert(id);
+        }
+    }
+    ended
+}
+
 /// Returns the retired state and the number of removed records. `earliest_ms` is the
 /// qualified lower bound of the committing action's clock.
 pub(super) fn retire(state: &State, earliest_ms: u64) -> (State, usize) {
@@ -128,6 +200,7 @@ pub(super) fn retire(state: &State, earliest_ms: u64) -> (State, usize) {
                         || r.authority_epoch != intent.authority_epoch)
             })
     };
+    let ended = ended(state);
     let used_ownerships: BTreeSet<&str> = delegations
         .values()
         .map(|d| d.ownership.as_str())
@@ -139,10 +212,11 @@ pub(super) fn retire(state: &State, earliest_ms: u64) -> (State, usize) {
         .filter(|(id, intent)| {
             matches!(intent.payload, AuthorityPayload::Ownership(_))
                 && (used_ownerships.contains(id.as_str())
-                    || match &intent.registration_dependency {
-                        Some(d) => !superseded(&intent.host, d.generation),
-                        None => !before_registration(intent),
-                    })
+                    || (!ended.ownerships.contains(id.as_str())
+                        && match &intent.registration_dependency {
+                            Some(d) => !superseded(&intent.host, d.generation),
+                            None => !before_registration(intent),
+                        }))
         })
         .map(|(id, _)| id)
         .collect();
@@ -155,8 +229,9 @@ pub(super) fn retire(state: &State, earliest_ms: u64) -> (State, usize) {
         .iter()
         .filter(|(id, discovery)| {
             used_discoveries.contains(id.as_str())
-                || registration_generation(&discovery.registration)
-                    .is_some_and(|g| !superseded(&discovery.host, g))
+                || (!ended.discoveries.contains(id.as_str())
+                    && registration_generation(&discovery.registration)
+                        .is_some_and(|g| !superseded(&discovery.host, g)))
         })
         .collect();
     let used_registrations: BTreeSet<&str> = ownerships
@@ -389,6 +464,7 @@ fn plan(state: &State, earliest_ms: u64) -> Option<Kept> {
                         || r.authority_epoch != intent.authority_epoch)
             })
     };
+    let ended = ended(state);
     let used_ownerships: BTreeSet<&str> = delegations
         .values()
         .map(|d| d.ownership.as_str())
@@ -400,10 +476,11 @@ fn plan(state: &State, earliest_ms: u64) -> Option<Kept> {
         .filter(|(id, intent)| {
             matches!(intent.payload, AuthorityPayload::Ownership(_))
                 && (used_ownerships.contains(id.as_str())
-                    || match &intent.registration_dependency {
-                        Some(d) => !superseded(&intent.host, d.generation),
-                        None => !before_registration(intent),
-                    })
+                    || (!ended.ownerships.contains(id.as_str())
+                        && match &intent.registration_dependency {
+                            Some(d) => !superseded(&intent.host, d.generation),
+                            None => !before_registration(intent),
+                        }))
         })
         .map(|(id, _)| id)
         .collect();
@@ -416,8 +493,9 @@ fn plan(state: &State, earliest_ms: u64) -> Option<Kept> {
         .iter()
         .filter(|(id, discovery)| {
             used_discoveries.contains(id.as_str())
-                || registration_generation(&discovery.registration)
-                    .is_some_and(|g| !superseded(&discovery.host, g))
+                || (!ended.discoveries.contains(id.as_str())
+                    && registration_generation(&discovery.registration)
+                        .is_some_and(|g| !superseded(&discovery.host, g)))
         })
         .collect();
     let used_registrations: BTreeSet<&str> = ownerships

@@ -1,0 +1,69 @@
+# ADR 0178: A confirmed Invalidate retires its installation's ownership and discovery intents
+
+Date: 2026-12-18 · Status: accepted · Amends: [ADR 0149](0149-authority-journal-retirement.md) (the "No expiry" row of its table)
+
+## Context
+
+ADR 0149 retires an ownership, a discovery, an invalidation or a revocation intent only when the
+host's registration generation moved past theirs. Inside one generation an installation leaves
+about 2.9 KB, so the journal fills after 4,300 to 5,700 installations until the next registration
+(a runtime or host restart). ADR 0149 names the control plane sending Invalidate when an
+installation ends, with a retirement rule for it, as the follow-up that bounds the rest.
+
+The control plane (SYL-354) sends `invalidate` only for a destroyed briq, once nothing is built
+on its owner. Its owner is one durable installation per briq, reused by every grant, so an
+installation does not end with a grant, a pause or a move.
+
+## Decision
+
+An installation is **ended** when the authority holds an `Invalidate` intent for it that its host
+instance confirmed (`instance_confirmed`), for the same host and host instance. At every qualified
+commit the sweep of ADR 0149 then also retires:
+
+| Record | Retired when |
+| --- | --- |
+| Ownership intent | its installation is ended at a generation not below its own, and no retained delegation or protection intent names it (the expiry rules of ADR 0149 still decide those) |
+| Discovery intent | it carries a receipt of the ended host instance, its generation is below the Invalidate's, and no retained ownership names it |
+
+Everything else stays as ADR 0149 has it: the confirmed `Invalidate` and `Revoke` intents and the
+`ownership:*` and `delegation:*` highwater leave only at the registration frontier. A pending
+`Invalidate` retires nothing.
+
+**Why this is safe.**
+- A delegation, protection or operation of the installation needs a ready ownership.
+  `authority_intent_ready` already reads an ownership as not ready once an Invalidate at its
+  generation or above exists, so removing the intent changes no readiness answer.
+- A new ownership for the installation is refused by the `ownership:<installation>` highwater,
+  which the retained Invalidate fences and which is not retired here. The host independently
+  refuses a generation at or below its own highwater.
+- A discovery of a generation the Invalidate did not pass is for an ownership that may still come
+  and is kept.
+- The `Invalidate` intent stays, so a lost acknowledgement still reads `ready` from
+  `installation_status`; `unknown` is reached only for the retired ownership and discovery, whose
+  stages the control plane has already completed.
+- Only entries of existing maps are deleted: the journal stays v1 and every runtime of ADR 0175
+  opens it.
+
+**Capability.** The authority answers a new installer action `capabilities` with
+`{"capabilities": ["invalidate_retires_v1"]}`. A runtime without it answers `404`. The control
+plane sends Invalidate only to a host whose authority lists the capability.
+
+## Capacity
+
+Residue per installation inside one registration generation, unit fixtures, both paths:
+
+| | Before | After (ended installation) |
+| --- | --- | --- |
+| Per installation | 2.9 KB | about 0.65 KB: confirmed Invalidate, confirmed Revoke, two highwater keys |
+
+This lengthens the generation about 4.5 times for ended installations; it does not make the
+journal constant-size. Installations that never end (a briq that stays alive) keep their
+ownership and discovery to the frontier, and the registration rollover still resets the rest.
+
+## Verification
+
+`admission/retirement_tests.rs`: a confirmed invalidation retires ownership and discovery after
+the chain's expiry plus retention while the Invalidate, the Revoke and the highwater stay, and a
+replayed ownership is refused; a pending invalidation retires nothing; a later-generation
+discovery stays; both retirement paths give the same state; the residue bound. `execution_service`
+tests: `capabilities` answers the installer only and reads no journal or host.

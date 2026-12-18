@@ -495,6 +495,7 @@ mod tests {
         }
         for action in [
             "identity",
+            "capabilities",
             "authorization_clock",
             "installation_status",
             "projection",
