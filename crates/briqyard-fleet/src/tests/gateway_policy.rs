@@ -202,3 +202,72 @@ async fn gateway_requires_a_json_object_before_considering_placement() {
         assert!(daemons[0].stub.calls().is_empty());
     }
 }
+
+#[test]
+fn only_a_gateway_put_that_carries_a_generation_needs_that_capability() {
+    use axum::http::Method;
+    let needs = |method: &Method, path: &str, body: serde_json::Value| {
+        crate::forward::request_body::capabilities(
+            method,
+            path,
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .ok()
+        .expect("valid request")
+        .gateway_generation
+    };
+    let path = "/v1/namespaces/t/gateway";
+    assert!(needs(
+        &Method::PUT,
+        path,
+        serde_json::json!({"image": "i", "port": 1, "generation": 3})
+    ));
+    assert!(!needs(
+        &Method::PUT,
+        path,
+        serde_json::json!({"image": "i", "port": 1})
+    ));
+    assert!(!needs(&Method::GET, path, serde_json::json!({})));
+}
+
+#[tokio::test]
+async fn a_host_without_the_generation_capability_never_receives_an_ordered_put() {
+    let (f, ds) = fleet_with_daemons(1).await;
+    ds[0].stub.gateway_generation.store(false, Ordering::SeqCst);
+    let ordered = serde_json::json!({"image": "i", "port": 1, "generation": 3});
+    let (status, _, body) = call(
+        &f.st,
+        "PUT",
+        "/v1/namespaces/new/gateway",
+        "api",
+        Some(ordered.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(json(&body)["code"], "capability_unsupported");
+    assert!(ds[0].stub.gateways.lock().unwrap().is_empty());
+    // An unordered put is as before.
+    let plain = serde_json::json!({"image": "i", "port": 1});
+    let (status, _, body) = call(
+        &f.st,
+        "PUT",
+        "/v1/namespaces/new/gateway",
+        "api",
+        Some(plain),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The same host, now saying yes, receives the field.
+    ds[0].stub.gateways.lock().unwrap().clear();
+    ds[0].stub.gateway_generation.store(true, Ordering::SeqCst);
+    let (status, _, body) = call(
+        &f.st,
+        "PUT",
+        "/v1/namespaces/new/gateway",
+        "api",
+        Some(ordered),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ds[0].stub.gateways.lock().unwrap().len(), 1);
+}

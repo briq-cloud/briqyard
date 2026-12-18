@@ -74,6 +74,7 @@ struct GatewayFields {
     #[serde(rename = "size")]
     _size: Option<Object<IgnoredAny>>,
     policy: Option<Object<IgnoredAny>>,
+    generation: Option<IgnoredAny>,
 }
 
 pub(crate) fn gateway(body: &[u8]) -> Result<api::GatewaySpec, Refusal> {
@@ -85,6 +86,7 @@ pub(crate) fn gateway(body: &[u8]) -> Result<api::GatewaySpec, Refusal> {
 pub(crate) struct Capabilities {
     pub siblings: bool,
     pub gateway_policy: bool,
+    pub gateway_generation: bool,
     pub policy_fork: bool,
 }
 
@@ -100,7 +102,9 @@ pub(crate) fn capabilities(
     if namespace && route.ends_with("/gateway/policy-status") {
         needs.gateway_policy = true;
     } else if *method == Method::PUT && namespace && route.ends_with("/gateway") {
-        needs.gateway_policy = object::<GatewayFields>(body)?.policy.is_some();
+        let fields = object::<GatewayFields>(body)?;
+        needs.gateway_policy = fields.policy.is_some();
+        needs.gateway_generation = fields.generation.is_some();
     } else if matches!(*method, Method::POST | Method::PATCH) && route.starts_with("/v1/machines") {
         let subresource = route
             .strip_prefix("/v1/machines/")

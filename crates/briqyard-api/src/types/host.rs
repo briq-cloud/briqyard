@@ -418,6 +418,11 @@ pub struct Status {
     /// is false, never inferred from a version.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub gateway_policy_v1: bool,
+    /// Orders gateway puts by `GatewaySpec.generation` and reads it back in `GatewayView` (ADR
+    /// 0180); absent is false. A host without it ignores the field, so a caller MUST require true
+    /// before sending it.
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub gateway_generation_v1: bool,
     /// Admits a disk fork of a policy-bound machine on its equivalence proof (ADR 0176); absent
     /// is false. Off by configuration until rollout.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]

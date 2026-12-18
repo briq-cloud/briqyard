@@ -44,6 +44,7 @@ pub(super) struct Daemon {
     pub(super) creates: Mutex<Vec<api::CreateMachineRequest>>,
     pub(super) egress_siblings: std::sync::atomic::AtomicBool,
     pub(super) gateway_policy: std::sync::atomic::AtomicBool,
+    pub(super) gateway_generation: std::sync::atomic::AtomicBool,
     pub(super) policy_fork: std::sync::atomic::AtomicBool,
     /// Whether its status says it takes `If-Match` on a quota `PUT` (ADR 0161).
     pub(super) quota_version: std::sync::atomic::AtomicBool,
@@ -202,6 +203,7 @@ pub(super) async fn start_daemon_on(
         creates: Mutex::new(vec![]),
         egress_siblings: std::sync::atomic::AtomicBool::new(true),
         gateway_policy: std::sync::atomic::AtomicBool::new(true),
+        gateway_generation: std::sync::atomic::AtomicBool::new(true),
         policy_fork: std::sync::atomic::AtomicBool::new(true),
         quota_version: std::sync::atomic::AtomicBool::new(true),
         quota_rolled_back: std::sync::atomic::AtomicBool::new(false),
@@ -248,6 +250,7 @@ pub(super) async fn start_daemon_on(
             memory_policy: None,
             egress_siblings_v1: d.egress_siblings.load(Ordering::SeqCst),
             gateway_policy_v1: d.gateway_policy.load(Ordering::SeqCst),
+            gateway_generation_v1: d.gateway_generation.load(Ordering::SeqCst),
             policy_fork_v1: d.policy_fork.load(Ordering::SeqCst),
             quota_version_v1: d.quota_version.load(Ordering::SeqCst),
             named_memory_fork_v1: false,
@@ -319,6 +322,7 @@ pub(super) async fn start_daemon_on(
                 machine_id: format!("m_{}_gw", d.id),
                 error: String::new(),
                 policy: None,
+                generation: None,
             }),
         })
     }

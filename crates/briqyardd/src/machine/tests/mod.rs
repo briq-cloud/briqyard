@@ -12,6 +12,7 @@ mod close;
 mod egress;
 mod event_log;
 mod gateway;
+mod gateway_generation;
 mod gateway_policy;
 mod leaves;
 mod lifecycle;
@@ -138,6 +139,7 @@ pub(in crate::machine) fn record() -> Record {
         assigned_run: None,
         gateway_policy: None,
         gateway_verified_at: None,
+        gateway_generation: 0,
         stopped_updates: BTreeMap::new(),
         rest: Default::default(),
         snapshots: Vec::new(),

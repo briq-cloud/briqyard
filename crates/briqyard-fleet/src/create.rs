@@ -168,6 +168,7 @@ async fn create(
         refuse_policy_fork_shape(&st, &headers, exact.is_some())?;
     }
     let needs = request_body::Capabilities {
+        gateway_generation: false,
         policy_fork,
         siblings: req.egress.as_ref().is_some_and(|e| e.siblings),
         gateway_policy: req

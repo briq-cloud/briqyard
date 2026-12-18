@@ -583,7 +583,7 @@ paths:
         "200": { description: the namespace, content: { application/json: { schema: { $ref: "#/components/schemas/Namespace" } } } }
         "400": { description: "`invalid`: no image, no port, a bad size, bad `probes`, or a change of `volume_gb` or of `policy`" }
         "403": { description: "`quota`: the gateway counts as one of the namespace's machines" }
-        "409": { description: "`conflict`: a machine named `gateway` exists in the namespace, or a machine bound to the gateway's loaded policy exists (any state) and the spec would change (ADR 0143); `boot_failed`: the gateway did not come up (asked with `start`, or replaced while running), the body's `machine` is it, in `error` with its console's last lines" }
+        "409": { description: "`conflict`: a machine named `gateway` exists in the namespace, or a machine bound to the gateway's loaded policy exists (any state) and the spec would change (ADR 0143), or the spec's `generation` is behind the gateway's, or is its own with another spec (ADR 0180); `boot_failed`: the gateway did not come up (asked with `start`, or replaced while running), the body's `machine` is it, in `error` with its console's last lines" }
     delete:
       summary: Stop and destroy the namespace's gateway; none is success
       responses:

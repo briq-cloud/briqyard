@@ -48,6 +48,7 @@ impl Manager {
                 machine_id: r.id,
                 error: r.error,
                 policy: r.gateway_policy,
+                generation: (r.gateway_generation > 0).then_some(r.gateway_generation),
             }
         });
         api::Namespace {

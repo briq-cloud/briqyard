@@ -7,7 +7,9 @@ impl Manager {
 
     /// Puts the namespace's gateway: made, not started, when the namespace has none (the namespace
     /// too, when it has nothing yet); else given the new spec, a running one restarted. With
-    /// `start`, it then runs as a start that needs it would run it.
+    /// `start`, it then runs as a start that needs it would run it. A put at a `generation`
+    /// behind the gateway's is refused under the namespace's lock, so a put that outlives its
+    /// caller cannot land over a later one (ADR 0180).
     pub async fn set_gateway(
         &self,
         namespace: &str,
@@ -18,6 +20,10 @@ impl Manager {
             return Err(invalid("a gateway needs an image and a port (1..65535)"));
         }
         spec.probes.check().map_err(invalid)?;
+        if spec.generation == Some(0) {
+            return Err(invalid("generation must be above 0"));
+        }
+        let generation = spec.generation;
         if let Some(policy) = &spec.policy {
             policy
                 .check()
@@ -81,8 +87,14 @@ impl Manager {
                     })
                     .await?;
                 self.make_admitted(child_scope, &gw, how).await?;
+                if let Some(generation) = generation {
+                    self.keep_gateway_generation(&gw, generation)?;
+                }
             }
-            Some(gw) => self.replace_gateway(&gw, req, im, &turn).await?,
+            Some(gw) => {
+                self.replace_gateway(&gw, req, im, generation, &turn)
+                    .await?
+            }
         }
         if spec.start {
             let gw = self
@@ -101,9 +113,33 @@ impl Manager {
         gw: &Arc<Entry>,
         req: api::CreateMachineRequest,
         im: image::Image,
+        generation: Option<u64>,
         turn: &GatewayTurn,
     ) -> Result<(), MError> {
         let was = gw.snapshot();
+        let same = {
+            let probes = req.probes.clone().unwrap_or_default();
+            im.key == was.image_key
+                && req.cmd == was.cmd
+                && req.env == was.env
+                && req.files == was.files
+                && req.size == was.size
+                && req.ports == was.ports
+                && probes == was.probes
+        };
+        if let Some(generation) = generation {
+            if generation < was.gateway_generation {
+                return Err(MError::Conflict(format!(
+                    "stale gateway generation: {generation} is behind {}",
+                    was.gateway_generation
+                )));
+            }
+            if generation == was.gateway_generation && !same {
+                return Err(MError::Conflict(format!(
+                    "generation {generation} already holds another gateway spec"
+                )));
+            }
+        }
         let size_gb = |v: &Option<api::VolumeSpec>| v.as_ref().map(|v| v.size_gb);
         if size_gb(&req.volume) != size_gb(&was.volume) {
             return Err(invalid(
@@ -116,14 +152,10 @@ impl Manager {
             ));
         }
         let probes = req.probes.clone().unwrap_or_default();
-        if im.key == was.image_key
-            && req.cmd == was.cmd
-            && req.env == was.env
-            && req.files == was.files
-            && req.size == was.size
-            && req.ports == was.ports
-            && probes == was.probes
-        {
+        if same {
+            if let Some(generation) = generation.filter(|g| *g > was.gateway_generation) {
+                self.keep_gateway_generation(gw, generation)?;
+            }
             return Ok(());
         }
         self.check_gateway_isolation(gw)?;
@@ -177,6 +209,9 @@ impl Manager {
                 r.probes = probes;
                 // A memory snapshot is of the old program on the old disk: boot cold.
                 r.suspended = false;
+                if let Some(generation) = generation {
+                    r.gateway_generation = generation;
+                }
                 let ev = Ev::normal(
                     reason::UPDATED,
                     format!("the gateway's {} replaced", fields.join(", ")),
@@ -190,6 +225,14 @@ impl Manager {
         }
         self.save_execution_publication(gw)?;
         self.finish_execution_mutation(&publication)?;
+        Ok(())
+    }
+
+    /// The gateway's put generation, written before the put answers. Under the namespace's lock.
+    fn keep_gateway_generation(&self, gw: &Arc<Entry>, generation: u64) -> Result<(), MError> {
+        gw.rec.lock().unwrap().gateway_generation = generation;
+        let r = gw.snapshot();
+        self.inner.store.put_durable("machines", &r.id, &r)?;
         Ok(())
     }
 
