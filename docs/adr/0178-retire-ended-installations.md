@@ -38,7 +38,7 @@ Everything else stays as ADR 0149 has it: the confirmed `Invalidate` and `Revoke
   refuses a generation at or below its own highwater.
 - A discovery of a generation the Invalidate did not pass is for an ownership that may still come
   and is kept. A new discovery of a generation the Invalidate passed is refused before it is
-  written, so a replayed request cannot put the retired record back or call the host again.
+  written, so a replayed request cannot put the retired record back or make the host discover again.
 - The `Invalidate` intent stays, so a lost acknowledgement still reads `ready` from
   `installation_status`; `unknown` is reached only for the retired ownership and discovery, whose
   stages the control plane has already completed.
@@ -61,7 +61,9 @@ Residue per installation inside one registration generation, unit fixtures, both
 
 The bytes shrink 4.5 times, but the record caps (16,384 per map) now bind: at most 8,191 fully
 retired installations fit in a generation and the 75% warning comes at about 6,144, against
-4,300 to 5,700 before (1.4 to 1.9 times). The journal is not constant-size: the confirmed
+5,461 and 4,096 for the record caps before and 5,700 and 4,300 for the byte cap, which bound first.
+Like for like that is about 1.4 to 1.5 times more installations, not 4.5. The journal is not
+constant-size: the confirmed
 Invalidate, the Revoke and the highwater stay to the registration frontier. Retiring them needs a
 tombstone that carries its own time, which is a journal format change and a separate decision.
 Installations that never end keep their ownership and discovery to the frontier too.
