@@ -232,6 +232,14 @@ impl Journal {
             }
             return Err(Error::Binding);
         }
+        if self.invalidated_above(
+            host,
+            &intended.request.host_instance,
+            &intended.control.installation,
+            intended.control.generation,
+        ) {
+            return Err(Error::Binding);
+        }
         let mut next = State::clone(&self.state);
         next.discovery_intents.insert(id.into(), intended);
         next.clock_floor = clock.now;

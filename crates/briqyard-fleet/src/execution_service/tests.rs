@@ -225,6 +225,73 @@ async fn identity_reads_live_journals_only_for_the_installer() {
 }
 
 #[tokio::test]
+async fn capabilities_answer_only_the_installer_and_read_nothing() {
+    let server = crate::execution_host::tests::server();
+    let (app, _dir, _epoch) = fixture_with_host(Arc::new(FixedClock(None)), server.host.clone());
+    for token in ["", "gateway-only", "fleet-admin"] {
+        assert_eq!(
+            request(&app, "capabilities", token, b"{}".to_vec())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        request(
+            &app,
+            "capabilities",
+            "central-installer",
+            br#"{"host":"other"}"#.to_vec()
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let response = request(&app, "capabilities", "central-installer", b"{}".to_vec()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        serde_json::json!({ "capabilities": ["invalidate_retires_v1"] })
+    );
+    assert!(server.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn invalidate_retiring_is_routed_and_authorised_like_invalidate() {
+    let server = crate::execution_host::tests::server();
+    let (app, _dir, _epoch) = fixture_with_host(Arc::new(FixedClock(None)), server.host.clone());
+    for action in ["invalidate", "invalidate_retiring"] {
+        for token in ["", "gateway-only", "fleet-admin"] {
+            assert_eq!(
+                request(&app, action, token, b"{}".to_vec()).await.status(),
+                StatusCode::UNAUTHORIZED,
+                "{action}"
+            );
+        }
+        assert_eq!(
+            request(&app, action, "central-installer", b"{}".to_vec())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{action}"
+        );
+    }
+    assert_eq!(
+        request(
+            &app,
+            "invalidate_other",
+            "central-installer",
+            b"{}".to_vec()
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(server.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn identity_refuses_untrusted_host_and_unqualified_clock() {
     let server = crate::execution_host::tests::server();
     let mut host = server.host.clone();

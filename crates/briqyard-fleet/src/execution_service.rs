@@ -399,6 +399,14 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
     different == 0
 }
 
+/// What this binary's authority does, for an installer that must not send work an older
+/// binary would only keep. An older binary answers `404` for the action.
+/// `invalidate_retires_v1`: a confirmed Invalidate retires the installation's ownership and
+/// discovery intents (ADR 0178). The same binary answers `invalidate_retiring`, the `invalidate`
+/// action under a name an older binary does not route (`404` before it journals anything), so a
+/// sender that must not reach an older binary dispatches through it.
+const CAPABILITIES: [&str; 1] = ["invalidate_retires_v1"];
+
 async fn handle(
     State(service): State<Arc<Service>>,
     Path(action): Path<String>,
@@ -408,6 +416,7 @@ async fn handle(
     let installer_role = matches!(
         action.as_str(),
         "identity"
+            | "capabilities"
             | "authorization_clock"
             | "register"
             | "discover"
@@ -415,6 +424,7 @@ async fn handle(
             | "protect"
             | "delegation"
             | "invalidate"
+            | "invalidate_retiring"
             | "revoke"
             | "installation_status"
             | "operation_active"
@@ -527,6 +537,10 @@ async fn run(
     }
     if action == "exec" {
         return execute(service, parse(body)?).await;
+    }
+    if action == "capabilities" {
+        let _: Empty = parse(body)?;
+        return value(serde_json::json!({ "capabilities": CAPABILITIES }));
     }
     if action == "identity" {
         let _: Empty = parse(body)?;
@@ -644,7 +658,7 @@ async fn run(
                 .map_err(install_error)?;
             installation_reply(installer.journal, "delegation", &dto.id, state)
         }
-        "invalidate" => {
+        "invalidate" | "invalidate_retiring" => {
             let dto: Invalidation = parse(body)?;
             let c = installer.journal.revocation_order();
             let state = installer
