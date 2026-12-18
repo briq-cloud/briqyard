@@ -58,6 +58,7 @@ pub(super) struct Daemon {
     /// An answer its quota PUT gives before it looks at the request: a status and an error code.
     pub(super) quota_refusal: Mutex<Option<(StatusCode, &'static str)>>,
     pub(super) sandbox_lookup: Mutex<Option<(StatusCode, serde_json::Value)>>,
+    pub(super) sandbox_lookup_redirect: Mutex<Option<String>>,
     /// What a create answers instead of making a machine.
     pub(super) create_answer: Mutex<Option<(StatusCode, serde_json::Value)>>,
     pub(super) sandbox_lookups: Mutex<Vec<api::SandboxRequestLookup>>,
@@ -211,6 +212,7 @@ pub(super) async fn start_daemon_on(
         quota_redirects: std::sync::atomic::AtomicBool::new(false),
         quota_refusal: Mutex::new(None),
         sandbox_lookup: Mutex::new(None),
+        sandbox_lookup_redirect: Mutex::new(None),
         create_answer: Mutex::new(None),
         sandbox_lookups: Mutex::new(vec![]),
         snapshots: Mutex::new(vec![]),
@@ -703,6 +705,9 @@ pub(super) async fn start_daemon_on(
     /// The store is shared: every host answers for every machine id, with nothing here.
     async fn sandbox_lookup(State(d): D, Json(query): Json<api::SandboxRequestLookup>) -> Response {
         d.sandbox_lookups.lock().unwrap().push(query);
+        if let Some(to) = d.sandbox_lookup_redirect.lock().unwrap().clone() {
+            return axum::response::Redirect::temporary(&to).into_response();
+        }
         let (status, body) = d.sandbox_lookup.lock().unwrap().clone().unwrap_or((
             StatusCode::NOT_FOUND,
             serde_json::json!({"code":"sandbox_request_unknown","error":"not accepted"}),

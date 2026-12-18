@@ -496,16 +496,32 @@ async fn create(
                 .await
         }
         None => {
-            forward_with(
-                &st,
-                &host,
-                Method::POST,
-                "/v1/machines",
-                &headers,
-                body,
-                Some(needs),
-            )
-            .await
+            if req.sandbox_seed.is_some() {
+                forward_direct(
+                    &st,
+                    &host,
+                    Method::POST,
+                    "/v1/machines",
+                    &headers,
+                    body,
+                    Call {
+                        needs: Some(needs),
+                        direct: Some(FORWARD_TIMEOUT),
+                    },
+                )
+                .await
+            } else {
+                forward_with(
+                    &st,
+                    &host,
+                    Method::POST,
+                    "/v1/machines",
+                    &headers,
+                    body,
+                    Some(needs),
+                )
+                .await
+            }
         }
     };
     if let Some(f) = restoring {
@@ -561,9 +577,10 @@ async fn create(
     drop(hold);
     // A host that refused a seed request and then says it recorded nothing for it has settled its
     // route: left unresolved it would fence the namespace and the host for good (ADR 0179).
-    if req.sandbox_seed.is_some()
-        && crate::create_replay::certifies_nothing_recorded(parts.status, &data)
-    {
+    let seed_settled = exact.is_none()
+        && req.sandbox_seed.is_some()
+        && crate::create_replay::certifies_nothing_recorded(parts.status, &data);
+    if seed_settled {
         let route = crate::create_replay::request_route(&req, host.id.clone())?;
         if crate::create_replay::host_recorded_nothing(&st, &route, &headers).await {
             crate::create_replay::refuse_route(&mut st.reg.lock().unwrap(), &route);
@@ -571,6 +588,9 @@ async fn create(
         }
     }
     host_refused(&st, &host.id, &ask, &data);
+    // A seed's namespace is made by the daemon before it admits the machine, so its pin stays
+    // until the namespace's own cleanup (ADR 0179).
+    let first = first && req.sandbox_seed.is_none();
     first_refused(&st, &req.namespace, first, &host.id, version, &data, None).await;
     Ok(Response::from_parts(parts, Body::from(data)))
 }

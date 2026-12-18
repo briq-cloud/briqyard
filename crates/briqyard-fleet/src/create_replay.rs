@@ -111,12 +111,17 @@ pub(super) fn accept_route(reg: &mut Registry, route: &SandboxRoute) {
     }
 }
 /// Whether the host's answer to a forwarded seed create certifies it recorded nothing for the
-/// request (ADR 0179): `capacity`, which the daemon answers before it records the machine, or
+/// request (ADR 0179): `capacity` (a 503, which the daemon answers before it records the machine), or
 /// an authentication, validation or policy refusal (400, 401, 403, 415 or 422). Any other
 /// answer (a 5xx, a 409, a transport error) may follow a record.
 pub(super) fn certifies_nothing_recorded(status: StatusCode, answer: &[u8]) -> bool {
-    matches!(status.as_u16(), 400 | 401 | 403 | 415 | 422) || error_code(answer) == "capacity"
+    matches!(status.as_u16(), 400 | 401 | 403 | 415 | 422)
+        || (status == StatusCode::SERVICE_UNAVAILABLE && error_code(answer) == "capacity")
 }
+
+/// The whole follow-up lookup of a refusal, its body included: a host that cannot answer in this
+/// time settles nothing, and the route stays unresolved.
+const PROOF_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// The host refused the request and recorded nothing: its route is settled, so it no longer
 /// fences its namespace or host. A route already settled stays as it is.
 pub(super) fn refuse_route(reg: &mut Registry, route: &SandboxRoute) {
@@ -203,6 +208,7 @@ async fn ask_host(
     st: &Arc<AppState>,
     route: &SandboxRoute,
     headers: &HeaderMap,
+    proof: bool,
 ) -> Result<(HostRec, Response), Refusal> {
     let host = st
         .reg
@@ -228,15 +234,25 @@ async fn ask_host(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    let response = forward(
-        st,
-        &host,
-        Method::POST,
-        "/v1/sandbox-requests/lookup",
-        &headers,
-        Bytes::from(serde_json::to_vec(&query).expect("lookup serializes")),
-    )
-    .await;
+    let body = Bytes::from(serde_json::to_vec(&query).expect("lookup serializes"));
+    let path = "/v1/sandbox-requests/lookup";
+    let response = if proof {
+        forward_direct(
+            st,
+            &host,
+            Method::POST,
+            path,
+            &headers,
+            body,
+            Call {
+                needs: None,
+                direct: Some(PROOF_LIMIT),
+            },
+        )
+        .await
+    } else {
+        forward(st, &host, Method::POST, path, &headers, body).await
+    };
     Ok((host, response))
 }
 pub(super) async fn sandbox_lookup(
@@ -245,7 +261,7 @@ pub(super) async fn sandbox_lookup(
     headers: &HeaderMap,
     route: SandboxRoute,
 ) -> Result<Response, Refusal> {
-    let (host, response) = ask_host(st, &route, headers).await?;
+    let (host, response) = ask_host(st, &route, headers, false).await?;
     let (parts, data) = read(response).await;
     if parts.status == StatusCode::OK {
         let machine: api::Machine = serde_json::from_slice(&data).map_err(|_| {
@@ -300,7 +316,7 @@ pub(super) async fn host_recorded_nothing(
     route: &SandboxRoute,
     headers: &HeaderMap,
 ) -> bool {
-    let Ok((_, response)) = ask_host(st, route, headers).await else {
+    let Ok((_, response)) = ask_host(st, route, headers, true).await else {
         return false;
     };
     let (parts, data) = read(response).await;

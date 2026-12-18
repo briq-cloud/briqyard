@@ -761,6 +761,8 @@ fn only_an_answer_that_certifies_nothing_was_recorded_settles_a_route() {
     // A conflict may name the machine that consumed the request; a 5xx or a timeout may follow a record.
     for (status, code) in [
         (409, "conflict"),
+        (409, "capacity"),
+        (500, "capacity"),
         (404, "sandbox_request_unknown"),
         (500, "internal"),
         (502, "host_unreachable"),
@@ -797,8 +799,9 @@ async fn a_host_refusing_a_seed_create_for_capacity_settles_its_route() {
         ));
         assert!(!crate::create_replay::host_unresolved(&reg, &host));
         assert!(!reg.namespace_inflight("destination"));
-        // The refusal certifies nothing was written, so the first placement's pin goes too.
-        assert!(!reg.namespaces.contains_key("destination"));
+        // The daemon makes a seed's namespace before it admits the machine: the pin stays until
+        // the namespace's own cleanup.
+        assert_eq!(reg.namespaces["destination"], host);
     }
     // Persisted: a restarted fleet reads the settled route.
     let saved = Registry::load(&f.st.state_path).unwrap();
@@ -880,4 +883,23 @@ async fn a_refusal_settles_the_route_only_when_the_host_then_finds_nothing_recor
             settled
         );
     }
+}
+
+#[tokio::test]
+async fn a_redirected_lookup_settles_nothing() {
+    let (f, ds) = fleet_with_daemons(1).await;
+    approve_sandbox_host(&f.st, &ds[0].stub);
+    let host = ds[0].stub.id.clone();
+    let other = daemon::start_daemon("other", "test-other").await;
+    *ds[0].stub.create_answer.lock().unwrap() = Some((
+        StatusCode::FORBIDDEN,
+        json!({"code": "quota", "error": "quota"}),
+    ));
+    *ds[0].stub.sandbox_lookup_redirect.lock().unwrap() =
+        Some(format!("{}/v1/sandbox-requests/lookup", other.url));
+    let (status, _, _) = call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(other.stub.sandbox_lookups.lock().unwrap().is_empty());
+    let reg = f.st.reg.lock().unwrap();
+    assert!(crate::create_replay::host_unresolved(&reg, &host));
 }
