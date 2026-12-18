@@ -59,10 +59,10 @@ Residue per installation inside one registration generation, unit fixtures, both
 | `authority_intents` records | 3 (ownership, Invalidate, Revoke) | 2 |
 | `authority_highwater` records | 2 | 2 |
 
-The bytes shrink 4.5 times, but the record caps (16,384 per map) now bind: at most 8,191 fully
-retired installations fit in a generation and the 75% warning comes at about 6,144, against
-5,461 and 4,096 for the record caps before and 5,700 and 4,300 for the byte cap, which bound first.
-Like for like that is about 1.4 to 1.5 times more installations, not 4.5. The journal is not
+The bytes shrink 4.5 times, but the record caps (16,384 per map) bound both before and after:
+before, three `authority_intents` per installation allowed 5,461 installations and warned at
+4,096 (bytes would have allowed 5,700 and 4,300); after, two allow 8,191 and warn at about 6,144.
+That is about 1.5 times more installations, not 4.5. The journal is not
 constant-size: the confirmed
 Invalidate, the Revoke and the highwater stay to the registration frontier. Retiring them needs a
 tombstone that carries its own time, which is a journal format change and a separate decision.
