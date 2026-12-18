@@ -377,6 +377,7 @@ mod tests {
             "disk_pressure",
             "memory_pressure",
             "storage_stalled",
+            "kernel_fault",
             "memory_protection",
         ] {
             let y = format!(

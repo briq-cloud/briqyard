@@ -208,6 +208,54 @@ async fn a_stuck_zfs_command_is_storage_stalled_until_it_exits() {
     assert_eq!(c.message, "no zfs command running for over 60 s");
 }
 
+/// The kernel's taint flags (ADR 0179): `kernel_fault` once an oops is recorded, with the
+/// fleet's placement refusal that any true pressure brings, and it stays until a reboot clears
+/// the flags.
+#[tokio::test]
+async fn a_kernel_that_recorded_an_oops_is_a_fault_until_it_reboots() {
+    let h = harness("10.64.0.0/22", 1000).await;
+    let t0 = at("2026-12-18T15:34:17Z");
+    let p_and_o = (1 << 0) | (1 << 12);
+    h.m.assess_kernel(Ok(p_and_o), t0);
+    let c = &h.m.conditions()[3];
+    assert_eq!((c.kind.as_str(), c.status), ("kernel_fault", false));
+    assert!(h.host_events(reason::HOST_CONDITION).is_empty());
+    let t1 = t0 + chrono::Duration::seconds(15);
+    h.m.assess_kernel(Ok(p_and_o | (1 << 7)), t1);
+    let c = &h.m.conditions()[3];
+    assert_eq!((c.status, c.since), (true, t1));
+    assert_eq!(c.message, "kernel taint flags 0x1081: oops since boot");
+    assert_eq!(
+        api::under_pressure(&h.m.conditions()).map(|c| c.kind.as_str()),
+        Some("kernel_fault")
+    );
+    let evs = h.host_events(reason::HOST_CONDITION);
+    assert_eq!(evs.len(), 1);
+    assert!(evs[0].message.starts_with("kernel_fault: "));
+    // The flags stay set: later ticks neither clear it nor move `since`.
+    h.m.assess_kernel(
+        Ok(p_and_o | (1 << 7) | (1 << 9)),
+        t1 + chrono::Duration::seconds(15),
+    );
+    let c = &h.m.conditions()[3];
+    assert_eq!((c.status, c.since), (true, t1));
+    assert_eq!(h.host_events(reason::HOST_CONDITION).len(), 1);
+    // A read that fails does not clear a fault already seen.
+    h.m.assess_kernel(
+        Err("Input/output error".into()),
+        t1 + chrono::Duration::seconds(30),
+    );
+    let c = &h.m.conditions()[3];
+    assert_eq!((c.status, c.since), (true, t1));
+    assert_eq!(c.message, "kernel taint flags 0x1281: oops since boot");
+    assert_eq!(h.host_events(reason::HOST_CONDITION).len(), 1);
+    // A reboot starts the flags again.
+    let t2 = t1 + chrono::Duration::seconds(900);
+    h.m.assess_kernel(Ok(p_and_o), t2);
+    let c = &h.m.conditions()[3];
+    assert_eq!((c.status, c.since), (false, t2));
+}
+
 #[tokio::test]
 async fn under_disk_pressure_the_oldest_unused_images_go_until_the_pool_is_back() {
     let h = harness("10.64.0.0/22", 4096).await;
