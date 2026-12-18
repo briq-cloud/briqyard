@@ -32,6 +32,7 @@ Under the namespace's lock, when the put runs, against the gateway's stored gene
 
 ## What it does not do
 
+- The order is the host's: it holds for the host that holds the namespace. The fleet keeps one host per namespace by its pin, and the pin's lifecycle (a report drops an empty pin ten minutes old, a restarted fleet's static host reports empty before its first poll, a retiring host looks empty) can in a race leave a namespace on two hosts, each ordering its own puts. This does not change that placement, and a caller that needs one gateway across it reads the generation back through the fleet (which reads the pinned host) and compares the credentials it finds.
 - It orders puts against puts. A `DELETE` of the gateway removes its generation with it, so a put that was cut before a delete and lands after it makes a new gateway. A caller that deletes holds its own exclusion across the delete, as before.
 - It does not order an unordered put. A writer that sends the plain put (an older control plane during a rolling change) can still replace the spec and does not move the generation: a caller that needs the ordering must move every writer to it.
 - A first put cut after its record was written and before its image was resolved leaves a gateway with no image key; an identical retry at the same generation is then answered as a collision (fail closed, DELETE the gateway to remake it).
