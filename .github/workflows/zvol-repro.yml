@@ -1,0 +1,75 @@
+name: zvol-repro
+on:
+  pull_request:
+    paths: ['.github/workflows/zvol-repro.yml', 'hack/zvol-repro/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  repro:
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: ['7.0.0-43', '7.0.0-48']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Boot an Ubuntu 26.04 VM with KVM
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 cloud-image-utils
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+          mkdir -p "$RUNNER_TEMP/vm" && cd "$RUNNER_TEMP/vm"
+          curl -fsSLo base.img https://cloud-images.ubuntu.com/resolute/current/resolute-server-cloudimg-amd64.img
+          qemu-img create -f qcow2 -F qcow2 -b base.img vm.qcow2 30G
+          truncate -s 40G d1.raw d2.raw
+          cat > user-data <<UD
+          #cloud-config
+          ssh_pwauth: false
+          write_files:
+            - path: /root/guest.sh
+              permissions: '0755'
+              encoding: b64
+              content: $(base64 -w0 "$GITHUB_WORKSPACE/hack/zvol-repro/guest.sh")
+            - path: /root/stage1.sh
+              permissions: '0755'
+              encoding: b64
+              content: $(base64 -w0 "$GITHUB_WORKSPACE/hack/zvol-repro/stage1.sh")
+            - path: /etc/repro-kernel
+              content: ${{ matrix.kernel }}
+            - path: /etc/repro-duration
+              content: "1500"
+          runcmd:
+            - [bash, /root/stage1.sh]
+          UD
+          sed -i 's/^          //' user-data
+          printf 'instance-id: repro-1\nlocal-hostname: repro\n' > meta-data
+          cloud-localds seed.img user-data meta-data
+          (qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 12G -nographic \
+            -drive file=vm.qcow2,if=virtio -drive file=seed.img,if=virtio,format=raw \
+            -drive file=d1.raw,format=raw,if=none,id=d1,discard=unmap -device virtio-blk-pci,drive=d1 \
+            -drive file=d2.raw,format=raw,if=none,id=d2,discard=unmap -device virtio-blk-pci,drive=d2 \
+            -netdev user,id=n0 -device virtio-net-pci,netdev=n0 > serial.log 2>&1 &) 
+          echo started
+      - name: Wait for the rehearsal
+        run: |
+          cd "$RUNNER_TEMP/vm"
+          for i in $(seq 1 420); do
+            if grep -q "REPRO-DONE" serial.log; then break; fi
+            if ! pgrep -f qemu-system-x86_64 >/dev/null; then echo "qemu exited"; break; fi
+            sleep 10
+          done
+          tail -c 3000 serial.log
+          grep -a -E "REPRO-|TAINTED|Oops|BUG:|cycle .* done" serial.log | tail -n 40 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          pkill -f qemu-system-x86_64 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: serial-${{ matrix.kernel }}
+          path: ${{ runner.temp }}/vm/serial.log
