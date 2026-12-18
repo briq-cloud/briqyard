@@ -85,7 +85,13 @@ impl Manager {
             .namespace_turns
             .take(namespace, gateway_policy::POLICY_ADMISSION)
             .await;
-        let t = self.ensure_namespace(namespace).await?;
+        // An ordered put is to a namespace the host already has, as a conditional quota write is:
+        // the fleet's pin says nothing of what this host holds, and a put that made the namespace
+        // could land beside an older one the fleet placed on another host (ADR 0180).
+        let t = match generation {
+            Some(_) => self.namespace_of(namespace).ok_or(MError::NotFound)?,
+            None => self.ensure_namespace(namespace).await?,
+        };
         let turn = Arc::new(t.lock.clone().lock_owned().await);
         match self.gateway_of(namespace) {
             None => {

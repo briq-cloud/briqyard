@@ -12,6 +12,7 @@ fn spec(token: &str) -> api::GatewaySpec {
 
 impl Manager {
     async fn put(&self, token: &str, generation: Option<u64>) -> Result<api::Namespace, MError> {
+        self.ensure_namespace("t1").await.unwrap();
         match generation {
             Some(generation) => self.set_gateway_at("t1", spec(token), generation).await,
             None => self.set_gateway("t1", spec(token)).await,
@@ -217,4 +218,15 @@ async fn a_put_whose_write_failed_is_answered_only_once_it_is_on_disk() {
     h.m.put("a", Some(3)).await.unwrap();
     assert_eq!(h.stored(&gw).unwrap().gateway_generation, 3);
     assert!(!h.m.inner.store.fail_next_sync.load(Relaxed));
+}
+
+#[tokio::test]
+async fn an_ordered_put_never_makes_the_namespace() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    assert!(matches!(
+        h.m.set_gateway_at("t2", spec("a"), 1).await,
+        Err(MError::NotFound)
+    ));
+    assert!(h.m.namespace("t2").is_err());
 }
