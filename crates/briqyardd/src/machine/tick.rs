@@ -272,14 +272,21 @@ impl Manager {
         }
     }
 
+    /// A flags read that fails keeps a fault already seen: only a successful read clears it.
     pub(super) fn assess_kernel(&self, tainted: Result<u64, String>, now: DateTime<Utc>) {
+        let unread = tainted.is_err();
         let found = conditions::kernel(tainted);
-        let changed =
-            self.inner
-                .conditions
-                .lock()
-                .unwrap()
-                .set(api::condition::KERNEL_FAULT, found, now);
+        let changed = {
+            let mut conditions = self.inner.conditions.lock().unwrap();
+            let faulted = conditions
+                .list()
+                .iter()
+                .any(|c| c.kind == api::condition::KERNEL_FAULT && c.status);
+            if unread && faulted {
+                return;
+            }
+            conditions.set(api::condition::KERNEL_FAULT, found, now)
+        };
         if let Some(c) = changed {
             self.note_condition(c);
         }

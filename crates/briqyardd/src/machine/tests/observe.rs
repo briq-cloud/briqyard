@@ -240,6 +240,15 @@ async fn a_kernel_that_recorded_an_oops_is_a_fault_until_it_reboots() {
     let c = &h.m.conditions()[3];
     assert_eq!((c.status, c.since), (true, t1));
     assert_eq!(h.host_events(reason::HOST_CONDITION).len(), 1);
+    // A read that fails does not clear a fault already seen.
+    h.m.assess_kernel(
+        Err("Input/output error".into()),
+        t1 + chrono::Duration::seconds(30),
+    );
+    let c = &h.m.conditions()[3];
+    assert_eq!((c.status, c.since), (true, t1));
+    assert_eq!(c.message, "kernel taint flags 0x1281: oops since boot");
+    assert_eq!(h.host_events(reason::HOST_CONDITION).len(), 1);
     // A reboot starts the flags again.
     let t2 = t1 + chrono::Duration::seconds(900);
     h.m.assess_kernel(Ok(p_and_o), t2);

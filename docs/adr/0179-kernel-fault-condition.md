@@ -34,7 +34,8 @@ since boot`).
 Other flags are not faults. `P` and `O` (proprietary and out-of-tree modules) are set on every ZFS
 host; `W` (a warning) is routine and would drain hosts for noise; `L` (soft lockup) is left out until
 there is a case for it. A host whose flags cannot be read (no `/proc`, an unparsable value) is
-not faulted: the message says why.
+not faulted: the message says why. A read that fails after a fault was seen changes nothing:
+only a successful read clears the condition.
 
 The condition stays true until the host reboots, as the flags do. Machines already on the host keep
 running: the condition stops new placements, and the drain and the reboot stay the operator's
