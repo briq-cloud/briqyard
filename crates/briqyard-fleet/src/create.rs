@@ -583,7 +583,11 @@ async fn create(
     if seed_settled {
         let route = crate::create_replay::request_route(&req, host.id.clone())?;
         if crate::create_replay::host_recorded_nothing(&st, &route, &headers).await {
-            crate::create_replay::refuse_route(&mut st.reg.lock().unwrap(), &route);
+            {
+                let mut reg = st.reg.lock().unwrap();
+                crate::create_replay::refuse_route(&mut reg, &route);
+                crate::create_replay::refresh_pin(&mut reg, &route);
+            }
             st.save_after_host().await;
         }
     }

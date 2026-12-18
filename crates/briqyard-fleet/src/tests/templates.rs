@@ -803,18 +803,17 @@ async fn a_host_refusing_a_seed_create_for_capacity_settles_its_route() {
         // the namespace's own cleanup.
         assert_eq!(reg.namespaces["destination"], host);
     }
-    // The host may have made the namespace's network before it refused: a heartbeat that does not
-    // list it yet (a stale one, or a restart's) keeps the pin, however old.
+    // The host may have made the namespace's network before it refused: a report that does not
+    // list it yet keeps the pin for as long as any fresh pin, and the host's list decides after.
     {
         let mut reg = f.st.reg.lock().unwrap();
-        reg.pinned_at.insert(
-            "destination".into(),
-            Utc::now() - chrono::Duration::hours(1),
-        );
         let mut report = reg.hosts[&host].clone();
         report.namespaces.clear();
-        reg.heartbeat(report, Utc::now());
+        reg.heartbeat(report.clone(), Utc::now());
         assert_eq!(reg.namespaces["destination"], host);
+        reg.heartbeat(report, Utc::now() + chrono::Duration::minutes(11));
+        assert!(!reg.namespaces.contains_key("destination"));
+        reg.namespaces.insert("destination".into(), host.clone());
     }
     // Persisted: a restarted fleet reads the settled route.
     let saved = Registry::load(&f.st.state_path).unwrap();

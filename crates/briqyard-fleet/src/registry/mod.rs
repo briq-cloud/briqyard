@@ -757,8 +757,6 @@ impl Registry {
         // no longer has (removed on the host, or a leftover) goes, so the name can be placed again.
         // A pin made at placement is younger than the machine it placed: the host lists the
         // namespace only once the create has landed, so a fresh pin is kept whatever the host says.
-        // So is the pin of a namespace whose seed create the host refused (ADR 0179): it may have
-        // made the network before it refused, and lists it only on a later report.
         let id = entry.id.clone();
         let previous_namespaces: Vec<_> = self.namespaces.keys().cloned().collect();
         let pinned_at = &self.pinned_at;
@@ -775,7 +773,7 @@ impl Registry {
                     .any(|a| a.namespace == *t && a.pending())
                 || routes
                     .values()
-                    .any(|route| route.namespace == *t && (route.unresolved() || route.refused))
+                    .any(|route| route.namespace == *t && route.unresolved())
                 || *host != id
                 || h.namespaces.contains(t)
                 || pinned_at

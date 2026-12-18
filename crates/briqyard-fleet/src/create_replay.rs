@@ -138,6 +138,15 @@ pub(super) fn refuse_route(reg: &mut Registry, route: &SandboxRoute) {
         }
     }
 }
+/// The route stopped protecting the namespace's pin when it settled: the pin is as fresh as a
+/// placement's (ADR 0179), so a report that does not list a network the host made before it
+/// refused cannot drop it for ten minutes, by when the host's own list is the truth.
+pub(super) fn refresh_pin(reg: &mut Registry, route: &SandboxRoute) {
+    if reg.namespaces.get(&route.namespace) == Some(&route.host) {
+        reg.pinned_at
+            .insert(route.namespace.clone(), chrono::Utc::now());
+    }
+}
 /// Forgets the routes of requests settled longer ago than `window` (ADR 0119). A route not yet
 /// settled is never forgotten: it fences its namespace and host until the host's answer settles
 /// it or an operator reconciles it (ADR 0076, 0179). One accepted before the time was kept has
