@@ -32,7 +32,7 @@ machine/reservation for reconciliation. An unresolved dispatch fences namespace
 cleanup, unpin, host removal and relocation durably. Matching validated acceptance
 settles it; absence or timeout cannot. A host's refusal
 (503 `capacity`, 400, 401, 403, 415, 422) followed by its direct lookup of the request missing settles the route as
-refused (not for an exact-host create): it fences nothing, and its request ID is not dispatched again within the replay window (ADR 0179).
+refused (not for an exact-host create): it fences nothing, and its request ID is not dispatched again within the replay window (ADR 0181).
 Without either answer, explicit operator reconciliation is required (no termination reconciliation API
 is provided).
 Same-host creates on the existing pin remain available. After settlement, empty

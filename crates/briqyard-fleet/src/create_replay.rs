@@ -11,7 +11,7 @@ pub(super) struct SandboxRoute {
     /// Missing state is conservatively unresolved, including after upgrade/restart.
     #[serde(default)]
     pub accepted: bool,
-    /// The host answered that it recorded nothing for this request (ADR 0179). The route is
+    /// The host answered that it recorded nothing for this request (ADR 0181). The route is
     /// settled, never accepted: it fences nothing, and the request id is not dispatched again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
@@ -111,7 +111,7 @@ pub(super) fn accept_route(reg: &mut Registry, route: &SandboxRoute) {
     }
 }
 /// Whether the host's answer to a forwarded seed create certifies it recorded nothing for the
-/// request (ADR 0179): `capacity` (a 503, which the daemon answers before it records the machine), or
+/// request (ADR 0181): `capacity` (a 503, which the daemon answers before it records the machine), or
 /// an authentication, validation or policy refusal (400, 401, 403, 415 or 422). Any other
 /// answer (a 5xx, a 409, a transport error) may follow a record.
 pub(super) fn certifies_nothing_recorded(status: StatusCode, answer: &[u8]) -> bool {
@@ -139,7 +139,7 @@ pub(super) fn refuse_route(reg: &mut Registry, route: &SandboxRoute) {
     }
 }
 /// The route stopped protecting the namespace's pin when it settled: the pin is as fresh as a
-/// placement's (ADR 0179), so a report that does not list a network the host made before it
+/// placement's (ADR 0181), so a report that does not list a network the host made before it
 /// refused cannot drop it for ten minutes, by when the host's own list is the truth.
 pub(super) fn refresh_pin(reg: &mut Registry, route: &SandboxRoute) {
     if reg.namespaces.get(&route.namespace) == Some(&route.host) {
@@ -149,7 +149,7 @@ pub(super) fn refresh_pin(reg: &mut Registry, route: &SandboxRoute) {
 }
 /// Forgets the routes of requests settled longer ago than `window` (ADR 0119). A route not yet
 /// settled is never forgotten: it fences its namespace and host until the host's answer settles
-/// it or an operator reconciles it (ADR 0076, 0179). One accepted before the time was kept has
+/// it or an operator reconciles it (ADR 0076, 0181). One accepted before the time was kept has
 /// no age: it goes when its namespace is no longer pinned, else it starts its window now.
 pub(super) fn prune(reg: &mut Registry, now: chrono::DateTime<chrono::Utc>, window: Duration) {
     let pinned = &reg.namespaces;

@@ -1,4 +1,4 @@
-# ADR 0179: A host's refusal settles its seed route
+# ADR 0181: A host's refusal settles its seed route
 
 Date: 2026-12-18 · Status: accepted · Amends: [ADR 0076](0076-operator-sandbox-seeds.md) (the fence of an unresolved dispatch), [ADR 0119](0119-fleet-registry-is-bounded.md) (what a route's window counts from)
 

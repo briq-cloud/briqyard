@@ -576,7 +576,7 @@ async fn create(
     }
     drop(hold);
     // A host that refused a seed request and then says it recorded nothing for it has settled its
-    // route: left unresolved it would fence the namespace and the host for good (ADR 0179).
+    // route: left unresolved it would fence the namespace and the host for good (ADR 0181).
     let seed_settled = exact.is_none()
         && req.sandbox_seed.is_some()
         && crate::create_replay::certifies_nothing_recorded(parts.status, &data);
@@ -593,7 +593,7 @@ async fn create(
     }
     host_refused(&st, &host.id, &ask, &data);
     // A seed's namespace is made by the daemon before it admits the machine, so its pin stays
-    // until the namespace's own cleanup (ADR 0179).
+    // until the namespace's own cleanup (ADR 0181).
     let first = first && req.sandbox_seed.is_none();
     first_refused(&st, &req.namespace, first, &host.id, version, &data, None).await;
     Ok(Response::from_parts(parts, Body::from(data)))

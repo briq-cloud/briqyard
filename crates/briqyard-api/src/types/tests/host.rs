@@ -120,6 +120,7 @@ fn status() {
             "memory_pressure",
             "disk_pressure",
             "storage_stalled",
+            "kernel_fault",
             "memory_protection",
             "memory_accounting"
         ]

@@ -41,12 +41,15 @@ pub mod condition {
     pub const DISK_PRESSURE: &str = "disk_pressure";
     /// A `zfs` command of the daemon's running for over a minute: the pool may be hung.
     pub const STORAGE_STALLED: &str = "storage_stalled";
+    /// The kernel recorded an oops, a machine check or a bad page since the host booted (ADR 0179).
+    pub const KERNEL_FAULT: &str = "kernel_fault";
     pub const MEMORY_PROTECTION: &str = "memory_protection";
     pub const MEMORY_ACCOUNTING: &str = "memory_accounting";
     pub const ALL: &[&str] = &[
         MEMORY_PRESSURE,
         DISK_PRESSURE,
         STORAGE_STALLED,
+        KERNEL_FAULT,
         MEMORY_PROTECTION,
         MEMORY_ACCOUNTING,
     ];

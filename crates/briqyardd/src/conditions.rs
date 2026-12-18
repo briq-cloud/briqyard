@@ -1,5 +1,5 @@
 //! The host's conditions (ADR 0021): memory and disk pressure, decided by the tick on what it
-//! measured, and a stalled pool (ADR 0046). Each is a pressure: true is trouble. A probe of a
+//! measured, a stalled pool (ADR 0046) and a faulted kernel (ADR 0179). Each is a pressure: true is trouble. A probe of a
 //! local service (ADR 0133) is a condition too, with the effect `avoid`: not a refusal.
 
 use crate::config;
@@ -116,6 +116,52 @@ pub fn storage(stalled: Option<(std::time::Duration, String)>) -> (bool, String)
     }
 }
 
+/// The kernel's taint flags (`/proc/sys/kernel/tainted`) that mean its memory or its own code
+/// may be corrupt: a machine check (bit 4), a bad page (bit 5), an oops or BUG (bit 7).
+const KERNEL_FAULT_FLAGS: [(u64, &str); 3] = [
+    (1 << 4, "machine check"),
+    (1 << 5, "bad page"),
+    (1 << 7, "oops"),
+];
+
+/// The kernel's taint flags as the host has them now.
+pub fn read_tainted() -> Result<u64, String> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/tainted").map_err(|e| e.to_string())?;
+    text.trim()
+        .parse()
+        .map_err(|_| format!("unreadable taint flags {:?}", text.trim()))
+}
+
+/// `kernel_fault`: the kernel has recorded an oops, a machine check or a bad page since boot
+/// (ADR 0179). The flags never clear until the host reboots, and neither does the condition.
+/// A host whose flags cannot be read is not faulted: the message says why.
+pub fn kernel(tainted: Result<u64, String>) -> (bool, String) {
+    match tainted {
+        Err(why) => (false, format!("kernel taint flags not read: {why}")),
+        Ok(flags) => {
+            let found: Vec<&str> = KERNEL_FAULT_FLAGS
+                .iter()
+                .filter(|(bit, _)| flags & bit != 0)
+                .map(|(_, name)| *name)
+                .collect();
+            if found.is_empty() {
+                (
+                    false,
+                    format!("kernel taint flags {flags:#x}: no fault recorded"),
+                )
+            } else {
+                (
+                    true,
+                    format!(
+                        "kernel taint flags {flags:#x}: {} since boot",
+                        found.join(", ")
+                    ),
+                )
+            }
+        }
+    }
+}
+
 /// What a probe has seen: its misses in a row.
 #[derive(Debug, Default)]
 pub struct ProbeRun {
@@ -184,6 +230,35 @@ mod tests {
     };
 
     #[test]
+    fn a_kernel_is_faulted_by_an_oops_a_machine_check_or_a_bad_page() {
+        assert_eq!(
+            kernel(Ok(0)),
+            (false, "kernel taint flags 0x0: no fault recorded".into())
+        );
+        // Proprietary and out-of-tree modules (P, O) taint every ZFS host: not a fault.
+        assert!(!kernel(Ok((1 << 0) | (1 << 12))).0);
+        // A warning (W) is not one either.
+        assert!(!kernel(Ok(1 << 9)).0);
+        assert_eq!(
+            kernel(Ok((1 << 0) | (1 << 7) | (1 << 12))),
+            (true, "kernel taint flags 0x1081: oops since boot".into())
+        );
+        assert_eq!(
+            kernel(Ok((1 << 4) | (1 << 5))),
+            (
+                true,
+                "kernel taint flags 0x30: machine check, bad page since boot".into()
+            )
+        );
+        let (status, message) = kernel(Err("No such file or directory (os error 2)".into()));
+        assert!(!status);
+        assert!(
+            message.starts_with("kernel taint flags not read: "),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn memory_is_under_pressure_over_its_share() {
         assert_eq!(
             memory(950, 1000, &DEFAULT),
@@ -249,7 +324,7 @@ mod tests {
     fn a_condition_changes_once_and_keeps_its_message_fresh() {
         let mut c = Conditions::new(t("2026-10-21T10:00:00Z"), &[]);
         assert_eq!(api::under_pressure(&c.list()), None);
-        assert_eq!(c.list().len(), 3);
+        assert_eq!(c.list().len(), 4);
         // The same status: no change, the message follows the figures.
         let same = c.set(
             condition::DISK_PRESSURE,
@@ -325,7 +400,7 @@ mod tests {
     fn a_probe_condition_is_listed_as_avoid_and_is_not_a_pressure() {
         let mut c = Conditions::new(t("2026-11-15T10:00:00Z"), &[probe(1)]);
         let listed = c.list();
-        assert_eq!(listed.len(), 4);
+        assert_eq!(listed.len(), 5);
         let mine = listed.iter().find(|c| c.kind == "registry").unwrap();
         assert_eq!(mine.effect, Some(api::ConditionEffect::Avoid));
         let on = c

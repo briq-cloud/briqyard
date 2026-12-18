@@ -830,7 +830,7 @@ registry backups, operator archives and local backing/reference scopes are exclu
   durations remain absent until observed. Host readiness does not measure a public API call.
 - `briqyard top [--namespace T]`: running machines by CPU, with memory, disk and network rates over
   the last 15 s (`GET /v1/top`; through the fleet, a namespace's host or every host).
-- Conditions (ADR 0021): `memory_pressure`, `disk_pressure`, `storage_stalled` (ADR 0046) and
+- Conditions (ADR 0021): `memory_pressure`, `disk_pressure`, `storage_stalled` (ADR 0046), `kernel_fault` (ADR 0179) and
   `memory_protection` (ADR 0065; true names the unmet host prerequisite or an unsettled startup in
   its message, and the host takes nothing new) in
   `/v1/status` and `briqyard host ls`; each change is a `host_condition` event (`briqyard
@@ -940,6 +940,7 @@ registry backups, operator archives and local backing/reference scopes are exclu
 | `release … has no …`, `digest differs from the release's SHA256SUMS` | `release` names a tag without this architecture's files, or the token cannot read the repository |
 | An endpoint connects but the service refuses | The machine was waking: clients retry, as connection pools do. Postgres accepts TCP before it is ready |
 | `dataset is busy` | A zvol a Firecracker just released; the daemon retries for ten seconds |
+| `kernel_fault` (a host condition) | The kernel's taint flags (`cat /proc/sys/kernel/tainted`) have an oops (128), a machine check (16) or a bad page (32) since boot; the fleet places nothing new on the host. The flags clear only at a reboot: read `dmesg` and `journalctl -k -b` for the first `Oops`, `Hardware Error` or `EDAC` line, drain the host, reboot it, and keep the log. Machines already on it keep running until the drain |
 | `storage_stalled` (a host condition) | A `zfs` command has run for over a minute; the fleet places nothing new on the host. If `/proc/$(pgrep z_zvol)/stack` shows `zvol_remove_minors_impl`, a removed zvol's device is still open: find the `/dev/zdN` that `/usr/lib/udev/zvol_id` cannot name among the processes' open files (`ls -l /proc/*/fd`) and kill its holder (ADR 0046) |
 | `zvol device of byard/m/…: … after 15 s` | The disk's link never named its device, even after the change events the daemon sent: `udevadm settle`, `ls -l /dev/zvol/byard/m/<id>/`, `/usr/lib/udev/zvol_id /dev/zdN`, and `journalctl -u systemd-udevd` for `Failed to process device` |
 | A machine with `sleep` set never sleeps | A session is open on it (`session_opened` without its `exec session ended` line): it is in use until its client leaves |
