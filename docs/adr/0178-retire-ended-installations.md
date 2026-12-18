@@ -47,8 +47,11 @@ Everything else stays as ADR 0149 has it: the confirmed `Invalidate` and `Revoke
   opens it.
 
 **Capability.** The authority answers a new installer action `capabilities` with
-`{"capabilities": ["invalidate_retires_v1"]}`. A runtime without it answers `404`. The control
-plane sends Invalidate only to a host whose authority lists the capability.
+`{"capabilities": ["invalidate_retires_v1"]}`, and routes `invalidate_retiring` to the same handler
+as `invalidate`. A runtime without them answers `404` before it journals anything. The control plane
+reads the capability to avoid reserving work for a host that lacks it, and dispatches through
+`invalidate_retiring`, so a probe that went stale (the authority replaced by an older binary between
+the read and the call) still cannot reach an older binary's `invalidate`.
 
 ## Capacity
 
