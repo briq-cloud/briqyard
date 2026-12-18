@@ -11,6 +11,10 @@ jobs:
       fail-fast: false
       matrix:
         kernel: ['7.0.0-43', '7.0.0-48']
+        blkmq: ['0']
+        include:
+          - kernel: '7.0.0-43'
+            blkmq: '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -21,7 +25,7 @@ jobs:
         run: |
           set -euxo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 cloud-image-utils
+          sudo apt-get install -y -qq qemu-system-x86 cloud-image-utils ovmf
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
@@ -45,12 +49,17 @@ jobs:
               content: ${{ matrix.kernel }}
             - path: /etc/repro-duration
               content: "1500"
+            - path: /etc/repro-blkmq
+              content: ${{ matrix.blkmq }}
           runcmd:
             - [bash, /root/stage1.sh]
           UD
           printf 'instance-id: repro-1\nlocal-hostname: repro\n' > meta-data
           cloud-localds seed.img user-data meta-data
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
           (qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 12G -nographic \
+            -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+            -drive if=pflash,format=raw,file=vars.fd \
             -drive file=vm.qcow2,if=virtio -drive file=seed.img,if=virtio,format=raw \
             -drive file=d1.raw,format=raw,if=none,id=d1,discard=unmap -device virtio-blk-pci,drive=d1 \
             -drive file=d2.raw,format=raw,if=none,id=d2,discard=unmap -device virtio-blk-pci,drive=d2 \
@@ -61,14 +70,15 @@ jobs:
           cd "$RUNNER_TEMP/vm"
           for i in $(seq 1 420); do
             if grep -q "REPRO-DONE" serial.log; then break; fi
-            if ! pgrep -f qemu-system-x86_64 >/dev/null; then echo "qemu exited"; break; fi
+            if ! pgrep -x qemu-system-x86 >/dev/null; then echo "qemu exited"; break; fi
+            if [ "$i" -gt 90 ] && ! grep -q "REPRO-START" serial.log; then echo "no rehearsal start after 15 min"; break; fi
             sleep 10
           done
           tail -c 3000 serial.log
           grep -a -E "REPRO-|TAINTED|Oops|BUG:|cycle .* done" serial.log | tail -n 40 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          pkill -f qemu-system-x86_64 || true
+          pkill -x qemu-system-x86 || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: serial-${{ matrix.kernel }}
+          name: serial-${{ matrix.kernel }}-blkmq${{ matrix.blkmq }}
           path: ${{ runner.temp }}/vm/serial.log

@@ -6,7 +6,7 @@ exec > >(tee -a /var/log/repro.log /dev/ttyS0) 2>&1
 DURATION=${DURATION:-1200}
 WORKERS=${WORKERS:-8}
 echo "REPRO-START kernel=$(uname -r) zfs_module=$(cat /sys/module/zfs/version 2>/dev/null) zfsutils=$(dpkg-query -W -f='${Version}' zfsutils-linux)"
-modprobe zfs
+modprobe zfs zvol_use_blk_mq=$(cat /etc/repro-blkmq 2>/dev/null || echo 0)
 echo "zvol_use_blk_mq=$(cat /sys/module/zfs/parameters/zvol_use_blk_mq)"
 zpool create -f -o ashift=12 -o autotrim=on -O compression=lz4 -O mountpoint=none byard mirror /dev/vdb /dev/vdc
 zfs create byard/m
