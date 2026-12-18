@@ -6,8 +6,8 @@ Date: 2026-12-18 · Status: accepted · Amends: [ADR 0149](0149-authority-journa
 
 ADR 0149 retires an ownership, a discovery, an invalidation or a revocation intent only when the
 host's registration generation moved past theirs. Inside one generation an installation leaves
-about 2.9 KB and three `authority_intents` records, so the record cap warns at 4,096 installations and
-fills at 5,461 until the next registration
+about 2.9 KB and three `authority_intents` records, so the record cap warns at about 4,100 installations and
+fills at about 5,460 until the next registration
 (a runtime or host restart). ADR 0149 names the control plane sending Invalidate when an
 installation ends, with a retirement rule for it, as the follow-up that bounds the rest.
 
@@ -61,8 +61,9 @@ Residue per installation inside one registration generation, unit fixtures, both
 | `authority_highwater` records | 2 | 2 |
 
 The bytes shrink 4.5 times, but the record caps (16,384 per map) bound both before and after:
-before, three `authority_intents` per installation allowed 5,461 installations and warned at
-4,096 (bytes would have allowed 5,700 and 4,300); after, two allow 8,191 and warn at about 6,144.
+before, three `authority_intents` per installation allowed about 5,460 installations and warned at
+about 4,100 (bytes would have allowed 5,700 and 4,300); after, two allow about 8,190 and warn at
+about 6,140 (16,384 and 12,288 over two, less the registration).
 That is about 1.5 times more installations, not 4.5. The journal is not
 constant-size: the confirmed
 Invalidate, the Revoke and the highwater stay to the registration frontier. Retiring them needs a
