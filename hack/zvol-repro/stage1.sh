@@ -6,13 +6,13 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq fio zfsutils-linux
 K=$(cat /etc/repro-kernel)
-if [ "$K" != "default" ]; then
+if [ "$K" != "default" ] && [ "$(uname -r)" != "$K-generic" ]; then
   V=$K.${K##*-}
   cd /root
   for f in linux/linux-image-unsigned-$K-generic linux/linux-modules-$K-generic linux-main-signed/linux-main-modules-zfs-$K-generic; do
     curl -fsSLO "https://archive.ubuntu.com/ubuntu/pool/main/l/${f%%/*}/${f##*/}_${V}_amd64.deb"
   done
-  dpkg -i ./linux-modules-$K-generic_${V}_amd64.deb ./linux-image-unsigned-$K-generic_${V}_amd64.deb ./linux-main-modules-zfs-$K-generic_${V}_amd64.deb
+  apt-get install -y -qq ./linux-modules-$K-generic_${V}_amd64.deb ./linux-image-unsigned-$K-generic_${V}_amd64.deb ./linux-main-modules-zfs-$K-generic_${V}_amd64.deb
   echo 'GRUB_DEFAULT=saved' > /etc/default/grub.d/99-repro.cfg
   update-grub
   grub-set-default "Advanced options for Ubuntu>Ubuntu, with Linux $K-generic"
