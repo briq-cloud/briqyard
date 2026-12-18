@@ -843,98 +843,41 @@ async fn a_host_answer_that_may_follow_a_record_leaves_its_seed_route_fencing() 
 }
 
 #[tokio::test]
-async fn reconciling_a_stale_route_settles_it_only_on_the_hosts_authoritative_answer() {
-    let (f, ds) = fleet_with_daemons(1).await;
-    approve_sandbox_host(&f.st, &ds[0].stub);
-    let host = ds[0].stub.id.clone();
-    let path = "/v1/namespaces/destination/sandbox-requests/req_one/refuse";
-    // A route as an earlier fleet left it, after a capacity answer it did not record.
-    let make_stale = || {
-        let mut reg = f.st.reg.lock().unwrap();
-        let req: api::CreateMachineRequest = serde_json::from_value(sandbox_body()).unwrap();
-        reg.pin("destination", &host);
-        crate::create_replay::insert_route(
-            &mut reg,
-            crate::create_replay::request_route(&req, host.clone())
-                .ok()
-                .unwrap(),
+async fn a_refusal_settles_the_route_only_when_the_host_then_finds_nothing_recorded() {
+    for (lookup, settled) in [
+        // A request the host durably took before it refused: its lookup is no miss.
+        (
+            Some((
+                StatusCode::CONFLICT,
+                json!({"code": "conflict", "error": "assignment pending"}),
+            )),
+            false,
+        ),
+        (
+            Some((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"code": "internal", "error": "x"}),
+            )),
+            false,
+        ),
+        (None, true),
+    ] {
+        let (f, ds) = fleet_with_daemons(1).await;
+        approve_sandbox_host(&f.st, &ds[0].stub);
+        let host = ds[0].stub.id.clone();
+        *ds[0].stub.create_answer.lock().unwrap() = Some((
+            StatusCode::FORBIDDEN,
+            json!({"code": "quota", "error": "quota"}),
+        ));
+        *ds[0].stub.sandbox_lookup.lock().unwrap() = lookup;
+        let (status, _, _) = call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(ds[0].stub.sandbox_lookups.lock().unwrap().len(), 1);
+        let reg = f.st.reg.lock().unwrap();
+        assert_eq!(!crate::create_replay::host_unresolved(&reg, &host), settled);
+        assert_eq!(
+            !crate::create_replay::namespace_unresolved(&reg, "destination"),
+            settled
         );
-    };
-    make_stale();
-    assert_eq!(
-        call(
-            &f.st,
-            "POST",
-            "/v1/namespaces/destination/sandbox-requests/none/refuse",
-            "api",
-            None
-        )
-        .await
-        .0,
-        StatusCode::NOT_FOUND
-    );
-    // An unconfirmed lookup changes nothing.
-    *ds[0].stub.sandbox_lookup.lock().unwrap() = Some((
-        StatusCode::INTERNAL_SERVER_ERROR,
-        json!({"code":"internal","error":"x"}),
-    ));
-    assert_eq!(
-        call(&f.st, "POST", path, "api", None).await.0,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert!(crate::create_replay::host_unresolved(
-        &f.st.reg.lock().unwrap(),
-        &host
-    ));
-    // A create of the namespace being answered may still settle it.
-    *ds[0].stub.sandbox_lookup.lock().unwrap() = None;
-    let hold = f.st.reg.lock().unwrap().hold(&host, 256, 0, 0);
-    f.st.reg
-        .lock()
-        .unwrap()
-        .bind_hold_namespace(&host, hold, "destination");
-    assert_eq!(
-        call(&f.st, "POST", path, "api", None).await.0,
-        StatusCode::CONFLICT
-    );
-    f.st.reg.lock().unwrap().release(&host, hold);
-    // The host's authoritative miss settles it as refused, durably, and lifts the fence.
-    let (status, _, answer) = call(&f.st, "POST", path, "api", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&answer)["state"], "refused");
-    assert!(!crate::create_replay::host_unresolved(
-        &Registry::load(&f.st.state_path).unwrap(),
-        &host
-    ));
-    assert_eq!(
-        call(&f.st, "DELETE", "/v1/namespaces/destination", "api", None)
-            .await
-            .0,
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        json(&call(&f.st, "POST", path, "api", None).await.2)["state"],
-        "refused"
-    );
-    // A route the host did accept settles as accepted, never refused.
-    ds[0].stub.add("destination", "sandbox", 256);
-    make_stale();
-    let machine = ds[0]
-        .stub
-        .machines
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|m| m.name == "sandbox")
-        .unwrap()
-        .clone();
-    *ds[0].stub.sandbox_lookup.lock().unwrap() =
-        Some((StatusCode::OK, serde_json::to_value(machine).unwrap()));
-    let (status, _, answer) = call(&f.st, "POST", path, "api", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&answer)["state"], "accepted");
-    assert!(!crate::create_replay::host_unresolved(
-        &f.st.reg.lock().unwrap(),
-        &host
-    ));
+    }
 }

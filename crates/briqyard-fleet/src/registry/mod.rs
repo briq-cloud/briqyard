@@ -1031,15 +1031,12 @@ impl Registry {
         }
     }
     pub fn namespace_inflight(&self, namespace: &str) -> bool {
-        crate::create_replay::namespace_unresolved(self, namespace) || self.holding(namespace)
-    }
-    /// A create or gateway put of the namespace is being answered: a hold of it not yet made.
-    pub fn holding(&self, namespace: &str) -> bool {
-        self.hosts.values().any(|host| {
-            host.holds
-                .iter()
-                .any(|hold| hold.namespace == namespace && hold.made.is_none())
-        })
+        crate::create_replay::namespace_unresolved(self, namespace)
+            || self.hosts.values().any(|host| {
+                host.holds
+                    .iter()
+                    .any(|hold| hold.namespace == namespace && hold.made.is_none())
+            })
     }
     /// The host made what hold `id` held, at `at`: the next report received after that counts
     /// it, and the hold goes then.

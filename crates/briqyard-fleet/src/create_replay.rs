@@ -290,81 +290,19 @@ pub(super) async fn sandbox_lookup(
     ))
 }
 
-/// `POST /v1/namespaces/{namespace}/sandbox-requests/{request_id}/refuse` (ADR 0179): the
-/// operator's reconciliation of a route no answer settled, such as one made before refusals
-/// were recorded. The host is asked now: acceptance settles it as accepted, an authoritative
-/// miss settles it as refused, and any other answer changes nothing. Refused while a create of
-/// the namespace is in flight in this fleet, whose answer may still settle it.
-pub(super) async fn reconcile(
-    State(st): State<Arc<AppState>>,
-    Path((namespace, request_id)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> Result<Response, Refusal> {
-    let route = {
-        let reg = st.reg.lock().unwrap();
-        let route = reg
-            .sandbox_requests
-            .get(&key(&namespace, &request_id))
-            .cloned()
-            .ok_or_else(|| {
-                err(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "no routing intent for this sandbox request",
-                )
-            })?;
-        if !route.unresolved() {
-            return Ok(settled(&route));
-        }
-        if reg.holding(&namespace) {
-            return Err(err(
-                StatusCode::CONFLICT,
-                "conflict",
-                "a create of this namespace is in flight; its answer may settle the request",
-            ));
-        }
-        route
+/// The host's authoritative miss for a request it has just refused: nothing was recorded for it,
+/// and the create that answered is over, so nothing can record it later. Any other answer, or none,
+/// leaves the route unresolved. The refusal's status alone is not this proof: a daemon can answer
+/// 403 or 400 after it durably took the request (a warm assignment whose quota was lowered, or whose
+/// network target went, while it committed).
+pub(super) async fn host_recorded_nothing(
+    st: &Arc<AppState>,
+    route: &SandboxRoute,
+    headers: &HeaderMap,
+) -> bool {
+    let Ok((_, response)) = ask_host(st, route, headers).await else {
+        return false;
     };
-    let (_, response) = ask_host(&st, &route, &headers).await?;
     let (parts, data) = read(response).await;
-    let accepted = parts.status == StatusCode::OK
-        && serde_json::from_slice::<api::Machine>(&data)
-            .is_ok_and(|m| m.namespace == namespace && api::valid_id(&m.id));
-    let unknown =
-        parts.status == StatusCode::NOT_FOUND && error_code(&data) == "sandbox_request_unknown";
-    if !accepted && !unknown {
-        return Err(err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "host_unreachable",
-            "sandbox request lookup is unconfirmed; the route is unchanged",
-        ));
-    }
-    let settled_route = {
-        let mut reg = st.reg.lock().unwrap();
-        if accepted {
-            accept_route(&mut reg, &route);
-        } else {
-            refuse_route(&mut reg, &route);
-        }
-        reg.sandbox_requests
-            .get(&key(&namespace, &request_id))
-            .cloned()
-            .unwrap_or(route)
-    };
-    st.save().await.map_err(registry_error)?;
-    Ok(settled(&settled_route))
-}
-fn settled(route: &SandboxRoute) -> Response {
-    let state = match (route.accepted, route.refused) {
-        (true, _) => "accepted",
-        (_, true) => "refused",
-        _ => "unresolved",
-    };
-    Json(serde_json::json!({
-        "namespace": route.namespace,
-        "request_id": route.request_id,
-        "host": route.host,
-        "state": state,
-    }))
-    .into_response()
+    parts.status == StatusCode::NOT_FOUND && error_code(&data) == "sandbox_request_unknown"
 }
