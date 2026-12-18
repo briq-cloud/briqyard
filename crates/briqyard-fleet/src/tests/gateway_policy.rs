@@ -229,17 +229,41 @@ async fn an_ordered_gateway_put_reaches_only_a_host_that_serves_the_route() {
             .await
         }
     };
+    // An ordered put never places a namespace: the fleet has none of that name.
+    let (status, _, body) = put("/v1/namespaces/new/gateway/at/3").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(ds[0].stub.gateways.lock().unwrap().is_empty());
+    // A plain put makes it.
+    let (status, _, body) = put("/v1/namespaces/new/gateway").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    ds[0].stub.gateways.lock().unwrap().clear();
+    let made = holds(&f);
     // A host that does not say it orders puts is never sent one.
     ds[0].stub.gateway_generation.store(false, Ordering::SeqCst);
     let (status, _, body) = put("/v1/namespaces/new/gateway/at/3").await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(json(&body)["code"], "capability_unsupported");
     assert!(ds[0].stub.gateways.lock().unwrap().is_empty());
-    assert_eq!(holds(&f), 0);
+    assert_eq!(holds(&f), made);
     // An unordered put is as before.
     let (status, _, body) = put("/v1/namespaces/new/gateway").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     ds[0].stub.gateways.lock().unwrap().clear();
+    // A loaded policy in an ordered put needs the host's policy gate as a plain one does.
+    let bound = serde_json::json!({"image": "i", "port": 1, "policy": bound("x")["egress"]["gateway_policy"]});
+    ds[0].stub.gateway_generation.store(true, Ordering::SeqCst);
+    ds[0].stub.gateway_policy.store(false, Ordering::SeqCst);
+    let (status, _, body) = call(
+        &f.st,
+        "PUT",
+        "/v1/namespaces/new/gateway/at/3",
+        "api",
+        Some(bound),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(ds[0].stub.gateways.lock().unwrap().is_empty());
+    ds[0].stub.gateway_policy.store(true, Ordering::SeqCst);
     // The one put that landed holds what it took until the host reports it; a refusal holds nothing.
     let landed = holds(&f);
     // A host whose status says yes but whose process is an older one (rolled back between the
@@ -254,7 +278,7 @@ async fn an_ordered_gateway_put_reaches_only_a_host_that_serves_the_route() {
     assert_eq!(json(&body)["code"], "capability_unsupported");
     assert!(ds[0].stub.gateways.lock().unwrap().is_empty());
     assert_eq!(holds(&f), landed);
-    // A host that serves it takes the put, first namespace included, at the generation in the path.
+    // A host that serves it takes the put at the generation in the path.
     ds[0]
         .stub
         .gateway_at_rolled_back

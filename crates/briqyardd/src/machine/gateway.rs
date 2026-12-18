@@ -15,7 +15,7 @@ impl Manager {
         namespace: &str,
         spec: api::GatewaySpec,
     ) -> Result<api::Namespace, MError> {
-        self.put_gateway(namespace, spec, None).await
+        Box::pin(self.put_gateway(namespace, spec, None)).await
     }
 
     /// [`Self::set_gateway`] at `generation`, the caller's own order of its puts (ADR 0180).
@@ -28,7 +28,7 @@ impl Manager {
         if generation == 0 {
             return Err(invalid("generation must be above 0"));
         }
-        self.put_gateway(namespace, spec, Some(generation)).await
+        Box::pin(self.put_gateway(namespace, spec, Some(generation))).await
     }
 
     async fn put_gateway(
@@ -143,6 +143,9 @@ impl Manager {
                 && req.ports == was.ports
                 && probes == was.probes
         };
+        let size_gb = |v: &Option<api::VolumeSpec>| v.as_ref().map(|v| v.size_gb);
+        let fixed = size_gb(&req.volume) == size_gb(&was.volume)
+            && req.gateway_policy == was.gateway_policy;
         if let Some(generation) = generation {
             if generation < was.gateway_generation {
                 return Err(MError::Conflict(format!(
@@ -150,13 +153,12 @@ impl Manager {
                     was.gateway_generation
                 )));
             }
-            if generation == was.gateway_generation && !same {
+            if generation == was.gateway_generation && !(same && fixed) {
                 return Err(MError::Conflict(format!(
                     "generation {generation} already holds another gateway spec"
                 )));
             }
         }
-        let size_gb = |v: &Option<api::VolumeSpec>| v.as_ref().map(|v| v.size_gb);
         if size_gb(&req.volume) != size_gb(&was.volume) {
             return Err(invalid(
                 "volume_gb is fixed for the gateway's life: DELETE the gateway to change it",

@@ -418,9 +418,10 @@ pub struct Status {
     /// is false, never inferred from a version.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub gateway_policy_v1: bool,
-    /// Orders gateway puts by `GatewaySpec.generation` and reads it back in `GatewayView` (ADR
-    /// 0180); absent is false. A host without it ignores the field, so a caller MUST require true
-    /// before sending it.
+    /// Serves `PUT /v1/namespaces/{id}/gateway/at/{generation}` and reads the generation back in
+    /// `GatewayView` (ADR 0180); absent is false. The route, not a body field, carries the
+    /// generation: a caller MUST read true before sending to it, and a rolled-back host answers an
+    /// unknown route and writes nothing.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub gateway_generation_v1: bool,
     /// Admits a disk fork of a policy-bound machine on its equivalence proof (ADR 0176); absent

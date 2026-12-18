@@ -186,4 +186,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0176: A disk fork of a policy-bound machine, behind its own gateway with the same rules](0176-policy-bound-disk-forks.md)
 - [0177: A new policy gateway is kept running for a start grace](0177-policy-gateway-start-grace.md)
 - [0178: A confirmed Invalidate retires its installation's ownership and discovery intents](0178-retire-ended-installations.md)
-- [0180: A gateway put carries a generation, and an older one is refused](0180-gateway-put-generation.md)
+- [0180: A gateway put at a generation, and an older one is refused](0180-gateway-put-generation.md)

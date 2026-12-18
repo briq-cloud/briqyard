@@ -95,6 +95,15 @@ async fn the_same_generation_is_the_same_write_and_no_other() {
         Err(MError::Conflict(why)) if why.contains("already holds another")
     ));
     assert_eq!(h.token(&gw), "a");
+    // The volume's size is part of the spec two writers can disagree on: a collision, not an invalid put.
+    let other_volume = api::GatewaySpec {
+        volume_gb: Some(2),
+        ..spec("a")
+    };
+    assert!(matches!(
+        h.m.set_gateway_at("t1", other_volume, 2).await,
+        Err(MError::Conflict(why)) if why.contains("already holds another")
+    ));
 }
 
 #[tokio::test]

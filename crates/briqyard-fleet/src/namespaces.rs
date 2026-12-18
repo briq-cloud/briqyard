@@ -249,9 +249,10 @@ pub(super) async fn put_on_namespace(
             None => None,
         };
         let first = !reg.namespaces.contains_key(id);
-        // A write on a version is to a namespace that has one: never placed, so never made. A
-        // gateway at a generation makes the namespace as a plain put does.
-        if first && at.is_some() && !gateway_at {
+        // A write on a version or a generation is to a namespace that has one: never placed, so
+        // never made (ADR 0180: a pin that vanishes while an ordered put is in flight could
+        // send an older one to another host).
+        if first && at.is_some() {
             return Err(err(
                 StatusCode::NOT_FOUND,
                 "not_found",
