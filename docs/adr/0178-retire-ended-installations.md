@@ -6,7 +6,8 @@ Date: 2026-12-18 · Status: accepted · Amends: [ADR 0149](0149-authority-journa
 
 ADR 0149 retires an ownership, a discovery, an invalidation or a revocation intent only when the
 host's registration generation moved past theirs. Inside one generation an installation leaves
-about 2.9 KB, so the journal fills after 4,300 to 5,700 installations until the next registration
+about 2.9 KB and three `authority_intents` records, so the record cap warns at 4,096 installations and
+fills at 5,461 until the next registration
 (a runtime or host restart). ADR 0149 names the control plane sending Invalidate when an
 installation ends, with a retirement rule for it, as the follow-up that bounds the rest.
 
