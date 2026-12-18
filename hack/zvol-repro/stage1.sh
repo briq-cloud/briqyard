@@ -25,9 +25,13 @@ After=multi-user.target
 Type=simple
 Environment=DURATION=$(cat /etc/repro-duration)
 ExecStart=/root/guest.sh
+[Install]
+WantedBy=multi-user.target
 UNIT
 touch /root/stage1.done
 echo "stage1 done, rebooting"
-systemctl enable /etc/systemd/system/repro.service 2>/dev/null || ln -s /etc/systemd/system/repro.service /etc/systemd/system/multi-user.target.wants/repro.service
+systemctl daemon-reload
+systemctl enable repro.service
+systemctl is-enabled repro.service
 sync
 reboot
