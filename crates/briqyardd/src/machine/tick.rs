@@ -260,12 +260,28 @@ impl Manager {
     }
 
     /// Every 15 s, apart from the tick, which a stuck `zfs` command holds too:
-    /// `storage_stalled` while one has run past `zfs::STALL_AFTER` (ADR 0046).
+    /// `storage_stalled` while one has run past `zfs::STALL_AFTER` (ADR 0046), and
+    /// `kernel_fault` once the kernel's taint flags record an oops (ADR 0179).
     pub(super) async fn storage_watch(self) {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
             tick.tick().await;
-            self.assess_storage(crate::zfs::STALL_AFTER, Utc::now());
+            let now = Utc::now();
+            self.assess_storage(crate::zfs::STALL_AFTER, now);
+            self.assess_kernel(conditions::read_tainted(), now);
+        }
+    }
+
+    pub(super) fn assess_kernel(&self, tainted: Result<u64, String>, now: DateTime<Utc>) {
+        let found = conditions::kernel(tainted);
+        let changed =
+            self.inner
+                .conditions
+                .lock()
+                .unwrap()
+                .set(api::condition::KERNEL_FAULT, found, now);
+        if let Some(c) = changed {
+            self.note_condition(c);
         }
     }
 
