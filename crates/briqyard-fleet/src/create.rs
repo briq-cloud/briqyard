@@ -559,6 +559,17 @@ async fn create(
         ));
     }
     drop(hold);
+    // A host that says it recorded nothing for a seed request has settled its route: left
+    // unresolved it would fence the namespace and the host for good (ADR 0179).
+    if req.sandbox_seed.is_some()
+        && crate::create_replay::certifies_nothing_recorded(parts.status, &data)
+    {
+        crate::create_replay::refuse_route(
+            &mut st.reg.lock().unwrap(),
+            &crate::create_replay::request_route(&req, host.id.clone())?,
+        );
+        st.save_after_host().await;
+    }
     host_refused(&st, &host.id, &ask, &data);
     first_refused(&st, &req.namespace, first, &host.id, version, &data, None).await;
     Ok(Response::from_parts(parts, Body::from(data)))

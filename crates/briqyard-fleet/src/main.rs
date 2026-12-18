@@ -826,6 +826,10 @@ fn namespace_routes(prefix: &str) -> Router<Arc<AppState>> {
             put(sandbox_admissions::admit).delete(sandbox_admissions::cancel),
         )
         .route(
+            &format!("{prefix}/:namespace/sandbox-requests/:request_id/refuse"),
+            post(create_replay::reconcile),
+        )
+        .route(
             &format!("{prefix}/:namespace/admissions/:request_id"),
             put(sandbox_admissions::placement::admit).delete(sandbox_admissions::cancel),
         )

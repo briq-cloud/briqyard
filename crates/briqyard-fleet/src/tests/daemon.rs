@@ -58,6 +58,8 @@ pub(super) struct Daemon {
     /// An answer its quota PUT gives before it looks at the request: a status and an error code.
     pub(super) quota_refusal: Mutex<Option<(StatusCode, &'static str)>>,
     pub(super) sandbox_lookup: Mutex<Option<(StatusCode, serde_json::Value)>>,
+    /// What a create answers instead of making a machine.
+    pub(super) create_answer: Mutex<Option<(StatusCode, serde_json::Value)>>,
     pub(super) sandbox_lookups: Mutex<Vec<api::SandboxRequestLookup>>,
     pub(super) snapshots: Mutex<Vec<api::Snapshot>>,
     /// Override discovery GET while preserving the machine and its other lifecycle routes.
@@ -209,6 +211,7 @@ pub(super) async fn start_daemon_on(
         quota_redirects: std::sync::atomic::AtomicBool::new(false),
         quota_refusal: Mutex::new(None),
         sandbox_lookup: Mutex::new(None),
+        create_answer: Mutex::new(None),
         sandbox_lookups: Mutex::new(vec![]),
         snapshots: Mutex::new(vec![]),
         machine_get_reply: Mutex::new(None),
@@ -557,6 +560,9 @@ pub(super) async fn start_daemon_on(
             release.notified().await;
         }
         d.creates.lock().unwrap().push(req.clone());
+        if let Some((status, body)) = d.create_answer.lock().unwrap().clone() {
+            return (status, Json(body)).into_response();
+        }
         if !api::valid_name(&req.name) {
             return err(StatusCode::BAD_REQUEST, "invalid", "name").into_response();
         }

@@ -374,3 +374,36 @@ fn an_admission_stays_while_its_route_does() {
     assert!(!has_route(&reg, "n", "r"));
     assert!(!has_admission(&reg, "n", "r"));
 }
+
+#[test]
+fn a_refused_route_fences_nothing_and_leaves_after_the_window() {
+    let now = Utc::now();
+    let mut reg = Registry::default();
+    reg.namespaces.insert("n".into(), "h1".into());
+    let mut refused = route("n", "r", false, Some(now - Duration::hours(1)));
+    refused["refused"] = json!(true);
+    reg.sandbox_requests
+        .insert(key("n", "r"), serde_json::from_value(refused).unwrap());
+    assert!(!crate::create_replay::namespace_unresolved(&reg, "n"));
+    assert!(!crate::create_replay::host_unresolved(&reg, "h1"));
+    assert!(!crate::create_replay::relocation_unresolved(
+        &reg,
+        "n",
+        Some("h2")
+    ));
+    reg.prune(now);
+    assert!(has_route(&reg, "n", "r"));
+    reg.prune(now + REPLAY_WINDOW);
+    assert!(!has_route(&reg, "n", "r"));
+}
+
+#[test]
+fn a_route_without_the_refused_flag_is_unresolved_and_the_flag_is_not_written_when_false() {
+    let reg_route: crate::create_replay::SandboxRoute =
+        serde_json::from_value(route("n", "r", false, None)).unwrap();
+    assert!(reg_route.unresolved() && !reg_route.refused);
+    assert!(serde_json::to_value(&reg_route)
+        .unwrap()
+        .get("refused")
+        .is_none());
+}
