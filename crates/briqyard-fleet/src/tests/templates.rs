@@ -803,6 +803,19 @@ async fn a_host_refusing_a_seed_create_for_capacity_settles_its_route() {
         // the namespace's own cleanup.
         assert_eq!(reg.namespaces["destination"], host);
     }
+    // The host may have made the namespace's network before it refused: a heartbeat that does not
+    // list it yet (a stale one, or a restart's) keeps the pin, however old.
+    {
+        let mut reg = f.st.reg.lock().unwrap();
+        reg.pinned_at.insert(
+            "destination".into(),
+            Utc::now() - chrono::Duration::hours(1),
+        );
+        let mut report = reg.hosts[&host].clone();
+        report.namespaces.clear();
+        reg.heartbeat(report, Utc::now());
+        assert_eq!(reg.namespaces["destination"], host);
+    }
     // Persisted: a restarted fleet reads the settled route.
     let saved = Registry::load(&f.st.state_path).unwrap();
     assert!(!crate::create_replay::host_unresolved(&saved, &host));
@@ -899,7 +912,8 @@ async fn a_redirected_lookup_settles_nothing() {
         Some(format!("{}/v1/sandbox-requests/lookup", other.url));
     let (status, _, _) = call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(other.stub.sandbox_lookups.lock().unwrap().is_empty());
+    // The target saw no request at all, not even an unauthorised one.
+    assert!(other.stub.calls.lock().unwrap().is_empty());
     let reg = f.st.reg.lock().unwrap();
     assert!(crate::create_replay::host_unresolved(&reg, &host));
 }
