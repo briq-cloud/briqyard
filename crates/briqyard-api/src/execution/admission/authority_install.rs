@@ -300,6 +300,26 @@ impl Journal {
 }
 
 impl JournalView {
+    /// Whether the host instance confirmed an Invalidate of the installation at a generation
+    /// above `generation`: a discovery of that generation is for an ownership that cannot come
+    /// (ADR 0178), and its retirement must not let a replay write it again.
+    pub(super) fn invalidated_above(
+        &self,
+        host: &str,
+        host_instance: &str,
+        installation: &str,
+        generation: u64,
+    ) -> bool {
+        self.state.authority_intents.values().any(|intent| {
+            intent.instance_confirmed
+                && intent.host == host
+                && intent.host_instance == host_instance
+                && matches!(&intent.payload,
+                    AuthorityPayload::Invalidate { installation: i, generation: g }
+                        if i == installation && *g > generation)
+        })
+    }
+
     pub fn authority_intent(&self, id: &str) -> Result<Option<&AuthorityIntent>, Error> {
         self.ownership()?;
         Ok(self.state.authority_intents.get(id))

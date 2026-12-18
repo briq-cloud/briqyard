@@ -37,7 +37,8 @@ Everything else stays as ADR 0149 has it: the confirmed `Invalidate` and `Revoke
   which the retained Invalidate fences and which is not retired here. The host independently
   refuses a generation at or below its own highwater.
 - A discovery of a generation the Invalidate did not pass is for an ownership that may still come
-  and is kept.
+  and is kept. A new discovery of a generation the Invalidate passed is refused before it is
+  written, so a replayed request cannot put the retired record back or call the host again.
 - The `Invalidate` intent stays, so a lost acknowledgement still reads `ready` from
   `installation_status`; `unknown` is reached only for the retired ownership and discovery, whose
   stages the control plane has already completed.
@@ -54,11 +55,16 @@ Residue per installation inside one registration generation, unit fixtures, both
 
 | | Before | After (ended installation) |
 | --- | --- | --- |
-| Per installation | 2.9 KB | about 0.65 KB: confirmed Invalidate, confirmed Revoke, two highwater keys |
+| Bytes | 2.9 KB | about 0.65 KB: confirmed Invalidate, confirmed Revoke, two highwater keys |
+| `authority_intents` records | 3 (ownership, Invalidate, Revoke) | 2 |
+| `authority_highwater` records | 2 | 2 |
 
-This lengthens the generation about 4.5 times for ended installations; it does not make the
-journal constant-size. Installations that never end (a briq that stays alive) keep their
-ownership and discovery to the frontier, and the registration rollover still resets the rest.
+The bytes shrink 4.5 times, but the record caps (16,384 per map) now bind: at most 8,191 fully
+retired installations fit in a generation and the 75% warning comes at about 6,144, against
+4,300 to 5,700 before (1.4 to 1.9 times). The journal is not constant-size: the confirmed
+Invalidate, the Revoke and the highwater stay to the registration frontier. Retiring them needs a
+tombstone that carries its own time, which is a journal format change and a separate decision.
+Installations that never end keep their ownership and discovery to the frontier too.
 
 ## Verification
 

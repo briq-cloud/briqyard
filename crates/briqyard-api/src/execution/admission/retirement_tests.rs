@@ -675,6 +675,109 @@ fn a_confirmed_invalidation_retires_the_ownership_and_discovery_inside_the_gener
         .contains_key("ownership:install-0"));
 }
 
+fn rediscover(journal: &mut Journal, id: &str, generation: u64, now: u64) {
+    let discovery = journal.state.discovery_intents["discovery-1"].clone();
+    let mut control = discovery.control.clone();
+    control.installation = "install-0".into();
+    control.generation = generation;
+    let clock = at(now);
+    journal
+        .begin_discovery_intent(id, "host", "registration-1", control, clock)
+        .unwrap();
+    journal
+        .acknowledge_discovery_intent(id, discovery.receipt.clone().unwrap(), clock)
+        .unwrap();
+}
+
+#[test]
+fn a_retired_discovery_is_not_written_again_and_the_highwater_refuses_a_new_ownership() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority");
+    let mut journal = open(&path);
+    register(&mut journal, 1, 10_000);
+    install(&mut journal, 1, 0, 10_000, true);
+    let replay = journal.state.discovery_intents["discovery-0"].clone();
+    invalidate(&mut journal, 1, 0, 10_060, true);
+    let later = 10_000 + RETENTION_SECONDS + 100;
+    install(&mut journal, 1, 1, later, true);
+    assert!(!journal.state.discovery_intents.contains_key("discovery-0"));
+    let rows = journal.state.discovery_intents.len();
+    assert!(matches!(
+        journal.begin_discovery_intent(
+            "discovery-0",
+            "host",
+            "registration-1",
+            replay.control.clone(),
+            at(later)
+        ),
+        Err(Error::Binding)
+    ));
+    assert_eq!(journal.state.discovery_intents.len(), rows);
+    // A discovery of the generation the Invalidate fenced is allowed, and the highwater alone
+    // refuses an ownership of it.
+    rediscover(&mut journal, "discovery-again", 2, later + 1);
+    let AuthorityPayload::Ownership(mut owner) = journal.state.authority_intents["ownership-1"]
+        .payload
+        .clone()
+    else {
+        unreachable!()
+    };
+    owner.installation = "install-0".into();
+    owner.generation = 2;
+    assert!(matches!(
+        journal.begin_authority_intent(
+            "ownership-again",
+            "host",
+            &instance(1),
+            AuthorityPayload::Ownership(owner),
+            at(later + 2)
+        ),
+        Err(Error::Binding)
+    ));
+}
+
+#[test]
+fn an_ownership_above_the_invalidated_generation_is_not_ended() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority");
+    let mut journal = open(&path);
+    register(&mut journal, 1, 10_000);
+    install(&mut journal, 1, 0, 10_000, true);
+    install(&mut journal, 1, 1, 10_000, true);
+    invalidate(&mut journal, 1, 0, 10_060, true);
+    rediscover(&mut journal, "discovery-3", 3, 10_070);
+    let AuthorityPayload::Ownership(mut owner) = journal.state.authority_intents["ownership-1"]
+        .payload
+        .clone()
+    else {
+        unreachable!()
+    };
+    owner.installation = "install-0".into();
+    owner.generation = 3;
+    let payload = AuthorityPayload::Ownership(owner);
+    journal
+        .begin_authority_intent(
+            "ownership-3",
+            "host",
+            &instance(1),
+            payload.clone(),
+            at(10_080),
+        )
+        .unwrap();
+    journal
+        .acknowledge_authority_intent(
+            "ownership-3",
+            payload.expected_ack(&instance(1)).unwrap(),
+            at(10_080),
+        )
+        .unwrap();
+    install(&mut journal, 1, 2, 10_000 + RETENTION_SECONDS + 100, true);
+    let state = &journal.state;
+    assert!(!state.authority_intents.contains_key("ownership-0"));
+    assert!(state.authority_intents.contains_key("ownership-3"));
+    assert!(state.discovery_intents.contains_key("discovery-3"));
+}
+
 #[test]
 fn a_pending_invalidation_retires_nothing() {
     let directory = tempfile::tempdir().unwrap();
