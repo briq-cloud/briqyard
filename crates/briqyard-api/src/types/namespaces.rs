@@ -134,11 +134,6 @@ pub struct GatewaySpec {
     /// legacy gateway, nothing verified. It cannot be added, removed or changed in place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<GatewayPolicyBinding>,
-    /// The write's place in the caller's own order (ADR 0180): a spec put at a generation behind
-    /// the gateway's is refused, whenever it arrives. Above 0. Absent: an unordered write, as
-    /// before. Requires `gateway_generation_v1`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation: Option<u64>,
 }
 
 impl GatewaySpec {

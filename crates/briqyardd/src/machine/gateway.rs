@@ -15,15 +15,33 @@ impl Manager {
         namespace: &str,
         spec: api::GatewaySpec,
     ) -> Result<api::Namespace, MError> {
+        self.put_gateway(namespace, spec, None).await
+    }
+
+    /// [`Self::set_gateway`] at `generation`, the caller's own order of its puts (ADR 0180).
+    pub async fn set_gateway_at(
+        &self,
+        namespace: &str,
+        spec: api::GatewaySpec,
+        generation: u64,
+    ) -> Result<api::Namespace, MError> {
+        if generation == 0 {
+            return Err(invalid("generation must be above 0"));
+        }
+        self.put_gateway(namespace, spec, Some(generation)).await
+    }
+
+    async fn put_gateway(
+        &self,
+        namespace: &str,
+        spec: api::GatewaySpec,
+        generation: Option<u64>,
+    ) -> Result<api::Namespace, MError> {
         check_namespace_id(namespace)?;
         if spec.image.is_empty() || spec.port == 0 {
             return Err(invalid("a gateway needs an image and a port (1..65535)"));
         }
         spec.probes.check().map_err(invalid)?;
-        if spec.generation == Some(0) {
-            return Err(invalid("generation must be above 0"));
-        }
-        let generation = spec.generation;
         if let Some(policy) = &spec.policy {
             policy
                 .check()
@@ -53,6 +71,7 @@ impl Manager {
             }),
             start: Some(false),
             gateway_policy: spec.policy.clone(),
+            gateway_generation: generation.unwrap_or(0),
             ..Default::default()
         };
         // A machine's own check, so a replacement is refused in the words a create would be.
@@ -87,9 +106,6 @@ impl Manager {
                     })
                     .await?;
                 self.make_admitted(child_scope, &gw, how).await?;
-                if let Some(generation) = generation {
-                    self.keep_gateway_generation(&gw, generation)?;
-                }
             }
             Some(gw) => {
                 self.replace_gateway(&gw, req, im, generation, &turn)
@@ -153,8 +169,10 @@ impl Manager {
         }
         let probes = req.probes.clone().unwrap_or_default();
         if same {
-            if let Some(generation) = generation.filter(|g| *g > was.gateway_generation) {
-                self.keep_gateway_generation(gw, generation)?;
+            // Written again at its own generation too: a retry of a put whose write failed is
+            // answered only once the generation it names is on disk.
+            if let Some(generation) = generation {
+                self.save_gateway_generation(gw, generation)?;
             }
             return Ok(());
         }
@@ -225,14 +243,6 @@ impl Manager {
         }
         self.save_execution_publication(gw)?;
         self.finish_execution_mutation(&publication)?;
-        Ok(())
-    }
-
-    /// The gateway's put generation, written before the put answers. Under the namespace's lock.
-    fn keep_gateway_generation(&self, gw: &Arc<Entry>, generation: u64) -> Result<(), MError> {
-        gw.rec.lock().unwrap().gateway_generation = generation;
-        let r = gw.snapshot();
-        self.inner.store.put_durable("machines", &r.id, &r)?;
         Ok(())
     }
 

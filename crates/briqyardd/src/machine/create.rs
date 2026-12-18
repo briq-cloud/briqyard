@@ -308,7 +308,7 @@ impl Manager {
             egress: req.egress.clone().unwrap_or_default(),
             gateway_policy: req.gateway_policy.clone().filter(|_| role.is_some()),
             gateway_verified_at: None,
-            gateway_generation: 0,
+            gateway_generation: req.gateway_generation,
             limits: req.limits.clone().unwrap_or_default(),
             egress_tag: None,
             disk_limits: req.disk_limits.clone().unwrap_or_default(),

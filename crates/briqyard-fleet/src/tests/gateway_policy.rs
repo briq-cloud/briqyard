@@ -203,71 +203,77 @@ async fn gateway_requires_a_json_object_before_considering_placement() {
     }
 }
 
-#[test]
-fn only_a_gateway_put_that_carries_a_generation_needs_that_capability() {
-    use axum::http::Method;
-    let needs = |method: &Method, path: &str, body: serde_json::Value| {
-        crate::forward::request_body::capabilities(
-            method,
-            path,
-            &serde_json::to_vec(&body).unwrap(),
-        )
-        .ok()
-        .expect("valid request")
-        .gateway_generation
-    };
-    let path = "/v1/namespaces/t/gateway";
-    assert!(needs(
-        &Method::PUT,
-        path,
-        serde_json::json!({"image": "i", "port": 1, "generation": 3})
-    ));
-    assert!(!needs(
-        &Method::PUT,
-        path,
-        serde_json::json!({"image": "i", "port": 1})
-    ));
-    assert!(!needs(&Method::GET, path, serde_json::json!({})));
+fn holds(f: &Fleet) -> usize {
+    f.st.reg
+        .lock()
+        .unwrap()
+        .hosts
+        .values()
+        .map(|h| h.holds.len())
+        .sum()
 }
 
 #[tokio::test]
-async fn a_host_without_the_generation_capability_never_receives_an_ordered_put() {
+async fn an_ordered_gateway_put_reaches_only_a_host_that_serves_the_route() {
     let (f, ds) = fleet_with_daemons(1).await;
+    let put = |path: &'static str| {
+        let f = &f;
+        async move {
+            call(
+                &f.st,
+                "PUT",
+                path,
+                "api",
+                Some(serde_json::json!({"image": "i", "port": 1})),
+            )
+            .await
+        }
+    };
+    // A host that does not say it orders puts is never sent one.
     ds[0].stub.gateway_generation.store(false, Ordering::SeqCst);
-    let ordered = serde_json::json!({"image": "i", "port": 1, "generation": 3});
-    let (status, _, body) = call(
-        &f.st,
-        "PUT",
-        "/v1/namespaces/new/gateway",
-        "api",
-        Some(ordered.clone()),
-    )
-    .await;
+    let (status, _, body) = put("/v1/namespaces/new/gateway/at/3").await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(json(&body)["code"], "capability_unsupported");
     assert!(ds[0].stub.gateways.lock().unwrap().is_empty());
+    assert_eq!(holds(&f), 0);
     // An unordered put is as before.
-    let plain = serde_json::json!({"image": "i", "port": 1});
-    let (status, _, body) = call(
-        &f.st,
-        "PUT",
-        "/v1/namespaces/new/gateway",
-        "api",
-        Some(plain),
-    )
-    .await;
+    let (status, _, body) = put("/v1/namespaces/new/gateway").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    // The same host, now saying yes, receives the field.
     ds[0].stub.gateways.lock().unwrap().clear();
+    // The one put that landed holds what it took until the host reports it; a refusal holds nothing.
+    let landed = holds(&f);
+    // A host whose status says yes but whose process is an older one (rolled back between the
+    // probe and the put) has no such route, and writes nothing.
     ds[0].stub.gateway_generation.store(true, Ordering::SeqCst);
-    let (status, _, body) = call(
-        &f.st,
-        "PUT",
-        "/v1/namespaces/new/gateway",
-        "api",
-        Some(ordered),
-    )
-    .await;
+    ds[0]
+        .stub
+        .gateway_at_rolled_back
+        .store(true, Ordering::SeqCst);
+    let (status, _, body) = put("/v1/namespaces/new/gateway/at/3").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(json(&body)["code"], "capability_unsupported");
+    assert!(ds[0].stub.gateways.lock().unwrap().is_empty());
+    assert_eq!(holds(&f), landed);
+    // A host that serves it takes the put, first namespace included, at the generation in the path.
+    ds[0]
+        .stub
+        .gateway_at_rolled_back
+        .store(false, Ordering::SeqCst);
+    let (status, _, body) = put("/v1/namespaces/new/gateway/at/3").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(ds[0].stub.gateways.lock().unwrap().len(), 1);
+    assert_eq!(
+        *ds[0].stub.gateway_puts.lock().unwrap(),
+        vec![("new".to_string(), 3)]
+    );
+    assert_eq!(f.st.reg.lock().unwrap().namespaces["new"], ds[0].stub.id);
+    // The tenants alias takes it too; a generation that is not a number above 0 never reaches a host.
+    let (status, _, _) = put("/v1/tenants/new/gateway/at/4").await;
+    assert_eq!(status, StatusCode::OK);
+    for bad in ["0", "-1", "x", "1.5"] {
+        let path: &'static str =
+            Box::leak(format!("/v1/namespaces/new/gateway/at/{bad}").into_boxed_str());
+        let (status, _, _) = put(path).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(ds[0].stub.gateway_puts.lock().unwrap().len(), 2);
 }

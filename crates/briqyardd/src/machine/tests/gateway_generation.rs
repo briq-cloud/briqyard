@@ -3,11 +3,19 @@
 use super::gateway::gateway_spec;
 use super::*;
 
-fn put(token: &str, generation: Option<u64>) -> api::GatewaySpec {
+fn spec(token: &str) -> api::GatewaySpec {
     api::GatewaySpec {
         env: BTreeMap::from([("TOKEN".to_string(), token.to_string())]),
-        generation,
         ..gateway_spec(3128)
+    }
+}
+
+impl Manager {
+    async fn put(&self, token: &str, generation: Option<u64>) -> Result<api::Namespace, MError> {
+        match generation {
+            Some(generation) => self.set_gateway_at("t1", spec(token), generation).await,
+            None => self.set_gateway("t1", spec(token)).await,
+        }
     }
 }
 
@@ -21,10 +29,10 @@ impl Harness {
 async fn a_late_put_at_an_older_generation_cannot_land_over_a_newer_one() {
     let h = harness("10.64.0.0/22", 4096).await;
     h.ready().await;
-    let made = h.m.set_gateway("t1", put("a", Some(5))).await.unwrap();
+    let made = h.m.put("a", Some(5)).await.unwrap();
     let gw = made.gateway.unwrap().machine_id;
     assert_eq!(h.gateway_view().generation, Some(5));
-    h.m.set_gateway("t1", put("b", Some(6))).await.unwrap();
+    h.m.put("b", Some(6)).await.unwrap();
     assert_eq!(
         (h.token(&gw), h.gateway_view().generation),
         ("b".into(), Some(6))
@@ -33,7 +41,7 @@ async fn a_late_put_at_an_older_generation_cannot_land_over_a_newer_one() {
     h.pool.calls();
     // A, cut earlier, arrives after B: refused, with nothing touched.
     assert!(matches!(
-        h.m.set_gateway("t1", put("a", Some(5))).await,
+        h.m.put("a", Some(5)).await,
         Err(MError::Conflict(why)) if why.contains("stale gateway generation")
     ));
     assert_eq!(
@@ -53,14 +61,14 @@ async fn the_generation_is_durable_and_read_back() {
     let h = harness("10.64.0.0/22", 4096).await;
     h.ready().await;
     let gw =
-        h.m.set_gateway("t1", put("a", Some(3)))
+        h.m.put("a", Some(3))
             .await
             .unwrap()
             .gateway
             .unwrap()
             .machine_id;
     assert_eq!(h.stored(&gw).unwrap().gateway_generation, 3);
-    h.m.set_gateway("t1", put("b", Some(4))).await.unwrap();
+    h.m.put("b", Some(4)).await.unwrap();
     assert_eq!(h.stored(&gw).unwrap().gateway_generation, 4);
     assert_eq!(
         h.m.namespace("t1").unwrap().gateway.unwrap().generation,
@@ -73,17 +81,17 @@ async fn the_same_generation_is_the_same_write_and_no_other() {
     let h = harness("10.64.0.0/22", 4096).await;
     h.ready().await;
     let gw =
-        h.m.set_gateway("t1", put("a", Some(2)))
+        h.m.put("a", Some(2))
             .await
             .unwrap()
             .gateway
             .unwrap()
             .machine_id;
     // A retry of the write whose answer was lost.
-    h.m.set_gateway("t1", put("a", Some(2))).await.unwrap();
+    h.m.put("a", Some(2)).await.unwrap();
     // Another spec at the generation another writer holds is a conflict, never a replacement.
     assert!(matches!(
-        h.m.set_gateway("t1", put("other", Some(2))).await,
+        h.m.put("other", Some(2)).await,
         Err(MError::Conflict(why)) if why.contains("already holds another")
     ));
     assert_eq!(h.token(&gw), "a");
@@ -94,18 +102,18 @@ async fn a_newer_generation_with_the_same_spec_moves_the_generation_only() {
     let h = harness("10.64.0.0/22", 4096).await;
     h.ready().await;
     let gw =
-        h.m.set_gateway("t1", put("a", Some(2)))
+        h.m.put("a", Some(2))
             .await
             .unwrap()
             .gateway
             .unwrap()
             .machine_id;
     h.host.calls();
-    h.m.set_gateway("t1", put("a", Some(7))).await.unwrap();
+    h.m.put("a", Some(7)).await.unwrap();
     assert_eq!(h.stored(&gw).unwrap().gateway_generation, 7);
     assert!(h.host.calls().is_empty());
     assert!(matches!(
-        h.m.set_gateway("t1", put("a", Some(6))).await,
+        h.m.put("a", Some(6)).await,
         Err(MError::Conflict(_))
     ));
 }
@@ -115,18 +123,18 @@ async fn generation_zero_is_refused_and_an_unordered_put_keeps_the_generation() 
     let h = harness("10.64.0.0/22", 4096).await;
     h.ready().await;
     assert!(matches!(
-        h.m.set_gateway("t1", put("a", Some(0))).await,
+        h.m.put("a", Some(0)).await,
         Err(MError::Invalid(_))
     ));
     assert!(h.m.namespace("t1").unwrap().gateway.is_none());
     let gw =
-        h.m.set_gateway("t1", put("a", Some(4)))
+        h.m.put("a", Some(4))
             .await
             .unwrap()
             .gateway
             .unwrap()
             .machine_id;
-    h.m.set_gateway("t1", put("b", None)).await.unwrap();
+    h.m.put("b", None).await.unwrap();
     assert_eq!(
         (h.token(&gw), h.gateway_view().generation),
         ("b".into(), Some(4))
@@ -143,18 +151,17 @@ async fn two_puts_racing_leave_the_newer_generation_whichever_arrives_first() {
         let h = harness("10.64.0.0/22", 4096).await;
         h.ready().await;
         let gw =
-            h.m.set_gateway("t1", put("seed", Some(1)))
+            h.m.put("seed", Some(1))
                 .await
                 .unwrap()
                 .gateway
                 .unwrap()
                 .machine_id;
-        let (older, newer) = (put("a", Some(2)), put("b", Some(3)));
         let (a, b) = if newer_first {
-            let (b, a) = tokio::join!(h.m.set_gateway("t1", newer), h.m.set_gateway("t1", older));
+            let (b, a) = tokio::join!(h.m.put("b", Some(3)), h.m.put("a", Some(2)));
             (a, b)
         } else {
-            tokio::join!(h.m.set_gateway("t1", older), h.m.set_gateway("t1", newer))
+            tokio::join!(h.m.put("a", Some(2)), h.m.put("b", Some(3)))
         };
         assert!(b.is_ok(), "{b:?}");
         assert!(a.is_ok() || matches!(a, Err(MError::Conflict(_))), "{a:?}");
@@ -163,4 +170,42 @@ async fn two_puts_racing_leave_the_newer_generation_whichever_arrives_first() {
             ("b".into(), Some(3))
         );
     }
+}
+
+#[tokio::test]
+async fn a_new_gateways_first_record_carries_its_generation() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    // Recorded, not yet made: a crash here leaves this record, and a late older put must find 7.
+    let req = api::CreateMachineRequest {
+        namespace: "t1".into(),
+        name: GATEWAY_NAME.into(),
+        image: gateway_spec(3128).image,
+        ports: vec![3128],
+        size: gateway_spec(3128).size(),
+        gateway_generation: 7,
+        ..Default::default()
+    };
+    let (gw, _) = h.m.record_admitted(req, Some(Role::Gateway)).await.unwrap();
+    assert_eq!(h.stored(&gw.snapshot().id).unwrap().gateway_generation, 7);
+}
+
+#[tokio::test]
+async fn a_put_whose_write_failed_is_answered_only_once_it_is_on_disk() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let gw =
+        h.m.put("a", Some(2))
+            .await
+            .unwrap()
+            .gateway
+            .unwrap()
+            .machine_id;
+    // The directory sync after the record's rename fails: the put is an error, and its retry
+    // (the same spec at the same generation) writes the record again and answers.
+    h.m.inner.store.fail_next_sync.store(true, Relaxed);
+    assert!(h.m.put("a", Some(3)).await.is_err());
+    h.m.put("a", Some(3)).await.unwrap();
+    assert_eq!(h.stored(&gw).unwrap().gateway_generation, 3);
+    assert!(!h.m.inner.store.fail_next_sync.load(Relaxed));
 }

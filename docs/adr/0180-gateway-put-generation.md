@@ -1,4 +1,4 @@
-# ADR 0180: A gateway put carries a generation, and an older one is refused
+# ADR 0180: A gateway put at a generation, and an older one is refused
 
 Date: 2026-12-18 · Status: accepted · Amends: [ADR 0016](0016-tenant-gateway.md) (the gateway `PUT`)
 
@@ -10,38 +10,38 @@ A control plane that serialises its writers with a lock in its own database cann
 
 ## Decision
 
-`GatewaySpec` gets an optional `generation`, a number above 0 the caller draws so a later write has a higher one. `GatewayView` returns the gateway's highest generation. Support is the status flag `gateway_generation_v1`.
+`PUT /v1/namespaces/{id}/gateway/at/{generation}` is the plain put at a generation, a number above 0 the caller draws so a later write has a higher one. `GatewayView.generation` returns the gateway's highest. Support is the status flag `gateway_generation_v1`, and the fleet serves the route at its own ingress and writes to a host by it.
+
+**A route, not a field** (as the conditional quota write, ADR 0161). A client reads a capability, then writes. A host rolled back in between ignores an unknown body field and writes unordered; it answers an unknown route and writes nothing. The fleet reads `gateway_generation_v1` from the pinned host's status first (409 `capability_unsupported`, nothing forwarded) and reads a bare 404 or 405 from the route as the same refusal; a JSON answer that is no API error, or a redirect, is 502 with the write unknown. Unlike a quota's, a gateway put at a generation may make the namespace, as the plain put does.
 
 Under the namespace's lock, when the put runs, against the gateway's stored generation `s` (0 when no put had one):
 
 | put | result |
 |---|---|
-| no gateway yet | made, with the generation |
+| no gateway yet | made; its first record carries the generation |
 | `generation < s` | 409 `conflict` `stale gateway generation`; nothing is touched, nothing restarts |
-| `generation == s`, same spec | the same write again: answered, nothing changes |
-| `generation == s`, another spec | 409 `conflict`: two writers drew the same number |
-| `generation > s`, same spec | the generation moves, durably; nothing restarts |
-| `generation > s`, another spec | replaced as before (a running gateway restarts), the generation moves in the same record |
-| no generation | unordered, as before; the stored generation stays |
+| `generation == s`, same spec | the same write again: its record is written again, then answered |
+| `generation == s`, another spec | 409 `conflict` `already holds another gateway spec`: two writers drew the same number |
+| `generation > s`, same spec | the generation moves; nothing restarts |
+| `generation > s`, another spec | replaced as before (a running gateway restarts), the generation in the same record |
+| plain put | unordered, as before; the stored generation stays |
 
-The generation is part of the gateway's record and survives a restart. A caller reads the generation back from the put's answer or `GET /v1/namespaces/{id}`, and a restart of the control plane's own session between put and read-back can reconcile without a second write.
+**What is on disk when it answers.** A new gateway's first record, written before the namespace's lock lets anything else in, already carries its generation, so no crash leaves its credentials at generation 0. A generation that moves alone is written like any change of the record: the record as it would be is written first and replaces the one in memory only when it is, under the same locks as every other writer of that record (the exit watcher, a start), so none can write an older copy over it. A put whose write failed is an error, not an answer; its retry (the same spec at the same generation) writes the record again before it answers, so an answer always means the generation is on disk. A read of the gateway between a failed put and its retry can show a generation not yet durable: the put's own answer, or the retry's, is what a caller trusts.
 
-**The caller's number must be monotonic across its writers, not only within one session.** A value a writer reads and increments inside the transaction its lock guards is lost with it when that session dies, and the next holder draws the same number. A sequence that is not rolled back is enough (a Postgres sequence is: `nextval` is not transactional).
-
-**A host without the flag ignores the field and writes unordered.** A caller must read the capability first, and the fleet enforces it: it refuses a put with a generation to a host that does not report `gateway_generation_v1`, 409 `capability_unsupported`, before forwarding. No new route: the field rides the existing body, like `policy` (ADR 0143), and the fleet's own status reports it.
+**The caller's number must be monotonic across its writers, not only within one session.** A value a writer reads and increments inside the transaction its lock guards is lost with it when that session dies, and the next holder draws the same number (the same-generation conflict above then refuses the second, which is the safe outcome, not a fix). A sequence that is not rolled back is enough (a Postgres sequence is: `nextval` is not transactional).
 
 ## What it does not do
 
 - It orders puts against puts. A `DELETE` of the gateway removes its generation with it, so a put that was cut before a delete and lands after it makes a new gateway. A caller that deletes holds its own exclusion across the delete, as before.
-- It does not order an unordered put. A writer that sends none (an older control plane during a rolling change) can still replace the spec and does not move the generation: a caller that needs the ordering must move every writer to it.
+- It does not order an unordered put. A writer that sends the plain put (an older control plane during a rolling change) can still replace the spec and does not move the generation: a caller that needs the ordering must move every writer to it.
 - It does not bind the generation to a credential: the host cannot tell which token a spec carries. The caller reads its generation back and compares it with its own.
+- A host rolled back after it took generations loses nothing it needs to refuse: the older daemon drops the unknown field from the record when it next writes it, so a later upgrade starts from generation 0. A caller treats a gateway with no generation after a roll as unordered.
 
 ## Consequences
 
 - A put the caller gave up on, cut early, and delivered late is refused when it is older than what the gateway holds.
-- No change for callers that send no generation.
-- A rolled-back host loses nothing it needs: an old daemon ignores the field in a record it does not read, and the record's generation is skipped when it is 0.
+- No change for callers that send the plain put.
 
 ## Tests
 
-`machine/tests/gateway_generation.rs`: a late older put refused with nothing touched; durable and read back; the same generation as a retry and as a conflict; a newer generation with the same spec moves only the generation; generation 0 refused and an unordered put keeping it; two puts racing end on the newer whichever arrives first. Fleet: the capability is required exactly when the body carries a generation.
+Daemon (`machine/tests/gateway_generation.rs`): a late older put refused with nothing touched; durable and read back; the same generation as a retry and as a conflict; a newer generation with the same spec moves only the generation; generation 0 and an unordered put; two puts racing end on the newer in either order; a new gateway's first record carries its generation; a put whose directory sync failed is answered by its retry only once written. Fleet (`tests/gateway_policy.rs`): the ordered put reaches a host only if its status says it and its route exists (a host rolled back between the two writes nothing), makes the first namespace, refuses a generation that is not a number above 0, and holds nothing after a refusal.

@@ -89,6 +89,10 @@ pub struct CreateMachineRequest {
     /// with (ADR 0143), set by `PUT /v1/namespaces/{id}/gateway` alone.
     #[serde(skip)]
     pub gateway_policy: Option<GatewayPolicyBinding>,
+    /// The daemon's own: the generation a gateway put gave the gateway it makes (ADR 0180), so
+    /// its first record carries it. Never read from or written to the wire.
+    #[serde(skip)]
+    pub gateway_generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

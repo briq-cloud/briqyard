@@ -192,11 +192,6 @@ pub(super) async fn forward_with(
             return refusal.into_response();
         }
     }
-    if needs.gateway_generation {
-        if let Err(refusal) = require_gateway_generation(st, host).await {
-            return refusal.into_response();
-        }
-    }
     if needs.policy_fork {
         if let Err(refusal) = require_policy_fork(st, host).await {
             return refusal.into_response();
@@ -315,25 +310,32 @@ pub(super) fn answer_bound(
 }
 
 /// What a namespace PUT sends the host: the caller's bytes as they came (a gateway's, read by
-/// `forward` for the fields that need a capability), or the body of a conditional quota write,
-/// which the host validates and which meets none of that sniffing.
+/// `forward` for the fields that need a capability), or the body of a conditional write (a
+/// quota at its version, ADR 0161, a gateway at its generation, ADR 0180), which the host
+/// validates and which meets none of that sniffing.
 pub(super) enum Outgoing {
     Raw(Bytes),
     QuotaAt(u64, Bytes),
+    GatewayAt(u64, Bytes),
 }
 
-/// A conditional quota `PUT` to a host (ADR 0161): the caller's body as it came, as JSON, to the
-/// route of its version, after the host's own word that it takes versions.
-pub(super) async fn forward_quota_at(
+/// A conditional `PUT` to a host: the caller's body as it came, as JSON, to the route that
+/// carries its version or generation, after the host's own word that it serves that route.
+pub(super) async fn forward_conditional(
     st: &AppState,
     host: &HostRec,
     path: &str,
     body: Bytes,
+    gateway: bool,
 ) -> Response {
     if let Some(refused) = down(host) {
         return refused;
     }
-    if let Err(refusal) = require_quota_version(st, host).await {
+    let capable = match gateway {
+        true => require_gateway_generation(st, host).await,
+        false => require_quota_version(st, host).await,
+    };
+    if let Err(refusal) = capable {
         return refusal.into_response();
     }
     let client = st.client_without_redirects(host);

@@ -219,8 +219,10 @@ pub(super) async fn put_on_namespace(
     };
     let at = match &body {
         Outgoing::QuotaAt(version, _) => Some(*version),
+        Outgoing::GatewayAt(generation, _) => Some(*generation),
         Outgoing::Raw(_) => None,
     };
+    let gateway_at = matches!(body, Outgoing::GatewayAt(..));
     let (host, first, hold, version) = {
         let mut reg = st.reg.lock().unwrap();
         if crate::create_replay::relocation_unresolved(
@@ -247,8 +249,9 @@ pub(super) async fn put_on_namespace(
             None => None,
         };
         let first = !reg.namespaces.contains_key(id);
-        // A write on a version is to a namespace that has one: never placed, so never made.
-        if first && at.is_some() {
+        // A write on a version is to a namespace that has one: never placed, so never made. A
+        // gateway at a generation makes the namespace as a plain put does.
+        if first && at.is_some() && !gateway_at {
             return Err(err(
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -303,22 +306,29 @@ pub(super) async fn put_on_namespace(
     };
     st.save().await.map_err(registry_error)?;
     let path = match at {
+        Some(at) if gateway_at => format!("/v1/namespaces/{id}/gateway/at/{at}"),
         Some(version) => format!("/v1/namespaces/{id}/quota/at/{version}"),
         None => format!("/v1/namespaces/{id}/{what}"),
     };
     let resp = match body {
         Outgoing::Raw(body) => forward(st, &host, Method::PUT, &path, headers, body).await,
-        Outgoing::QuotaAt(_, body) => forward_quota_at(st, &host, &path, body).await,
+        Outgoing::QuotaAt(_, body) | Outgoing::GatewayAt(_, body) => {
+            forward_conditional(st, &host, &path, body, gateway_at).await
+        }
     };
     let (parts, data) = read(resp).await;
     if at.is_some() {
+        let (noun, capability) = match gateway_at {
+            true => ("gateway put", "ordered gateway puts"),
+            false => ("quota write", "conditional quota writes (If-Match)"),
+        };
         if parts.status.is_redirection() {
             drop(hold);
             return Err(err(
                 StatusCode::BAD_GATEWAY,
                 "host_unreachable",
                 format!(
-                    "host {} redirected the quota write, which is not followed; nothing is known of the write, read the quota and retry",
+                    "host {} redirected the {noun}, which is not followed; nothing is known of the write, read it back and retry",
                     host.id
                 ),
             ));
@@ -330,10 +340,7 @@ pub(super) async fn put_on_namespace(
                 return Err(err(
                     StatusCode::CONFLICT,
                     "capability_unsupported",
-                    format!(
-                        "host {} does not support conditional quota writes (If-Match)",
-                        host.id
-                    ),
+                    format!("host {} does not support {capability}", host.id),
                 ));
             }
             QuotaRoute::Unclear => {
@@ -342,7 +349,7 @@ pub(super) async fn put_on_namespace(
                     StatusCode::BAD_GATEWAY,
                     "host_unreachable",
                     format!(
-                        "host {}: an answer to the quota write that is no answer of the API; nothing is known of the write, read the quota and retry",
+                        "host {}: an answer to the {noun} that is no answer of the API; nothing is known of the write, read it back and retry",
                         host.id
                     ),
                 ));
@@ -372,6 +379,42 @@ pub(super) async fn set_gateway(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refusal> {
+    put_gateway(&st, &id, &q, &headers, body, None).await
+}
+
+/// Puts a namespace's gateway at a generation, the generation in the path (ADR 0180): the form a
+/// client is safe to send to a host that may be rolled back, which answers an unknown route and
+/// writes nothing where it would ignore a field. The host refuses a generation behind the
+/// gateway's, however late the put arrives.
+pub(super) async fn set_gateway_at(
+    State(st): S,
+    Path((id, generation)): Path<(String, String)>,
+    Query(q): Query<PlaceQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Refusal> {
+    let at = generation
+        .parse::<u64>()
+        .ok()
+        .filter(|generation| *generation > 0)
+        .ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                format!("generation {generation:?}: want a number above 0"),
+            )
+        })?;
+    put_gateway(&st, &id, &q, &headers, body, Some(at)).await
+}
+
+async fn put_gateway(
+    st: &AppState,
+    id: &str,
+    q: &PlaceQuery,
+    headers: &HeaderMap,
+    body: Bytes,
+    at: Option<u64>,
+) -> Result<Response, Refusal> {
     let spec = crate::forward::request_body::gateway(&body)?;
     spec.size()
         .check()
@@ -400,24 +443,18 @@ pub(super) async fn set_gateway(
             )
         })?;
         source_host_ready(&host)?;
-        crate::forward::require_policy_fork(&st, &host).await?;
+        crate::forward::require_policy_fork(st, &host).await?;
     }
     let need = (
         spec.size().memory_mb,
         disk_need(spec.volume_gb),
         spec.size().cpu_millis(),
     );
-    put_on_namespace(
-        &st,
-        &id,
-        "gateway",
-        &q,
-        Some(&spec),
-        need,
-        &headers,
-        Outgoing::Raw(body),
-    )
-    .await
+    let body = match at {
+        Some(at) => Outgoing::GatewayAt(at, body),
+        None => Outgoing::Raw(body),
+    };
+    put_on_namespace(st, id, "gateway", q, Some(&spec), need, headers, body).await
 }
 
 /// The loaded-policy readback of a namespace's gateway, asked of the namespace's pinned host
