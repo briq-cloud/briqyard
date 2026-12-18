@@ -20,7 +20,7 @@ fi
 cat > /etc/systemd/system/repro.service <<UNIT
 [Unit]
 Description=zvol rehearsal
-After=multi-user.target
+After=network-online.target
 [Service]
 Type=simple
 Environment=DURATION=$(cat /etc/repro-duration)
