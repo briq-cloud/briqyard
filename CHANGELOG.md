@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.2.32 — 2026-12-19
+
+### Upgrade notes
+
+- **Ordered gateway puts (#354, ADR 0180).** Daemons and the fleet serve `PUT /v1/namespaces/{id}/gateway/at/{generation}` and report `gateway_generation_v1` in their status; `GatewayView` gains `generation`. No client sends it yet, so rolling a host or the fleet changes nothing until a caller does. The fleet writes to a host by this route only after reading the flag from that host, in any rolling order.
+  - A gateway's machine record gains `gateway_generation`, written only once an ordered put was made. v0.2.31 ignores the field and keeps it when it rewrites the record, so a rollback needs no fold. But a v0.2.31 plain put changes the spec without moving the generation, so after a rollback the number no longer says which credentials run: a caller compares the credentials it reads, not the number.
+  - An ordered put is to a namespace that exists (404 otherwise); the first put of a namespace is the plain one.
+- **TAPs are made for the machine's jail uid (#356, ADR 0182).** The daemon's TAPs had no owner, which kernels with the fix of CVE-2026-99281 (`tun: Require CAP_NET_ADMIN to attach to an ownerless device`) refuse to a jailed Firecracker (it runs as the machine's own uid, without capabilities): on such a host a jailed machine did not start. A jailed machine's TAP is now created `user <uid> group <gid>` of its jail, at each boot, so a TAP an older daemon made is replaced at the machine's next start. An unjailed machine's TAP is as before. No config field, no capability, nothing granted to the jail.
+  - An ordinary running machine keeps the TAP it attached to across the hand-over. An assigned run's recovery and adoption already replace its TAP before adopting the live VM (default-off unbound path); that is not changed here.
+  - A rollback to v0.2.31 makes ownerless TAPs again, which is fine on a host that has not taken the kernel fix. v0.2.31 cannot start a jailed machine on such a kernel: roll a patched-kernel host forward, not back, and do not take the kernel fix on a host that must stay on v0.2.31.
+  - The `native-upgrade` test installs the previous release first and creates jailed machines on it, so on a runner image with the kernel fix (ubuntu-26.04, 7.0.0-1024-azure) it cannot pass until a release with this fix is the previous one. It passes on ubuntu-24.04 (v0.2.31 to 26311a4, API down 4.07 s), and this release's own gate runs there for that reason (#357); the override is to be removed once this release is the previous one.
+- **Refused seed creates (#353, ADR 0181).** Fleet only, no daemon change, no config field, no capability. A sandbox route gains a `refused` flag in the registry. An older fleet reads such a route as unresolved and fences as before, never less. A host's capacity or validation refusal of a seed create, followed by its own lookup missing the request, now settles the route instead of fencing the namespace and the host for good.
+  - Routes already stuck before this release are not repaired: they lost the answer that settles them. They stay fenced until an explicit operator reconciliation (ADR 0076).
+- **The init is unchanged by this release.** An x86_64 musl build of v0.2.31 and of this candidate gives the same digest, `82592dc1…26d3`. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.31 `SHA256SUMS`: they are expected to match, so seeds are not sealed again (ADR 0101).
+- The entries for #348, #349 and #352 are described by their own PRs and ADRs 0178 and 0179.
+
+### Features
+
+- a confirmed Invalidate retires its installation's ownership and discovery intents (ADR 0178) (#349) ([b77e86ed](https://github.com/briq-cloud/briqyard/commit/b77e86ed2d61bf81a4aef0a4cf4d3ff5224c8b40))
+
+- kernel_fault host condition from the kernel's taint flags (ADR 0179) (#352) ([01c75691](https://github.com/briq-cloud/briqyard/commit/01c756916f052270412a2ca291fe7ba59e3ab602))
+
+- refuse a gateway put at a generation behind the gateway's (SYL-824) (#354) ([26311a46](https://github.com/briq-cloud/briqyard/commit/26311a46590c8d0af712a51710a237906b76510c))
+
+
+### Fixes
+
+- make a machine's TAP for the uid its Firecracker runs as (ADR 0182) (#356) ([976c0e04](https://github.com/briq-cloud/briqyard/commit/976c0e0408ef41f6b89e22a227b6b9c633118ff5))
+
+- unlock a journal's writer lock when it is dropped (#348) ([b19821ad](https://github.com/briq-cloud/briqyard/commit/b19821adcb70df2667b365ab1753a4c17588f441))
+
+- a host's refusal settles its forwarded seed create route (SYL-847) (#353) ([546df9af](https://github.com/briq-cloud/briqyard/commit/546df9af629e53f1eecb128e6a05ab08afd937f6))
+
+### Maintenance
+
+- run the release upgrade gate on ubuntu-24.04 for v0.2.32 (#357) ([dd989c3e](https://github.com/briq-cloud/briqyard/commit/dd989c3e5b437f879eca1261cf7dce52415cc5ee))
+
 ## 0.2.31 — 2026-12-17
 
 ### Upgrade notes
