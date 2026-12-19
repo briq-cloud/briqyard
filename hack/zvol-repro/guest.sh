@@ -63,8 +63,9 @@ worker() {
   done
 }
 
-for w in $(seq 1 "$WORKERS"); do worker "$w" & done
-wait
+pids=
+for w in $(seq 1 "$WORKERS"); do worker "$w" & pids="$pids $!"; done
+wait $pids
 echo "REPRO-RESULT tainted=$(cat /proc/sys/kernel/tainted) elapsed_s=$(( $(date +%s) - START )) cycles=$(grep -c 'cycle .* done' /var/log/repro.log)"
 echo "--- D-state:"; ps -eo pid,stat,wchan:30,comm | awk '$2 ~ /^D/' | head -20
 echo "--- dmesg:"; dmesg | grep -n -i -E "oops|BUG:|general protection|hung task|blocked for more|Call Trace|zvol|zio_" | head -60
