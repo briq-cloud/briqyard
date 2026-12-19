@@ -103,6 +103,8 @@ pub(super) struct Mock {
     pub(super) network_arrived: std::sync::atomic::AtomicUsize,
     pub(super) cleared_ips: Mutex<Vec<String>>,
     pub(super) attachments: Mutex<HashMap<String, Attachment>>,
+    /// Who each machine's TAP was made for, as the last quarantine or attach said.
+    pub(super) tap_owners: Mutex<HashMap<String, Option<netw::TapOwner>>>,
     pub(super) egress_counters: Mutex<BTreeMap<u32, (u64, u64)>>,
     pub(super) refuse_detach: AtomicBool,
     /// No guest port accepts: `wait_port` answers only at its deadline.
@@ -225,6 +227,7 @@ impl Mock {
             network_arrived: std::sync::atomic::AtomicUsize::new(0),
             cleared_ips: Mutex::new(Vec::new()),
             attachments: Mutex::new(HashMap::new()),
+            tap_owners: Mutex::new(HashMap::new()),
             egress_counters: Default::default(),
             refuse_detach: AtomicBool::new(false),
             silent_ports: AtomicBool::new(false),
@@ -1015,8 +1018,12 @@ impl Mock {
 
 #[async_trait::async_trait]
 impl host::Net for Mock {
-    async fn quarantine(&self, machine: &str) -> Result<String> {
+    async fn quarantine(&self, machine: &str, owner: Option<netw::TapOwner>) -> Result<String> {
         self.record(format!("quarantine {machine}"));
+        self.tap_owners
+            .lock()
+            .unwrap()
+            .insert(machine.into(), owner);
         Ok(netw::tap_name(machine))
     }
     async fn activate_quarantined(
@@ -1070,7 +1077,12 @@ impl host::Net for Mock {
         new: Option<&nft::Policy>,
         new_owner: bool,
         egress_tag: Option<u32>,
+        tap_owner: Option<netw::TapOwner>,
     ) -> Result<String> {
+        self.tap_owners
+            .lock()
+            .unwrap()
+            .insert(machine.into(), tap_owner);
         let tap = self.ensure_tap(machine, bridge, ip).await?;
         self.attachments.lock().unwrap().remove(machine);
         if let Some(old) = old {

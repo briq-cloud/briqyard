@@ -13,7 +13,10 @@ impl Manager {
         *entry.live.lock().unwrap() = None;
         let record = entry.snapshot();
         self.unplug(&record.id, &record.ip).await?;
-        self.inner.net.quarantine(&record.id).await?;
+        self.inner
+            .net
+            .quarantine(&record.id, self.tap_owner(&record))
+            .await?;
         anyhow::ensure!(
             self.inner
                 .store

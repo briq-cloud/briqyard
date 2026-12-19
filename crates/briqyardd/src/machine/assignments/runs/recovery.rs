@@ -255,7 +255,10 @@ impl Manager {
             // This startup fence precedes forwarding/rules. Historical observation and
             // unresolved consumption both remain unpublished until actual live proof.
             self.unplug(&current.machine, &current.target.ip).await?;
-            self.inner.net.quarantine(&current.machine).await?;
+            self.inner
+                .net
+                .quarantine(&current.machine, self.tap_owner(&current.target))
+                .await?;
         }
         Ok(())
     }

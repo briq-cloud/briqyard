@@ -548,6 +548,7 @@ impl Manager {
                 new.as_ref().map(|(_, p)| p),
                 r.boots == 0,
                 tag,
+                self.tap_owner(r),
             )
             .await;
         if result.is_ok() {

@@ -155,7 +155,11 @@ impl Manager {
         if let Err(error) = result {
             entry.identity_trusted.store(false, Relaxed);
             let _ = self.unplug(&current.machine, &current.target.ip).await;
-            let _ = self.inner.net.quarantine(&current.machine).await;
+            let _ = self
+                .inner
+                .net
+                .quarantine(&current.machine, self.tap_owner(&current.target))
+                .await;
             if let Some(namespace) = self.namespace_of(&current.target.namespace) {
                 self.refresh_dns(&namespace);
             }

@@ -248,7 +248,10 @@ impl Manager {
         // so until a readback of the process this boot makes (ADR 0143).
         self.close_gateway_gate(e).await.map_err(fail)?;
         let tap = if quarantined {
-            self.inner.net.quarantine(&rec.id).await
+            self.inner
+                .net
+                .quarantine(&rec.id, self.tap_owner(&rec))
+                .await
         } else {
             self.attach_network(&rec, &t, policy).await
         }
@@ -653,6 +656,16 @@ impl Manager {
             cpu_millis: rec.size.cpu_millis(),
             // Guest memory, plus what Firecracker itself needs around it.
             memory_mb: api::vmm_memory_mb(rec.size.memory_mb).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Who may attach to the machine's TAP: the uid and gid of its jail, none when it runs
+    /// unjailed. A TAP without an owner is refused to the jailed Firecracker on a kernel that
+    /// requires `CAP_NET_ADMIN` for an ownerless device.
+    pub(super) fn tap_owner(&self, rec: &Record) -> Option<netw::TapOwner> {
+        self.jail_for(rec).map(|j| netw::TapOwner {
+            uid: j.uid,
+            gid: j.gid,
         })
     }
 
