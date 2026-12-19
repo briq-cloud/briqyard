@@ -123,6 +123,16 @@ pub fn bridge_name(index: u32) -> String {
 /// The prefix of every TAP the daemon makes: no other link on the host starts with it.
 pub const TAP_PREFIX: &str = "bt";
 
+/// Who may attach to a machine's TAP: the uid and gid its jailed Firecracker runs as. A TAP made
+/// without an owner can be attached only with `CAP_NET_ADMIN`, which a kernel with the fix of
+/// CVE-2026-99281 requires (`tun: Require CAP_NET_ADMIN to attach to an ownerless device`), and
+/// the jailed process has dropped it. No owner: Firecracker runs as the daemon's user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TapOwner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// The TAP of a machine: "bt" + the 12 hex digits of its id (14 characters, under IFNAMSIZ).
 pub fn tap_name(machine_id: &str) -> String {
     let hex = machine_id.strip_prefix("m_").unwrap_or(machine_id);

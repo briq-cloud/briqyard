@@ -385,7 +385,10 @@ impl Manager {
             update_sha256: update.as_ref().map(UpdateIntent::digest).transpose()?,
         }));
         self.unplug(&current.machine, &current.target.ip).await?;
-        self.inner.net.quarantine(&current.machine).await?;
+        self.inner
+            .net
+            .quarantine(&current.machine, self.tap_owner(&current.target))
+            .await?;
         self.persist_run_transition(entry, prior, &current)?;
         *entry.live.lock().unwrap() = None;
         Ok(current.reference)
