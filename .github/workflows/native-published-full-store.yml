@@ -14,7 +14,7 @@ concurrency:
 jobs:
   qualify:
     if: github.repository == 'briq-cloud/briqyard' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && inputs.expected_sha == github.sha
-    runs-on: ubuntu-24.04
+    runs-on: [ci-router, 4cpu, kvm, systemd]
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

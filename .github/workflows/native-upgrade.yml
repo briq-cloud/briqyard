@@ -19,11 +19,6 @@ on:
         description: Successful release run whose existing dist-x86_64 artifacts to qualify (must match ref)
         required: false
         type: string
-      runner:
-        description: Runner label (ubuntu-26.04 or ubuntu-24.04)
-        required: false
-        default: ubuntu-26.04
-        type: string
   workflow_call:
     inputs:
       previous:
@@ -43,8 +38,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   upgrade:
-    # Staging and production hosts run Ubuntu 26.04 (ADR 0107).
-    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
+    # Staging and production hosts run Ubuntu 26.04 (ADR 0107): the step below records the runner's.
+    runs-on: [ci-router, 4cpu, nested-kvm, tun, systemd, memory-16gib, free-disk-30gib]
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   rehearsal:
-    runs-on: ubuntu-24.04
+    runs-on: [ci-router, 4cpu, nested-kvm, tun, systemd, memory-16gib, free-disk-30gib]
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
