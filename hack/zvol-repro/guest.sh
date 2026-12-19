@@ -11,14 +11,9 @@ echo "REPRO-START kernel=$(uname -r) zfs_module=$(cat /sys/module/zfs/version 2>
 modprobe zfs
 echo "$(cat /etc/repro-blkmq 2>/dev/null || echo 0)" > /sys/module/zfs/parameters/zvol_use_blk_mq
 echo "zvol_use_blk_mq=$(cat /sys/module/zfs/parameters/zvol_use_blk_mq)"
-lsblk -o NAME,SIZE,SERIAL,TYPE; ls -l /dev/disk/by-id | grep -a virtio
-if ! timeout 120 zpool create -f -o ashift=12 -o autotrim=on -O compression=lz4 -O mountpoint=none byard mirror /dev/disk/by-id/virtio-zd1 /dev/disk/by-id/virtio-zd2; then
-  echo "BLOCK-DISK POOL FAILED rc=$?"; ps -eo pid,stat,wchan:30,comm | grep -a -E "zpool|udev" ; dmesg | tail -30
-  pkill -9 zpool; sleep 2
-  zpool destroy -f byard 2>/dev/null
-  truncate -s 12G /var/lib/pool1.img /var/lib/pool2.img
-  zpool create -f -o ashift=12 -O compression=lz4 -O mountpoint=none byard mirror /var/lib/pool1.img /var/lib/pool2.img
-fi
+df -h /var/lib | tail -1
+truncate -s 20G /var/lib/pool1.img /var/lib/pool2.img
+zpool create -f -o ashift=12 -O compression=lz4 -O mountpoint=none byard mirror /var/lib/pool1.img /var/lib/pool2.img
 zpool status byard
 zfs create byard/m
 zfs create -V 2G -b 16K -o compression=lz4 byard/base
@@ -49,11 +44,11 @@ worker() {
     zfs clone byard/base@base "byard/m/$id/root" || { echo "clone failed $id"; }
     dd=$(waitdev "byard/m/$id/data") || { echo "no data dev $id"; continue; }
     rd=$(waitdev "byard/m/$id/root") || rd=
-    fio --name=data --filename="$dd" --rw=randwrite --bs=16k --ioengine=psync --direct=0 --fsync=64 --size=8g --time_based --runtime=30 --numjobs=2 --group_reporting >/dev/null 2>&1 &
+    fio --name=data --filename="$dd" --rw=randwrite --bs=16k --ioengine=psync --direct=0 --fsync=64 --size=512m --time_based --runtime=30 --numjobs=2 --group_reporting >/dev/null 2>&1 &
     p1=$!
     p2=
     if [ -n "$rd" ]; then
-      fio --name=root --filename="$rd" --rw=randwrite --bs=4k --ioengine=psync --direct=0 --fsync=16 --size=1g --time_based --runtime=30 --group_reporting >/dev/null 2>&1 &
+      fio --name=root --filename="$rd" --rw=randwrite --bs=4k --ioengine=psync --direct=0 --fsync=16 --size=256m --time_based --runtime=30 --group_reporting >/dev/null 2>&1 &
       p2=$!
     fi
     ( while :; do blkdiscard -o $(( (RANDOM % 1000) * 4194304 )) -l 33554432 "$dd" 2>/dev/null; sleep 0.2; done ) &

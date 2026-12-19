@@ -32,7 +32,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/vm" && cd "$RUNNER_TEMP/vm"
           curl -fsSLo base.img https://cloud-images.ubuntu.com/resolute/current/resolute-server-cloudimg-amd64.img
           qemu-img create -f qcow2 -F qcow2 -b base.img vm.qcow2 30G
-          truncate -s 40G d1.raw d2.raw
           cat > user-data <<UD
           #cloud-config
           ssh_pwauth: false
@@ -61,8 +60,6 @@ jobs:
             -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
             -drive if=pflash,format=raw,file=vars.fd \
             -drive file=vm.qcow2,if=virtio -drive file=seed.img,if=virtio,format=raw \
-            -drive file=d1.raw,format=raw,if=none,id=d1,discard=unmap -device virtio-blk-pci,drive=d1,serial=zd1 \
-            -drive file=d2.raw,format=raw,if=none,id=d2,discard=unmap -device virtio-blk-pci,drive=d2,serial=zd2 \
             -netdev user,id=n0 -device virtio-net-pci,netdev=n0 > serial.log 2>&1 &) 
           echo started
       - name: Wait for the rehearsal
