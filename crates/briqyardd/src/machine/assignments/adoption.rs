@@ -34,7 +34,12 @@ impl Manager {
         *entry.live.lock().unwrap() = None;
         let result = self.adopt_assigned_quarantined(entry).await;
         if let Err(error) = result {
-            let _ = self.inner.net.quarantine(&entry.snapshot().id).await;
+            let record = entry.snapshot();
+            let _ = self
+                .inner
+                .net
+                .quarantine(&record.id, self.tap_owner(&record))
+                .await;
             tracing::warn!(machine = entry.snapshot().id, %error, "assigned adoption withheld; full reservation and backing retained");
             return false;
         }
@@ -43,7 +48,10 @@ impl Manager {
 
     async fn adopt_assigned_quarantined(&self, entry: &Arc<Entry>) -> Result<()> {
         let record = entry.snapshot();
-        self.inner.net.quarantine(&record.id).await?;
+        self.inner
+            .net
+            .quarantine(&record.id, self.tap_owner(&record))
+            .await?;
         let mut origin = self.settled_assigned_origin(&record)?;
         anyhow::ensure!(
             matches!(record.state.as_str(), state::STARTING | state::RUNNING)
@@ -171,7 +179,11 @@ impl Manager {
             if let Err(error) = self.save_execution_publication(entry) {
                 entry.identity_trusted.store(false, Relaxed);
                 *entry.live.lock().unwrap() = None;
-                let _ = self.inner.net.quarantine(&record.id).await;
+                let _ = self
+                    .inner
+                    .net
+                    .quarantine(&record.id, self.tap_owner(&record))
+                    .await;
                 return Err(error);
             }
             let (_, _, generation) = self.reset_probes(entry);

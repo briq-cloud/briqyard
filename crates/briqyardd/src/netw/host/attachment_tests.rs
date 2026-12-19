@@ -98,6 +98,7 @@ async fn retry_after_link_up_child() {
             None,
             Some(&opted),
             true,
+            None,
             None
         )
         .await
@@ -120,6 +121,7 @@ async fn retry_after_link_up_child() {
         None,
         Some(&strict),
         true,
+        None,
         None,
     )
     .await
