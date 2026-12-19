@@ -1,7 +1,7 @@
 # 0076: Operator-produced pristine sandbox seeds
 
 Date: 2026-11-01
-Status: implementation candidate; native qualification required before enablement
+Status: implementation candidate; native qualification required before enablement · Amended by [ADR 0181](0181-refused-seed-routes-are-settled.md) (a host's refusal settles its route)
 
 Ordinary create can select `sandbox_seed` with an immutable source machine, snapshot,
 generation and request ID. It is exclusive with fork, restore and template building.

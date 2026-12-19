@@ -773,7 +773,7 @@ impl Registry {
                     .any(|a| a.namespace == *t && a.pending())
                 || routes
                     .values()
-                    .any(|route| route.namespace == *t && !route.accepted)
+                    .any(|route| route.namespace == *t && route.unresolved())
                 || *host != id
                 || h.namespaces.contains(t)
                 || pinned_at
@@ -831,7 +831,7 @@ impl Registry {
             .chain(
                 self.sandbox_requests
                     .values()
-                    .filter(|r| !r.accepted)
+                    .filter(|r| r.unresolved())
                     .map(|r| r.namespace.as_str()),
             )
             .collect();

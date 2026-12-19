@@ -631,6 +631,7 @@ async fn retirement_checks_the_registry_fences_even_when_the_host_reports_empty(
                             host: "h_a".into(),
                             create_sha256: "test".into(),
                             accepted: false,
+                            refused: false,
                             settled_at: None,
                         },
                     );

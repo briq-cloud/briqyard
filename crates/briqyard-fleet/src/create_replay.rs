@@ -11,10 +11,20 @@ pub(super) struct SandboxRoute {
     /// Missing state is conservatively unresolved, including after upgrade/restart.
     #[serde(default)]
     pub accepted: bool,
-    /// When acceptance was recorded; the replay window (ADR 0119) counts from here. Absent in a
-    /// route accepted before it was kept.
+    /// The host answered that it recorded nothing for this request (ADR 0181). The route is
+    /// settled, never accepted: it fences nothing, and the request id is not dispatched again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+    /// When acceptance or refusal was recorded; the replay window (ADR 0119) counts from here.
+    /// Absent in a route accepted before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+impl SandboxRoute {
+    /// Neither accepted nor refused: the fleet cannot tell what the host holds for it.
+    pub(super) fn unresolved(&self) -> bool {
+        !self.accepted && !self.refused
+    }
 }
 pub(super) fn key(namespace: &str, request_id: &str) -> String {
     serde_json::to_string(&(namespace, request_id)).expect("tuple serializes")
@@ -33,6 +43,7 @@ pub(super) fn request_route(
             .clone(),
         host,
         accepted: false,
+        refused: false,
         settled_at: None,
         create_sha256: format!(
             "{:x}",
@@ -95,17 +106,55 @@ pub(super) fn accept_route(reg: &mut Registry, route: &SandboxRoute) {
                 stored.settled_at = Some(chrono::Utc::now());
             }
             stored.accepted = true;
+            stored.refused = false;
         }
     }
 }
-/// Forgets the routes of requests accepted longer ago than `window` (ADR 0119). A route not yet
-/// accepted is never forgotten: it fences its namespace and host until an operator reconciles it
-/// (ADR 0076). One accepted before the time was kept has no age: it goes when its namespace is
-/// no longer pinned, else it starts its window now.
+/// Whether the host's answer to a forwarded seed create certifies it recorded nothing for the
+/// request (ADR 0181): `capacity` (a 503, which the daemon answers before it records the machine), or
+/// an authentication, validation or policy refusal (400, 401, 403, 415 or 422). Any other
+/// answer (a 5xx, a 409, a transport error) may follow a record.
+pub(super) fn certifies_nothing_recorded(status: StatusCode, answer: &[u8]) -> bool {
+    matches!(status.as_u16(), 400 | 401 | 403 | 415 | 422)
+        || (status == StatusCode::SERVICE_UNAVAILABLE && error_code(answer) == "capacity")
+}
+
+/// The whole follow-up lookup of a refusal, its body included: a host that cannot answer in this
+/// time settles nothing, and the route stays unresolved.
+const PROOF_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The host refused the request and recorded nothing: its route is settled, so it no longer
+/// fences its namespace or host. A route already settled stays as it is.
+pub(super) fn refuse_route(reg: &mut Registry, route: &SandboxRoute) {
+    if let Some(stored) = reg
+        .sandbox_requests
+        .get_mut(&key(&route.namespace, &route.request_id))
+    {
+        if stored.host == route.host
+            && stored.create_sha256 == route.create_sha256
+            && stored.unresolved()
+        {
+            stored.refused = true;
+            stored.settled_at = Some(chrono::Utc::now());
+        }
+    }
+}
+/// The route stopped protecting the namespace's pin when it settled: the pin is as fresh as a
+/// placement's (ADR 0181), so a report that does not list a network the host made before it
+/// refused cannot drop it for ten minutes, by when the host's own list is the truth.
+pub(super) fn refresh_pin(reg: &mut Registry, route: &SandboxRoute) {
+    if reg.namespaces.get(&route.namespace) == Some(&route.host) {
+        reg.pinned_at
+            .insert(route.namespace.clone(), chrono::Utc::now());
+    }
+}
+/// Forgets the routes of requests settled longer ago than `window` (ADR 0119). A route not yet
+/// settled is never forgotten: it fences its namespace and host until the host's answer settles
+/// it or an operator reconciles it (ADR 0076, 0181). One accepted before the time was kept has
+/// no age: it goes when its namespace is no longer pinned, else it starts its window now.
 pub(super) fn prune(reg: &mut Registry, now: chrono::DateTime<chrono::Utc>, window: Duration) {
     let pinned = &reg.namespaces;
     reg.sandbox_requests.retain(|_, route| {
-        if !route.accepted {
+        if route.unresolved() {
             return true;
         }
         match route.settled_at {
@@ -128,7 +177,7 @@ pub(super) fn namespace_unresolved(reg: &Registry, namespace: &str) -> bool {
         || reg
             .sandbox_requests
             .values()
-            .any(|route| route.namespace == namespace && !route.accepted)
+            .any(|route| route.namespace == namespace && route.unresolved())
 }
 pub(super) fn host_unresolved(reg: &Registry, host: &str) -> bool {
     reg.hosts
@@ -147,7 +196,7 @@ pub(super) fn host_unresolved(reg: &Registry, host: &str) -> bool {
         || reg
             .sandbox_requests
             .values()
-            .any(|route| route.host == host && !route.accepted)
+            .any(|route| route.host == host && route.unresolved())
 }
 pub(super) fn relocation_unresolved(reg: &Registry, namespace: &str, host: Option<&str>) -> bool {
     crate::enrollment_dispatch::unresolved_namespace(reg, namespace, host)
@@ -160,15 +209,16 @@ pub(super) fn relocation_unresolved(reg: &Registry, namespace: &str, host: Optio
             .values()
             .any(|a| a.namespace == namespace && a.pending() && a.host.as_deref() != host)
         || reg.sandbox_requests.values().any(|route| {
-            route.namespace == namespace && !route.accepted && Some(route.host.as_str()) != host
+            route.namespace == namespace && route.unresolved() && Some(route.host.as_str()) != host
         })
 }
-pub(super) async fn sandbox_lookup(
+/// The route's host's authenticated answer to a lookup of its request.
+async fn ask_host(
     st: &Arc<AppState>,
-    req: &api::CreateMachineRequest,
+    route: &SandboxRoute,
     headers: &HeaderMap,
-    route: SandboxRoute,
-) -> Result<Response, Refusal> {
+    proof: bool,
+) -> Result<(HostRec, Response), Refusal> {
     let host = st
         .reg
         .lock()
@@ -188,15 +238,39 @@ pub(super) async fn sandbox_lookup(
         request_id: route.request_id.clone(),
         create_sha256: route.create_sha256.clone(),
     };
-    let response = forward(
-        st,
-        &host,
-        Method::POST,
-        "/v1/sandbox-requests/lookup",
-        headers,
-        Bytes::from(serde_json::to_vec(&query).expect("lookup serializes")),
-    )
-    .await;
+    let mut headers = headers.clone();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let body = Bytes::from(serde_json::to_vec(&query).expect("lookup serializes"));
+    let path = "/v1/sandbox-requests/lookup";
+    let response = if proof {
+        forward_direct(
+            st,
+            &host,
+            Method::POST,
+            path,
+            &headers,
+            body,
+            Call {
+                needs: None,
+                direct: Some(PROOF_LIMIT),
+            },
+        )
+        .await
+    } else {
+        forward(st, &host, Method::POST, path, &headers, body).await
+    };
+    Ok((host, response))
+}
+pub(super) async fn sandbox_lookup(
+    st: &Arc<AppState>,
+    req: &api::CreateMachineRequest,
+    headers: &HeaderMap,
+    route: SandboxRoute,
+) -> Result<Response, Refusal> {
+    let (host, response) = ask_host(st, &route, headers, false).await?;
     let (parts, data) = read(response).await;
     if parts.status == StatusCode::OK {
         let machine: api::Machine = serde_json::from_slice(&data).map_err(|_| {
@@ -225,6 +299,13 @@ pub(super) async fn sandbox_lookup(
         return Ok(Response::from_parts(parts, Body::from(data)));
     }
     if parts.status == StatusCode::NOT_FOUND && error_code(&data) == "sandbox_request_unknown" {
+        if route.refused {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "conflict",
+                "sandbox request was refused by its host, which recorded nothing; use a new request id",
+            ));
+        }
         return Err(err(StatusCode::CONFLICT, "conflict", "sandbox dispatch intent is consumed but acceptance is unconfirmed; request cannot be dispatched again"));
     }
     Err(err(
@@ -232,4 +313,21 @@ pub(super) async fn sandbox_lookup(
         "host_unreachable",
         "sandbox receipt lookup is unconfirmed; create was not forwarded",
     ))
+}
+
+/// The host's authoritative miss for a request it has just refused: nothing was recorded for it,
+/// and the create that answered is over, so nothing can record it later. Any other answer, or none,
+/// leaves the route unresolved. The refusal's status alone is not this proof: a daemon can answer
+/// 403 or 400 after it durably took the request (a warm assignment whose quota was lowered, or whose
+/// network target went, while it committed).
+pub(super) async fn host_recorded_nothing(
+    st: &Arc<AppState>,
+    route: &SandboxRoute,
+    headers: &HeaderMap,
+) -> bool {
+    let Ok((_, response)) = ask_host(st, route, headers, true).await else {
+        return false;
+    };
+    let (parts, data) = read(response).await;
+    parts.status == StatusCode::NOT_FOUND && error_code(&data) == "sandbox_request_unknown"
 }

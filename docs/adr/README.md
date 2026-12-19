@@ -188,3 +188,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0178: A confirmed Invalidate retires its installation's ownership and discovery intents](0178-retire-ended-installations.md)
 - [0179: A kernel that recorded an oops is a host condition](0179-kernel-fault-condition.md)
 - [0180: A gateway put at a generation, and an older one is refused](0180-gateway-put-generation.md)
+- [0181: A host's refusal settles its seed route](0181-refused-seed-routes-are-settled.md)
