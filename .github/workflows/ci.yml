@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: [ci-router, 4cpu]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -70,7 +70,7 @@ jobs:
   # Keeps a release build on main and saves the cache the PRs of native.yml read (ADR 0108).
   native-cache:
     if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
+    runs-on: [ci-router, 4cpu]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

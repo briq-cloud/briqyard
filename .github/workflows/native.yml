@@ -43,7 +43,7 @@ jobs:
   # if this job fails the run is red and `more-suites` does not start.
   changes:
     if: ${{ github.event.pull_request.draft != true && ((!inputs.two_hosts_only && !inputs.measure_freeze) || inputs.suites_only != '') }}
-    runs-on: ubuntu-24.04
+    runs-on: [ci-router, 2cpu]
     timeout-minutes: 5
     outputs:
       suites: ${{ steps.select.outputs.suites }}

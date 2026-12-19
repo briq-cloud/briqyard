@@ -6,7 +6,7 @@ permissions:
   contents: write
 jobs:
   notes:
-    runs-on: ubuntu-24.04
+    runs-on: [ci-router, 2cpu]
     steps:
       - uses: actions/checkout@v4
       - name: Verify release metadata before building candidates
