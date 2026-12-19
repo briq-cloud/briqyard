@@ -1119,3 +1119,36 @@ async fn a_patch_waiting_on_a_destroy_finds_nothing() {
     assert!(h.stored(&m.id).is_none(), "the record is not written back");
     assert!(matches!(h.m.get(&m.id), Err(MError::NotFound)));
 }
+
+#[tokio::test]
+async fn a_jailed_machines_tap_is_made_for_the_uid_its_firecracker_runs_as() {
+    // A TAP without an owner is refused to the jailed process on a kernel that requires
+    // CAP_NET_ADMIN to attach to an ownerless device.
+    let h = harness_config(|cfg| cfg.jailer = "test-jailer".into()).await;
+    h.ready().await;
+    let m = h.m.create_made(h.request("jailed")).await.unwrap();
+    let rec = h.stored(&m.id).unwrap();
+    let uid = super::super::start::jail_uid(100_000, rec.subnet_index, rec.host_num);
+    assert_eq!(
+        h.host.tap_owners.lock().unwrap()[&m.id],
+        Some(netw::TapOwner { uid, gid: uid })
+    );
+    // Stopped and started again, the boot's own TAP is made for the same uid.
+    h.m.stop(&m.id, Duration::from_secs(1), false, None)
+        .await
+        .unwrap();
+    h.host.tap_owners.lock().unwrap().clear();
+    h.m.start(&m.id, None).await.unwrap();
+    assert_eq!(
+        h.host.tap_owners.lock().unwrap()[&m.id],
+        Some(netw::TapOwner { uid, gid: uid })
+    );
+}
+
+#[tokio::test]
+async fn an_unjailed_machines_tap_has_no_owner() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let m = h.m.create_made(h.request("plain")).await.unwrap();
+    assert_eq!(h.host.tap_owners.lock().unwrap()[&m.id], None);
+}

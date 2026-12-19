@@ -1,7 +1,7 @@
 //! Bridges, TAPs, forwarding and the egress interface, through iproute2: this is the host,
 //! where `ip` always exists, and its output is what an operator reads when something is off.
 
-use super::{bridge_name, nft, tap_name, Subnet, TAP_PREFIX};
+use super::{bridge_name, nft, tap_name, Subnet, TapOwner, TAP_PREFIX};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use std::time::Duration;
 #[async_trait]
 pub trait Net: Send + Sync {
     async fn ensure_bridge(&self, s: &Subnet) -> Result<String>;
-    async fn quarantine(&self, _machine: &str) -> Result<String> {
+    async fn quarantine(&self, _machine: &str, _owner: Option<TapOwner>) -> Result<String> {
         Err(anyhow!("quarantined TAP creation unavailable"))
     }
     async fn activate_quarantined(
@@ -38,6 +38,7 @@ pub trait Net: Send + Sync {
         new: Option<&nft::Policy>,
         new_owner: bool,
         egress_tag: Option<u32>,
+        tap_owner: Option<TapOwner>,
     ) -> Result<String>;
     /// Revoke the attachment before its address can change owners.
     async fn detach(
@@ -107,11 +108,11 @@ impl HostNet {
 
 #[async_trait]
 impl Net for HostNet {
-    async fn quarantine(&self, machine: &str) -> Result<String> {
+    async fn quarantine(&self, machine: &str, owner: Option<TapOwner>) -> Result<String> {
         let _turn = self.update.lock().await;
         let name = tap_name(machine);
         delete_link(&name).await?;
-        ip(&["tuntap", "add", "dev", &name, "mode", "tap", "vnet_hdr"]).await?;
+        add_tap(&name, owner).await?;
         // Fresh TAP has no bridge/master and remains down. No guest traffic can leave.
         Ok(name)
     }
@@ -155,6 +156,7 @@ impl Net for HostNet {
         new: Option<&nft::Policy>,
         new_owner: bool,
         egress_tag: Option<u32>,
+        tap_owner: Option<TapOwner>,
     ) -> Result<String> {
         let mut pending = self.update.lock().await;
         if let Some(prior) = pending.get(machine) {
@@ -171,7 +173,7 @@ impl Net for HostNet {
         }
         let tap = tap_name(machine);
         nft::attachment("delete", &tap, bridge, ip, old, egress_tag).await?;
-        let created = ensure_tap(machine, bridge).await?;
+        let created = ensure_tap(machine, bridge, tap_owner).await?;
         if new_owner {
             super::conntrack::clear(ip).await?;
         }
@@ -423,12 +425,35 @@ pub async fn delete_bridge(index: u32) -> Result<()> {
 /// Makes an unpinned, down TAP. Atomic attachment admits it before the link is raised.
 /// Firecracker opens it by name. A TAP lives for one boot: one of that name already there
 /// is a leftover (a start that failed after making it) and is replaced, never shared.
-async fn ensure_tap(machine_id: &str, bridge: &str) -> Result<String> {
+async fn ensure_tap(machine_id: &str, bridge: &str, owner: Option<TapOwner>) -> Result<String> {
     let name = tap_name(machine_id);
     delete_link(&name).await?;
-    ip(&["tuntap", "add", "dev", &name, "mode", "tap", "vnet_hdr"]).await?;
+    add_tap(&name, owner).await?;
     ip(&["link", "set", &name, "master", bridge]).await?;
     Ok(name)
+}
+
+/// `ip tuntap add` for a TAP the jailed Firecracker of `owner` attaches to: a TAP with no owner
+/// is refused to it by a kernel that requires `CAP_NET_ADMIN` for an ownerless device.
+async fn add_tap(name: &str, owner: Option<TapOwner>) -> Result<()> {
+    let args = tuntap_args(name, owner);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    ip(&args).await.map(|_| ())
+}
+
+fn tuntap_args(name: &str, owner: Option<TapOwner>) -> Vec<String> {
+    let mut args: Vec<String> = ["tuntap", "add", "dev", name, "mode", "tap", "vnet_hdr"]
+        .map(String::from)
+        .into();
+    if let Some(owner) = owner {
+        args.extend([
+            "user".into(),
+            owner.uid.to_string(),
+            "group".into(),
+            owner.gid.to_string(),
+        ]);
+    }
+    args
 }
 
 /// Removes a link by name. Missing is success.
@@ -487,6 +512,25 @@ mod attachment_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tap_is_made_for_its_owner_when_it_has_one() {
+        assert_eq!(
+            tuntap_args("bt0123456789ab", None).join(" "),
+            "tuntap add dev bt0123456789ab mode tap vnet_hdr"
+        );
+        assert_eq!(
+            tuntap_args(
+                "bt0123456789ab",
+                Some(TapOwner {
+                    uid: 100_002,
+                    gid: 100_003
+                })
+            )
+            .join(" "),
+            "tuntap add dev bt0123456789ab mode tap vnet_hdr user 100002 group 100003"
+        );
+    }
 
     #[test]
     fn default_route() {

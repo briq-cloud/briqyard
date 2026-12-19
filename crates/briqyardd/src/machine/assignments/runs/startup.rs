@@ -96,7 +96,12 @@ impl Manager {
             }
             _ => {
                 entry.identity_trusted.store(false, Relaxed);
-                let _ = self.inner.net.quarantine(&entry.snapshot().id).await;
+                let record = entry.snapshot();
+                let _ = self
+                    .inner
+                    .net
+                    .quarantine(&record.id, self.tap_owner(&record))
+                    .await;
                 false
             }
         }

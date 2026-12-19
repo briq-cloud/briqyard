@@ -35,7 +35,11 @@ impl Manager {
         // The boot is accepted: in the queue from here, its network and disks included.
         let _queued = self.boot_queued(entry);
         self.unplug(&id, &current.target.ip).await?;
-        let tap = self.inner.net.quarantine(&id).await?;
+        let tap = self
+            .inner
+            .net
+            .quarantine(&id, self.tap_owner(&current.target))
+            .await?;
         self.verify_run_prelaunch_backing(&current).await?;
         let rec = &current.target;
         let dir = self.inner.cfg.run_dir().join(&id);
