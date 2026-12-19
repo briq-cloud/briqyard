@@ -35,6 +35,11 @@ on:
         required: false
         default: false
         type: boolean
+      runner:
+        description: Runner label (ubuntu-26.04 or ubuntu-24.04)
+        required: false
+        default: ubuntu-26.04
+        type: string
 permissions:
   contents: read
   actions: read

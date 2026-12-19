@@ -78,6 +78,11 @@ jobs:
     uses: ./.github/workflows/native-upgrade.yml
     with:
       candidate: true
+      # TODO(v0.2.32): remove this line once v0.2.32 or later is the previous release. The
+      # previous release's daemon makes ownerless TAPs, which a kernel with the fix of
+      # CVE-2026-99281 refuses to a jailed Firecracker, so on the ubuntu-26.04 image (kernel
+      # 7.0.0-1024-azure) it cannot start the machines the test needs (ADR 0182).
+      runner: ubuntu-24.04
   publish:
     needs: [build, nested-kernel, upgrade]
     runs-on: ubuntu-24.04
