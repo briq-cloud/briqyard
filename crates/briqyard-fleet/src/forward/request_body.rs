@@ -88,6 +88,14 @@ pub(crate) struct Capabilities {
     pub policy_fork: bool,
 }
 
+/// A gateway put, plain or at a generation (`/gateway/at/{generation}`, ADR 0180).
+fn is_gateway_put(route: &str) -> bool {
+    route.ends_with("/gateway")
+        || route
+            .rsplit_once("/gateway/at/")
+            .is_some_and(|(_, generation)| !generation.contains('/'))
+}
+
 pub(crate) fn capabilities(
     method: &Method,
     path: &str,
@@ -99,7 +107,7 @@ pub(crate) fn capabilities(
     let mut needs = Capabilities::default();
     if namespace && route.ends_with("/gateway/policy-status") {
         needs.gateway_policy = true;
-    } else if *method == Method::PUT && namespace && route.ends_with("/gateway") {
+    } else if *method == Method::PUT && namespace && is_gateway_put(route) {
         needs.gateway_policy = object::<GatewayFields>(body)?.policy.is_some();
     } else if matches!(*method, Method::POST | Method::PATCH) && route.starts_with("/v1/machines") {
         let subresource = route

@@ -361,25 +361,32 @@ pub(super) fn answer_bound(
 }
 
 /// What a namespace PUT sends the host: the caller's bytes as they came (a gateway's, read by
-/// `forward` for the fields that need a capability), or the body of a conditional quota write,
-/// which the host validates and which meets none of that sniffing.
+/// `forward` for the fields that need a capability), or the body of a conditional write (a
+/// quota at its version, ADR 0161, a gateway at its generation, ADR 0180), which the host
+/// validates and which meets none of that sniffing.
 pub(super) enum Outgoing {
     Raw(Bytes),
     QuotaAt(u64, Bytes),
+    GatewayAt(u64, Bytes),
 }
 
-/// A conditional quota `PUT` to a host (ADR 0161): the caller's body as it came, as JSON, to the
-/// route of its version, after the host's own word that it takes versions.
-pub(super) async fn forward_quota_at(
+/// A conditional `PUT` to a host: the caller's body as it came, as JSON, to the route that
+/// carries its version or generation, after the host's own word that it serves that route.
+pub(super) async fn forward_conditional(
     st: &AppState,
     host: &HostRec,
     path: &str,
     body: Bytes,
+    gateway: bool,
 ) -> Response {
     if let Some(refused) = down(host) {
         return refused;
     }
-    if let Err(refusal) = require_quota_version(st, host).await {
+    let capable = match gateway {
+        true => require_ordered_gateway(st, host, path, &body).await,
+        false => require_quota_version(st, host).await,
+    };
+    if let Err(refusal) = capable {
         return refusal.into_response();
     }
     let client = st.client_without_redirects(host);
@@ -445,6 +452,30 @@ pub(super) async fn require_quota_version(st: &AppState, host: &HostRec) -> Resu
 /// The host's own word, asked now: a status that says `gateway_policy_v1: true`.
 pub(super) async fn require_gateway_policy(st: &AppState, host: &HostRec) -> Result<(), Refusal> {
     require_status_flag(st, host, "gateway_policy_v1", "gateway loaded policies").await
+}
+
+/// An ordered gateway put needs what a plain one does besides its route: a loaded policy in its
+/// body needs the host's `gateway_policy_v1` (ADR 0143) as well as `gateway_generation_v1`.
+async fn require_ordered_gateway(
+    st: &AppState,
+    host: &HostRec,
+    path: &str,
+    body: &[u8],
+) -> Result<(), Refusal> {
+    let needs = request_body::capabilities(&Method::PUT, path, body)?;
+    require_gateway_generation(st, host).await?;
+    if needs.gateway_policy {
+        require_gateway_policy(st, host).await?;
+    }
+    Ok(())
+}
+
+/// The host's own word, asked now: a status that says `gateway_generation_v1: true` (ADR 0180).
+pub(super) async fn require_gateway_generation(
+    st: &AppState,
+    host: &HostRec,
+) -> Result<(), Refusal> {
+    require_status_flag(st, host, "gateway_generation_v1", "ordered gateway puts").await
 }
 
 /// The host's own word, asked now: a status that says `policy_fork_v1: true` (ADR 0176).

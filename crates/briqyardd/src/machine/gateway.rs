@@ -7,11 +7,35 @@ impl Manager {
 
     /// Puts the namespace's gateway: made, not started, when the namespace has none (the namespace
     /// too, when it has nothing yet); else given the new spec, a running one restarted. With
-    /// `start`, it then runs as a start that needs it would run it.
+    /// `start`, it then runs as a start that needs it would run it. A put at a `generation`
+    /// behind the gateway's is refused under the namespace's lock, so a put that outlives its
+    /// caller cannot land over a later one (ADR 0180).
     pub async fn set_gateway(
         &self,
         namespace: &str,
         spec: api::GatewaySpec,
+    ) -> Result<api::Namespace, MError> {
+        Box::pin(self.put_gateway(namespace, spec, None)).await
+    }
+
+    /// [`Self::set_gateway`] at `generation`, the caller's own order of its puts (ADR 0180).
+    pub async fn set_gateway_at(
+        &self,
+        namespace: &str,
+        spec: api::GatewaySpec,
+        generation: u64,
+    ) -> Result<api::Namespace, MError> {
+        if generation == 0 {
+            return Err(invalid("generation must be above 0"));
+        }
+        Box::pin(self.put_gateway(namespace, spec, Some(generation))).await
+    }
+
+    async fn put_gateway(
+        &self,
+        namespace: &str,
+        spec: api::GatewaySpec,
+        generation: Option<u64>,
     ) -> Result<api::Namespace, MError> {
         check_namespace_id(namespace)?;
         if spec.image.is_empty() || spec.port == 0 {
@@ -47,6 +71,7 @@ impl Manager {
             }),
             start: Some(false),
             gateway_policy: spec.policy.clone(),
+            gateway_generation: generation.unwrap_or(0),
             ..Default::default()
         };
         // A machine's own check, so a replacement is refused in the words a create would be.
@@ -60,7 +85,13 @@ impl Manager {
             .namespace_turns
             .take(namespace, gateway_policy::POLICY_ADMISSION)
             .await;
-        let t = self.ensure_namespace(namespace).await?;
+        // An ordered put is to a namespace the host already has, as a conditional quota write is:
+        // the fleet's pin says nothing of what this host holds, and a put that made the namespace
+        // could land beside an older one the fleet placed on another host (ADR 0180).
+        let t = match generation {
+            Some(_) => self.namespace_of(namespace).ok_or(MError::NotFound)?,
+            None => self.ensure_namespace(namespace).await?,
+        };
         let turn = Arc::new(t.lock.clone().lock_owned().await);
         match self.gateway_of(namespace) {
             None => {
@@ -82,7 +113,10 @@ impl Manager {
                     .await?;
                 self.make_admitted(child_scope, &gw, how).await?;
             }
-            Some(gw) => self.replace_gateway(&gw, req, im, &turn).await?,
+            Some(gw) => {
+                self.replace_gateway(&gw, req, im, generation, &turn)
+                    .await?
+            }
         }
         if spec.start {
             let gw = self
@@ -101,10 +135,36 @@ impl Manager {
         gw: &Arc<Entry>,
         req: api::CreateMachineRequest,
         im: image::Image,
+        generation: Option<u64>,
         turn: &GatewayTurn,
     ) -> Result<(), MError> {
         let was = gw.snapshot();
+        let same = {
+            let probes = req.probes.clone().unwrap_or_default();
+            im.key == was.image_key
+                && req.cmd == was.cmd
+                && req.env == was.env
+                && req.files == was.files
+                && req.size == was.size
+                && req.ports == was.ports
+                && probes == was.probes
+        };
         let size_gb = |v: &Option<api::VolumeSpec>| v.as_ref().map(|v| v.size_gb);
+        let fixed = size_gb(&req.volume) == size_gb(&was.volume)
+            && req.gateway_policy == was.gateway_policy;
+        if let Some(generation) = generation {
+            if generation < was.gateway_generation {
+                return Err(MError::Conflict(format!(
+                    "stale gateway generation: {generation} is behind {}",
+                    was.gateway_generation
+                )));
+            }
+            if generation == was.gateway_generation && !(same && fixed) {
+                return Err(MError::Conflict(format!(
+                    "generation {generation} already holds another gateway spec"
+                )));
+            }
+        }
         if size_gb(&req.volume) != size_gb(&was.volume) {
             return Err(invalid(
                 "volume_gb is fixed for the gateway's life: DELETE the gateway to change it",
@@ -116,14 +176,12 @@ impl Manager {
             ));
         }
         let probes = req.probes.clone().unwrap_or_default();
-        if im.key == was.image_key
-            && req.cmd == was.cmd
-            && req.env == was.env
-            && req.files == was.files
-            && req.size == was.size
-            && req.ports == was.ports
-            && probes == was.probes
-        {
+        if same {
+            // Written again at its own generation too: a retry of a put whose write failed is
+            // answered only once the generation it names is on disk.
+            if let Some(generation) = generation {
+                self.save_gateway_generation(gw, generation)?;
+            }
             return Ok(());
         }
         self.check_gateway_isolation(gw)?;
@@ -177,6 +235,9 @@ impl Manager {
                 r.probes = probes;
                 // A memory snapshot is of the old program on the old disk: boot cold.
                 r.suspended = false;
+                if let Some(generation) = generation {
+                    r.gateway_generation = generation;
+                }
                 let ev = Ev::normal(
                     reason::UPDATED,
                     format!("the gateway's {} replaced", fields.join(", ")),

@@ -838,6 +838,10 @@ fn namespace_routes(prefix: &str) -> Router<Arc<AppState>> {
             put(set_gateway).delete(delete_gateway),
         )
         .route(
+            &format!("{prefix}/:id/gateway/at/:generation"),
+            put(set_gateway_at),
+        )
+        .route(
             &format!("{prefix}/:id/gateway/policy-status"),
             post(gateway_policy_status),
         )

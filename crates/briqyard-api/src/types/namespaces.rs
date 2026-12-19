@@ -160,6 +160,9 @@ pub struct GatewayView {
     /// The loaded policy the gateway is bound to (ADR 0143); absent for a legacy gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<GatewayPolicyBinding>,
+    /// The highest generation a write put on it (ADR 0180); absent when none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
 }
 
 /// The loaded-policy format and enforcement contract this daemon speaks (ADR 0143).

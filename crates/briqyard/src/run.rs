@@ -148,6 +148,7 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                     }),
                     sandbox_seed: None,
                     gateway_policy: None,
+                    gateway_generation: 0,
                 };
                 let m: api::Machine = c.call(POST, "/v1/machines", Some(&req)).await?;
                 let m = match a.detach || a.no_start {

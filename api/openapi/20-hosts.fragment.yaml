@@ -119,6 +119,7 @@
         machine_id: { type: string, description: "`GET /v1/machines/{id}` and its `/logs` answer for it" }
         error: { type: string, description: why it last failed to come up }
         policy: { allOf: [{ $ref: "#/components/schemas/GatewayPolicyBinding" }], description: "the loaded policy it is bound to (ADR 0143); absent for a legacy gateway" }
+        generation: { type: integer, minimum: 1, description: "the highest generation a put gave it (ADR 0180), the one a caller reads back to know which of its writes the host holds; absent when no put had one" }
     MemoryPolicy:
       type: object
       required: [version, vmm_overhead_mb]
@@ -286,6 +287,7 @@
         egress_siblings_v1: { type: boolean, default: false, description: "explicit support for via-mode sibling access; absent means unsupported, never inferred from version" }
         gateway_policy_v1: { type: boolean, default: false, description: "explicit support for gateway loaded-policy readback and the bound-machine fence (ADR 0143); absent means unsupported, never inferred from version. A daemon without it ignores the new fields, so a caller MUST require true before sending `policy` or `egress.gateway_policy`" }
         policy_fork_v1: { type: boolean, default: false, description: "admits disk forks of policy-bound machines on `fork.policy_proof`, and through a fleet places their gateway with `source_machine` (ADR 0176); off by configuration (`network.policy_forks`, the fleet's `placement.policy_forks`) until rollout. Absent means unsupported; a caller MUST require true before sending either" }
+        gateway_generation_v1: { type: boolean, default: false, description: "serves `PUT /v1/namespaces/{id}/gateway/at/{generation}` and returns the generation in `GatewayView` (ADR 0180); absent means unsupported, never inferred from version. The fleet refuses an ordered put to a host that does not say it, 409 `capability_unsupported`, without forwarding the write" }
         quota_version_v1: { type: boolean, default: false, description: "the host serves `PUT /v1/namespaces/{id}/quota/at/{version}` and returns a `version` with the quota (ADR 0161); absent means unsupported, never inferred from version. The fleet refuses a conditional write to a host that does not say it, 409 `capability_unsupported`, without forwarding the write" }
         prepared_upgrade_v1: { type: boolean, default: false, description: "fleet with embedded bootstrap only: upgrade prepares with unchanged admission, withdraws only at activation, honors stay_draining on success and checks require_ready at ownership (ADR 0136). Callers MUST require true before sending stay_draining; older fleets ignore unknown request fields" }
         placement_admission_v1: { type: boolean, default: false, description: "fleet: it serves `/v1/namespaces/{namespace}/admissions/{request_id}` (ADR 0128); absent means the route is not there (404), never capacity" }

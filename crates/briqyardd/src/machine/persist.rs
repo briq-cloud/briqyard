@@ -18,6 +18,27 @@ impl Manager {
         self.inner.store.sync_dir("machines")
     }
 
+    /// A gateway's put generation, on disk before it is the record's: the record as it would be is
+    /// written, and replaces the one in memory only once it is, under the locks of every other
+    /// writer of the record (ADR 0180). A write that fails leaves the generation as it was.
+    pub(super) fn save_gateway_generation(&self, e: &Entry, generation: u64) -> Result<()> {
+        let removed = e.removed.lock().unwrap();
+        if *removed {
+            return Ok(());
+        }
+        self.sync_stopped_update(e)?;
+        {
+            let mut r = e.rec.lock().unwrap();
+            let mut next = r.clone();
+            next.gateway_generation = generation;
+            next.updated_at = Utc::now();
+            self.inner.store.put("machines", &next.id, &next)?;
+            *r = next;
+        }
+        e.unsaved_use.store(false, Relaxed);
+        self.inner.store.sync_dir("machines")
+    }
+
     /// Every write of a machine's record: the record as `edit` leaves it (nothing when it says
     /// false), unless the machine is out of the manager. Checked and written under `removed`'s
     /// lock, which [`Self::forget`] holds to delete the record: a write from a task that took

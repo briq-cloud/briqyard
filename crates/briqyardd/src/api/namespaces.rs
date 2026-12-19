@@ -33,6 +33,26 @@ pub(super) async fn set_gateway(
     ))
 }
 
+/// The gateway put at a generation, as a route of its own (ADR 0180): the fleet writes an
+/// ordered put through it, so a host that does not have it (an older one, or one rolled back after
+/// the capability was read) refuses with an unknown route and writes nothing, where it would
+/// ignore a field and write.
+pub(super) async fn set_gateway_at(
+    State(st): S,
+    Path((id, generation)): Path<(String, String)>,
+    Json(spec): Json<api::GatewaySpec>,
+) -> Result<Json<api::Namespace>, AppError> {
+    let generation: u64 = generation.parse().map_err(|_| {
+        MError::Invalid(format!(
+            "generation {generation:?}: want a number above 0, the caller's own order of its puts"
+        ))
+    })?;
+    let m = st.mgr.clone();
+    Ok(Json(
+        detached(async move { m.set_gateway_at(&id, spec, generation).await }).await?,
+    ))
+}
+
 pub(super) async fn delete_gateway(
     State(st): S,
     Path(id): Path<String>,

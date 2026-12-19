@@ -44,6 +44,11 @@ pub(super) struct Daemon {
     pub(super) creates: Mutex<Vec<api::CreateMachineRequest>>,
     pub(super) egress_siblings: std::sync::atomic::AtomicBool,
     pub(super) gateway_policy: std::sync::atomic::AtomicBool,
+    pub(super) gateway_generation: std::sync::atomic::AtomicBool,
+    /// The gateway's ordered route is missing though the status says it is served.
+    pub(super) gateway_at_rolled_back: std::sync::atomic::AtomicBool,
+    /// Every ordered gateway put the daemon took: its namespace and generation.
+    pub(super) gateway_puts: Mutex<Vec<(String, u64)>>,
     pub(super) policy_fork: std::sync::atomic::AtomicBool,
     /// Whether its status says it takes `If-Match` on a quota `PUT` (ADR 0161).
     pub(super) quota_version: std::sync::atomic::AtomicBool,
@@ -205,6 +210,9 @@ pub(super) async fn start_daemon_on(
         creates: Mutex::new(vec![]),
         egress_siblings: std::sync::atomic::AtomicBool::new(true),
         gateway_policy: std::sync::atomic::AtomicBool::new(true),
+        gateway_generation: std::sync::atomic::AtomicBool::new(true),
+        gateway_at_rolled_back: std::sync::atomic::AtomicBool::new(false),
+        gateway_puts: Mutex::new(vec![]),
         policy_fork: std::sync::atomic::AtomicBool::new(true),
         quota_version: std::sync::atomic::AtomicBool::new(true),
         quota_rolled_back: std::sync::atomic::AtomicBool::new(false),
@@ -253,6 +261,7 @@ pub(super) async fn start_daemon_on(
             memory_policy: None,
             egress_siblings_v1: d.egress_siblings.load(Ordering::SeqCst),
             gateway_policy_v1: d.gateway_policy.load(Ordering::SeqCst),
+            gateway_generation_v1: d.gateway_generation.load(Ordering::SeqCst),
             policy_fork_v1: d.policy_fork.load(Ordering::SeqCst),
             quota_version_v1: d.quota_version.load(Ordering::SeqCst),
             named_memory_fork_v1: false,
@@ -324,6 +333,7 @@ pub(super) async fn start_daemon_on(
                 machine_id: format!("m_{}_gw", d.id),
                 error: String::new(),
                 policy: None,
+                generation: None,
             }),
         })
     }
@@ -350,6 +360,21 @@ pub(super) async fn start_daemon_on(
         }
         d.gateways.lock().unwrap().push((id.clone(), need));
         Json(namespace_of(&d, &id).unwrap()).into_response()
+    }
+    /// The route an ordered put goes by: a rolled-back host has none, an unknown route.
+    async fn set_gateway_at(
+        State(d): D,
+        Path((id, generation)): Path<(String, u64)>,
+        Json(spec): Json<api::GatewaySpec>,
+    ) -> Response {
+        if d.gateway_at_rolled_back.load(Ordering::SeqCst) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        d.gateway_puts
+            .lock()
+            .unwrap()
+            .push((id.clone(), generation));
+        set_gateway(State(d), Path(id), Json(spec)).await
     }
     async fn delete_gateway(State(d): D, Path(id): Path<String>) -> Response {
         if id == d.keep_namespace {
@@ -935,6 +960,10 @@ pub(super) async fn start_daemon_on(
         .route("/v1/machines/:id/exec/stream/v1", get(exec_stream_v1))
         .route("/v1/namespaces/:id/quota", get(get_quota).put(put_quota))
         .route("/v1/namespaces/:id/quota/at/:version", put(put_quota_at))
+        .route(
+            "/v1/namespaces/:id/gateway/at/:generation",
+            put(set_gateway_at),
+        )
         .route("/v1/machines/:id/snapshots", get(snapshots))
         .route("/v1/machines/:id/backups", get(backups).post(make_backup))
         .route(

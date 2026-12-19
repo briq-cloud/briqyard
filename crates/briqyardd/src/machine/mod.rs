@@ -256,6 +256,10 @@ pub enum Role {
     Gateway,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// A machine as the daemon keeps it: the API view plus what running it needs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
@@ -308,6 +312,9 @@ pub struct Record {
     /// A gateway's loaded policy (ADR 0143), fixed for its life; absent: a legacy gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_policy: Option<api::GatewayPolicyBinding>,
+    /// A gateway's highest put generation (ADR 0180); 0: none was put at one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gateway_generation: u64,
     /// When a policy gateway's current run was first read back and verified: its start grace
     /// counts from here (ADR 0177).
     #[serde(default, skip_serializing_if = "Option::is_none")]
