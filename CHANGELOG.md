@@ -7,6 +7,9 @@
 - **Ordered gateway puts (#354, ADR 0180).** Daemons and the fleet serve `PUT /v1/namespaces/{id}/gateway/at/{generation}` and report `gateway_generation_v1` in their status; `GatewayView` gains `generation`. No client sends it yet, so rolling a host or the fleet changes nothing until a caller does. The fleet writes to a host by this route only after reading the flag from that host, in any rolling order.
   - A gateway's machine record gains `gateway_generation`, written only once an ordered put was made. v0.2.31 ignores the field and keeps it when it rewrites the record, so a rollback needs no fold. But a v0.2.31 plain put changes the spec without moving the generation, so after a rollback the number no longer says which credentials run: a caller compares the credentials it reads, not the number.
   - An ordered put is to a namespace that exists (404 otherwise); the first put of a namespace is the plain one.
+- **TAPs are made for the machine's jail uid (#356, ADR 0182).** The daemon's TAPs had no owner, which kernels with the fix of CVE-2026-99281 (`tun: Require CAP_NET_ADMIN to attach to an ownerless device`) refuse to the jailed Firecracker: on such a host a machine did not start. Every TAP is now created `user <uid> group <gid>` of the machine's jail, at each boot, so a TAP an older daemon made is replaced at the machine's next start and a running machine keeps its own. No config field, no capability, nothing granted to the jail. A rollback to v0.2.31 makes ownerless TAPs again, which is fine on a host that has not taken the kernel fix.
+  - v0.2.31 cannot start a machine on such a kernel. Roll a patched-kernel host forward, not back, and do not take the kernel fix on a host that must stay on v0.2.31.
+  - The `native-upgrade` test installs the previous release first and creates machines on it, so on a runner image with the kernel fix (ubuntu-26.04, 7.0.0-1024-azure) it cannot pass until a release with this fix is the previous one: v0.2.31's daemon cannot start the machines the test needs. It passes on ubuntu-24.04 (v0.2.31 to 26311a4, API down 4.07 s).
 - **Refused seed creates (#353, ADR 0181).** Fleet only, no daemon change, no config field, no capability. A sandbox route gains a `refused` flag in the registry. An older fleet reads such a route as unresolved and fences as before, never less. A host's capacity or validation refusal of a seed create, followed by its own lookup missing the request, now settles the route instead of fencing the namespace and the host for good.
   - Routes already stuck before this release are not repaired: they lost the answer that settles them. They stay fenced until an explicit operator reconciliation (ADR 0076).
 - **The init is unchanged by this release.** An x86_64 musl build of v0.2.31 and of this candidate gives the same digest, `82592dc1…26d3`. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.31 `SHA256SUMS`: they are expected to match, so seeds are not sealed again (ADR 0101).
@@ -22,6 +25,8 @@
 
 
 ### Fixes
+
+- make a machine's TAP for the uid its Firecracker runs as (ADR 0182) (#356) ([976c0e04](https://github.com/briq-cloud/briqyard/commit/976c0e0408ef41f6b89e22a227b6b9c633118ff5))
 
 - unlock a journal's writer lock when it is dropped (#348) ([b19821ad](https://github.com/briq-cloud/briqyard/commit/b19821adcb70df2667b365ab1753a4c17588f441))
 
