@@ -743,3 +743,176 @@ async fn delayed_capacity_refusal_cannot_unpin_another_accepted_placement() {
         assert_eq!(f.st.reg.lock().unwrap().namespaces["destination"], next);
     }
 }
+
+#[test]
+fn only_an_answer_that_certifies_nothing_was_recorded_settles_a_route() {
+    use crate::create_replay::certifies_nothing_recorded as certifies;
+    let body = |code: &str| json!({"code": code, "error": "x"}).to_string().into_bytes();
+    for status in [400, 401, 403, 415, 422] {
+        assert!(certifies(
+            StatusCode::from_u16(status).unwrap(),
+            &body("invalid")
+        ));
+    }
+    assert!(certifies(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &body("capacity")
+    ));
+    // A conflict may name the machine that consumed the request; a 5xx or a timeout may follow a record.
+    for (status, code) in [
+        (409, "conflict"),
+        (409, "capacity"),
+        (500, "capacity"),
+        (404, "sandbox_request_unknown"),
+        (500, "internal"),
+        (502, "host_unreachable"),
+        (503, "host_down"),
+        (504, "timeout"),
+    ] {
+        assert!(!certifies(
+            StatusCode::from_u16(status).unwrap(),
+            &body(code)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_host_refusing_a_seed_create_for_capacity_settles_its_route() {
+    let (f, ds) = fleet_with_daemons(1).await;
+    approve_sandbox_host(&f.st, &ds[0].stub);
+    let host = ds[0].stub.id.clone();
+    ds[0].stub.add("other", "full", daemon::DAEMON_MEMORY_MB);
+    let (status, _, answer) =
+        call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json(&answer)["code"], "capacity");
+    {
+        let reg = f.st.reg.lock().unwrap();
+        let route = reg
+            .sandbox_requests
+            .get(&crate::create_replay::key("destination", "req_one"))
+            .unwrap();
+        assert!(route.refused && !route.accepted && route.settled_at.is_some());
+        assert!(!crate::create_replay::namespace_unresolved(
+            &reg,
+            "destination"
+        ));
+        assert!(!crate::create_replay::host_unresolved(&reg, &host));
+        assert!(!reg.namespace_inflight("destination"));
+        // The daemon makes a seed's namespace before it admits the machine: the pin stays until
+        // the namespace's own cleanup.
+        assert_eq!(reg.namespaces["destination"], host);
+    }
+    // The host may have made the namespace's network before it refused: a report that does not
+    // list it yet keeps the pin for as long as any fresh pin, and the host's list decides after.
+    {
+        let mut reg = f.st.reg.lock().unwrap();
+        let mut report = reg.hosts[&host].clone();
+        report.namespaces.clear();
+        reg.heartbeat(report.clone(), Utc::now());
+        assert_eq!(reg.namespaces["destination"], host);
+        reg.heartbeat(report, Utc::now() + chrono::Duration::minutes(11));
+        assert!(!reg.namespaces.contains_key("destination"));
+        reg.namespaces.insert("destination".into(), host.clone());
+    }
+    // Persisted: a restarted fleet reads the settled route.
+    let saved = Registry::load(&f.st.state_path).unwrap();
+    assert!(!crate::create_replay::host_unresolved(&saved, &host));
+    // The same request id is not dispatched again, and says why.
+    ds[0].stub.machines.lock().unwrap().clear();
+    let (status, _, answer) =
+        call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(json(&answer)["error"]
+        .as_str()
+        .unwrap()
+        .contains("refused by its host"));
+    // A new request id lands, and the host can leave.
+    let mut again = sandbox_body();
+    again["sandbox_seed"]["request_id"] = "req_two".into();
+    let (status, _, _) = call(&f.st, "POST", "/v1/machines", "api", Some(again)).await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_host_answer_that_may_follow_a_record_leaves_its_seed_route_fencing() {
+    for (status, code) in [
+        (StatusCode::CONFLICT, "conflict"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    ] {
+        let (f, ds) = fleet_with_daemons(1).await;
+        approve_sandbox_host(&f.st, &ds[0].stub);
+        let host = ds[0].stub.id.clone();
+        *ds[0].stub.create_answer.lock().unwrap() =
+            Some((status, json!({"code": code, "error": "x"})));
+        let (answered, _, _) =
+            call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())).await;
+        assert_eq!(answered, status);
+        let reg = f.st.reg.lock().unwrap();
+        assert!(crate::create_replay::host_unresolved(&reg, &host));
+        assert!(crate::create_replay::namespace_unresolved(
+            &reg,
+            "destination"
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_settles_the_route_only_when_the_host_then_finds_nothing_recorded() {
+    for (lookup, settled) in [
+        // A request the host durably took before it refused: its lookup is no miss.
+        (
+            Some((
+                StatusCode::CONFLICT,
+                json!({"code": "conflict", "error": "assignment pending"}),
+            )),
+            false,
+        ),
+        (
+            Some((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"code": "internal", "error": "x"}),
+            )),
+            false,
+        ),
+        (None, true),
+    ] {
+        let (f, ds) = fleet_with_daemons(1).await;
+        approve_sandbox_host(&f.st, &ds[0].stub);
+        let host = ds[0].stub.id.clone();
+        *ds[0].stub.create_answer.lock().unwrap() = Some((
+            StatusCode::FORBIDDEN,
+            json!({"code": "quota", "error": "quota"}),
+        ));
+        *ds[0].stub.sandbox_lookup.lock().unwrap() = lookup;
+        let (status, _, _) = call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(ds[0].stub.sandbox_lookups.lock().unwrap().len(), 1);
+        let reg = f.st.reg.lock().unwrap();
+        assert_eq!(!crate::create_replay::host_unresolved(&reg, &host), settled);
+        assert_eq!(
+            !crate::create_replay::namespace_unresolved(&reg, "destination"),
+            settled
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_redirected_lookup_settles_nothing() {
+    let (f, ds) = fleet_with_daemons(1).await;
+    approve_sandbox_host(&f.st, &ds[0].stub);
+    let host = ds[0].stub.id.clone();
+    let other = daemon::start_daemon("other", "test-other").await;
+    *ds[0].stub.create_answer.lock().unwrap() = Some((
+        StatusCode::FORBIDDEN,
+        json!({"code": "quota", "error": "quota"}),
+    ));
+    *ds[0].stub.sandbox_lookup_redirect.lock().unwrap() =
+        Some(format!("{}/v1/sandbox-requests/lookup", other.url));
+    let (status, _, _) = call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The target saw no request at all, not even an unauthorised one.
+    assert!(other.stub.calls.lock().unwrap().is_empty());
+    let reg = f.st.reg.lock().unwrap();
+    assert!(crate::create_replay::host_unresolved(&reg, &host));
+}
