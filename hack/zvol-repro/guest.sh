@@ -2,7 +2,8 @@
 # briqyard#350 rehearsal: kill a buffered writer on a zvol, destroy the zvol, many times in parallel.
 # Runs inside a disposable Ubuntu 26.04 VM as root (vdb and vdc are the pool's two disks).
 set -u
-exec > >(tee -a /var/log/repro.log /dev/ttyS0) 2>&1
+exec >/dev/ttyS0 2>&1
+set -x
 DURATION=${DURATION:-1200}
 WORKERS=${WORKERS:-8}
 echo "REPRO-START kernel=$(uname -r) zfs_module=$(cat /sys/module/zfs/version 2>/dev/null) zfsutils=$(dpkg-query -W -f='${Version}' zfsutils-linux)"
@@ -16,6 +17,7 @@ udevadm settle
 dd if=/dev/urandom of=/dev/zvol/byard/base bs=1M count=512 oflag=direct status=none
 zfs snapshot byard/base@base
 dmesg -w > /var/log/dmesg-follow.log 2>&1 &
+set +x
 START=$(date +%s)
 END=$((START+DURATION))
 
@@ -59,7 +61,7 @@ worker() {
       sleep 2
       zfs destroy -r "byard/m/$id" 2>/dev/null || { sleep 3; zfs destroy -r "byard/m/$id" 2>/dev/null || echo "destroy deferred $id"; }
     fi
-    echo "$(date +%s) w$w cycle $c done"
+    echo "$(date +%s) w$w cycle $c done" | tee -a /var/log/repro.log
     if [ "$(cat /proc/sys/kernel/tainted)" != 0 ]; then echo "TAINTED $(cat /proc/sys/kernel/tainted) after $id"; touch /tmp/stop; fi
   done
 }
@@ -67,9 +69,10 @@ worker() {
 pids=
 for w in $(seq 1 "$WORKERS"); do worker "$w" & pids="$pids $!"; done
 wait $pids
-echo "REPRO-RESULT tainted=$(cat /proc/sys/kernel/tainted) elapsed_s=$(( $(date +%s) - START )) cycles=$(grep -c 'cycle .* done' /var/log/repro.log)"
+echo "REPRO-RESULT tainted=$(cat /proc/sys/kernel/tainted) elapsed_s=$(( $(date +%s) - START )) cycles=$(grep -c 'cycle .* done' /var/log/repro.log 2>/dev/null)"
 echo "--- D-state:"; ps -eo pid,stat,wchan:30,comm | awk '$2 ~ /^D/' | head -20
 echo "--- dmesg:"; dmesg | grep -n -i -E "oops|BUG:|general protection|hung task|blocked for more|Call Trace|zvol|zio_" | head -60
 echo "REPRO-DONE"
-sleep 3
-poweroff -f
+sync
+sleep 10
+poweroff
