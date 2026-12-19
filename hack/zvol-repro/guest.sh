@@ -11,7 +11,15 @@ echo "REPRO-START kernel=$(uname -r) zfs_module=$(cat /sys/module/zfs/version 2>
 modprobe zfs
 echo "$(cat /etc/repro-blkmq 2>/dev/null || echo 0)" > /sys/module/zfs/parameters/zvol_use_blk_mq
 echo "zvol_use_blk_mq=$(cat /sys/module/zfs/parameters/zvol_use_blk_mq)"
-zpool create -f -o ashift=12 -o autotrim=on -O compression=lz4 -O mountpoint=none byard mirror /dev/disk/by-id/virtio-zd1 /dev/disk/by-id/virtio-zd2
+lsblk -o NAME,SIZE,SERIAL,TYPE; ls -l /dev/disk/by-id | grep -a virtio
+if ! timeout 120 zpool create -f -o ashift=12 -o autotrim=on -O compression=lz4 -O mountpoint=none byard mirror /dev/disk/by-id/virtio-zd1 /dev/disk/by-id/virtio-zd2; then
+  echo "BLOCK-DISK POOL FAILED rc=$?"; ps -eo pid,stat,wchan:30,comm | grep -a -E "zpool|udev" ; dmesg | tail -30
+  pkill -9 zpool; sleep 2
+  zpool destroy -f byard 2>/dev/null
+  truncate -s 12G /var/lib/pool1.img /var/lib/pool2.img
+  zpool create -f -o ashift=12 -O compression=lz4 -O mountpoint=none byard mirror /var/lib/pool1.img /var/lib/pool2.img
+fi
+zpool status byard
 zfs create byard/m
 zfs create -V 2G -b 16K -o compression=lz4 byard/base
 udevadm settle

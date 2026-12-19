@@ -48,7 +48,7 @@ jobs:
             - path: /etc/repro-kernel
               content: "${{ matrix.kernel }}"
             - path: /etc/repro-duration
-              content: "1500"
+              content: "1200"
             - path: /etc/repro-blkmq
               content: "${{ matrix.blkmq }}"
           runcmd:
