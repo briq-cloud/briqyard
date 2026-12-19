@@ -1133,6 +1133,13 @@ async fn a_jailed_machines_tap_is_made_for_the_uid_its_firecracker_runs_as() {
         h.host.tap_owners.lock().unwrap()[&m.id],
         Some(netw::TapOwner { uid, gid: uid })
     );
+    // It is the uid and gid the Firecracker of that boot was given.
+    let ran_as = |h: &Harness| {
+        let procs = h.host.procs.lock().unwrap();
+        let p = procs.iter().rev().find(|p| p.id == m.id).unwrap();
+        (p.uid, p.gid)
+    };
+    assert_eq!(ran_as(&h), (uid, uid));
     // Stopped and started again, the boot's own TAP is made for the same uid.
     h.m.stop(&m.id, Duration::from_secs(1), false, None)
         .await
@@ -1143,6 +1150,7 @@ async fn a_jailed_machines_tap_is_made_for_the_uid_its_firecracker_runs_as() {
         h.host.tap_owners.lock().unwrap()[&m.id],
         Some(netw::TapOwner { uid, gid: uid })
     );
+    assert_eq!(ran_as(&h), (uid, uid));
 }
 
 #[tokio::test]

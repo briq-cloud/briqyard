@@ -12,7 +12,7 @@ Kernels that carry the fix of CVE-2026-99281 (`tun: Require CAP_NET_ADMIN to att
 
 Every TAP the daemon makes is made `user <uid> group <gid>`, the uid and gid of the machine's jail (`Manager::tap_owner`, from `jail_for`: its launch identity when it has one, else `jail_uid`). A machine that runs unjailed (no `jailer` configured) has no owner given: Firecracker runs as the daemon's user. `CAP_NET_ADMIN` is not granted to the jailed process: an owner is the narrower grant, because only that machine's own uid may attach to its TAP.
 
-Both creation paths take the owner: `Net::quarantine` and `Net::attach`. Neither reuses an existing TAP: each deletes a link of that name first, so a TAP made by an older daemon, without an owner, is replaced at the machine's next boot, and the daemon never has to change one in place. A running machine keeps the TAP it already attached to; it needs nothing at a daemon hand-over.
+Both creation paths take the owner: `Net::quarantine` and `Net::attach`. Neither reuses an existing TAP: each deletes a link of that name first, so a TAP made by an older daemon, without an owner, is replaced at the machine's next boot, and the daemon never has to change one in place. An ordinary running machine keeps the TAP it already attached to and needs nothing at a daemon hand-over. (An assigned run's recovery and adoption already replace its TAP before adopting the live VMM, whatever the owner; that predates this ADR, is on the default-off unbound path, and is tracked on its own.)
 
 ## Consequences
 
@@ -22,4 +22,4 @@ Both creation paths take the owner: `Net::quarantine` and `Net::attach`. Neither
 
 ## Tests
 
-`netw/host.rs`: the `ip tuntap` arguments with and without an owner. `machine/tests/network.rs`: a jailed machine's TAP is made for its jail uid at create and at the next start; an unjailed one has none. The upgrade test on the ubuntu-26.04 runner (`native-upgrade`) is the check on a patched kernel.
+`netw/host.rs`: the `ip tuntap` arguments with and without an owner. `machine/tests/network.rs`: a jailed machine's TAP is made for its jail uid at create and at the next start; an unjailed one has none. What the tests do not prove is a boot on a patched kernel. The native suites boot jailed machines with these flags on ubuntu-24.04 (not patched). The upgrade test on ubuntu-26.04 cannot be that check for a release whose previous release still makes ownerless TAPs: that daemon cannot start a machine there, so the test stops before it reaches the candidate. The first release with this change, once it is the `previous` release, closes the gap.
