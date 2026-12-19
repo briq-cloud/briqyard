@@ -3,6 +3,7 @@
 # Runs inside a disposable Ubuntu 26.04 VM as root (vdb and vdc are the pool's two disks).
 set -u
 exec >/dev/ttyS0 2>&1
+journalctl -f -n0 -o short-monotonic -u systemd-logind -u systemd-shutdown -p info > /dev/ttyS0 2>&1 &
 set -x
 DURATION=${DURATION:-1200}
 WORKERS=${WORKERS:-8}
@@ -74,5 +75,4 @@ echo "--- D-state:"; ps -eo pid,stat,wchan:30,comm | awk '$2 ~ /^D/' | head -20
 echo "--- dmesg:"; dmesg | grep -n -i -E "oops|BUG:|general protection|hung task|blocked for more|Call Trace|zvol|zio_" | head -60
 echo "REPRO-DONE"
 sync
-sleep 10
-poweroff
+sleep 600
