@@ -10,7 +10,7 @@
 - **TAPs are made for the machine's jail uid (#356, ADR 0182).** The daemon's TAPs had no owner, which kernels with the fix of CVE-2026-99281 (`tun: Require CAP_NET_ADMIN to attach to an ownerless device`) refuse to a jailed Firecracker (it runs as the machine's own uid, without capabilities): on such a host a jailed machine did not start. A jailed machine's TAP is now created `user <uid> group <gid>` of its jail, at each boot, so a TAP an older daemon made is replaced at the machine's next start. An unjailed machine's TAP is as before. No config field, no capability, nothing granted to the jail.
   - An ordinary running machine keeps the TAP it attached to across the hand-over. An assigned run's recovery and adoption already replace its TAP before adopting the live VM (default-off unbound path); that is not changed here.
   - A rollback to v0.2.31 makes ownerless TAPs again, which is fine on a host that has not taken the kernel fix. v0.2.31 cannot start a jailed machine on such a kernel: roll a patched-kernel host forward, not back, and do not take the kernel fix on a host that must stay on v0.2.31.
-  - The `native-upgrade` test installs the previous release first and creates jailed machines on it, so on a runner image with the kernel fix (ubuntu-26.04, 7.0.0-1024-azure) it cannot pass until a release with this fix is the previous one. It passes on ubuntu-24.04 (v0.2.31 to 26311a4, API down 4.07 s).
+  - The `native-upgrade` test installs the previous release first and creates jailed machines on it, so on a runner image with the kernel fix (ubuntu-26.04, 7.0.0-1024-azure) it cannot pass until a release with this fix is the previous one. It passes on ubuntu-24.04 (v0.2.31 to 26311a4, API down 4.07 s), and this release's own gate runs there for that reason (#357); the override is to be removed once this release is the previous one.
 - **Refused seed creates (#353, ADR 0181).** Fleet only, no daemon change, no config field, no capability. A sandbox route gains a `refused` flag in the registry. An older fleet reads such a route as unresolved and fences as before, never less. A host's capacity or validation refusal of a seed create, followed by its own lookup missing the request, now settles the route instead of fencing the namespace and the host for good.
   - Routes already stuck before this release are not repaired: they lost the answer that settles them. They stay fenced until an explicit operator reconciliation (ADR 0076).
 - **The init is unchanged by this release.** An x86_64 musl build of v0.2.31 and of this candidate gives the same digest, `82592dc1…26d3`. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.31 `SHA256SUMS`: they are expected to match, so seeds are not sealed again (ADR 0101).
@@ -32,6 +32,10 @@
 - unlock a journal's writer lock when it is dropped (#348) ([b19821ad](https://github.com/briq-cloud/briqyard/commit/b19821adcb70df2667b365ab1753a4c17588f441))
 
 - a host's refusal settles its forwarded seed create route (SYL-847) (#353) ([546df9af](https://github.com/briq-cloud/briqyard/commit/546df9af629e53f1eecb128e6a05ab08afd937f6))
+
+### Maintenance
+
+- run the release upgrade gate on ubuntu-24.04 for v0.2.32 (#357) ([dd989c3e](https://github.com/briq-cloud/briqyard/commit/dd989c3e5b437f879eca1261cf7dce52415cc5ee))
 
 ## 0.2.31 — 2026-12-17
 
