@@ -8,7 +8,7 @@
 #
 #   NATIVE_FLOOD_QUEUES   the settings to measure, `off` for none (default "off 1 2 4")
 #   NATIVE_FLOOD_ROUNDS   every setting once per round, the order rotated (default 3)
-#   NATIVE_FLOOD_EXECS    execs of `true` per cell (default 150)
+#   NATIVE_FLOOD_EXECS    execs of `true` per cell (default 2000, a window of tens of seconds)
 #   NATIVE_FLOOD_SECONDS  the flood's longest length; it ends with the last exec (default 300)
 #
 # A cell is valid when the guest sees the expected queues and both fio jobs ran without error for
@@ -20,7 +20,7 @@ set -uo pipefail
 [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || { echo 'requires a disposable GitHub-hosted runner' >&2; exit 2; }
 QUEUES=(${NATIVE_FLOOD_QUEUES:-off 1 2 4})
 ROUNDS=${NATIVE_FLOOD_ROUNDS:-3}
-EXECS=${NATIVE_FLOOD_EXECS:-150}
+EXECS=${NATIVE_FLOOD_EXECS:-2000}
 SECONDS_FLOOD=${NATIVE_FLOOD_SECONDS:-300}
 VCPUS=4
 [ "${#QUEUES[@]}" -gt 0 ] || { echo 'NATIVE_FLOOD_QUEUES names no setting' >&2; exit 2; }
@@ -29,7 +29,9 @@ for q in "${QUEUES[@]}"; do [[ $q = off || $q =~ ^[1-9][0-9]*$ ]] || { echo "NAT
 NS=flood-ci
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 OUT=${NATIVE_FLOOD_OUT:-native-logs/flood.tsv}
-mkdir -p "$(dirname "$OUT")"
+FIO_DIR=$(dirname "$OUT")/fio
+mkdir -p "$FIO_DIR" || { echo "cannot create $FIO_DIR" >&2; exit 2; }
+CELLS=0
 : > "$OUT" || { echo "cannot write $OUT" >&2; exit 2; }
 pass=0; fail=0
 ok()   { pass=$((pass+1)); echo "  ok   $1"; }
@@ -157,7 +159,10 @@ JOB
   briqyard machine exec "$M" -- sh -c 'pkill -INT -x fio' >/dev/null 2>&1
   for _ in $(seq 1 60); do briqyard machine exec "$M" -- sh -c 'pgrep -x fio >/dev/null' >/dev/null 2>&1 || break; sleep 1; done
   local fio iops mbps
-  fio=$(briqyard machine exec "$M" -- cat /tmp/fio.json 2>/dev/null)
+  # A fio ended by a signal prints its notice into the output file before the JSON.
+  fio=$(briqyard machine exec "$M" -- cat /tmp/fio.json 2>/dev/null | sed -n '/^{/,$p')
+  CELLS=$((CELLS+1))
+  echo "$fio" > "$FIO_DIR/$CELLS-$q-$round.json" || die "cannot write the fio output"
   iops=$(echo "$fio" | jq -r '[.jobs[] | select(.jobname == "rr") | .read.iops + .write.iops] | add // 0 | floor' 2>/dev/null || echo 0)
   mbps=$(echo "$fio" | jq -r '[.jobs[] | select(.jobname == "sw") | .write.bw] | add // 0 | . / 1024 | floor' 2>/dev/null || echo 0)
   jobs_ok=$(echo "$fio" | jq -r --argjson w "${window_ms:-0}" '[.jobs[] | select(.jobname == "rr" or .jobname == "sw")] | if length == 2 and all(.[]; .error == 0 and .job_runtime >= $w * 0.9 and (.read.io_bytes + .write.io_bytes) > 0) then "yes" else "no" end' 2>/dev/null || echo no)
