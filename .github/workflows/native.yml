@@ -514,6 +514,9 @@ jobs:
   # The jobs below install the checked Firecracker bundle the release publishes. While the source's
   # pin (hack/firecracker/pin.json) is not the one inside that published bundle, they install a
   # bundle built from this source instead: firecracker-checked.yml, called as part of this run.
+  # That build is of the workflow's revision: a dispatch with `ref` whose pin differs from the
+  # published bundle's is refused, and `measure` (measure_freeze) installs the published bundle,
+  # so it cannot measure a candidate that changes the pin.
   firecracker:
     if: ${{ github.event.pull_request.draft != true && !inputs.measure_freeze }}
     runs-on: [ci-router, 2cpu]
@@ -527,6 +530,8 @@ jobs:
           persist-credentials: false
       - name: Compare the pin with the published bundle's
         id: pin
+        env:
+          SOURCE_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
           tag=$(sed -n 's|.*releases/download/\(v[0-9.]*\)/\$B.*|\1|p' hack/native-ci.sh | head -1)
@@ -537,6 +542,10 @@ jobs:
           tar -xzOf "$RUNNER_TEMP/published.tar.gz" pin.json | jq -S . > "$RUNNER_TEMP/published-pin.json"
           jq -S . hack/firecracker/pin.json > "$RUNNER_TEMP/source-pin.json"
           if cmp -s "$RUNNER_TEMP/published-pin.json" "$RUNNER_TEMP/source-pin.json"; then rebuild=false; else rebuild=true; fi
+          if [ "$rebuild" = true ] && [ -n "${SOURCE_REF:-}" ]; then
+            echo "The pin of $SOURCE_REF differs from the published bundle's, and the bundle is built from the workflow revision: dispatch the workflow at that revision, without ref." >&2
+            exit 1
+          fi
           echo "rebuild=$rebuild" >> "$GITHUB_OUTPUT"
           echo "Published bundle $tag, pin rebuilt from source: $rebuild" >> "$GITHUB_STEP_SUMMARY"
   bundle:
