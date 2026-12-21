@@ -91,38 +91,6 @@ jobs:
               echo "Left out: $left_out. Nothing they read changed; a release PR (it changes Cargo.toml) runs them."
             fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
-  # The jobs below install the checked Firecracker bundle the release publishes. While the source's
-  # pin (hack/firecracker/pin.json) is not the one inside that published bundle, they install a
-  # bundle built from this source instead: firecracker-checked.yml, called as part of this run.
-  firecracker:
-    if: ${{ github.event.pull_request.draft != true && !inputs.measure_freeze }}
-    runs-on: [ci-router, 2cpu]
-    timeout-minutes: 10
-    outputs:
-      rebuild: ${{ steps.pin.outputs.rebuild }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - name: Compare the pin with the published bundle's
-        id: pin
-        run: |
-          set -euo pipefail
-          tag=$(sed -n 's|.*releases/download/\(v[0-9.]*\)/\$B.*|\1|p' hack/native-ci.sh | head -1)
-          sha=$(sed -n 's/^BSHA=//p' hack/native-ci.sh | head -1)
-          [ -n "$tag" ] && [ -n "$sha" ] || { echo 'hack/native-ci.sh names no published bundle' >&2; exit 1; }
-          curl -fsSL "https://github.com/briq-cloud/briqyard/releases/download/$tag/firecracker-checked-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/published.tar.gz"
-          echo "$sha  $RUNNER_TEMP/published.tar.gz" | sha256sum -c -
-          tar -xzOf "$RUNNER_TEMP/published.tar.gz" pin.json | jq -S . > "$RUNNER_TEMP/published-pin.json"
-          jq -S . hack/firecracker/pin.json > "$RUNNER_TEMP/source-pin.json"
-          if cmp -s "$RUNNER_TEMP/published-pin.json" "$RUNNER_TEMP/source-pin.json"; then rebuild=false; else rebuild=true; fi
-          echo "rebuild=$rebuild" >> "$GITHUB_OUTPUT"
-          echo "Published bundle $tag, pin rebuilt from source: $rebuild" >> "$GITHUB_STEP_SUMMARY"
-  bundle:
-    needs: firecracker
-    if: ${{ needs.firecracker.outputs.rebuild == 'true' }}
-    uses: ./.github/workflows/firecracker-checked.yml
   suites:
     needs: [firecracker, bundle]
     if: ${{ !cancelled() && needs.firecracker.result == 'success' && needs.bundle.result != 'failure' && github.event.pull_request.draft != true && !inputs.two_hosts_only && !inputs.measure_freeze && inputs.suites_only == '' }}
@@ -543,6 +511,38 @@ jobs:
           path: native-logs/
           if-no-files-found: ignore
 
+  # The jobs below install the checked Firecracker bundle the release publishes. While the source's
+  # pin (hack/firecracker/pin.json) is not the one inside that published bundle, they install a
+  # bundle built from this source instead: firecracker-checked.yml, called as part of this run.
+  firecracker:
+    if: ${{ github.event.pull_request.draft != true && !inputs.measure_freeze }}
+    runs-on: [ci-router, 2cpu]
+    timeout-minutes: 10
+    outputs:
+      rebuild: ${{ steps.pin.outputs.rebuild }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Compare the pin with the published bundle's
+        id: pin
+        run: |
+          set -euo pipefail
+          tag=$(sed -n 's|.*releases/download/\(v[0-9.]*\)/\$B.*|\1|p' hack/native-ci.sh | head -1)
+          sha=$(sed -n 's/^BSHA=//p' hack/native-ci.sh | head -1)
+          [ -n "$tag" ] && [ -n "$sha" ] || { echo 'hack/native-ci.sh names no published bundle' >&2; exit 1; }
+          curl -fsSL "https://github.com/briq-cloud/briqyard/releases/download/$tag/firecracker-checked-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/published.tar.gz"
+          echo "$sha  $RUNNER_TEMP/published.tar.gz" | sha256sum -c -
+          tar -xzOf "$RUNNER_TEMP/published.tar.gz" pin.json | jq -S . > "$RUNNER_TEMP/published-pin.json"
+          jq -S . hack/firecracker/pin.json > "$RUNNER_TEMP/source-pin.json"
+          if cmp -s "$RUNNER_TEMP/published-pin.json" "$RUNNER_TEMP/source-pin.json"; then rebuild=false; else rebuild=true; fi
+          echo "rebuild=$rebuild" >> "$GITHUB_OUTPUT"
+          echo "Published bundle $tag, pin rebuilt from source: $rebuild" >> "$GITHUB_STEP_SUMMARY"
+  bundle:
+    needs: firecracker
+    if: ${{ needs.firecracker.outputs.rebuild == 'true' }}
+    uses: ./.github/workflows/firecracker-checked.yml
   measure:
     if: ${{ github.event.pull_request.draft != true && inputs.measure_freeze && inputs.suites_only == '' }}
     strategy:
