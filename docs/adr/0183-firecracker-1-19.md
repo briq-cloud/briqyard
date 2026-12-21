@@ -16,6 +16,8 @@ Every host runs a checked build of Firecracker v1.17.0: the upstream commit plus
 
 **ADR 0087's template is unchanged.** It is a custom CPU template of CPUID modifiers (leaf 0x1 ECX bit 5, leaf 0x80000001 ECX bit 2, leaf 0x8000000A), and 1.19 changes neither the template format nor those leaves. Normalization runs after the template. #6456 sets leaf 0xB (and 0x1F) subleaf 1 `EAX[4:0]` to 6 for every machine with the topology a guest reports unchanged, and #6548 hides the PMU from guests on AMD hosts (leaf 0x80000001 ECX bits 23, 24 and 28, leaf 0x80000022): neither is a bit the template sets. The template hash in the boot identity covers the template as sent, not the normalized CPUID.
 
+**The jailer is approved by digest.** A daemon starts machines only through a jailer whose exact build it knows (ADR 0068). The 1.19.0 jailer, upstream's and the checked bundle's, is added with the audit of its diff from 1.17.0, which leaves the attach before the fork alone. Without it a host upgraded to this bundle would stay in `recovery_unresolved`. A checked bundle whose jailer differs from the approved digest fails the release rehearsal rather than a host.
+
 **vsock ports.** #6315 refuses guest-initiated connections to ports in `[2^30, 2^31)`. The init listens on 7421 and 7422.
 
 ## Measurements
