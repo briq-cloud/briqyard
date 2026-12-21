@@ -19,11 +19,18 @@ R=$PWD/native-release
 mkdir -p "$R"
 for b in briqyardd briqyard briqyard-fleet; do cp "$TARGET/release/$b" "$R/$b-linux-x86_64"; done
 cp "$TARGET/x86_64-unknown-linux-musl/release/briqyard-init" "$R/briqyard-init-linux-x86_64"
-# Published checked bundle; bootstrap verifies its internal source, patch and binary evidence.
+# Checked bundle; bootstrap verifies its internal source, patch and binary evidence. The published
+# one, unless the caller names the bundle to qualify (NATIVE_FIRECRACKER_BUNDLE, a file made by
+# hack/firecracker/package.py).
 B=firecracker-checked-linux-x86_64.tar.gz
-curl -fsSL "https://github.com/briq-cloud/briqyard/releases/download/v0.1.17/$B" -o "$R/$B"
 BSHA=2e410f2e852d9898fc0193afe28f3c4606421cef58b30fb64bbb69618ec1a65c
-echo "$BSHA  $R/$B" | sha256sum -c -
+if [ -n "${NATIVE_FIRECRACKER_BUNDLE:-}" ]; then
+  cp "$NATIVE_FIRECRACKER_BUNDLE" "$R/$B"
+  BSHA=$(sha256sum "$R/$B" | awk '{print $1}')
+else
+  curl -fsSL "https://github.com/briq-cloud/briqyard/releases/download/v0.1.17/$B" -o "$R/$B"
+  echo "$BSHA  $R/$B" | sha256sum -c -
+fi
 # The nested class (ADR 0088) when the caller built its kernel: the release then holds its
 # three files, and the bootstrap serves the class.
 NESTED_FILES=()
