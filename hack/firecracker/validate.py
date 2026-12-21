@@ -31,6 +31,7 @@ URING = [
     ("vmm", PREFIX + "block::drain_failure_cannot_reach_sync_or_completion"),
     ("vmm", PREFIX + "block::checked_async_errors_are_returned_before_completion_can_succeed"),
     ("vmm", DEVICE + "test_prepare_snapshot_checked"),
+    ("vmm", DEVICE + "test_checked_retry_delivers_a_failed_completion_interrupt"),
     ("vmm", DEVICE + "test_threaded_prepare_snapshot_checked"),
 ]
 KVM = [("vmm", PREFIX + name) for name in [

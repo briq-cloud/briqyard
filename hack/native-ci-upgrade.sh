@@ -333,11 +333,14 @@ briqyard machine start "$SUS" >/dev/null 2>&1
 NEW_VMM=$(hostf .vmm_version)
 NEW_FC=$(fc_sha) || die "the Firecracker digest after the upgrade"
 echo "   vmm: previous $OLD_VMM ${OLD_FC:0:12}, head $NEW_VMM ${NEW_FC:0:12}"
+events_of() { local out; out=$(briqyard events --machine "$SUS") || return 1; grep -c -- "$1" <<<"$out" || true; }
 resumes() { local out; out=$(briqyard events --machine "$SUS") || return 1; awk '$4 == "resumed"' <<<"$out" | wc -l; }
+refused_loads() { events_of 'its memory snapshot was taken under\|boot identity is incompatible'; }
+attempted_loads() { events_of 'resuming from its memory snapshot'; }
 if [ "$OLD_FC" = "$NEW_FC" ] && [ "$OLD_VMM" = "$NEW_VMM" ]; then
   check "the suspended machine resumes with its memory" 'wait_running "$SUS" && [ "$(briqyard machine exec "$SUS" -- cat /dev/shm/mark)" = memory-mark ] && [ "$(resumes)" = 1 ]'
 else
-  check "the suspended machine boots cold under the new Firecracker, never resumed" 'wait_running "$SUS" && [ "$(briqyard machine exec "$SUS" -- sh -c "test -e /dev/shm/mark && echo kept || echo gone")" = gone ] && [ "$(resumes)" = 0 ]'
+  check "the suspended machine boots cold under the new Firecracker: the load is refused before it is attempted, never resumed" 'wait_running "$SUS" && [ "$(briqyard machine exec "$SUS" -- sh -c "test -e /dev/shm/mark && echo kept || echo gone")" = gone ] && [ "$(resumes)" = 0 ] && [ "$(attempted_loads)" = 0 ] && [ "$(refused_loads)" -ge 1 ]'
 fi
 
 # ADR 0101: a seed is bound to the init's digest and to the host's root size (ADR 0155: the
@@ -351,6 +354,9 @@ if [ "$OLD_INIT" = "$NEW_INIT" ] && [ "$OLD_ROOT" = "$NEW_ROOT" ] && [ "$OLD_FC"
   [ -z "$(jq -r '.id // empty' "$WORK/clone.out" 2>/dev/null)" ] || briqyard machine rm "$(jq -r .id "$WORK/clone.out")" >/dev/null 2>&1
 else
   check "seed: the init, the root size or the Firecracker changed, so the clone is refused (HTTP $code) by a client error" '[ "$code" -ge 400 ] && [ "$code" -lt 500 ]'
+  if [ "$OLD_INIT" = "$NEW_INIT" ] && [ "$OLD_ROOT" = "$NEW_ROOT" ]; then
+    check "seed: only the Firecracker changed, so the refusal is the boot identity's" 'grep -q "boot identity is incompatible" "$WORK/clone.out"'
+  fi
   echo "       refusal: $(head -c 300 "$WORK/clone.out")"
 fi
 

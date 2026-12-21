@@ -253,7 +253,7 @@ index 161a36e9a..c9192a394 100644
          if let Ok(config) = VirtioBlockConfig::try_from(&config) {
              Ok(Self::Virtio(
 diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
-index 933e75e4c..053ccdbea 100644
+index 933e75e4c..0a761edb7 100644
 --- a/src/vmm/src/devices/virtio/block/virtio/device.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
 @@ -808,6 +808,30 @@ impl VirtioBlock {
@@ -287,7 +287,23 @@ index 933e75e4c..053ccdbea 100644
      /// Spawn a parked worker thread for the next activation.
      pub fn spawn_worker(
          &mut self,
-@@ -2370,6 +2394,15 @@ mod tests {
+@@ -997,6 +1021,7 @@ impl VirtioDevice for VirtioBlock {
+                 discard_supported: self.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0,
+                 active_state: ActiveState { mem, interrupt },
+                 metrics: self.metrics.clone(),
++                interrupt_undelivered: false,
+             });
+         } else {
+             assert_eq!(
+@@ -1016,6 +1041,7 @@ impl VirtioDevice for VirtioBlock {
+                         interrupt: interrupt.clone(),
+                     },
+                     metrics: self.metrics.clone(),
++                    interrupt_undelivered: false,
+                 });
+             }
+             self.state = BlockRuntimeState::Threaded(ThreadedActive {
+@@ -2370,6 +2396,83 @@ mod tests {
  
      #[test]
      fn test_prepare_save() {
@@ -299,11 +315,79 @@ index 933e75e4c..053ccdbea 100644
 +        check_prepare_save(true);
 +    }
 +
++    /// An interrupt that fails its first delivery and counts the ones that succeed.
++    #[derive(Debug)]
++    struct FlakyInterrupt {
++        inner: crate::devices::virtio::transport::mmio::IrqTrigger,
++        fail_next: std::sync::atomic::AtomicBool,
++        delivered: std::sync::atomic::AtomicUsize,
++    }
++
++    impl crate::devices::virtio::transport::VirtioInterrupt for FlakyInterrupt {
++        fn trigger(
++            &self,
++            interrupt_type: crate::devices::virtio::transport::VirtioInterruptType,
++        ) -> Result<(), crate::vstate::interrupts::InterruptError> {
++            use std::sync::atomic::Ordering;
++            if self.fail_next.swap(false, Ordering::SeqCst) {
++                return Err(std::io::Error::other("injected").into());
++            }
++            self.delivered.fetch_add(1, Ordering::SeqCst);
++            self.inner.trigger(interrupt_type)
++        }
++
++        fn status(&self) -> Arc<std::sync::atomic::AtomicU32> {
++            self.inner.status()
++        }
++
++        fn has_pending_interrupt(
++            &self,
++            interrupt_type: crate::devices::virtio::transport::VirtioInterruptType,
++        ) -> bool {
++            self.inner.has_pending_interrupt(interrupt_type)
++        }
++
++        fn ack_interrupt(
++            &self,
++            interrupt_type: crate::devices::virtio::transport::VirtioInterruptType,
++        ) {
++            self.inner.ack_interrupt(interrupt_type)
++        }
++    }
++
++    #[test]
++    fn test_checked_retry_delivers_a_failed_completion_interrupt() {
++        use std::sync::atomic::Ordering;
++
++        let mut block = default_block(FileEngineType::Async);
++        let mem = default_mem();
++        let interrupt = Arc::new(FlakyInterrupt {
++            inner: crate::devices::virtio::transport::mmio::IrqTrigger::new(),
++            fail_next: true.into(),
++            delivered: 0.into(),
++        });
++        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
++        block.resources_mut()[0].queue = vq.create_queue();
++        block.activate(mem.clone(), interrupt.clone()).unwrap();
++
++        add_flush_requests_batch(&mut block, &vq, 5);
++        // With the notification suppression of a guest that negotiated EVENT_IDX, a kick is
++        // consumed by the first look: only the worker's own memory of it survives a retry.
++        block.resources_mut()[0].queue.uses_notif_suppression = true;
++        simulate_queue_event(&mut block, None);
++
++        assert!(block.prepare_snapshot_checked().is_err());
++        assert_eq!(interrupt.delivered.load(Ordering::SeqCst), 0);
++        block.prepare_snapshot_checked().unwrap();
++        assert_eq!(interrupt.delivered.load(Ordering::SeqCst), 1);
++        check_flush_requests_batch(5, &vq);
++    }
++
 +    fn check_prepare_save(checked: bool) {
          for engine in [FileEngineType::Sync, FileEngineType::Async] {
              let mut block = default_block(engine);
  
-@@ -2382,9 +2415,13 @@ mod tests {
+@@ -2382,9 +2485,13 @@ mod tests {
              // Add a batch of flush requests.
              add_flush_requests_batch(&mut block, &vq, 5);
              simulate_queue_event(&mut block, None);
@@ -319,7 +403,7 @@ index 933e75e4c..053ccdbea 100644
              check_flush_requests_batch(5, &vq);
          }
      }
-@@ -2733,6 +2770,112 @@ mod tests {
+@@ -2733,6 +2840,112 @@ mod tests {
          assert_eq!(mem.read_obj::<u32>(status_addr).unwrap(), VIRTIO_BLK_S_OK);
      }
  
@@ -593,7 +677,7 @@ index 0275bc406..49765ac5c 100644
  pub mod persist;
  pub mod request;
 diff --git a/src/vmm/src/devices/virtio/block/virtio/worker.rs b/src/vmm/src/devices/virtio/block/virtio/worker.rs
-index ba9b51b6d..f9baed6ac 100644
+index ba9b51b6d..dae2be4de 100644
 --- a/src/vmm/src/devices/virtio/block/virtio/worker.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/worker.rs
 @@ -15,6 +15,7 @@ use super::io::{BlockIoError, FileEngine, async_io};
@@ -604,7 +688,17 @@ index ba9b51b6d..f9baed6ac 100644
  use crate::devices::virtio::device::ActiveState;
  use crate::devices::virtio::persist::QueueState;
  use crate::devices::virtio::queue::InvalidAvailIdx;
-@@ -60,6 +61,7 @@ enum ControlMsg {
+@@ -33,6 +34,9 @@ pub(crate) struct BlockWorker {
+     pub(crate) is_blocked: Arc<AtomicBool>,
+     pub(crate) discard_supported: bool,
+     pub(crate) metrics: Arc<BlockDeviceMetrics>,
++    /// A completion interrupt a checked preparation failed to deliver and must deliver before it
++    /// can succeed: `prepare_kick` consumes the notification, so a retry would not see it.
++    pub(crate) interrupt_undelivered: bool,
+ }
+ 
+ /// Worker state and control channel side (recv ctl msg)
+@@ -60,6 +64,7 @@ enum ControlMsg {
      UpdateDiskImage { path: String, read_only: bool },
      Reset,
      Pause(FlushMode),
@@ -612,7 +706,7 @@ index ba9b51b6d..f9baed6ac 100644
      GetQueueState,
      CommitDirty,
      Kick { resume: bool },
-@@ -72,6 +74,7 @@ enum ControlResponse {
+@@ -72,6 +77,7 @@ enum ControlResponse {
      DiskUpdated(Result<u64, VirtioBlockError>), // returns nsectors on success
      Reset(BlockResources),
      Paused,
@@ -620,7 +714,7 @@ index ba9b51b6d..f9baed6ac 100644
      QueueState(QueueState),
      DirtyCommitted,
  }
-@@ -216,16 +219,37 @@ impl BlockWorker {
+@@ -216,16 +222,37 @@ impl BlockWorker {
      }
  
      fn process_async_completion_queue(&mut self) {
@@ -660,7 +754,7 @@ index ba9b51b6d..f9baed6ac 100644
                      error!("Failed to read completed io_uring entry: {:?}", error);
                      break;
                  }
-@@ -244,27 +268,33 @@ impl BlockWorker {
+@@ -244,27 +271,35 @@ impl BlockWorker {
                          ),
                      };
                      let finished = pending.finish(&self.active_state.mem, res, &self.metrics);
@@ -688,26 +782,28 @@ index ba9b51b6d..f9baed6ac 100644
  
 -        if queue.prepare_kick() {
 -            self.active_state
-+        if queue.prepare_kick()
-+            && self
++        if queue.prepare_kick() || self.interrupt_undelivered {
++            let delivered = self
 +                .active_state
                  .interrupt
                  .trigger(VirtioInterruptType::Queue(self.resources.queue_idx))
 -                .unwrap_or_else(|_| {
 -                    self.metrics.event_fails.inc();
 -                });
-+                .is_err()
-+        {
-+            self.metrics.event_fails.inc();
-+            if checked {
-+                return Err(BlockPrepareError::AsyncCompletion);
++                .is_ok();
++            self.interrupt_undelivered = checked && !delivered;
++            if !delivered {
++                self.metrics.event_fails.inc();
++                if checked {
++                    return Err(BlockPrepareError::AsyncCompletion);
++                }
 +            }
          }
 +        Ok(())
      }
  
      pub(crate) fn process_async_completion_event(&mut self) {
-@@ -319,6 +349,19 @@ impl BlockWorker {
+@@ -319,6 +354,19 @@ impl BlockWorker {
          }
      }
  
@@ -727,7 +823,7 @@ index ba9b51b6d..f9baed6ac 100644
      /// Update the backing file and return the new sector count.
      pub fn update_disk_image(
          &mut self,
-@@ -426,6 +469,14 @@ impl WorkerHandle {
+@@ -426,6 +474,14 @@ impl WorkerHandle {
          }
      }
  
@@ -742,7 +838,7 @@ index ba9b51b6d..f9baed6ac 100644
      /// Read queue state from a paused worker.
      pub(crate) fn get_queue_state(&self) -> QueueState {
          match self.request_response(ControlMsg::GetQueueState) {
-@@ -525,7 +576,14 @@ impl ThreadedWorker {
+@@ -525,7 +581,14 @@ impl ThreadedWorker {
                  ControlMsg::UpdateDiskImage { path, read_only } => {
                      self.update_disk_image(path, read_only)
                  }
@@ -758,7 +854,7 @@ index ba9b51b6d..f9baed6ac 100644
                  ControlMsg::GetQueueState => self.send_queue_state(),
                  ControlMsg::CommitDirty => self.commit_dirty(),
                  ControlMsg::Kick { resume } => self.kick_worker(resume, ops),
-@@ -588,23 +646,40 @@ impl ThreadedWorker {
+@@ -588,23 +651,40 @@ impl ThreadedWorker {
          self.reply(ControlResponse::Reset(worker.resources));
      }
  
@@ -804,6 +900,22 @@ index ba9b51b6d..f9baed6ac 100644
      }
  
      fn send_queue_state(&self) {
+@@ -778,6 +858,7 @@ mod tests {
+             is_blocked: block.lock_rate_limiter().clone_blocked_flag(),
+             discard_supported: false,
+             metrics: block.metrics.clone(),
++            interrupt_undelivered: false,
+         };
+         let handle = WorkerHandle::spawn(Arc::new(vec![]), queue_evt, "fc_test".into()).unwrap();
+ 
+@@ -827,6 +908,7 @@ mod tests {
+             is_blocked: block.lock_rate_limiter().clone_blocked_flag(),
+             discard_supported: false,
+             metrics: block.metrics.clone(),
++            interrupt_undelivered: false,
+         };
+         let handle = WorkerHandle::spawn(Arc::new(vec![]), queue_evt, "fc_test".into()).unwrap();
+ 
 diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
 index 0b087ece4..6c468d936 100644
 --- a/src/vmm/src/lib.rs

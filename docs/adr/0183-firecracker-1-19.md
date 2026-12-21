@@ -4,7 +4,7 @@ Date: 2026-12-21 · Status: proposed; amends ADR 0037 (Firecracker 1.17) and ADR
 
 ## Context
 
-Every host runs a checked build of Firecracker v1.17.0: the upstream commit plus a two-patch series that makes block preparation fallible, so a failed flush aborts a snapshot before any output is opened (`hack/firecracker/`). Firecracker 1.19.0 (2026-12-16) rewrote the virtio-block device: an optional `num_queues` moves each queue onto a host worker thread of its own, off the VMM thread that also answers vsock. It also brings fixes for what suspend and wake depend on (registers, MSRs and CET of a restored machine, TSC offsets, a rate limiter that could hang a drive, vsock stalls and pile-ups) and a 20-50 ms faster create and restore on Linux 6.18 hosts. Upstream's `prepare_save` still logs an fsync failure and goes on, so the series is still needed; it did not apply.
+Every host runs a checked build of Firecracker v1.17.0: the upstream commit plus a two-patch series that makes block preparation fallible, so a failed flush aborts a snapshot before any output is opened (`hack/firecracker/`). Firecracker 1.19.0 (2026-12-16) rewrote the virtio-block device: an optional `num_queues` moves each queue onto a host worker thread of its own, off the VMM thread that also answers vsock. It also brings fixes for what suspend and wake depend on (registers, MSRs and CET of a restored machine, TSC offsets, a rate limiter that could hang a drive, vsock stalls and pile-ups) and, by upstream's own figure (its #6388, on Linux 6.18 hosts, with a delay that remains on Intel), a create and restore 20-50 ms faster; not measured here. Upstream's `prepare_save` still logs an fsync failure and goes on, so the series is still needed; it did not apply.
 
 ## Decisions
 
