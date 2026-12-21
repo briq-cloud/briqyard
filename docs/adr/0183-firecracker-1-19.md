@@ -31,7 +31,7 @@ Every host runs a checked build of Firecracker v1.17.0: the upstream commit plus
 | 2 | 5-7 ms | 12-17 ms | 0.23, 0.29, 0.27 s | 991-3375 | 39-80 |
 | 4 | 5-6 ms | 13-16 ms | 0.84, 0.58, 0.29 s | 1544-5421 | 33-84 |
 
-A drive on its own worker thread (one queue or more) cuts the exec p95 about tenfold and the slowest exec by more than an order of magnitude; more queues add nothing for the exec latency. Flood throughput is noisy on a shared runner and shows no order between 1, 2 and 4. Earlier cells of the same run that did not hold the validity gate (the flood still laying out its files) are not reported.
+A drive on its own worker thread (one queue or more) cuts both the exec p95 and the slowest exec about tenfold or more; more queues add nothing for the exec latency. Flood throughput is noisy on a shared runner and shows no order between 1, 2 and 4. Earlier cells of the same run that did not hold the validity gate (the flood still laying out its files) are not reported.
 
 Suspend, wake, suspend, wake passed for every setting (off, 1, 2, 4): both wakes resume the memory with no cold boot, the disk is whole after the two cycles, the guest sees the configured queue count, and an exec answers. The e2e suite (346 checks) and the fleet smoke (33) passed on the same bundle.
 
