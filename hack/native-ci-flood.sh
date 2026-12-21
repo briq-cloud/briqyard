@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Exec latency under a guest disk flood for each `block_queues` setting, and suspend -> wake ->
-# suspend on the same settings (ADR 0183). Run after hack/native-ci.sh: a disposable GitHub-hosted
+# suspend on the same settings (docs/DEVELOPMENT.md, `native firecracker`).
+# Run after hack/native-ci.sh: a disposable GitHub-hosted
 # runner with the daemon on 127.0.0.1:7420 and internet for the guest (`apk add fio`).
 #
 #   hack/native-ci-flood.sh
@@ -10,9 +11,11 @@
 #   NATIVE_FLOOD_EXECS    execs of `true` per cell (default 150)
 #   NATIVE_FLOOD_SECONDS  the flood's longest length; it ends with the last exec (default 300)
 #
-# A cell is valid when the guest sees the expected queues, the flood runs until the last exec and
-# did IO. Latency and failed execs are reported, never asserted: they are what is measured. The
-# daemon must know `block_queues` for a number setting (a build of a ref that has it).
+# A cell is valid when the guest sees the expected queues and both fio jobs ran without error for
+# the whole of the exec window. Latency and failed execs are reported, never asserted: they are
+# what is measured. A row ends with `valid` or `INVALID`. The daemon must know `block_queues` for
+# a number setting (a build of a ref that has it): the run stops before the first cell otherwise.
+# What the guest sees cannot tell `off` from 1, so the configuration is read back as well.
 set -uo pipefail
 [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || { echo 'requires a disposable GitHub-hosted runner' >&2; exit 2; }
 QUEUES=(${NATIVE_FLOOD_QUEUES:-off 1 2 4})
@@ -35,21 +38,31 @@ check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 . "$HARNESS/suite-end.sh"
 die() { echo "SETUP FAILED: $*" >&2; exit 1; }
 M=
+LIVE=/etc/briqyard/config.yaml
+ORIG=$(mktemp)
+SAMPLES=()
 cleanup() {
   local rc=$?
   set +e
   [ -z "$M" ] || briqyard machine rm "$M" >/dev/null 2>&1
+  sudo rm -f "$LIVE.flood"
+  rm -f "${SAMPLES[@]}"
+  if ! sudo cmp -s "$ORIG" "$LIVE"; then
+    sudo cp "$ORIG" "$LIVE" && sudo systemctl restart briqyardd
+  fi
+  rm -f "$ORIG"
   suite_early_end "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
+sudo cp "$LIVE" "$ORIG" || die "the configuration cannot be read"
 ready() { for _ in $(seq 1 90); do briqyard status >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
-# The setting is read at the daemon's start: a restart suspends the machines, none is running here.
-set_queues() {
-  local candidate=/etc/briqyard/config.yaml.flood
-  sudo cp /etc/briqyard/config.yaml "$candidate"
-  sudo python3 - "$1" "$candidate" <<'PY' || die "configuration"
+# The candidate configuration for a setting, validated by this daemon before it replaces the live one.
+candidate_for() {
+  local candidate=$LIVE.flood
+  sudo cp "$ORIG" "$candidate" || return 1
+  sudo python3 - "$1" "$candidate" <<'PY' || return 1
 import sys, yaml
 from pathlib import Path
 p = Path(sys.argv[2])
@@ -60,11 +73,16 @@ else:
     c['block_queues'] = int(sys.argv[1])
 p.write_text(yaml.safe_dump(c, sort_keys=False).replace('  host_ports:\n  - 9443\n', '  host_ports: [9443]\n'))
 PY
-  # The daemon this host runs must accept the configuration before it replaces the live one.
-  sudo briqyardd --config "$candidate" tls-fingerprint >/dev/null || die "this daemon refuses block_queues=$1: build a ref that has the setting"
-  sudo mv "$candidate" /etc/briqyard/config.yaml
+  sudo briqyardd --config "$candidate" tls-fingerprint >/dev/null
+}
+# The setting is read at the daemon's start: a restart suspends the machines, none is running here.
+set_queues() {
+  candidate_for "$1" || die "this daemon refuses block_queues=$1: build a ref that has the setting"
+  sudo mv "$LIVE.flood" "$LIVE" || die "the configuration was not replaced"
   sudo systemctl restart briqyardd || die "restart"
   ready || die "the daemon did not come back"
+  local set; set=$(sudo python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1])).get("block_queues", "off"))' "$LIVE") || die "configuration read back"
+  [ "$set" = "$1" ] || die "the configuration says block_queues=$set, not $1"
 }
 new_machine() {
   M=$(briqyard machine run --image alpine:3.20 --name "flood-$1" --namespace $NS --memory 2048 --vcpus $VCPUS --volume 8G:/data --sleep never -- sleep 86400 | jq -r .id) || die "machine"
@@ -111,7 +129,9 @@ JOB
     briqyard machine exec "$M" -- sh -c 'd=$(basename "$(findmnt -no SOURCE /data)"); awk "{print \$9}" /sys/block/$d/stat' 2>/dev/null | grep -qE '^[1-9][0-9]*$' && { flooding=yes; break; }
     sleep 1
   done
-  okt=$(mktemp); allt=$(mktemp)
+  okt=$(mktemp); allt=$(mktemp); SAMPLES+=("$okt" "$allt")
+  local w0 w1 window_ms jobs_ok failed_before=$fail
+  w0=$(date +%s.%N)
   for _ in $(seq 1 "$EXECS"); do
     s=$(date +%s.%N)
     timeout 60 briqyard machine exec "$M" -- true >/dev/null 2>&1; rc=$?
@@ -119,6 +139,8 @@ JOB
     echo "$e - $s" | bc -l >> "$allt"
     if [ $rc = 0 ]; then ok=$((ok+1)); echo "$e - $s" | bc -l >> "$okt"; else bad=$((bad+1)); fi
   done
+  w1=$(date +%s.%N)
+  window_ms=$(echo "($w1 - $w0) * 1000 / 1" | bc -l | cut -d. -f1)
   alive=$(briqyard machine exec "$M" -- sh -c 'pgrep -x fio >/dev/null && echo yes || echo no' 2>/dev/null)
   # An interrupted fio ends its jobs and writes the figures of the time it ran.
   briqyard machine exec "$M" -- sh -c 'pkill -INT -x fio' >/dev/null 2>&1
@@ -127,15 +149,21 @@ JOB
   fio=$(briqyard machine exec "$M" -- cat /tmp/fio.json 2>/dev/null)
   iops=$(echo "$fio" | jq -r '[.jobs[] | select(.jobname == "rr") | .read.iops + .write.iops] | add // 0 | floor' 2>/dev/null || echo 0)
   mbps=$(echo "$fio" | jq -r '[.jobs[] | select(.jobname == "sw") | .write.bw] | add // 0 | . / 1024 | floor' 2>/dev/null || echo 0)
+  jobs_ok=$(echo "$fio" | jq -r --argjson w "${window_ms:-0}" '[.jobs[] | select(.jobname == "rr" or .jobname == "sw")] | if length == 2 and all(.[]; .error == 0 and .job_runtime >= $w * 0.9 and (.read.io_bytes + .write.io_bytes) > 0) then "yes" else "no" end' 2>/dev/null || echo no)
   check "queues=$q round $round: the guest sees $(expected_queues "$q") queue(s) on the flooded disk" '[ "$seen" = "$(expected_queues "$q")" ]'
-  check "queues=$q round $round: requests were in flight on the disk before the first exec, and the flood ran until the last" '[ "$flooding" = yes ] && [ "$alive" = yes ]'
-  check "queues=$q round $round: the flood did IO (4k ${iops:-0} IOPS, sequential ${mbps:-0} MB/s)" '[ "${iops:-0}" -gt 0 ] && [ "${mbps:-0}" -gt 0 ]'
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$q" "$round" "$seen" "$ok" "$bad" "$(pct 50 < "$okt")" "$(pct 95 < "$okt")" "$(sort -n "$allt" | tail -1 | xargs printf '%.3f')" "$iops" "$mbps" | tee -a "$OUT"
+  check "queues=$q round $round: requests were in flight on the disk before the first exec, and fio ran until the last" '[ "$flooding" = yes ] && [ "$alive" = yes ]'
+  check "queues=$q round $round: both fio jobs ran without error for the whole exec window of ${window_ms:-0} ms (4k ${iops:-0} IOPS, sequential ${mbps:-0} MiB/s)" '[ "$jobs_ok" = yes ] && [ "${iops:-0}" -gt 0 ] && [ "${mbps:-0}" -gt 0 ]'
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$q" "$round" "$seen" "$ok" "$bad" "$(pct 50 < "$okt")" "$(pct 95 < "$okt")" "$(sort -n "$allt" | tail -1 | xargs printf '%.3f')" "$iops" "$mbps" "$([ "$fail" = "$failed_before" ] && echo valid || echo INVALID)" | tee -a "$OUT"
   rm -f "$okt" "$allt"
   drop_machine
 }
 
-echo "== exec latency under a flood (cell: queues, round, queues seen, execs ok, execs failed, p50 s and p95 s of the ok ones, slowest of all s, flood 4k IOPS, flood sequential MB/s)"
+for q in "${QUEUES[@]}"; do
+  candidate_for "$q" || die "this daemon refuses block_queues=$q: build a ref that has the setting, or measure \`off\` only"
+  sudo rm -f "$LIVE.flood"
+done
+
+echo "== exec latency under a flood (cell: queues, round, queues seen, execs ok, execs failed, p50 s and p95 s of the ok ones, slowest of all s, flood 4k IOPS, flood sequential MiB/s, valid)"
 for round in $(seq 1 "$ROUNDS"); do
   n=${#QUEUES[@]}
   for i in $(seq 0 $((n - 1))); do
