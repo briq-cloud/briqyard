@@ -30,7 +30,7 @@ NS=flood-ci
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 OUT=${NATIVE_FLOOD_OUT:-native-logs/flood.tsv}
 mkdir -p "$(dirname "$OUT")"
-: > "$OUT"
+: > "$OUT" || { echo "cannot write $OUT" >&2; exit 2; }
 pass=0; fail=0
 ok()   { pass=$((pass+1)); echo "  ok   $1"; }
 bad()  { fail=$((fail+1)); echo "  FAIL $1"; }
@@ -43,6 +43,7 @@ ORIG=
 SAMPLES=()
 cleanup() {
   local rc=$?
+  trap '' INT TERM HUP
   set +e
   [ -z "$M" ] || briqyard machine rm "$M" >/dev/null 2>&1
   sudo rm -f "$LIVE.flood"
@@ -162,7 +163,8 @@ JOB
   check "queues=$q round $round: the guest sees $(expected_queues "$q") queue(s) on the flooded disk" '[ "$seen" = "$(expected_queues "$q")" ]'
   check "queues=$q round $round: requests were in flight on the disk before the first exec, and fio ran until the last" '[ "$flooding" = yes ] && [ "$alive" = yes ]'
   check "queues=$q round $round: both fio jobs ran without error for the whole exec window of ${window_ms:-0} ms (4k ${iops:-0} IOPS, sequential ${mbps:-0} MiB/s)" '[ "$jobs_ok" = yes ] && [ "${iops:-0}" -gt 0 ] && [ "${mbps:-0}" -gt 0 ]'
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$q" "$round" "$seen" "$ok" "$bad" "$(pct 50 < "$okt")" "$(pct 95 < "$okt")" "$(sort -n "$allt" | tail -1 | xargs printf '%.3f')" "$iops" "$mbps" "$([ "$fail" = "$failed_before" ] && echo valid || echo INVALID)" | tee -a "$OUT"
+  row=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$q" "$round" "$seen" "$ok" "$bad" "$(pct 50 < "$okt")" "$(pct 95 < "$okt")" "$(sort -n "$allt" | tail -1 | xargs printf '%.3f')" "$iops" "$mbps" "$([ "$fail" = "$failed_before" ] && echo valid || echo INVALID)" )
+  { echo "$row" >> "$OUT" && echo "$row"; } || die "cannot write $OUT"
   rm -f "$okt" "$allt"
   drop_machine
 }
