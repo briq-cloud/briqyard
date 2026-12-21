@@ -1,17 +1,17 @@
 {
   "base": "2877ca690fcb45557ec9322bd5cca36a5883d941",
-  "tree": "b43d7ec0d1008f887f91b18fe28d02038729f91f",
+  "tree": "ee5d55dcc496c71ce5b9cd88ee36a4cc70ce54fa",
   "series": [
     {
       "path": "01-checked-preparation.patch",
-      "sha256": "e3fbaef41c68752f98fff0e09202deedd964c1d4bc45672608dc728a17140e86"
+      "sha256": "8286d14f7696440c802cc1928afcbea4fa96b9eaaaefdec64e06b51949151b3a"
     },
     {
       "path": "02-snapshot-regressions.patch",
       "sha256": "b0b08019c6eae8e63cd528c6eeca2fdf0270e7c3be71a163088905ef558a5bf7"
     }
   ],
-  "series_concatenated_sha256": "4447fce36374f56a3b87bf68ab70a5899dcdc449ae83b4be52fe8e1f3736cf54",
+  "series_concatenated_sha256": "ac1927ca9c1eb8e009c8873ff56f120081f7fd4b9270b07605596a11d2eb4981",
   "series_file_sha256": "de4921e8e43f96a8819a4d76ed3e23202e7ce2421bf39fdf8bbf378d7c32248a",
   "upstream": "https://github.com/firecracker-microvm/firecracker",
   "toolchain": "1.97.0"
