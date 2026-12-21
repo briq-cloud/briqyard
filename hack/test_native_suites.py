@@ -240,7 +240,8 @@ class NativeSuites(unittest.TestCase):
         # more-suites keeps its own condition and needs changes, so a failed selection stops it.
         header = jobs.split("\n  more-suites:\n", 1)[1].split("runs-on:", 1)[0]
         self.assertNotIn("suites_only", header)
-        self.assertIn("needs: changes", header)
+        self.assertIn("needs: [changes, firecracker, bundle]", header)
+        self.assertIn("needs.changes.result == 'success'", header)
         # The harness still comes from the workflow revision, the suites from the tested source.
         self.assertIn("path: .native-harness", jobs)
 

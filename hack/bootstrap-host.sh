@@ -90,15 +90,15 @@ done
 # Release installs use their checked Firecracker bundle. Local ./bin installs use the pinned
 # upstream archive below. Boot identity includes binary and kernel digests: version equality
 # alone cannot establish snapshot compatibility. The kernel comes from Firecracker's CI bucket.
-FIRECRACKER_VERSION=${FIRECRACKER_VERSION:-v1.17.0}
+FIRECRACKER_VERSION=${FIRECRACKER_VERSION:-v1.19.0}
 KERNEL_URL=${KERNEL_URL:-https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261016-5732b8331e1e-0/$ARCH/vmlinux-6.18.54}
 case "$ARCH" in
   x86_64)
-    FIRECRACKER_SHA256=${FIRECRACKER_SHA256:-06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558}
+    FIRECRACKER_SHA256=${FIRECRACKER_SHA256:-400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a}
     KERNEL_SHA256=${KERNEL_SHA256:-445b3d0ed9650869e854656308d60e6cca773190526b037b45941cbf61910f0d}
     ;;
   aarch64)
-    FIRECRACKER_SHA256=${FIRECRACKER_SHA256:-e351ebe4f7a16b5873bbd51005d2e6767103cff4d5ebc829df2d3f95a93e2256}
+    FIRECRACKER_SHA256=${FIRECRACKER_SHA256:-73ff6d342a3a318c8c233325dbcbc422ee40713ea174d53c190bf76cd2f6d19d}
     KERNEL_SHA256=${KERNEL_SHA256:-cfbfd2028adfd76e8ede9e56f18034c40f206c3afb2a529c04755bd17c144ba1}
     ;;
   *) echo "no Firecracker build for $ARCH"; exit 1 ;;

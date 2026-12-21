@@ -1,8 +1,8 @@
 diff --git a/src/firecracker/src/api_server/parsed_request.rs b/src/firecracker/src/api_server/parsed_request.rs
-index 2946b19706718653d9a0728c32571e39f7ce40d5..2ee5cd86712ab4c1559f75561e9d81f11a14de4b 100644
+index b9ffc0cf5..2d8e39dc5 100644
 --- a/src/firecracker/src/api_server/parsed_request.rs
 +++ b/src/firecracker/src/api_server/parsed_request.rs
-@@ -1109,3 +1109,6 @@ pub mod tests {
+@@ -1148,3 +1148,6 @@ pub mod tests {
          ParsedRequest::try_from(&req).unwrap();
      }
  }
@@ -10,10 +10,10 @@ index 2946b19706718653d9a0728c32571e39f7ce40d5..2ee5cd86712ab4c1559f75561e9d81f1
 +#[cfg(test)]
 +mod checked_snapshot_response_tests;
 diff --git a/src/vmm/src/device_manager/mod.rs b/src/vmm/src/device_manager/mod.rs
-index 37d00db6d8ac338a5568be573d8f0b9b5e4889ed..9c88b433e5dd872531ce5e76b223bcfcc180da6e 100644
+index cb8b65577..d6ce39c99 100644
 --- a/src/vmm/src/device_manager/mod.rs
 +++ b/src/vmm/src/device_manager/mod.rs
-@@ -72,6 +72,8 @@ pub mod mmio;
+@@ -80,6 +80,8 @@ pub mod nitro_enclave;
  pub mod pci_mngr;
  /// Device managers (de)serialization support.
  pub mod persist;
@@ -23,10 +23,10 @@ index 37d00db6d8ac338a5568be573d8f0b9b5e4889ed..9c88b433e5dd872531ce5e76b223bcfc
  #[derive(Debug, thiserror::Error, displaydoc::Display)]
  /// Error while creating a new [`DeviceManager`]
 diff --git a/src/vmm/src/device_manager/pci_mngr.rs b/src/vmm/src/device_manager/pci_mngr.rs
-index 283b1f3187e1652d20e9191cbe5c35d0df44da62..cc7c7159d8cb328b2e374569a5b159af492e52db 100644
+index b640e3f7b..dd93705b7 100644
 --- a/src/vmm/src/device_manager/pci_mngr.rs
 +++ b/src/vmm/src/device_manager/pci_mngr.rs
-@@ -345,12 +345,8 @@ impl<'a> Debug for PciDevicesConstructorArgs<'a> {
+@@ -623,12 +623,8 @@ impl<'a> Debug for PciDevicesConstructorArgs<'a> {
      }
  }
  
@@ -38,10 +38,10 @@ index 283b1f3187e1652d20e9191cbe5c35d0df44da62..cc7c7159d8cb328b2e374569a5b159af
 -    fn save(&self) -> Self::State {
 +impl PciDevices {
 +    pub(super) fn save_with_prepare(&self, prepare: bool) -> PciDevicesState {
-         let mut state = PciDevicesState::default();
+         let mut state = DeviceStates::default();
  
          for pci_dev in self.virtio_devices.values() {
-@@ -360,7 +356,13 @@ impl<'a> Persist<'a> for PciDevices {
+@@ -638,7 +634,13 @@ impl<'a> Persist<'a> for PciDevices {
              // so that, if we modify the transport state while preparing the device, e.g. sending
              // an interrupt to the guest, this is correctly captured in the saved transport state.
              let mut locked_virtio_dev = virtio_dev.lock().expect("Poisoned lock");
@@ -55,10 +55,10 @@ index 283b1f3187e1652d20e9191cbe5c35d0df44da62..cc7c7159d8cb328b2e374569a5b159af
 +            );
              let transport_state = locked_pci_dev.state();
  
-             let sbdf = transport_state.sbdf;
-@@ -489,6 +491,16 @@ impl<'a> Persist<'a> for PciDevices {
- 
-         state
+             match locked_virtio_dev.device_type() {
+@@ -769,6 +771,16 @@ impl<'a> Persist<'a> for PciDevices {
+             root_ports,
+         }
      }
 +}
 +
@@ -74,25 +74,25 @@ index 283b1f3187e1652d20e9191cbe5c35d0df44da62..cc7c7159d8cb328b2e374569a5b159af
      fn restore(
          constructor_args: Self::ConstructorArgs,
 diff --git a/src/vmm/src/device_manager/persist.rs b/src/vmm/src/device_manager/persist.rs
-index 82518eb6ffa474e0c1cd38ff5e767b03e8b66f96..d0d36d2e3feffdafc17f1ca43fc17b4cc8a9e030 100644
+index 008b13fc0..7c8fd9a9f 100644
 --- a/src/vmm/src/device_manager/persist.rs
 +++ b/src/vmm/src/device_manager/persist.rs
-@@ -266,12 +266,8 @@ impl<'a> Persist<'a> for MMIOPlatformDevices {
+@@ -317,12 +317,8 @@ impl<'a> Persist<'a> for MMIOPlatformDevices {
      }
  }
  
 -impl<'a> Persist<'a> for MMIOVirtioDevices {
--    type State = DeviceStates;
+-    type State = DeviceStates<MMIODeviceState>;
 -    type ConstructorArgs = MMIODevManagerConstructorArgs<'a>;
 -    type Error = DevicePersistError;
 -
 -    fn save(&self) -> Self::State {
 +impl MMIOVirtioDevices {
-+    pub(super) fn save_with_prepare(&self, prepare: bool) -> DeviceStates {
++    pub(super) fn save_with_prepare(&self, prepare: bool) -> DeviceStates<MMIODeviceState> {
          let mut states = DeviceStates::default();
  
          let _: Result<(), ()> = self.for_each_virtio_mmio_device(|_, devid, device| {
-@@ -280,7 +276,13 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
+@@ -331,7 +327,13 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
              // We need to call `prepare_save()` on the device before saving the transport
              // so that, if we modify the transport state while preparing the device, e.g. sending
              // an interrupt to the guest, this is correctly captured in the saved transport state.
@@ -106,15 +106,15 @@ index 82518eb6ffa474e0c1cd38ff5e767b03e8b66f96..d0d36d2e3feffdafc17f1ca43fc17b4c
 +            );
              let transport_state = mmio_transport_locked.save();
              let device_info = device.resources;
-             let device_id = devid.clone();
-@@ -397,6 +399,16 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
+             let transport_state = MMIODeviceState {
+@@ -446,6 +448,16 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
          });
          states
      }
 +}
 +
 +impl<'a> Persist<'a> for MMIOVirtioDevices {
-+    type State = DeviceStates;
++    type State = DeviceStates<MMIODeviceState>;
 +    type ConstructorArgs = MMIODevManagerConstructorArgs<'a>;
 +    type Error = DevicePersistError;
 +
@@ -126,10 +126,10 @@ index 82518eb6ffa474e0c1cd38ff5e767b03e8b66f96..d0d36d2e3feffdafc17f1ca43fc17b4c
          constructor_args: Self::ConstructorArgs,
 diff --git a/src/vmm/src/device_manager/snapshot.rs b/src/vmm/src/device_manager/snapshot.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..53efb8f3561f334358de5a2ea4b4f80dc83e5d0b
+index 000000000..36020340f
 --- /dev/null
 +++ b/src/vmm/src/device_manager/snapshot.rs
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,91 @@
 +// Copyright 2026 Firecracker authors. All Rights Reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -137,7 +137,7 @@ index 0000000000000000000000000000000000000000..53efb8f3561f334358de5a2ea4b4f80d
 +
 +use super::mmio::MMIOVirtioDevices;
 +use super::pci_mngr::{PciDevices, PciDevicesState};
-+use super::persist::DeviceStates;
++use super::persist::{DeviceStates, MMIODeviceState};
 +use super::{DeviceManager, DevicesState, VirtioDevices, VirtioDevicesState};
 +use crate::devices::virtio::block::device::{Block, BlockPrepareError};
 +use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
@@ -171,7 +171,9 @@ index 0000000000000000000000000000000000000000..53efb8f3561f334358de5a2ea4b4f80d
 +
 +impl MMIOVirtioDevices {
 +    /// Prepare every device before saving any transport state.
-+    pub fn try_save_for_snapshot(&self) -> Result<DeviceStates, SnapshotPrepareError> {
++    pub fn try_save_for_snapshot(
++        &self,
++    ) -> Result<DeviceStates<MMIODeviceState>, SnapshotPrepareError> {
 +        self.for_each_virtio_mmio_device(|_, _, device| {
 +            let transport = device.inner.lock().expect("Poisoned lock");
 +            let mut device = transport.locked_device();
@@ -206,6 +208,7 @@ index 0000000000000000000000000000000000000000..53efb8f3561f334358de5a2ea4b4f80d
 +            VirtioDevices::Pci(devices) => {
 +                VirtioDevicesState::Pci(devices.try_save_for_snapshot()?)
 +            }
++            VirtioDevices::Enclave(_) => VirtioDevicesState::default(),
 +        };
 +        Ok(DevicesState {
 +            virtio_state,
@@ -219,10 +222,10 @@ index 0000000000000000000000000000000000000000..53efb8f3561f334358de5a2ea4b4f80d
 +#[cfg(test)]
 +mod tests;
 diff --git a/src/vmm/src/devices/virtio/block/device.rs b/src/vmm/src/devices/virtio/block/device.rs
-index 50a8084448efffbf0da610f049735d2a0204d237..adba01155d4096d70143f9d506d8d3da7a78946e 100644
+index 161a36e9a..c9192a394 100644
 --- a/src/vmm/src/devices/virtio/block/device.rs
 +++ b/src/vmm/src/devices/virtio/block/device.rs
-@@ -28,7 +28,26 @@ pub enum Block {
+@@ -30,7 +30,26 @@ pub enum Block {
      VhostUser(VhostUserBlock),
  }
  
@@ -250,94 +253,10 @@ index 50a8084448efffbf0da610f049735d2a0204d237..adba01155d4096d70143f9d506d8d3da
          if let Ok(config) = VirtioBlockConfig::try_from(&config) {
              Ok(Self::Virtio(
 diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
-index 78c1adde85c6cb15f5ba4f6cf56ef8240a29cb23..2aa83466d1e0a668ea45d4c18e22f8c637268fbe 100644
+index 933e75e4c..2298fac04 100644
 --- a/src/vmm/src/devices/virtio/block/virtio/device.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
-@@ -642,15 +642,36 @@ impl VirtioBlock {
-     }
- 
-     fn process_async_completion_queue(&mut self) {
--        let engine = unwrap_async_file_engine_or_return!(&mut self.disk.file_engine);
-+        // The event path retains its existing best-effort behavior.
-+        let _ = self.process_async_completion_queue_inner(false);
-+    }
-+
-+    fn process_async_completion_queue_inner(
-+        &mut self,
-+        checked: bool,
-+    ) -> Result<(), crate::devices::virtio::block::device::BlockPrepareError> {
-+        use crate::devices::virtio::block::device::BlockPrepareError;
-+        let FileEngine::Async(engine) = &mut self.disk.file_engine else {
-+            return Ok(());
-+        };
- 
-         // This is safe since we checked in the event handler that the device is activated.
-         let active_state = self.device_state.active_state().unwrap();
-         let queue = &mut self.queues[0];
- 
-         loop {
-+            #[cfg(test)]
-+            if checked {
-+                super::io::snapshot_fault::check(super::io::snapshot_fault::Stage::AsyncCompletion)
-+                    .map_err(|err| {
-+                        block_io::BlockIoError::Async(async_io::AsyncIoError::IO(err))
-+                    })?;
-+            }
-             match engine.pop(&active_state.mem) {
-                 Err(error) => {
-+                    if checked {
-+                        return Err(block_io::BlockIoError::Async(error).into());
-+                    }
-                     error!("Failed to read completed io_uring entry: {:?}", error);
-                     break;
-                 }
-@@ -669,27 +690,32 @@ impl VirtioBlock {
-                         ),
-                     };
-                     let finished = pending.finish(&active_state.mem, res, &self.metrics);
--                    queue
--                        .add_used(finished.desc_idx, finished.num_bytes_to_mem)
--                        .unwrap_or_else(|err| {
--                            error!(
--                                "Failed to add available descriptor head {}: {}",
--                                finished.desc_idx, err
--                            )
--                        });
-+                    if let Err(err) = queue.add_used(finished.desc_idx, finished.num_bytes_to_mem) {
-+                        if checked {
-+                            return Err(BlockPrepareError::AsyncCompletion);
-+                        }
-+                        error!(
-+                            "Failed to add available descriptor head {}: {}",
-+                            finished.desc_idx, err
-+                        );
-+                    }
-                 }
-             }
-         }
-         queue.advance_used_ring_idx();
- 
--        if queue.prepare_kick() {
--            active_state
-+        if queue.prepare_kick()
-+            && active_state
-                 .interrupt
-                 .trigger(VirtioInterruptType::Queue(0))
--                .unwrap_or_else(|_| {
--                    self.metrics.event_fails.inc();
--                });
-+                .is_err()
-+        {
-+            self.metrics.event_fails.inc();
-+            if checked {
-+                return Err(BlockPrepareError::AsyncCompletion);
-+            }
-         }
-+        Ok(())
-     }
- 
-     pub fn process_async_completion_event(&mut self) {
-@@ -742,6 +768,18 @@ impl VirtioBlock {
+@@ -808,6 +808,30 @@ impl VirtioBlock {
          }
      }
  
@@ -346,17 +265,45 @@ index 78c1adde85c6cb15f5ba4f6cf56ef8240a29cb23..2aa83466d1e0a668ea45d4c18e22f8c6
 +    pub fn prepare_snapshot_checked(
 +        &mut self,
 +    ) -> Result<(), crate::devices::virtio::block::device::BlockPrepareError> {
-+        if !self.is_activated() {
-+            return Ok(());
++        match &mut self.state {
++            BlockRuntimeState::Inline(worker) => {
++                worker.prepare_snapshot_checked(FlushMode::DrainAndFlush)
++            }
++            BlockRuntimeState::Threaded(active) => {
++                let (last, rest) = active
++                    .worker_handles
++                    .split_last()
++                    .expect("threaded block device must have at least one worker");
++                for handle in rest {
++                    handle.pause_checked(FlushMode::Drain)?;
++                }
++                last.pause_checked(FlushMode::DrainAndFlush)
++            }
++            BlockRuntimeState::Configuring(_, _) => Ok(()),
++            BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
 +        }
-+        self.disk.file_engine.drain_and_flush(false)?;
-+        self.process_async_completion_queue_inner(true)
 +    }
 +
-     /// Prepare device for being snapshotted.
-     pub fn prepare_save(&mut self) {
-         if !self.is_activated() {
-@@ -1970,6 +2008,15 @@ mod tests {
+     /// Spawn a parked worker thread for the next activation.
+     pub fn spawn_worker(
+         &mut self,
+@@ -997,6 +1021,7 @@ impl VirtioDevice for VirtioBlock {
+                 discard_supported: self.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0,
+                 active_state: ActiveState { mem, interrupt },
+                 metrics: self.metrics.clone(),
++                interrupt_undelivered: false,
+             });
+         } else {
+             assert_eq!(
+@@ -1016,6 +1041,7 @@ impl VirtioDevice for VirtioBlock {
+                         interrupt: interrupt.clone(),
+                     },
+                     metrics: self.metrics.clone(),
++                    interrupt_undelivered: false,
+                 });
+             }
+             self.state = BlockRuntimeState::Threaded(ThreadedActive {
+@@ -2370,6 +2396,113 @@ mod tests {
  
      #[test]
      fn test_prepare_save() {
@@ -368,11 +315,109 @@ index 78c1adde85c6cb15f5ba4f6cf56ef8240a29cb23..2aa83466d1e0a668ea45d4c18e22f8c6
 +        check_prepare_save(true);
 +    }
 +
++    /// An interrupt that fails its first delivery and counts the ones that succeed.
++    #[derive(Debug)]
++    struct FlakyInterrupt {
++        inner: crate::devices::virtio::transport::mmio::IrqTrigger,
++        fail_next: std::sync::atomic::AtomicBool,
++        delivered: std::sync::atomic::AtomicUsize,
++    }
++
++    impl crate::devices::virtio::transport::VirtioInterrupt for FlakyInterrupt {
++        fn trigger(
++            &self,
++            interrupt_type: crate::devices::virtio::transport::VirtioInterruptType,
++        ) -> Result<(), crate::vstate::interrupts::InterruptError> {
++            use std::sync::atomic::Ordering;
++            if self.fail_next.swap(false, Ordering::SeqCst) {
++                return Err(std::io::Error::other("injected").into());
++            }
++            self.delivered.fetch_add(1, Ordering::SeqCst);
++            self.inner.trigger(interrupt_type)
++        }
++
++        fn status(&self) -> Arc<std::sync::atomic::AtomicU32> {
++            self.inner.status()
++        }
++
++        fn has_pending_interrupt(
++            &self,
++            interrupt_type: crate::devices::virtio::transport::VirtioInterruptType,
++        ) -> bool {
++            self.inner.has_pending_interrupt(interrupt_type)
++        }
++
++        fn ack_interrupt(
++            &self,
++            interrupt_type: crate::devices::virtio::transport::VirtioInterruptType,
++        ) {
++            self.inner.ack_interrupt(interrupt_type)
++        }
++    }
++
++    #[test]
++    fn test_checked_retry_delivers_a_failed_completion_interrupt() {
++        use std::sync::atomic::Ordering;
++
++        let mut block = default_block(FileEngineType::Async);
++        let mem = default_mem();
++        let interrupt = Arc::new(FlakyInterrupt {
++            inner: crate::devices::virtio::transport::mmio::IrqTrigger::new(),
++            fail_next: true.into(),
++            delivered: 0.into(),
++        });
++        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
++        block.resources_mut()[0].queue = vq.create_queue();
++        block.activate(mem.clone(), interrupt.clone()).unwrap();
++
++        add_flush_requests_batch(&mut block, &vq, 5);
++        // With the notification suppression of a guest that negotiated EVENT_IDX, a kick is
++        // consumed by the first look: only the worker's own memory of it survives a retry.
++        block.resources_mut()[0].queue.uses_notif_suppression = true;
++        simulate_queue_event(&mut block, None);
++
++        assert!(block.prepare_snapshot_checked().is_err());
++        assert_eq!(interrupt.delivered.load(Ordering::SeqCst), 0);
++        block.prepare_snapshot_checked().unwrap();
++        assert_eq!(interrupt.delivered.load(Ordering::SeqCst), 1);
++        check_flush_requests_batch(5, &vq);
++    }
++
++    #[test]
++    fn test_checked_failure_survives_a_best_effort_pass_that_fails_too() {
++        use std::sync::atomic::Ordering;
++
++        let mut block = default_block(FileEngineType::Async);
++        let mem = default_mem();
++        let interrupt = Arc::new(FlakyInterrupt {
++            inner: crate::devices::virtio::transport::mmio::IrqTrigger::new(),
++            fail_next: true.into(),
++            delivered: 0.into(),
++        });
++        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
++        block.resources_mut()[0].queue = vq.create_queue();
++        block.activate(mem.clone(), interrupt.clone()).unwrap();
++
++        add_flush_requests_batch(&mut block, &vq, 5);
++        block.resources_mut()[0].queue.uses_notif_suppression = true;
++        simulate_queue_event(&mut block, None);
++
++        assert!(block.prepare_snapshot_checked().is_err());
++        // The VM resumed after the refused snapshot and the guest's next event is served by the
++        // best-effort path, whose own delivery fails as well.
++        interrupt.fail_next.store(true, Ordering::SeqCst);
++        block.process_async_completion_event();
++        assert_eq!(interrupt.delivered.load(Ordering::SeqCst), 0);
++        // The debt is still there for the next checked snapshot.
++        block.prepare_snapshot_checked().unwrap();
++        assert_eq!(interrupt.delivered.load(Ordering::SeqCst), 1);
++    }
++
 +    fn check_prepare_save(checked: bool) {
          for engine in [FileEngineType::Sync, FileEngineType::Async] {
              let mut block = default_block(engine);
  
-@@ -1982,9 +2029,13 @@ mod tests {
+@@ -2382,9 +2515,13 @@ mod tests {
              // Add a batch of flush requests.
              add_flush_requests_batch(&mut block, &vq, 5);
              simulate_queue_event(&mut block, None);
@@ -388,8 +433,121 @@ index 78c1adde85c6cb15f5ba4f6cf56ef8240a29cb23..2aa83466d1e0a668ea45d4c18e22f8c6
              check_flush_requests_batch(5, &vq);
          }
      }
+@@ -2733,6 +2870,112 @@ mod tests {
+         assert_eq!(mem.read_obj::<u32>(status_addr).unwrap(), VIRTIO_BLK_S_OK);
+     }
+ 
++    #[test]
++    fn test_threaded_prepare_snapshot_checked() {
++        for engine in [FileEngineType::Sync, FileEngineType::Async] {
++            for queues in [1u16, 2] {
++                let mut block = default_mq_block(engine, queues);
++                let mem = default_mem();
++                for idx in 0..queues {
++                    let vq = VirtQueue::new(GuestAddress(u64::from(idx) * 0x4000), &mem, 16);
++                    set_queue(&mut block, usize::from(idx), vq.create_queue());
++                }
++                block.activate(mem, default_interrupt()).unwrap();
++
++                block.prepare_snapshot_checked().unwrap();
++                // A paused worker prepares again, and one that resumed pauses again.
++                block.prepare_snapshot_checked().unwrap();
++                block.kick();
++                block.prepare_snapshot_checked().unwrap();
++            }
++        }
++    }
++
++    #[test]
++    fn test_threaded_prepare_snapshot_checked_returns_flush_failure() {
++        use std::fs::File;
++        use std::os::fd::OwnedFd;
++        use std::os::unix::net::UnixStream;
++
++        for queues in [1u16, 2] {
++            let mut block = default_mq_block(FileEngineType::Sync, queues);
++            // A socket accepts File::flush but cannot be fsynced: a real syscall failure
++            // that happens on the worker thread, not in this thread's fault scope.
++            for resources in block.resources_mut() {
++                let (socket, _peer) = UnixStream::pair().unwrap();
++                resources.disk.file_engine =
++                    FileEngine::from_file(File::from(OwnedFd::from(socket)), FileEngineType::Sync)
++                        .unwrap();
++            }
++            let mem = default_mem();
++            for idx in 0..queues {
++                let vq = VirtQueue::new(GuestAddress(u64::from(idx) * 0x4000), &mem, 16);
++                set_queue(&mut block, usize::from(idx), vq.create_queue());
++            }
++            block.activate(mem, default_interrupt()).unwrap();
++
++            assert!(matches!(
++                block.prepare_snapshot_checked(),
++                Err(crate::devices::virtio::block::device::BlockPrepareError::Io(_))
++            ));
++        }
++    }
++
++    /// A threaded drive whose backing file cannot be fsynced (a socket accepts `File::flush`).
++    fn failing_threaded_block() -> VirtioBlock {
++        use std::fs::File;
++        use std::os::fd::OwnedFd;
++        use std::os::unix::net::UnixStream;
++
++        let mut block = default_threaded_block(FileEngineType::Sync);
++        let (socket, _peer) = UnixStream::pair().unwrap();
++        block.resources_mut()[0].disk.file_engine =
++            FileEngine::from_file(File::from(OwnedFd::from(socket)), FileEngineType::Sync).unwrap();
++        block
++    }
++
++    #[test]
++    fn test_threaded_checked_failure_is_not_forgotten_by_the_next_request() {
++        let mut block = failing_threaded_block();
++        let mem = default_mem();
++        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
++        set_queue(&mut block, 0, vq.create_queue());
++        block.activate(mem.clone(), default_interrupt()).unwrap();
++
++        // The worker is paused by the first request even though it failed; the second asks for
++        // the barrier again and fails again.
++        for _ in 0..3 {
++            assert!(matches!(
++                block.prepare_snapshot_checked(),
++                Err(crate::devices::virtio::block::device::BlockPrepareError::Io(_))
++            ));
++        }
++    }
++
++    #[test]
++    fn test_threaded_failed_checked_pause_resumes() {
++        let mut block = failing_threaded_block();
++        let mem = default_mem();
++        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
++        set_queue(&mut block, 0, vq.create_queue());
++        block.activate(mem.clone(), default_interrupt()).unwrap();
++        assert!(block.prepare_snapshot_checked().is_err());
++
++        // As after a refused snapshot: the VMM resumes and kicks the workers, and the guest's
++        // requests are served again.
++        read_blk_req_descriptors(&vq);
++        let request_type_addr = GuestAddress(vq.dtable[0].addr.get());
++        let status_addr = GuestAddress(vq.dtable[2].addr.get());
++        vq.dtable[1].len.set(VIRTIO_BLK_ID_BYTES);
++        mem.write_obj::<u32>(VIRTIO_BLK_T_GET_ID, request_type_addr)
++            .unwrap();
++        block.kick();
++        block.prepare_save();
++
++        assert_eq!(vq.used.idx.get(), 1);
++        assert_eq!(mem.read_obj::<u32>(status_addr).unwrap(), VIRTIO_BLK_S_OK);
++    }
++
+     #[test]
+     fn test_threaded_reset_paused() {
+         for engine in [FileEngineType::Sync, FileEngineType::Async] {
 diff --git a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
-index 26a1f9aa96f852bac51328ff416d871068fb251c..e5423f53d43155e6322458d9708ae34a067a8389 100644
+index 570c8b1cd..63e7250c6 100644
 --- a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
 @@ -211,6 +211,9 @@ impl AsyncFileEngine {
@@ -401,8 +559,8 @@ index 26a1f9aa96f852bac51328ff416d871068fb251c..e5423f53d43155e6322458d9708ae34a
 +            .map_err(AsyncIoError::Submit)?;
          self.ring
              .submit_and_wait_all()
-             .map(|_| ())
-@@ -230,6 +233,9 @@ impl AsyncFileEngine {
+             .map_err(AsyncIoError::IoUring)?;
+@@ -229,6 +232,9 @@ impl AsyncFileEngine {
          // Sync data out to physical media on host.
          // We don't need to call flush first since all the ops are performed through io_uring
          // and Rust shouldn't manage any data in its internal buffers.
@@ -413,13 +571,13 @@ index 26a1f9aa96f852bac51328ff416d871068fb251c..e5423f53d43155e6322458d9708ae34a
  
          Ok(())
 diff --git a/src/vmm/src/devices/virtio/block/virtio/io/mod.rs b/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
-index 0987a89644f0a9c6dc7f19f7f71dde82f65eecd7..45090c40197e6a7fab4157691381a81b03c60de0 100644
+index 7625ee42f..679696443 100644
 --- a/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
-@@ -2,6 +2,8 @@
- // SPDX-License-Identifier: Apache-2.0
+@@ -3,6 +3,8 @@
  
  pub mod async_io;
+ pub mod format;
 +#[cfg(test)]
 +pub(crate) mod snapshot_fault;
  pub mod sync_io;
@@ -427,7 +585,7 @@ index 0987a89644f0a9c6dc7f19f7f71dde82f65eecd7..45090c40197e6a7fab4157691381a81b
  use std::fmt::Debug;
 diff --git a/src/vmm/src/devices/virtio/block/virtio/io/snapshot_fault.rs b/src/vmm/src/devices/virtio/block/virtio/io/snapshot_fault.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c99fc638ec6b3692cb6fc3e8263dc975b6a93f48
+index 000000000..c99fc638e
 --- /dev/null
 +++ b/src/vmm/src/devices/virtio/block/virtio/io/snapshot_fault.rs
 @@ -0,0 +1,83 @@
@@ -515,10 +673,10 @@ index 0000000000000000000000000000000000000000..c99fc638ec6b3692cb6fc3e8263dc975
 +    });
 +}
 diff --git a/src/vmm/src/devices/virtio/block/virtio/io/sync_io.rs b/src/vmm/src/devices/virtio/block/virtio/io/sync_io.rs
-index 8ef5225f1b3b28a7353541f580271065ffccbd2b..259b502cc2f6ebe73352a6ac113ffdf69b95f8c9 100644
+index fe102cdfa..d3e1ee8ed 100644
 --- a/src/vmm/src/devices/virtio/block/virtio/io/sync_io.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/io/sync_io.rs
-@@ -126,8 +126,14 @@ impl SyncFileEngine {
+@@ -207,8 +207,14 @@ impl SyncFileEngine {
  
      pub fn flush(&mut self) -> Result<(), SyncIoError> {
          // flush() first to force any cached data out of rust buffers.
@@ -534,7 +692,7 @@ index 8ef5225f1b3b28a7353541f580271065ffccbd2b..259b502cc2f6ebe73352a6ac113ffdf6
      }
  
 diff --git a/src/vmm/src/devices/virtio/block/virtio/mod.rs b/src/vmm/src/devices/virtio/block/virtio/mod.rs
-index df69437f599fe43996dbaaf624b7ae4b6cd98fb9..475a57f83068366e79deac0ee28b116fccc02a66 100644
+index 0275bc406..49765ac5c 100644
 --- a/src/vmm/src/devices/virtio/block/virtio/mod.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/mod.rs
 @@ -5,7 +5,9 @@
@@ -548,11 +706,252 @@ index df69437f599fe43996dbaaf624b7ae4b6cd98fb9..475a57f83068366e79deac0ee28b116f
  pub mod metrics;
  pub mod persist;
  pub mod request;
+diff --git a/src/vmm/src/devices/virtio/block/virtio/worker.rs b/src/vmm/src/devices/virtio/block/virtio/worker.rs
+index ba9b51b6d..7dd26a9ed 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/worker.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/worker.rs
+@@ -15,6 +15,7 @@ use super::io::{BlockIoError, FileEngine, async_io};
+ use super::metrics::BlockDeviceMetrics;
+ use super::{FinishedRequest, IoErr, ProcessingResult, Request, VirtioBlockError};
+ use crate::EventManager;
++use crate::devices::virtio::block::device::BlockPrepareError;
+ use crate::devices::virtio::device::ActiveState;
+ use crate::devices::virtio::persist::QueueState;
+ use crate::devices::virtio::queue::InvalidAvailIdx;
+@@ -33,6 +34,10 @@ pub(crate) struct BlockWorker {
+     pub(crate) is_blocked: Arc<AtomicBool>,
+     pub(crate) discard_supported: bool,
+     pub(crate) metrics: Arc<BlockDeviceMetrics>,
++    /// A completion interrupt that failed to deliver, on any path, and must be delivered before a
++    /// checked preparation can succeed: `prepare_kick` consumes the notification, so a retry (or a
++    /// later best-effort pass after a resume) would not see it again.
++    pub(crate) interrupt_undelivered: bool,
+ }
+ 
+ /// Worker state and control channel side (recv ctl msg)
+@@ -60,6 +65,7 @@ enum ControlMsg {
+     UpdateDiskImage { path: String, read_only: bool },
+     Reset,
+     Pause(FlushMode),
++    PauseChecked(FlushMode),
+     GetQueueState,
+     CommitDirty,
+     Kick { resume: bool },
+@@ -72,6 +78,7 @@ enum ControlResponse {
+     DiskUpdated(Result<u64, VirtioBlockError>), // returns nsectors on success
+     Reset(BlockResources),
+     Paused,
++    PausedChecked(Result<(), BlockPrepareError>),
+     QueueState(QueueState),
+     DirtyCommitted,
+ }
+@@ -216,16 +223,37 @@ impl BlockWorker {
+     }
+ 
+     fn process_async_completion_queue(&mut self) {
++        // The event path retains its existing best-effort behavior.
++        let _ = self.process_async_completion_queue_inner(false);
++    }
++
++    fn process_async_completion_queue_inner(
++        &mut self,
++        checked: bool,
++    ) -> Result<(), BlockPrepareError> {
+         if !self.resources.queue.config.ready {
+-            return;
++            return Ok(());
+         }
+ 
+-        let engine = unwrap_async_file_engine_or_return!(&mut self.resources.disk.file_engine);
++        let FileEngine::Async(engine) = &mut self.resources.disk.file_engine else {
++            if !checked {
++                error!("The block device doesn't use an async IO engine");
++            }
++            return Ok(());
++        };
+         let queue = &mut self.resources.queue;
+ 
+         loop {
++            #[cfg(test)]
++            if checked {
++                super::io::snapshot_fault::check(super::io::snapshot_fault::Stage::AsyncCompletion)
++                    .map_err(|err| BlockIoError::Async(async_io::AsyncIoError::IO(err)))?;
++            }
+             match engine.pop(&self.active_state.mem) {
+                 Err(error) => {
++                    if checked {
++                        return Err(BlockIoError::Async(error).into());
++                    }
+                     error!("Failed to read completed io_uring entry: {:?}", error);
+                     break;
+                 }
+@@ -244,27 +272,35 @@ impl BlockWorker {
+                         ),
+                     };
+                     let finished = pending.finish(&self.active_state.mem, res, &self.metrics);
+-                    queue
+-                        .add_used(finished.desc_idx, finished.num_bytes_to_mem)
+-                        .unwrap_or_else(|err| {
+-                            error!(
+-                                "Failed to add available descriptor head {}: {}",
+-                                finished.desc_idx, err
+-                            )
+-                        });
++                    if let Err(err) = queue.add_used(finished.desc_idx, finished.num_bytes_to_mem) {
++                        if checked {
++                            return Err(BlockPrepareError::AsyncCompletion);
++                        }
++                        error!(
++                            "Failed to add available descriptor head {}: {}",
++                            finished.desc_idx, err
++                        );
++                    }
+                 }
+             }
+         }
+         queue.advance_used_ring_idx();
+ 
+-        if queue.prepare_kick() {
+-            self.active_state
++        if queue.prepare_kick() || self.interrupt_undelivered {
++            let delivered = self
++                .active_state
+                 .interrupt
+                 .trigger(VirtioInterruptType::Queue(self.resources.queue_idx))
+-                .unwrap_or_else(|_| {
+-                    self.metrics.event_fails.inc();
+-                });
++                .is_ok();
++            self.interrupt_undelivered = !delivered;
++            if !delivered {
++                self.metrics.event_fails.inc();
++                if checked {
++                    return Err(BlockPrepareError::AsyncCompletion);
++                }
++            }
+         }
++        Ok(())
+     }
+ 
+     pub(crate) fn process_async_completion_event(&mut self) {
+@@ -319,6 +355,19 @@ impl BlockWorker {
+         }
+     }
+ 
++    /// Complete pending I/O before checked snapshot serialization, propagating every failure.
++    pub(crate) fn prepare_snapshot_checked(
++        &mut self,
++        flush_mode: FlushMode,
++    ) -> Result<(), BlockPrepareError> {
++        let flushed = match flush_mode {
++            FlushMode::Drain => self.resources.disk.file_engine.drain(false),
++            FlushMode::DrainAndFlush => self.resources.disk.file_engine.drain_and_flush(false),
++        };
++        flushed?;
++        self.process_async_completion_queue_inner(true)
++    }
++
+     /// Update the backing file and return the new sector count.
+     pub fn update_disk_image(
+         &mut self,
+@@ -426,6 +475,14 @@ impl WorkerHandle {
+         }
+     }
+ 
++    /// Pause data-path processing after completing pending I/O, propagating every failure.
++    pub(crate) fn pause_checked(&self, flush_mode: FlushMode) -> Result<(), BlockPrepareError> {
++        match self.request_response(ControlMsg::PauseChecked(flush_mode)) {
++            ControlResponse::PausedChecked(result) => result,
++            response => panic!("Unexpected block worker checked pause response: {response:?}"),
++        }
++    }
++
+     /// Read queue state from a paused worker.
+     pub(crate) fn get_queue_state(&self) -> QueueState {
+         match self.request_response(ControlMsg::GetQueueState) {
+@@ -525,7 +582,14 @@ impl ThreadedWorker {
+                 ControlMsg::UpdateDiskImage { path, read_only } => {
+                     self.update_disk_image(path, read_only)
+                 }
+-                ControlMsg::Pause(flush_mode) => self.pause_worker(flush_mode, ops),
++                ControlMsg::Pause(flush_mode) => {
++                    let _ = self.pause_worker(flush_mode, false, ops);
++                    self.reply(ControlResponse::Paused);
++                }
++                ControlMsg::PauseChecked(flush_mode) => {
++                    let result = self.pause_worker(flush_mode, true, ops);
++                    self.reply(ControlResponse::PausedChecked(result));
++                }
+                 ControlMsg::GetQueueState => self.send_queue_state(),
+                 ControlMsg::CommitDirty => self.commit_dirty(),
+                 ControlMsg::Kick { resume } => self.kick_worker(resume, ops),
+@@ -588,23 +652,40 @@ impl ThreadedWorker {
+         self.reply(ControlResponse::Reset(worker.resources));
+     }
+ 
+-    fn pause_worker(&mut self, flush_mode: FlushMode, ops: &mut EventOps) {
++    fn pause_worker(
++        &mut self,
++        flush_mode: FlushMode,
++        checked: bool,
++        ops: &mut EventOps,
++    ) -> Result<(), BlockPrepareError> {
+         match std::mem::replace(&mut self.state, WorkerState::Parked) {
+             WorkerState::Running(mut worker) => {
+                 Self::unregister_runtime_events(&worker.resources, ops);
+-                worker.prepare_save(flush_mode);
++                let result = if checked {
++                    worker.prepare_snapshot_checked(flush_mode)
++                } else {
++                    worker.prepare_save(flush_mode);
++                    Ok(())
++                };
+                 self.state = WorkerState::Paused(worker);
++                result
+             }
+-            WorkerState::Paused(worker) => {
++            WorkerState::Paused(mut worker) => {
++                // A paused worker still owes a checked request its barrier: a failure of the
++                // one before is not a reason to report this one a success.
++                let result = if checked {
++                    worker.prepare_snapshot_checked(flush_mode)
++                } else {
++                    Ok(())
++                };
+                 self.state = WorkerState::Paused(worker);
++                result
+             }
+             state => {
+                 self.state = state;
+                 panic!("Pause requested while block worker is not active")
+             }
+         }
+-
+-        self.reply(ControlResponse::Paused);
+     }
+ 
+     fn send_queue_state(&self) {
+@@ -778,6 +859,7 @@ mod tests {
+             is_blocked: block.lock_rate_limiter().clone_blocked_flag(),
+             discard_supported: false,
+             metrics: block.metrics.clone(),
++            interrupt_undelivered: false,
+         };
+         let handle = WorkerHandle::spawn(Arc::new(vec![]), queue_evt, "fc_test".into()).unwrap();
+ 
+@@ -827,6 +909,7 @@ mod tests {
+             is_blocked: block.lock_rate_limiter().clone_blocked_flag(),
+             discard_supported: false,
+             metrics: block.metrics.clone(),
++            interrupt_undelivered: false,
+         };
+         let handle = WorkerHandle::spawn(Arc::new(vec![]), queue_evt, "fc_test".into()).unwrap();
+ 
 diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
-index 41b7b8d696af57d62ae257112d77f7de0f537f67..53c291fae38daa9b7e296f404d48d4196762a600 100644
+index 0b087ece4..6c468d936 100644
 --- a/src/vmm/src/lib.rs
 +++ b/src/vmm/src/lib.rs
-@@ -124,7 +124,6 @@ use std::time::Duration;
+@@ -130,7 +130,6 @@ use std::time::Duration;
  
  use device_manager::DeviceManager;
  use event_manager::{EventManager as BaseEventManager, EventOps, Events, MutEventSubscriber};
@@ -560,7 +959,7 @@ index 41b7b8d696af57d62ae257112d77f7de0f537f67..53c291fae38daa9b7e296f404d48d419
  use vm_memory::GuestMemoryBackend;
  use vmm_sys_util::epoll::EventSet;
  use vmm_sys_util::terminal::Terminal;
-@@ -505,7 +504,11 @@ impl Vmm {
+@@ -597,7 +596,11 @@ impl Vmm {
          // might modify the VirtIO transport and send an interrupt to the guest. If we save KVM
          // state before we save device state, that interrupt will never be delivered to the guest
          // upon resuming from the snapshot.
@@ -574,10 +973,10 @@ index 41b7b8d696af57d62ae257112d77f7de0f537f67..53c291fae38daa9b7e296f404d48d419
              .vm
              .as_kvm()
 diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
-index 71a0345cb5bd6288c9a790fc44fe5cf4788b84aa..4325f76a43115215d3069c629007661b6a5d1a8a 100644
+index 81fe5243c..d33caf4df 100644
 --- a/src/vmm/src/persist.rs
 +++ b/src/vmm/src/persist.rs
-@@ -134,6 +134,8 @@ pub enum MicrovmStateError {
+@@ -113,6 +113,8 @@ pub enum MicrovmStateError {
      NotAllowed(String),
      /// Cannot restore devices: {0}
      RestoreDevices(#[from] DevicePersistError),

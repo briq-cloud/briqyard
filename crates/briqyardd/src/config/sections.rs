@@ -438,6 +438,7 @@ jail_uid_base: 200000
 kernel: /data/vmlinux
 kernel_args: "loglevel=3"
 pci: true
+block_queues: 4
 init: /opt/briqyard-init
 storage:
   backend: zfs
@@ -502,6 +503,7 @@ console_max_mb: 16
         assert_eq!(c.kernel, PathBuf::from("/data/vmlinux"));
         assert_eq!(c.kernel_args, "loglevel=3");
         assert!(c.pci);
+        assert_eq!(c.block_queues.map(u16::from), Some(4));
         assert_eq!(c.init, PathBuf::from("/opt/briqyard-init"));
         assert_eq!(c.storage.pool, "tank/byard");
         assert!(matches!(c.key_source().unwrap(), KeySource::Fleet { .. }));

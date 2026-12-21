@@ -114,6 +114,7 @@ impl Manager {
                     jailer: cfg.jailer.clone(),
                     binary: cfg.firecracker.clone(),
                     pci: cfg.pci,
+                    block_queues: cfg.block_queues,
                     console_max: (cfg.console_max_mb as u64) << 20,
                     version: fc::vmm_version(&cfg.firecracker)?,
                     identity: fc::BootIdentity::read(

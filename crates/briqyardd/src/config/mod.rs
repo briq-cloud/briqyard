@@ -55,6 +55,9 @@ pub struct Config {
     pub kernel_args: String,
     /// Firecracker's PCI transport (needs a guest kernel with PCI support).
     pub pci: bool,
+    /// The queues of every writable drive, each served by a host thread of its own, at most
+    /// the machine's vCPUs (Firecracker 1.19, ADR 0183). Absent: one queue on the VMM thread.
+    pub block_queues: Option<std::num::NonZeroU16>,
     /// Fixed target-zero reporting device on subsequent cold boots only.
     pub balloon: Balloon,
     pub templates: Templates,
@@ -134,6 +137,7 @@ impl Default for Config {
             runtime_classes: BTreeMap::new(),
             kernel_args: String::new(),
             pci: false,
+            block_queues: None,
             balloon: Balloon::default(),
             templates: Templates::default(),
             init: "/usr/local/bin/briqyard-init".into(),
@@ -360,6 +364,7 @@ mod tests {
         assert_eq!(c.kernel, PathBuf::from("/var/lib/briqyard/vmlinux"));
         assert!(c.kernel_args.is_empty());
         assert!(!c.pci);
+        assert_eq!(c.block_queues, None);
         assert_eq!(c.init, PathBuf::from("/usr/local/bin/briqyard-init"));
         assert_eq!(c.storage.backend, "zfs");
         assert_eq!(c.storage.pool, "byard");

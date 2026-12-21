@@ -134,9 +134,12 @@ class Build:
             "rustc": self.command(["rustc", "--version", "--verbose"], "rustc").strip(),
             "gcc": self.command(["musl-gcc", "--version"], "musl-gcc").strip(),
             "packages": self.command(["dpkg-query", "-W", "-f=${Package} ${Version}\n",
-                                      "linux-libc-dev", "musl", "musl-dev", "musl-tools", "libseccomp-dev"], "packages").strip()}
-        self.manifest["host_seccomp_library"] = record(
-            (Path("/usr/lib") / ARCHES[self.arch] / "libseccomp.so.2").resolve(strict=True))
+                                      "linux-libc-dev", "musl", "musl-dev", "musl-tools"], "packages").strip()}
+        # The seccompiler of the build links libseccomp 2.6, built from its pinned source by
+        # libseccomp.sh into LIBSECCOMP_PREFIX: the distribution's is older.
+        prefix = Path(os.environ["LIBSECCOMP_PREFIX"])
+        self.manifest["libseccomp"] = (prefix / "SOURCE").read_text().strip()
+        self.manifest["host_seccomp_library"] = record((prefix / "lib/libseccomp.so.2").resolve(strict=True))
         self.manifest["tool_binaries"] = {}
         for name, path in {
             "rustc": self.command(["rustup", "which", "rustc"], "rustc-path").strip(),

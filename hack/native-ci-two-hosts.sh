@@ -74,7 +74,7 @@ mkdir -p /srv/target/release /srv/target/x86_64-unknown-linux-musl/release
 for b in briqyardd briqyard briqyard-fleet; do cp "/srv/release/$b-linux-x86_64" "/srv/target/release/$b"; done
 cp /srv/release/briqyard-init-linux-x86_64 /srv/target/x86_64-unknown-linux-musl/release/briqyard-init
 bash /tmp/install-dev.sh /srv/target /srv/release/firecracker-checked-linux-x86_64.tar.gz \
-  2e410f2e852d9898fc0193afe28f3c4606421cef58b30fb64bbb69618ec1a65c /srv/fixture
+  "$(sha256sum /srv/release/firecracker-checked-linux-x86_64.tar.gz | cut -d' ' -f1)" /srv/fixture
 systemctl disable --now briqyard-fleet
 GUEST
 ready=0

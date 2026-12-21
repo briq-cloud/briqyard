@@ -21,10 +21,19 @@ PORTABLE = [
     ("firecracker", "api_server::parsed_request::checked_snapshot_response_tests::"
      "checked_preparation_failure_is_http_error_not_snapshot_success"),
 ]
+DEVICE = "devices::virtio::block::virtio::device::tests::"
+PORTABLE += [("vmm", DEVICE + name) for name in [
+    "test_threaded_prepare_snapshot_checked_returns_flush_failure",
+    "test_threaded_checked_failure_is_not_forgotten_by_the_next_request",
+    "test_threaded_failed_checked_pause_resumes",
+]]
 URING = [
     ("vmm", PREFIX + "block::drain_failure_cannot_reach_sync_or_completion"),
     ("vmm", PREFIX + "block::checked_async_errors_are_returned_before_completion_can_succeed"),
-    ("vmm", "devices::virtio::block::virtio::device::tests::test_prepare_snapshot_checked"),
+    ("vmm", DEVICE + "test_prepare_snapshot_checked"),
+    ("vmm", DEVICE + "test_checked_retry_delivers_a_failed_completion_interrupt"),
+    ("vmm", DEVICE + "test_checked_failure_survives_a_best_effort_pass_that_fails_too"),
+    ("vmm", DEVICE + "test_threaded_prepare_snapshot_checked"),
 ]
 KVM = [("vmm", PREFIX + name) for name in [
     "block::later_device_failure_precedes_every_transport_and_kvm_save",
@@ -39,7 +48,7 @@ BOTH = [("vmm", PREFIX + name) for name in [
 def negative_detected(returncode, output, name):
     # This exact source site is part of the pinned patched tree. Fixture panics,
     # unrelated assertions and setup/compilation failures are not mutation proof.
-    site = r"panicked at [^\n]*device_manager/snapshot/block\.rs:151:9:"
+    site = r"panicked at [^\n]*device_manager/snapshot/block\.rs:152:9:"
     assertion = ("assertion failed: matches!(block.prepare_snapshot_checked(), "
                  "Err(BlockPrepareError::Io(_)))")
     return (returncode == 101
@@ -181,12 +190,12 @@ class Validation:
         self.command(["git", "clone", "--shared", "--no-checkout", str(self.source), str(negative)], "clone-negative")
         git(negative, "checkout", "--detach", pin["base"])
         prepare(negative)
-        changed = negative / "src/vmm/src/devices/virtio/block/virtio/device.rs"
+        changed = negative / "src/vmm/src/devices/virtio/block/virtio/worker.rs"
         source = changed.read_text()
-        needle = "        self.disk.file_engine.drain_and_flush(false)?;"
+        needle = "        flushed?;"
         if source.count(needle) != 1:
             raise RuntimeError("negative-control mutation is not unique")
-        changed.write_text(source.replace(needle, "        let _ = self.disk.file_engine.drain_and_flush(false);"))
+        changed.write_text(source.replace(needle, "        let _ = flushed;"))
         env = dict(self.env, CARGO_TARGET_DIR=str(self.output / "target-negative"))
         negative_binaries = self.build(negative, env, "build-negative", ["vmm"])
         self.test(negative_binaries, *PORTABLE[0], negative=True)

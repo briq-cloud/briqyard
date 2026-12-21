@@ -333,6 +333,8 @@ pub struct Firecracker {
     pub(crate) jailer: PathBuf,
     /// Firecracker's PCI transport.
     pub pci: bool,
+    /// The queues of each writable drive (`block_queues`), capped at a machine's vCPUs.
+    pub block_queues: Option<std::num::NonZeroU16>,
     /// A console past this size is rotated while the machine runs (ADR 0021).
     pub console_max: u64,
     /// [`vmm_version`] of `binary`, read once at the daemon's start.
@@ -644,13 +646,17 @@ impl Vmm for Firecracker {
                     c.cpu_config(template).await?;
                 }
                 c.boot_source(&kernel, &b.boot_args).await?;
-                c.drive("rootfs", &root, true, false, "Writeback", Some(&b.disk))
+                let io = DriveIo {
+                    rate: &b.disk,
+                    queues: drive_queues(self.block_queues, b.vcpus),
+                };
+                c.drive("rootfs", &root, true, false, "Writeback", Some(io))
                     .await?;
                 c.drive("config", &config, false, true, "Unsafe", None)
                     .await?;
                 if let Some(d) = &b.data {
                     let data = proc.expose_block(d, "data")?;
-                    c.drive("data", &data, false, false, "Writeback", Some(&b.disk))
+                    c.drive("data", &data, false, false, "Writeback", Some(io))
                         .await?;
                 }
                 // After the volume, so its device name follows the machine's other disks'.
@@ -1075,6 +1081,12 @@ pub(super) async fn stamp<R: tokio::io::AsyncRead + Unpin>(
         stamp_line(&out, view_of(&line), &line).await;
     }
     let _ = out.lock().await.flush().await;
+}
+
+/// The queues of a writable drive on a machine of `vcpus`: `block_queues`, and never more
+/// than the vCPUs, which Firecracker refuses.
+pub(super) fn drive_queues(block_queues: Option<std::num::NonZeroU16>, vcpus: u32) -> Option<u16> {
+    block_queues.map(|n| n.get().min(u16::try_from(vcpus).unwrap_or(u16::MAX)))
 }
 
 impl Firecracker {

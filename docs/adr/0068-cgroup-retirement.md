@@ -149,6 +149,20 @@ built static from the same commit; the patch series changes no jailer file, so t
 holds. Its digest, from the bundle's `provenance.json`, is approved as well (v0.1.17); a new
 bundle whose jailer differs is added here and in `build.rs` with its release.
 
+Firecracker v1.19.0 (ADR 0183), commit `2877ca690fcb45557ec9322bd5cca36a5883d941`: the jailer's
+diff from v1.17.0 is the `nitro_enclaves` device node (created only where the host has one), the
+`/proc/misc` parsing, the cgroup v1 depth type and the version string. The attach and the privilege
+drop are unchanged, so the same ordering holds. The upstream release archive's jailer and the
+checked bundle's (static, from `firecracker-checked.yml`, which `release.yml` rebuilds from the same
+source and toolchain) are approved.
+
+| Architecture | Member | Jailer ELF SHA-256 | Bytes |
+|---|---|---|---:|
+| x86_64 | upstream v1.19.0 | `774afbfb220a3eceadaf33175076ae7cfcfb00ddef9d862091b0f56ab1eb51d6` | 2218088 |
+| aarch64 | upstream v1.19.0 | `f007d50446d859ca27482328fe67ade42818a4ba18f931de6091cff844cfce50` | 1947360 |
+| x86_64 | checked bundle | `4412dc0067fa028abec5822e56b11b571ccb08c33286a0718ef21baec663dab1` | 3007768 |
+| aarch64 | checked bundle | `13c9b2d55bc082d28c0684ed032de884ae0cfad18dedb365ada78aa7e374b9f3` | 3089312 |
+
 | Architecture | Checked bundle jailer SHA-256 | Bytes |
 |---|---|---:|
 | x86_64 | `d248986ec344a4a7d5a71cb38f0de4bb9dba73da530b106b1279bfd303a860fb` | 3073496 |

@@ -6,7 +6,7 @@ from validate import PORTABLE, negative_detected
 NAME = PORTABLE[0][1]
 OUTPUT = f"""running 1 test
 test {NAME} ...
-thread '{NAME}' panicked at src/vmm/src/device_manager/snapshot/block.rs:151:9:
+thread '{NAME}' panicked at src/vmm/src/device_manager/snapshot/block.rs:152:9:
 assertion failed: matches!(block.prepare_snapshot_checked(), Err(BlockPrepareError::Io(_)))
 FAILED
 failures:
@@ -19,7 +19,7 @@ class NegativeEvidence(unittest.TestCase):
         self.assertTrue(negative_detected(101, OUTPUT, NAME))
 
     def test_fixture_panic_refused(self):
-        output = OUTPUT.replace("block.rs:151:9:", "block.rs:17:9:")
+        output = OUTPUT.replace("block.rs:152:9:", "block.rs:17:9:")
         self.assertFalse(negative_detected(101, output, NAME))
 
     def test_unrelated_assertion_refused(self):

@@ -52,6 +52,25 @@ pub(super) fn approved(digest: &[u8; 32], architecture: &str) -> io::Result<()> 
             "aarch64",
             "3b9ab9768513ed67a31cc6b51aac5318480c57e464b3f59818ff4a5e4a57ce85",
         ),
+        // The upstream v1.19.0 release archive's jailer, and the jailer of the checked bundle
+        // built static from the same commit (ADR 0183). The v1.17.0 to v1.19.0 diff of the jailer
+        // leaves the attach and the privilege drop alone.
+        (
+            "x86_64",
+            "774afbfb220a3eceadaf33175076ae7cfcfb00ddef9d862091b0f56ab1eb51d6",
+        ),
+        (
+            "aarch64",
+            "f007d50446d859ca27482328fe67ade42818a4ba18f931de6091cff844cfce50",
+        ),
+        (
+            "x86_64",
+            "4412dc0067fa028abec5822e56b11b571ccb08c33286a0718ef21baec663dab1",
+        ),
+        (
+            "aarch64",
+            "13c9b2d55bc082d28c0684ed032de884ae0cfad18dedb365ada78aa7e374b9f3",
+        ),
     ];
     let actual = hex::encode(digest);
     if !BUILDS
@@ -93,6 +112,28 @@ mod tests {
             let checked: [u8; 32] = hex::decode(sha).unwrap().try_into().unwrap();
             approved(&checked, architecture).unwrap();
             assert!(approved(&checked, "unknown").is_err());
+        }
+        for (architecture, sha) in [
+            (
+                "x86_64",
+                "774afbfb220a3eceadaf33175076ae7cfcfb00ddef9d862091b0f56ab1eb51d6",
+            ),
+            (
+                "aarch64",
+                "f007d50446d859ca27482328fe67ade42818a4ba18f931de6091cff844cfce50",
+            ),
+            (
+                "x86_64",
+                "4412dc0067fa028abec5822e56b11b571ccb08c33286a0718ef21baec663dab1",
+            ),
+            (
+                "aarch64",
+                "13c9b2d55bc082d28c0684ed032de884ae0cfad18dedb365ada78aa7e374b9f3",
+            ),
+        ] {
+            let v119: [u8; 32] = hex::decode(sha).unwrap().try_into().unwrap();
+            approved(&v119, architecture).unwrap();
+            assert!(approved(&v119, "unknown").is_err());
         }
         assert!(approved(&x86, "aarch64").is_err());
         assert!(approved(&arm, "x86_64").is_err());
