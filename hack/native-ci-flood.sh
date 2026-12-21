@@ -139,17 +139,18 @@ JOB
     briqyard machine exec "$M" -- sh -c 'd=$(basename "$(findmnt -no SOURCE /data)"); awk "{print \$9}" /sys/block/$d/stat' 2>/dev/null | grep -qE '^[1-9][0-9]*$' && { flooding=yes; break; }
     sleep 1
   done
-  okt=$(mktemp); allt=$(mktemp); SAMPLES+=("$okt" "$allt")
+  okt=$(mktemp) && allt=$(mktemp) || die "no temporary file for the samples"; SAMPLES+=("$okt" "$allt")
   local w0 w1 window_ms jobs_ok failed_before=$fail
   w0=$(date +%s.%N)
   for _ in $(seq 1 "$EXECS"); do
     s=$(date +%s.%N)
     timeout 60 briqyard machine exec "$M" -- true >/dev/null 2>&1; rc=$?
     e=$(date +%s.%N)
-    echo "$e - $s" | bc -l >> "$allt"
-    if [ $rc = 0 ]; then ok=$((ok+1)); echo "$e - $s" | bc -l >> "$okt"; else bad=$((bad+1)); fi
+    echo "$e - $s" | bc -l >> "$allt" || die "cannot record a sample"
+    if [ $rc = 0 ]; then ok=$((ok+1)); echo "$e - $s" | bc -l >> "$okt" || die "cannot record a sample"; else bad=$((bad+1)); fi
   done
   w1=$(date +%s.%N)
+  [ "$(wc -l < "$allt")" = "$EXECS" ] && [ "$(wc -l < "$okt")" = "$ok" ] || die "the samples of the cell are incomplete"
   window_ms=$(echo "($w1 - $w0) * 1000 / 1" | bc -l | cut -d. -f1)
   alive=$(briqyard machine exec "$M" -- sh -c 'pgrep -x fio >/dev/null && echo yes || echo no' 2>/dev/null)
   # An interrupted fio ends its jobs and writes the figures of the time it ran.
