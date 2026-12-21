@@ -29,7 +29,9 @@ for q in "${QUEUES[@]}"; do [[ $q = off || $q =~ ^[1-9][0-9]*$ ]] || { echo "NAT
 NS=flood-ci
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 OUT=${NATIVE_FLOOD_OUT:-native-logs/flood.tsv}
-mkdir -p "$(dirname "$OUT")"
+FIO_DIR=$(dirname "$OUT")/fio
+mkdir -p "$FIO_DIR" || { echo "cannot create $FIO_DIR" >&2; exit 2; }
+CELLS=0
 : > "$OUT" || { echo "cannot write $OUT" >&2; exit 2; }
 pass=0; fail=0
 ok()   { pass=$((pass+1)); echo "  ok   $1"; }
@@ -159,7 +161,8 @@ JOB
   local fio iops mbps
   # A fio ended by a signal prints its notice into the output file before the JSON.
   fio=$(briqyard machine exec "$M" -- cat /tmp/fio.json 2>/dev/null | sed -n '/^{/,$p')
-  echo "$fio" > "$(dirname "$OUT")/fio-$q-$round.json"
+  CELLS=$((CELLS+1))
+  echo "$fio" > "$FIO_DIR/$CELLS-$q-$round.json" || die "cannot write the fio output"
   iops=$(echo "$fio" | jq -r '[.jobs[] | select(.jobname == "rr") | .read.iops + .write.iops] | add // 0 | floor' 2>/dev/null || echo 0)
   mbps=$(echo "$fio" | jq -r '[.jobs[] | select(.jobname == "sw") | .write.bw] | add // 0 | . / 1024 | floor' 2>/dev/null || echo 0)
   jobs_ok=$(echo "$fio" | jq -r --argjson w "${window_ms:-0}" '[.jobs[] | select(.jobname == "rr" or .jobname == "sw")] | if length == 2 and all(.[]; .error == 0 and .job_runtime >= $w * 0.9 and (.read.io_bytes + .write.io_bytes) > 0) then "yes" else "no" end' 2>/dev/null || echo no)
