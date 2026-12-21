@@ -253,7 +253,7 @@ index 161a36e9a..c9192a394 100644
          if let Ok(config) = VirtioBlockConfig::try_from(&config) {
              Ok(Self::Virtio(
 diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
-index 933e75e4c..da541da72 100644
+index 933e75e4c..053ccdbea 100644
 --- a/src/vmm/src/devices/virtio/block/virtio/device.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
 @@ -808,6 +808,30 @@ impl VirtioBlock {
@@ -319,7 +319,7 @@ index 933e75e4c..da541da72 100644
              check_flush_requests_batch(5, &vq);
          }
      }
-@@ -2733,6 +2770,57 @@ mod tests {
+@@ -2733,6 +2770,112 @@ mod tests {
          assert_eq!(mem.read_obj::<u32>(status_addr).unwrap(), VIRTIO_BLK_S_OK);
      }
  
@@ -372,6 +372,61 @@ index 933e75e4c..da541da72 100644
 +                Err(crate::devices::virtio::block::device::BlockPrepareError::Io(_))
 +            ));
 +        }
++    }
++
++    /// A threaded drive whose backing file cannot be fsynced (a socket accepts `File::flush`).
++    fn failing_threaded_block() -> VirtioBlock {
++        use std::fs::File;
++        use std::os::fd::OwnedFd;
++        use std::os::unix::net::UnixStream;
++
++        let mut block = default_threaded_block(FileEngineType::Sync);
++        let (socket, _peer) = UnixStream::pair().unwrap();
++        block.resources_mut()[0].disk.file_engine =
++            FileEngine::from_file(File::from(OwnedFd::from(socket)), FileEngineType::Sync).unwrap();
++        block
++    }
++
++    #[test]
++    fn test_threaded_checked_failure_is_not_forgotten_by_the_next_request() {
++        let mut block = failing_threaded_block();
++        let mem = default_mem();
++        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
++        set_queue(&mut block, 0, vq.create_queue());
++        block.activate(mem.clone(), default_interrupt()).unwrap();
++
++        // The worker is paused by the first request even though it failed; the second asks for
++        // the barrier again and fails again.
++        for _ in 0..3 {
++            assert!(matches!(
++                block.prepare_snapshot_checked(),
++                Err(crate::devices::virtio::block::device::BlockPrepareError::Io(_))
++            ));
++        }
++    }
++
++    #[test]
++    fn test_threaded_failed_checked_pause_resumes() {
++        let mut block = failing_threaded_block();
++        let mem = default_mem();
++        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
++        set_queue(&mut block, 0, vq.create_queue());
++        block.activate(mem.clone(), default_interrupt()).unwrap();
++        assert!(block.prepare_snapshot_checked().is_err());
++
++        // As after a refused snapshot: the VMM resumes and kicks the workers, and the guest's
++        // requests are served again.
++        read_blk_req_descriptors(&vq);
++        let request_type_addr = GuestAddress(vq.dtable[0].addr.get());
++        let status_addr = GuestAddress(vq.dtable[2].addr.get());
++        vq.dtable[1].len.set(VIRTIO_BLK_ID_BYTES);
++        mem.write_obj::<u32>(VIRTIO_BLK_T_GET_ID, request_type_addr)
++            .unwrap();
++        block.kick();
++        block.prepare_save();
++
++        assert_eq!(vq.used.idx.get(), 1);
++        assert_eq!(mem.read_obj::<u32>(status_addr).unwrap(), VIRTIO_BLK_S_OK);
 +    }
 +
      #[test]
@@ -538,7 +593,7 @@ index 0275bc406..49765ac5c 100644
  pub mod persist;
  pub mod request;
 diff --git a/src/vmm/src/devices/virtio/block/virtio/worker.rs b/src/vmm/src/devices/virtio/block/virtio/worker.rs
-index ba9b51b6d..f6f45d9dc 100644
+index ba9b51b6d..f9baed6ac 100644
 --- a/src/vmm/src/devices/virtio/block/virtio/worker.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/worker.rs
 @@ -15,6 +15,7 @@ use super::io::{BlockIoError, FileEngine, async_io};
@@ -703,7 +758,7 @@ index ba9b51b6d..f6f45d9dc 100644
                  ControlMsg::GetQueueState => self.send_queue_state(),
                  ControlMsg::CommitDirty => self.commit_dirty(),
                  ControlMsg::Kick { resume } => self.kick_worker(resume, ops),
-@@ -588,23 +646,33 @@ impl ThreadedWorker {
+@@ -588,23 +646,40 @@ impl ThreadedWorker {
          self.reply(ControlResponse::Reset(worker.resources));
      }
  
@@ -727,9 +782,17 @@ index ba9b51b6d..f6f45d9dc 100644
                  self.state = WorkerState::Paused(worker);
 +                result
              }
-             WorkerState::Paused(worker) => {
+-            WorkerState::Paused(worker) => {
++            WorkerState::Paused(mut worker) => {
++                // A paused worker still owes a checked request its barrier: a failure of the
++                // one before is not a reason to report this one a success.
++                let result = if checked {
++                    worker.prepare_snapshot_checked(flush_mode)
++                } else {
++                    Ok(())
++                };
                  self.state = WorkerState::Paused(worker);
-+                Ok(())
++                result
              }
              state => {
                  self.state = state;

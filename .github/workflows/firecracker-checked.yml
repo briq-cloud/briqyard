@@ -36,7 +36,15 @@ jobs:
           components: rustfmt, clippy
           targets: ${{ matrix.arch }}-unknown-linux-musl
       - name: Install library build prerequisites
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev pkg-config cmake libssl-dev libseccomp-dev musl-tools
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev pkg-config cmake libssl-dev gperf musl-tools
+      - name: Build libseccomp 2.6 for Firecracker's seccompiler
+        run: |
+          hack/firecracker/libseccomp.sh "$RUNNER_TEMP/libseccomp"
+          {
+            echo "LIBSECCOMP_PREFIX=$RUNNER_TEMP/libseccomp"
+            echo "LIBRARY_PATH=$RUNNER_TEMP/libseccomp/lib"
+            echo "LD_LIBRARY_PATH=$RUNNER_TEMP/libseccomp/lib"
+          } >> "$GITHUB_ENV"
       - name: Verify evidence acceptance checks
         run: python3 -m unittest discover -s hack/firecracker -p "test_*.py"
       - name: Verify complete patch series

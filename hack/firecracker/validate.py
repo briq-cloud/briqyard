@@ -21,10 +21,17 @@ PORTABLE = [
     ("firecracker", "api_server::parsed_request::checked_snapshot_response_tests::"
      "checked_preparation_failure_is_http_error_not_snapshot_success"),
 ]
+DEVICE = "devices::virtio::block::virtio::device::tests::"
+PORTABLE += [("vmm", DEVICE + name) for name in [
+    "test_threaded_prepare_snapshot_checked_returns_flush_failure",
+    "test_threaded_checked_failure_is_not_forgotten_by_the_next_request",
+    "test_threaded_failed_checked_pause_resumes",
+]]
 URING = [
     ("vmm", PREFIX + "block::drain_failure_cannot_reach_sync_or_completion"),
     ("vmm", PREFIX + "block::checked_async_errors_are_returned_before_completion_can_succeed"),
-    ("vmm", "devices::virtio::block::virtio::device::tests::test_prepare_snapshot_checked"),
+    ("vmm", DEVICE + "test_prepare_snapshot_checked"),
+    ("vmm", DEVICE + "test_threaded_prepare_snapshot_checked"),
 ]
 KVM = [("vmm", PREFIX + name) for name in [
     "block::later_device_failure_precedes_every_transport_and_kvm_save",
