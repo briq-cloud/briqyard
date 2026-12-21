@@ -22,7 +22,7 @@ Every host runs a checked build of Firecracker v1.17.0: the upstream commit plus
 
 ## Measurements
 
-`native firecracker`, on the checked bundle of one `firecracker-checked` run (50890685137) and the daemon of main: a GitHub-hosted 4 vCPU runner with nested KVM, so the figures compare the settings with one another, not with a production host. The flood run is 50922230682. Each cell is a 4 vCPU machine with a volume under a guest flood: four direct 4 KiB random read/write workers at depth 64 each and a direct 1 MiB sequential writer at depth 32. 2000 `exec true` calls are timed from the client, three rounds per setting in rotating order. Every cell is `valid` (both fio jobs ran for the whole exec window, the guest saw the expected queue count) and no exec failed: 12 cells, 24000 execs.
+`native firecracker`, on the checked bundle of one `firecracker-checked` run (50890685137) and the daemon of main: a GitHub-hosted 4 vCPU runner with nested KVM, so the figures compare the settings with one another, not with a production host. The flood run is 50922230682. Each cell is a 4 vCPU machine with a volume under a guest flood: four direct 4 KiB random read/write workers at depth 64 each and a direct 1 MiB sequential writer at depth 32. 2000 `exec true` calls are timed from the client, three rounds per setting in rotating order. Every cell is `valid` (the guest saw the expected queue count, disk I/O was in flight before the first exec, fio was still running after the last exec, and both job groups reported nonzero I/O, no errors and a runtime of at least 90% of the exec window) and no exec failed: 12 cells, 24000 execs.
 
 | `block_queues` | p50 | p95 (3 rounds) | slowest exec (3 rounds) | flood 4k IOPS | flood sequential MiB/s |
 |---|---|---|---|---|---|
