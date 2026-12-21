@@ -25,6 +25,8 @@ dispatch can select `two_hosts_only` for targeted validation
 ([ADR 0089](adr/0089-native-suites-in-ci.md)), or `suites_only` (for example `qualification`) to run only the named suites of the matrix and skip the other jobs
 ([ADR 0110](adr/0110-select-monitoring-suites-by-diff.md)).
 
+`native firecracker` (dispatch only) qualifies a Firecracker candidate: the head's daemon installed with the checked bundle of a `firecracker-checked` or `release` run (`bundle_run`, `bundle_artifact`), then the e2e and fleet suites and `hack/native-ci-flood.sh`: exec latency under a guest disk flood for each `block_queues` setting, and suspend → wake → suspend (cells in the step summary and `native-firecracker-logs`).
+
 On a qualification failure, the `native-qualification-case` artifact contains one file:
 `qualification-case.json`, for example `{"failure_id":"backup_catalog"}`. The ID names
 the first recorded failed assertion, not necessarily the root cause. Isolation, traffic and
