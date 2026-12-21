@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: firecracker-microvm/firecracker
-          ref: 95f868c8e345b1cc8faccd1a3c910b4989dc3f58
+          ref: 2877ca690fcb45557ec9322bd5cca36a5883d941
           path: .validation/firecracker
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.97.0

@@ -15,6 +15,7 @@ fn owned(dir: &Path, api: &Path) -> (Firecracker, Vm, watch::Sender<bool>) {
             binary: PathBuf::new(),
             jailer: PathBuf::new(),
             pci: false,
+            block_queues: None,
             console_max: 0,
             version: String::new(),
             identity: BootIdentity::ambiguous(LEGACY_PROFILE),

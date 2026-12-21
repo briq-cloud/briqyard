@@ -144,7 +144,10 @@ async fn every_call_has_its_path_and_body() {
         false,
         false,
         "Writeback",
-        Some(&rate),
+        Some(DriveIo {
+            rate: &rate,
+            queues: Some(2),
+        }),
     )
     .await
     .unwrap();
@@ -201,6 +204,8 @@ async fn every_call_has_its_path_and_body() {
     assert_eq!(load["network_overrides"][0]["host_dev_name"], "tm1");
     // A limited drive: buckets a second deep, the burst given once.
     assert_eq!(first(9), "PUT /drives/data HTTP/1.1");
+    assert_eq!(body(&seen[9])["num_queues"], 2);
+    assert!(body(&seen[1]).get("num_queues").is_none());
     assert_eq!(
         body(&seen[9])["rate_limiter"],
         serde_json::json!({
@@ -228,6 +233,16 @@ async fn every_call_has_its_path_and_body() {
         body(&seen[12]),
         serde_json::json!({"drive_id": "config", "path_on_host": "/config.tar", "is_root_device": false, "is_read_only": true, "cache_type": "Unsafe"})
     );
+}
+
+#[test]
+fn a_drive_has_the_queues_configured_and_never_more_than_the_vcpus() {
+    let n = std::num::NonZeroU16::new;
+    assert_eq!(vmm::drive_queues(None, 8), None);
+    assert_eq!(vmm::drive_queues(n(4), 8), Some(4));
+    assert_eq!(vmm::drive_queues(n(4), 2), Some(2));
+    assert_eq!(vmm::drive_queues(n(4), 1), Some(1));
+    assert_eq!(vmm::drive_queues(n(2), 100_000), Some(2));
 }
 
 #[test]
@@ -897,6 +912,7 @@ async fn snapshot_keeps_its_durability_choice_and_resumes_after_failure() {
                 binary: PathBuf::new(),
                 jailer: PathBuf::new(),
                 pci: false,
+                block_queues: None,
                 console_max: 0,
                 version: String::new(),
                 identity: BootIdentity::ambiguous(LEGACY_PROFILE),

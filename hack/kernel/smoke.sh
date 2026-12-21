@@ -15,8 +15,8 @@ WORK=${2:-$PWD/smoke}
 mkdir -p "$WORK/dl"
 WORK=$(cd "$WORK" && pwd)
 
-FIRECRACKER_VERSION=v1.17.0   # as hack/bootstrap-host.sh
-FIRECRACKER_SHA256=06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558
+FIRECRACKER_VERSION=v1.19.0   # as hack/bootstrap-host.sh
+FIRECRACKER_SHA256=400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a
 ALPINE=https://dl-cdn.alpinelinux.org/alpine/v3.24
 ALPINE_ROOTFS=alpine-minirootfs-3.24.3-x86_64.tar.gz
 ALPINE_ROOTFS_SHA256=f8e1cafba9b1b283b5d30d06f9885c8d2bc161ffe9083ade8e2e157813a53407

@@ -39,7 +39,7 @@ BOTH = [("vmm", PREFIX + name) for name in [
 def negative_detected(returncode, output, name):
     # This exact source site is part of the pinned patched tree. Fixture panics,
     # unrelated assertions and setup/compilation failures are not mutation proof.
-    site = r"panicked at [^\n]*device_manager/snapshot/block\.rs:151:9:"
+    site = r"panicked at [^\n]*device_manager/snapshot/block\.rs:152:9:"
     assertion = ("assertion failed: matches!(block.prepare_snapshot_checked(), "
                  "Err(BlockPrepareError::Io(_)))")
     return (returncode == 101
@@ -181,12 +181,12 @@ class Validation:
         self.command(["git", "clone", "--shared", "--no-checkout", str(self.source), str(negative)], "clone-negative")
         git(negative, "checkout", "--detach", pin["base"])
         prepare(negative)
-        changed = negative / "src/vmm/src/devices/virtio/block/virtio/device.rs"
+        changed = negative / "src/vmm/src/devices/virtio/block/virtio/worker.rs"
         source = changed.read_text()
-        needle = "        self.disk.file_engine.drain_and_flush(false)?;"
+        needle = "        flushed?;"
         if source.count(needle) != 1:
             raise RuntimeError("negative-control mutation is not unique")
-        changed.write_text(source.replace(needle, "        let _ = self.disk.file_engine.drain_and_flush(false);"))
+        changed.write_text(source.replace(needle, "        let _ = flushed;"))
         env = dict(self.env, CARGO_TARGET_DIR=str(self.output / "target-negative"))
         negative_binaries = self.build(negative, env, "build-negative", ["vmm"])
         self.test(negative_binaries, *PORTABLE[0], negative=True)

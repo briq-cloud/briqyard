@@ -1,6 +1,6 @@
 diff --git a/src/firecracker/src/api_server/parsed_request/checked_snapshot_response_tests.rs b/src/firecracker/src/api_server/parsed_request/checked_snapshot_response_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..177a6e05fb12538351b0de12e1ed7da5ef4bc52b
+index 000000000..177a6e05f
 --- /dev/null
 +++ b/src/firecracker/src/api_server/parsed_request/checked_snapshot_response_tests.rs
 @@ -0,0 +1,21 @@
@@ -27,7 +27,7 @@ index 0000000000000000000000000000000000000000..177a6e05fb12538351b0de12e1ed7da5
 +}
 diff --git a/src/vmm/src/device_manager/snapshot/api.rs b/src/vmm/src/device_manager/snapshot/api.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9756c9153d8f93e317b1172084c79d41815c0be1
+index 000000000..9756c9153
 --- /dev/null
 +++ b/src/vmm/src/device_manager/snapshot/api.rs
 @@ -0,0 +1,121 @@
@@ -154,10 +154,10 @@ index 0000000000000000000000000000000000000000..9756c9153d8f93e317b1172084c79d41
 +}
 diff --git a/src/vmm/src/device_manager/snapshot/block.rs b/src/vmm/src/device_manager/snapshot/block.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..11ce68db9d4c70867800a954972bd91cd95e85a6
+index 000000000..7e799c9b1
 --- /dev/null
 +++ b/src/vmm/src/device_manager/snapshot/block.rs
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,211 @@
 +// Copyright 2026 Firecracker authors. All Rights Reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -177,7 +177,7 @@ index 0000000000000000000000000000000000000000..11ce68db9d4c70867800a954972bd91c
 +    let mut block = default_block(engine);
 +    let mem = default_mem();
 +    let queue = VirtQueue::new(GuestAddress(0), &mem, 16);
-+    block.queues[0] = queue.create_queue();
++    block.resources_mut()[0].queue = queue.create_queue();
 +    block.activate(mem, default_interrupt()).unwrap();
 +    Block::Virtio(block)
 +}
@@ -237,7 +237,8 @@ index 0000000000000000000000000000000000000000..11ce68db9d4c70867800a954972bd91c
 +    let Block::Virtio(virtio) = &mut block else {
 +        unreachable!()
 +    };
-+    virtio.disk.file_engine = FileEngine::from_file(file, FileEngineType::Sync).unwrap();
++    virtio.resources_mut()[0].disk.file_engine =
++        FileEngine::from_file(file, FileEngineType::Sync).unwrap();
 +    assert!(matches!(
 +        block.prepare_snapshot_checked(),
 +        Err(BlockPrepareError::Io(_))
@@ -271,7 +272,7 @@ index 0000000000000000000000000000000000000000..11ce68db9d4c70867800a954972bd91c
 +    use crate::devices::virtio::device::DeviceState;
 +    use crate::devices::virtio::queue::Queue;
 +    use crate::devices::virtio::vhost_user::{VhostUserHandleBackend, VhostUserHandleImpl};
-+    use crate::devices::virtio::vhost_user_metrics::VhostUserMetricsPerDevice;
++    use crate::devices::virtio::vhost_user_metrics::VhostUserDeviceMetrics;
 +    use vhost::vhost_user::Frontend;
 +    use vmm_sys_util::eventfd::EventFd;
 +
@@ -296,7 +297,7 @@ index 0000000000000000000000000000000000000000..11ce68db9d4c70867800a954972bd91c
 +            socket_path: String::new(),
 +        },
 +        vu_acked_protocol_features: 0,
-+        metrics: VhostUserMetricsPerDevice::alloc("checked-unsupported".into()),
++        metrics: std::sync::Arc::new(VhostUserDeviceMetrics::default()),
 +    })
 +}
 +
@@ -370,10 +371,10 @@ index 0000000000000000000000000000000000000000..11ce68db9d4c70867800a954972bd91c
 +}
 diff --git a/src/vmm/src/device_manager/snapshot/tests.rs b/src/vmm/src/device_manager/snapshot/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..44eceffca73c47aedb6e86976535fe3224fb5bb7
+index 000000000..62abd55ab
 --- /dev/null
 +++ b/src/vmm/src/device_manager/snapshot/tests.rs
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,86 @@
 +// Copyright 2026 Firecracker authors. All Rights Reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -440,8 +441,9 @@ index 0000000000000000000000000000000000000000..44eceffca73c47aedb6e86976535fe32
 +                let Block::Virtio(block) = block else {
 +                    unreachable!()
 +                };
-+                block.disk.file_engine = FileEngine::from_file(
-+                    block.disk.file_engine.file().try_clone().unwrap(),
++                let resources = &mut block.resources_mut()[0];
++                resources.disk.file_engine = FileEngine::from_file(
++                    resources.disk.file_engine.file().try_clone().unwrap(),
 +                    engine,
 +                )
 +                .unwrap();
@@ -451,7 +453,7 @@ index 0000000000000000000000000000000000000000..44eceffca73c47aedb6e86976535fe32
 +                        &mem,
 +                        16,
 +                    );
-+                    block.queues[0] = queue.create_queue();
++                    block.resources_mut()[0].queue = queue.create_queue();
 +                    block.activate(mem.clone(), default_interrupt()).unwrap();
 +                }
 +            })

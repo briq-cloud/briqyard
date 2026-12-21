@@ -248,6 +248,7 @@ probe endpoint "http://$WEBADDR/"
 probe api -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7420/v1/status
 sleep 5
 BEFORE_START=$(hostf .started.at)
+OLD_VMM=$(hostf .vmm_version)
 SINCE=$(date '+%Y-%m-%d %H:%M:%S')
 # The fleet first, then the host (docs/OPERATIONS.md#upgrade).
 mkdir -p native-logs
@@ -324,7 +325,15 @@ briqyard machine start "$STP" >/dev/null 2>&1
 check "the stopped machine starts and answers" 'wait_running "$STP" && [ "$(briqyard machine exec "$STP" -- echo up)" = up ]'
 check "the suspended machine stays suspended" '[ "$(briqyard machine get "$SUS" | jq -r .suspended)" = true ]'
 briqyard machine start "$SUS" >/dev/null 2>&1
-check "the suspended machine resumes with its memory" 'wait_running "$SUS" && [ "$(briqyard machine exec "$SUS" -- cat /dev/shm/mark)" = memory-mark ] && [ "$(briqyard events --machine "$SUS" | awk "\$4 == \"resumed\"" | wc -l)" = 1 ]'
+# A memory snapshot loads only under the Firecracker it was taken with and the same host kernel
+# (ADR 0027): a release with another Firecracker boots a suspended machine cold, on its disks.
+NEW_VMM=$(hostf .vmm_version)
+echo "   vmm: previous $OLD_VMM, head $NEW_VMM"
+if [ "${OLD_VMM%%/*}" = "${NEW_VMM%%/*}" ]; then
+  check "the suspended machine resumes with its memory" 'wait_running "$SUS" && [ "$(briqyard machine exec "$SUS" -- cat /dev/shm/mark)" = memory-mark ] && [ "$(briqyard events --machine "$SUS" | awk "\$4 == \"resumed\"" | wc -l)" = 1 ]'
+else
+  check "the suspended machine boots cold under the new Firecracker, never resumed" 'wait_running "$SUS" && [ "$(briqyard machine exec "$SUS" -- sh -c "test -e /dev/shm/mark && echo kept || echo gone")" = gone ] && [ "$(briqyard events --machine "$SUS" | awk "\$4 == \"resumed\"" | wc -l)" = 0 ]'
+fi
 
 # ADR 0101: a seed is bound to the init's digest and to the host's root size (ADR 0155: the
 # upgrade lifts an 8 GB root to 20). Both unchanged: the clone is accepted. Either changed: the

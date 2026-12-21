@@ -27,6 +27,14 @@ pub struct DiskRate {
     pub burst_sec: u32,
 }
 
+/// What a writable drive is given besides its backing: its rate limits and, when set, the
+/// queues the guest sees, each on a host thread of its own (Firecracker 1.19, ADR 0183).
+#[derive(Clone, Copy, Debug)]
+pub struct DriveIo<'a> {
+    pub rate: &'a DiskRate,
+    pub queues: Option<u16>,
+}
+
 impl DiskRate {
     /// A drive's `rate_limiter`. A bucket of size 0 is none, so a PATCH with one lifts it.
     pub fn rate_limiter(&self) -> serde_json::Value {

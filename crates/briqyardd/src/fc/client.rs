@@ -115,9 +115,10 @@ impl Client {
         .await
     }
 
-    /// `cache` is "Unsafe" (no flush) or "Writeback" (a guest flush is a host fsync); `rate`
-    /// limits what the guest does on it. A writable drive takes the guest's discards (v1.17,
-    /// the default `Sync` engine): the blocks a guest frees go back to the pool (ADR 0037).
+    /// `cache` is "Unsafe" (no flush) or "Writeback" (a guest flush is a host fsync); `io`
+    /// limits what the guest does on it and sets its queues. A writable drive takes the
+    /// guest's discards (v1.17, the default `Sync` engine): the blocks a guest frees go back
+    /// to the pool (ADR 0037).
     pub async fn drive(
         &self,
         id: &str,
@@ -125,14 +126,17 @@ impl Client {
         root: bool,
         read_only: bool,
         cache: &str,
-        rate: Option<&DiskRate>,
+        io: Option<DriveIo<'_>>,
     ) -> Result<()> {
         let mut d = json!({"drive_id": id, "path_on_host": path, "is_root_device": root, "is_read_only": read_only, "cache_type": cache});
         if !read_only {
             d["discard"] = json!(true);
         }
-        if let Some(r) = rate {
-            d["rate_limiter"] = r.rate_limiter();
+        if let Some(io) = io {
+            d["rate_limiter"] = io.rate.rate_limiter();
+            if let Some(queues) = io.queues {
+                d["num_queues"] = json!(queues);
+            }
         }
         self.put(&format!("/drives/{id}"), &d).await
     }

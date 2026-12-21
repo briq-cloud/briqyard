@@ -147,7 +147,7 @@ TLS, public names and access control come from a proxy in front: [docs/OPERATION
 
 | On the host | Use |
 |---|---|
-| [Firecracker](https://firecracker-microvm.github.io/) and its jailer | The microVMs (v1.17, pinned by digest) |
+| [Firecracker](https://firecracker-microvm.github.io/) and its jailer | The microVMs (v1.19, pinned by digest) |
 | Linux KVM | Hardware virtualization |
 | [OpenZFS](https://openzfs.org/) | Disks, clones, snapshots, encryption, and send and receive for backups |
 | nftables, Linux bridges and TAP devices | Namespace networks, egress rules, the host's firewall |

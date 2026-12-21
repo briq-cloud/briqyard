@@ -190,3 +190,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0180: A gateway put at a generation, and an older one is refused](0180-gateway-put-generation.md)
 - [0181: A host's refusal settles its seed route](0181-refused-seed-routes-are-settled.md)
 - [0182: A machine's TAP is made for the uid its Firecracker runs as](0182-taps-are-made-for-the-jailed-uid.md)
+- [0183: Firecracker 1.19: the checked series on the threaded block device, `block_queues`](0183-firecracker-1-19.md)
