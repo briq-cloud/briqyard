@@ -22,7 +22,7 @@ Every host runs a checked build of Firecracker v1.17.0: the upstream commit plus
 
 ## Measurements
 
-`native firecracker`, run 50922230682, on the checked bundle of the candidate and the daemon of main (e8adb6c): a GitHub-hosted 4 vCPU runner with nested KVM, so the figures compare the settings with one another, not with a production host. Each cell is a 4 vCPU machine with a volume under a guest flood (4 KiB random read/write at depth 64 and a 1 MiB sequential write, both direct), 2000 `exec true` calls timed from the client, three rounds per setting in rotating order. Every cell is `valid`: both fio jobs ran for the whole exec window, and the guest saw the expected queue count. No exec failed in any cell (24000 execs).
+`native firecracker`, on the checked bundle of one `firecracker-checked` run (50890685137) and the daemon of main: a GitHub-hosted 4 vCPU runner with nested KVM, so the figures compare the settings with one another, not with a production host. The flood run is 50922230682. Each cell is a 4 vCPU machine with a volume under a guest flood: four direct 4 KiB random read/write workers at depth 64 each and a direct 1 MiB sequential writer at depth 32. 2000 `exec true` calls are timed from the client, three rounds per setting in rotating order. Every cell is `valid` (both fio jobs ran for the whole exec window, the guest saw the expected queue count) and no exec failed: 12 cells, 24000 execs.
 
 | `block_queues` | p50 | p95 (3 rounds) | slowest exec (3 rounds) | flood 4k IOPS | flood sequential MiB/s |
 |---|---|---|---|---|---|
@@ -31,12 +31,12 @@ Every host runs a checked build of Firecracker v1.17.0: the upstream commit plus
 | 2 | 5-7 ms | 12-17 ms | 0.23, 0.29, 0.27 s | 991-3375 | 39-80 |
 | 4 | 5-6 ms | 13-16 ms | 0.84, 0.58, 0.29 s | 1544-5421 | 33-84 |
 
-A drive on its own worker thread (one queue or more) cuts both the exec p95 and the slowest exec about tenfold or more; more queues add nothing for the exec latency. Flood throughput is noisy on a shared runner and shows no order between 1, 2 and 4. Earlier cells of the same run that did not hold the validity gate (the flood still laying out its files) are not reported.
+Across matched rounds, enabling the queues made the exec p95 5.3 to 13 times lower and the slowest exec 8.5 to 46 times lower than `off`. Across these three rounds no enabled setting led consistently on exec latency (one queue had the lowest p95 in two rounds and four in the other; one queue had the lowest maximum in the first round, two in the others), and the throughput ranking varied from round to round on the shared runner. Two earlier runs failed the flood validity gate (the flood was still laying out its files) and are not reported.
 
-Suspend, wake, suspend, wake passed for every setting (off, 1, 2, 4): both wakes resume the memory with no cold boot, the disk is whole after the two cycles, the guest sees the configured queue count, and an exec answers. The e2e suite (346 checks) and the fleet smoke (33) passed on the same bundle.
+Suspend, wake, suspend, wake passed for every setting (off, 1, 2, 4) in the flood run: both wakes resume the memory with no cold boot, both test files pass their checksums after the second wake, the guest sees the configured queue count, and an exec answers. A separate run on the same bundle (50899190618) passed the e2e suite (346 checks, none failed) and the fleet smoke (33, none failed).
 
 ## Consequences
 
 - The release that carries this is a Firecracker change: the staging roll holds the production gate, suspended machines boot cold once, and seeds and named templates are sealed again.
-- `block_queues` stays off in the release: it is a host configuration change and applies at a machine's next cold boot. The measurement favours one or two queues; the setting to try on the staging hosts is 2.
+- `block_queues` stays off in the release: it is a host configuration change and applies at a machine's next cold boot. The measurement supports trying an enabled setting; it does not pick a count.
 - The series has to be ported again at the next Firecracker bump that touches the block device.
