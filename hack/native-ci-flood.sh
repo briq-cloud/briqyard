@@ -134,7 +134,11 @@ bs=1M
 iodepth=32
 size=2g
 JOB
+  # The files fio reads and writes are laid out first: fio does that before its timed run, and a
+  # layout still going on during the execs would be measured as the flood.
+  briqyard machine exec "$M" -- sh -c 'fio --create_only=1 /tmp/flood.fio >/dev/null 2>&1 && sync && for i in 0 1 2 3; do [ "$(stat -c %s /data/rr.$i.0)" = 1073741824 ] || exit 1; done && [ "$(stat -c %s /data/sw.0.0)" = 2147483648 ]' || die "fio layout"
   briqyard machine exec "$M" -- sh -c 'nohup fio --output-format=json --output=/tmp/fio.json /tmp/flood.fio >/dev/null 2>&1 &' || die "fio start"
+  sleep 5
   # The flood is on before the first exec: fio's own IO shows in the disk's counters.
   flooding=no
   for _ in $(seq 1 30); do
@@ -165,7 +169,7 @@ JOB
   echo "$fio" > "$FIO_DIR/$CELLS-$q-$round.json" || die "cannot write the fio output"
   iops=$(echo "$fio" | jq -r '[.jobs[] | select(.jobname == "rr") | .read.iops + .write.iops] | add // 0 | floor' 2>/dev/null || echo 0)
   mbps=$(echo "$fio" | jq -r '[.jobs[] | select(.jobname == "sw") | .write.bw] | add // 0 | . / 1024 | floor' 2>/dev/null || echo 0)
-  jobs_ok=$(echo "$fio" | jq -r --argjson w "${window_ms:-0}" '[.jobs[] | select(.jobname == "rr" or .jobname == "sw")] | if length == 2 and all(.[]; .error == 0 and .job_runtime >= $w * 0.9 and (.read.io_bytes + .write.io_bytes) > 0) then "yes" else "no" end' 2>/dev/null || echo no)
+  jobs_ok=$(echo "$fio" | jq -r --argjson w "${window_ms:-0}" '[.jobs[] | select(.jobname == "rr" or .jobname == "sw")] | if length == 2 and all(.[]; .error == 0 and ([.read.runtime, .write.runtime] | max) >= $w * 0.9 and (.read.io_bytes + .write.io_bytes) > 0) then "yes" else "no" end' 2>/dev/null || echo no)
   check "queues=$q round $round: the guest sees $(expected_queues "$q") queue(s) on the flooded disk" '[ "$seen" = "$(expected_queues "$q")" ]'
   check "queues=$q round $round: requests were in flight on the disk before the first exec, and fio ran until the last" '[ "$flooding" = yes ] && [ "$alive" = yes ]'
   check "queues=$q round $round: both fio jobs ran without error for the whole exec window of ${window_ms:-0} ms (4k ${iops:-0} IOPS, sequential ${mbps:-0} MiB/s)" '[ "$jobs_ok" = yes ] && [ "${iops:-0}" -gt 0 ] && [ "${mbps:-0}" -gt 0 ]'
