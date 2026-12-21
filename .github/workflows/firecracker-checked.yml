@@ -53,6 +53,16 @@ jobs:
         run: python3 hack/firecracker/validate.py .validation/firecracker "$RUNNER_TEMP/checked-firecracker"
       - name: Build static CLI candidates from the validated tree
         run: python3 hack/firecracker/build_cli.py .validation/firecracker "$RUNNER_TEMP/checked-firecracker" "$RUNNER_TEMP/checked-firecracker-cli" --arch "${{ matrix.arch }}"
+      - name: Package the candidate as a release installs it
+        run: |
+          mkdir -p "$RUNNER_TEMP/package"
+          python3 hack/firecracker/package.py .validation/firecracker "$RUNNER_TEMP/checked-firecracker" "$RUNNER_TEMP/checked-firecracker-cli" "$RUNNER_TEMP/package/firecracker-checked-linux-${{ matrix.arch }}.tar.gz" --arch "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checked-firecracker-package-${{ matrix.arch }}
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:

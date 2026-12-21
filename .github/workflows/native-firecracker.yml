@@ -1,0 +1,160 @@
+name: native firecracker
+# Qualify a Firecracker candidate on a disposable runner with /dev/kvm (docs/DEVELOPMENT.md): the head's
+# daemon installed with the checked bundle under test, the e2e and fleet suites, then
+# hack/native-ci-flood.sh (exec latency under a guest disk flood for each `block_queues`
+# setting; suspend -> wake -> suspend). By hand only.
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_run:
+        description: Run of firecracker-checked.yml (or of release.yml) whose x86_64 bundle to install
+        required: true
+        type: string
+      bundle_artifact:
+        description: Artifact holding firecracker-checked-linux-x86_64.tar.gz
+        required: false
+        default: checked-firecracker-package-x86_64
+        type: string
+      ref:
+        description: Source ref to build and test (empty uses the workflow ref); a number in queues needs a ref whose daemon has block_queues
+        required: false
+        type: string
+      suites:
+        description: Space-separated, any of e2e, fleet, flood
+        required: false
+        default: 'e2e fleet flood'
+        type: string
+      queues:
+        description: block_queues settings to measure, `off` for none; a number needs a ref whose daemon has block_queues
+        required: false
+        default: 'off'
+        type: string
+      rounds:
+        description: Rounds of the flood, every setting once per round
+        required: false
+        default: '3'
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: native-firecracker-${{ github.run_id }}
+  cancel-in-progress: false
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: .native-harness
+          persist-credentials: false
+      - name: Record tested identity and host
+        run: |
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+          { uname -a; lsb_release -ds; ls -l /dev/kvm; free -m; df -h /; nproc; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check the inputs and the run that made the bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_RUN: ${{ inputs.bundle_run }}
+          SUITES: ${{ inputs.suites }}
+          QUEUES: ${{ inputs.queues }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          [[ "$BUNDLE_RUN" =~ ^[1-9][0-9]*$ ]] || { echo 'bundle_run must be a run ID' >&2; exit 1; }
+          [[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo 'rounds must be a positive integer' >&2; exit 1; }
+          [ -n "${SUITES//[[:space:]]/}" ] || { echo 'suites is empty' >&2; exit 1; }
+          for s in $SUITES; do case "$s" in e2e|fleet|flood) ;; *) echo "unknown suite $s" >&2; exit 1 ;; esac; done
+          for q in $QUEUES; do [[ "$q" = off || "$q" =~ ^[1-9][0-9]*$ ]] || { echo "queues: $q is not off or a number" >&2; exit 1; }; done
+          if [[ " $SUITES " == *" flood "* ]]; then [ -n "${QUEUES// /}" ] || { echo 'queues is empty' >&2; exit 1; }; fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUNDLE_RUN" > "$RUNNER_TEMP/bundle-run.json"
+          python3 - "$RUNNER_TEMP/bundle-run.json" <<'PY'
+          import json, os, sys
+          run = json.load(open(sys.argv[1]))
+          assert run['repository']['full_name'] == run['head_repository']['full_name'] == os.environ['GITHUB_REPOSITORY']
+          assert run['path'] in ('.github/workflows/firecracker-checked.yml', '.github/workflows/release.yml'), run['path']
+          assert run['status'] == 'completed' and run['conclusion'] == 'success', (run['status'], run['conclusion'])
+          print('bundle from', run['path'], 'at', run['head_sha'], '(' + run['event'] + ')')
+          PY
+      - name: Download the bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.bundle_artifact }}
+          path: bundle
+          repository: briq-cloud/briqyard
+          run-id: ${{ inputs.bundle_run }}
+          github-token: ${{ github.token }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: native
+          save-if: false
+      - name: Build the head
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools pkg-config libssl-dev bc jq openssl postgresql-client openssh-server python3-yaml
+          cargo build --release --locked --workspace --exclude briqyard-init
+          cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
+      - name: Install isolated native host and fleet with the bundle under test
+        id: install
+        env:
+          NATIVE_FIRECRACKER_BUNDLE: ${{ github.workspace }}/bundle/firecracker-checked-linux-x86_64.tar.gz
+        run: |
+          test -s "$NATIVE_FIRECRACKER_BUNDLE"
+          bash .native-harness/hack/native-ci.sh "$GITHUB_WORKSPACE"
+          # What the host runs: the configured binary, by its digest.
+          fc=$(sudo awk '/^firecracker:/ {print $2}' /etc/briqyard/config.yaml)
+          test -x "$fc"
+          { sudo "$fc" --version | head -1; sudo sha256sum "$fc"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo ready=true >> "$GITHUB_OUTPUT"
+      - name: e2e
+        if: ${{ steps.install.outputs.ready == 'true' && contains(inputs.suites, 'e2e') }}
+        env:
+          BRIQYARD_TEST_SEALS: "1"
+        run: |
+          mkdir -p native-logs
+          set -o pipefail
+          bash hack/e2e.sh 2>&1 | tee native-logs/e2e.log
+      - name: fleet-smoke
+        if: ${{ !cancelled() && steps.install.outputs.ready == 'true' && contains(inputs.suites, 'fleet') }}
+        run: |
+          mkdir -p native-logs
+          set -o pipefail
+          bash hack/fleet-smoke.sh 2>&1 | tee native-logs/fleet-smoke.log
+      - name: Exec latency under a disk flood, suspend -> wake -> suspend
+        if: ${{ !cancelled() && steps.install.outputs.ready == 'true' && contains(inputs.suites, 'flood') }}
+        env:
+          NATIVE_FLOOD_QUEUES: ${{ inputs.queues }}
+          NATIVE_FLOOD_ROUNDS: ${{ inputs.rounds }}
+        run: |
+          mkdir -p native-logs
+          set -o pipefail
+          bash .native-harness/hack/native-ci-flood.sh 2>&1 | tee native-logs/flood.log
+      - name: Result
+        if: always()
+        run: |
+          for suite in e2e fleet-smoke flood; do
+            echo "### $suite" >> "$GITHUB_STEP_SUMMARY"
+            if [ -f "native-logs/$suite.log" ]; then
+              grep -E '^passed |^ENDED EARLY|^NOT A FULL RUN' "native-logs/$suite.log" >> "$GITHUB_STEP_SUMMARY" || echo 'No final summary' >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo 'Did not run' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if [ -f native-logs/flood.tsv ]; then
+            { echo '### flood cells (queues, round, queues seen, execs ok, failed, p50 s, p95 s, max s, 4k IOPS, seq MiB/s, valid)'; echo '```'; cat native-logs/flood.tsv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: native-firecracker-logs
+          path: native-logs/
+          if-no-files-found: ignore
