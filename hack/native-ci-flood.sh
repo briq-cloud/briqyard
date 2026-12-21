@@ -2,7 +2,7 @@
 # Exec latency under a guest disk flood for each `block_queues` setting, and suspend -> wake ->
 # suspend on the same settings (docs/DEVELOPMENT.md, `native firecracker`).
 # Run after hack/native-ci.sh: a disposable GitHub-hosted
-# runner with the daemon on 127.0.0.1:7420 and internet for the guest (`apk add fio`).
+# runner with the daemon on 127.0.0.1:7420 and internet for the guest (`apk add fio findmnt`).
 #
 #   hack/native-ci-flood.sh
 #
@@ -39,7 +39,7 @@ check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 die() { echo "SETUP FAILED: $*" >&2; exit 1; }
 M=
 LIVE=/etc/briqyard/config.yaml
-ORIG=$(mktemp)
+ORIG=
 SAMPLES=()
 cleanup() {
   local rc=$?
@@ -47,16 +47,25 @@ cleanup() {
   [ -z "$M" ] || briqyard machine rm "$M" >/dev/null 2>&1
   sudo rm -f "$LIVE.flood"
   rm -f "${SAMPLES[@]}"
-  if ! sudo cmp -s "$ORIG" "$LIVE"; then
-    sudo cp "$ORIG" "$LIVE" && sudo systemctl restart briqyardd
+  if [ -n "$ORIG" ] && ! sudo cmp -s "$ORIG" "$LIVE"; then
+    if sudo cp "$ORIG" "$LIVE" && sudo systemctl restart briqyardd; then
+      rm -f "$ORIG"
+    else
+      echo "the original configuration could not be restored; it is kept in $ORIG" >&2
+      [ "$rc" != 0 ] || rc=1
+    fi
+  else
+    [ -z "$ORIG" ] || rm -f "$ORIG"
   fi
-  rm -f "$ORIG"
   suite_early_end "$rc"
+  [ "$rc" = 0 ] || exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-sudo cp "$LIVE" "$ORIG" || die "the configuration cannot be read"
+ORIG_TMP=$(mktemp) || die "no temporary file"
+sudo cp "$LIVE" "$ORIG_TMP" && [ -s "$ORIG_TMP" ] || { rm -f "$ORIG_TMP"; die "the configuration cannot be read"; }
+ORIG=$ORIG_TMP
 ready() { for _ in $(seq 1 90); do briqyard status >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 # The candidate configuration for a setting, validated by this daemon before it replaces the live one.
 candidate_for() {
@@ -87,7 +96,7 @@ set_queues() {
 new_machine() {
   M=$(briqyard machine run --image alpine:3.20 --name "flood-$1" --namespace $NS --memory 2048 --vcpus $VCPUS --volume 8G:/data --sleep never -- sleep 86400 | jq -r .id) || die "machine"
   briqyard machine wait --for running "$M" >/dev/null || die "machine did not run"
-  briqyard machine exec "$M" -- sh -c 'command -v fio >/dev/null || apk add --no-cache fio >/dev/null 2>&1' || die "fio"
+  briqyard machine exec "$M" -- sh -c 'command -v fio >/dev/null && command -v findmnt >/dev/null || apk add --no-cache fio findmnt >/dev/null 2>&1; command -v fio >/dev/null && command -v findmnt >/dev/null' || die "fio and findmnt"
 }
 drop_machine() { briqyard machine rm "$M" >/dev/null 2>&1 && M=; [ -z "$M" ] || die "machine $M was not removed"; }
 data_queues() {
