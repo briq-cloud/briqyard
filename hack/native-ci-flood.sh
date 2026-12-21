@@ -134,7 +134,11 @@ bs=1M
 iodepth=32
 size=2g
 JOB
+  # The files fio reads and writes are laid out first: fio does that before its timed run, and a
+  # layout still going on during the execs would be measured as the flood.
+  briqyard machine exec "$M" -- sh -c 'fio --create_only=1 /tmp/flood.fio >/dev/null 2>&1 && sync' || die "fio layout"
   briqyard machine exec "$M" -- sh -c 'nohup fio --output-format=json --output=/tmp/fio.json /tmp/flood.fio >/dev/null 2>&1 &' || die "fio start"
+  sleep 5
   # The flood is on before the first exec: fio's own IO shows in the disk's counters.
   flooding=no
   for _ in $(seq 1 30); do
