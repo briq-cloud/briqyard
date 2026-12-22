@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.33 — 2026-12-22
+
+### Upgrade notes
+
+- **Firecracker 1.19.0, the checked series ported (#360, ADR 0183).** The checked bundle holds Firecracker and jailer v1.19.0 (upstream commit `2877ca69`) with the series that makes block snapshot preparation fallible, ported to the new threaded block device. A host installing this release runs 1.19.0 for every machine it starts afterwards.
+  - Memory snapshots are tied to the Firecracker version and binary (ADR 0027) and 1.19 moves the snapshot data version to 13.0.0. An ordinary machine suspended under 1.17 stays suspended until it is started; its next start boots cold from its disks and emits `booting: its memory snapshot was taken under ...`, not `resumed`. A clone of a seed or named template sealed before is refused with a client error (there is no cold-clone fallback), and the old warm slots are ineligible for new claims and are drained; refilling needs a source sealed again with the new Firecracker. A machine that is running keeps its 1.17 process until its next start.
+  - The daemon approves the 1.19.0 jailers by digest (ADR 0068): the upstream archive's and the checked bundle's, for x86_64 and aarch64. A configured jailer that is not approved fails startup recovery: the daemon reports `recovery_unresolved` and refuses new managed launches. Install this release's checked bundle with its daemon.
+  - **`block_queues` (new host setting, off).** A number of queues for every writable drive, capped at the machine's vCPUs, each served by a worker thread of its own. Absent, as before. It applies at a machine's next cold boot; a snapshot keeps the count it was taken with. On a shared 4 vCPU runner, one or more queues cut the exec p95 under a guest disk flood 5 to 13 times and the slowest exec 8 to 46 times (ADR 0183, Measurements); no count is selected. A daemon before this release refuses the field.
+  - After a compatible rollback to v0.2.32, ordinary machines suspended under 1.19 boot cold on their next start; a snapshot that still matches the restored 1.17 boot identity can resume. The older daemon refuses a configuration with `block_queues`: remove it before rolling back.
+- **The init is expected to be unchanged by this release.** No file of the init or of its dependencies changed, nor the toolchain pin (1.97.0). Compare each architecture's `briqyard-init` digest in the candidate and v0.2.32 `SHA256SUMS` (ADR 0101).
+
+### Documentation
+
+- the measurements of Firecracker 1.19 and block_queues (#363) ([af0dd79c](https://github.com/briq-cloud/briqyard/commit/af0dd79c98a117a4152e06c1d572a900a8e45095))
+
+
+### Features
+
+- Firecracker 1.19.0, the checked series ported to the threaded block device, block_queues (#360) ([e26b6626](https://github.com/briq-cloud/briqyard/commit/e26b66266eb3c1e763555eba2e8385656faa5ab7))
+
+
+### Maintenance
+
+- run the plain x64 jobs on CI Router (first slice) (#358) ([d993b374](https://github.com/briq-cloud/briqyard/commit/d993b3748f02ad7539b11f25c029890a3c338f35))
+
+- qualify a Firecracker candidate on a disposable KVM runner (flood, suspend/wake) (#359) ([b5ec3536](https://github.com/briq-cloud/briqyard/commit/b5ec3536f6011f1c82e1d15a09b8abb03648e1de))
+
+- flood harness reads the JSON of a fio ended by a signal, runs a window of tens of seconds, keeps the raw fio output (#361) ([79c41c67](https://github.com/briq-cloud/briqyard/commit/79c41c6728bbddf3c80a2f66d71e4633e41c255e))
+
+- flood harness lays out fio's files before the timed run (#362) ([e8adb6ce](https://github.com/briq-cloud/briqyard/commit/e8adb6cea755cf86e60b24e7adb07fd7ff243aba))
+
 ## 0.2.32 — 2026-12-19
 
 ### Upgrade notes
