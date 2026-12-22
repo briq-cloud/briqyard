@@ -9,7 +9,7 @@ Manual dispatch accepts a source ref; the summary records the resolved commit.
 No repository credentials persist in the checkout, and the job has read-only permissions.
 
 The host uses the real `bootstrap-host.sh` checked release path with freshly built
-workspace binaries and the digest-pinned v0.1.17 checked Firecracker/jailer bundle.
+workspace binaries and the digest-pinned checked Firecracker/jailer bundle of a published release (named in `hack/native-ci.sh`).
 The installer verifies the bundle's provenance and patches before activation. Its
 pinned guest kernel, encrypted file-backed ZFS pool and networking are unchanged.
 `hack/install-dev.sh`, shared with `hack/vm.sh`, installs systemd units, the mirror,

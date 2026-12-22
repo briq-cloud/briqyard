@@ -171,7 +171,9 @@ jobs:
           cp target/x86_64-unknown-linux-musl/release/briqyard-init "$R/briqyard-init-linux-x86_64"
           B=$(sed -n 's/^B=//p' .native-harness/hack/native-ci.sh)
           BSHA=$(sed -n 's/^BSHA=//p' .native-harness/hack/native-ci.sh)
-          curl -fsSL "https://github.com/briq-cloud/briqyard/releases/download/v0.1.17/$B" -o "$R/$B"
+          BTAG=$(sed -n 's|.*releases/download/\(v[0-9.]*\)/\$B.*|\1|p' .native-harness/hack/native-ci.sh | head -1)
+          [ -n "$BTAG" ] || { echo 'hack/native-ci.sh names no published bundle' >&2; exit 1; }
+          curl -fsSL "https://github.com/briq-cloud/briqyard/releases/download/$BTAG/$B" -o "$R/$B"
           echo "$BSHA  $R/$B" | sha256sum -c -
           (cd "$R" && sha256sum -- briq*-linux-* firecracker-checked-linux-*.tar.gz > SHA256SUMS-x86_64)
       - name: Build the matching-source scoped fixture driver
