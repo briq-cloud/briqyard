@@ -127,6 +127,9 @@ pub struct Placement {
     /// as `policy_fork_v1`.
     pub policy_forks: bool,
     pub fill_ceiling: f64,
+    /// Ids of the hosts a new namespace takes only once no other host of its region can, when the
+    /// other keys tie (ADR 0184). Empty: every host is equal.
+    pub second_choice_hosts: Vec<String>,
     pub down_after_sec: u64,
     /// How long a placement admission holds capacity for a requirement not dispatched yet (ADR
     /// 0128).
@@ -158,6 +161,7 @@ impl Default for Placement {
             volume_lineages: false,
             policy_forks: false,
             fill_ceiling: 0.85,
+            second_choice_hosts: Vec::new(),
             down_after_sec: 60,
             admission_hold_sec: 240,
             spill_waves: 2,
@@ -600,6 +604,7 @@ mod tests {
         assert_eq!(cfg.state_dir, PathBuf::from("/var/lib/briqyard-fleet"));
         assert!(cfg.hosts.is_empty());
         assert_eq!(cfg.placement.fill_ceiling, 0.85);
+        assert!(cfg.placement.second_choice_hosts.is_empty());
         assert_eq!(cfg.placement.down_after_sec, 60);
         assert_eq!(cfg.placement.admission_hold_sec, 240);
         assert_eq!(cfg.placement.spill_waves, 2);
@@ -750,6 +755,22 @@ bootstrap:
             let err = load(&format!("placement:\n  busy_read_ms: {bad}\n")).unwrap_err();
             assert!(format!("{err:#}").contains("busy_read_ms"), "{err:#}");
         }
+    }
+
+    #[test]
+    fn second_choice_hosts_are_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |text: &str| {
+            let path = write(&dir, text);
+            with_env(&[], || Config::load(Some(&path)))
+        };
+        let cfg = load("placement:\n  second_choice_hosts: [h_1, h_2]\n").unwrap();
+        assert_eq!(cfg.placement.second_choice_hosts, ["h_1", "h_2"]);
+        let err = load("placement:\n  second_choice_hosts: h_1\n").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("second_choice_hosts"),
+            "{err:#}"
+        );
     }
 
     #[test]

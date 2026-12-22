@@ -310,13 +310,15 @@ type Checked = (Selector, String);
 /// The host a region's pick chooses among its `candidates`: a host the fleet could reach lately
 /// first (ADR 0169), then a host with a validated seed,
 /// then a default machine away from a host with a hypervisor of its own, then (with `spill`,
-/// the waves from which a host is deep) fewer whole waves, then the lowest share of memory used (ADR 0132). A deep
+/// the waves from which a host is deep) fewer whole waves, then a host not in `second_choice`
+/// (ADR 0184), then the lowest share of memory used (ADR 0132). A deep
 /// host loses the seed and the hypervisor preference (ADR 0130).
 fn pick<'a>(
     candidates: impl Iterator<Item = &'a HostRec>,
     all_default: bool,
     seeded: impl Fn(&HostRec) -> bool,
     spill: Option<u32>,
+    second_choice: &[String],
 ) -> &'a HostRec {
     let key = |h: &HostRec| {
         let deep = spill.is_some_and(|n| h.waves() >= n);
@@ -328,7 +330,11 @@ fn pick<'a>(
         )
     };
     candidates
-        .max_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.load_order(b)))
+        .max_by(|a, b| {
+            key(a)
+                .cmp(&key(b))
+                .then_with(|| a.load_order(b, second_choice))
+        })
         .expect("a placed region has a candidate")
 }
 
@@ -601,7 +607,13 @@ fn decide(
         };
         match class {
             Class::Placed => {
-                let best = pick(candidates(), all_default, seeded, spill);
+                let best = pick(
+                    candidates(),
+                    all_default,
+                    seeded,
+                    spill,
+                    &st.policy.second_choice_hosts,
+                );
                 let Some(n) = spill else {
                     return Ok(finish(best, Binding::New, outcomes));
                 };
@@ -1120,7 +1132,7 @@ mod tests {
             h
         };
         let hosts = [host("big", 120_000, 36_000), host("small", 55_000, 0)];
-        let best = pick(hosts.iter(), false, |_| false, None);
+        let best = pick(hosts.iter(), false, |_| false, None, &[]);
         assert_eq!(best.id, "small");
     }
 
@@ -1139,7 +1151,7 @@ mod tests {
             h
         };
         let hosts = [host("queued", 0, 4), host("fuller", 90_000, 0)];
-        let best = pick(hosts.iter(), false, |_| false, Some(5));
+        let best = pick(hosts.iter(), false, |_| false, Some(5), &[]);
         assert_eq!(best.id, "fuller");
     }
 
@@ -1165,9 +1177,42 @@ mod tests {
             h
         };
         let hosts = [host("empty", 0, true), host("fuller", 90_000, false)];
-        assert_eq!(pick(hosts.iter(), false, |_| false, None).id, "fuller");
+        assert_eq!(pick(hosts.iter(), false, |_| false, None, &[]).id, "fuller");
         let all = [host("empty", 0, true), host("fuller", 90_000, true)];
-        assert_eq!(pick(all.iter(), false, |_| false, None).id, "empty");
+        assert_eq!(pick(all.iter(), false, |_| false, None, &[]).id, "empty");
+    }
+
+    /// A second choice loses to a fuller host when the other keys tie, and wins on any key before
+    /// the share: the seed, fewer waves (ADR 0184).
+    #[test]
+    fn the_pick_takes_a_second_choice_after_the_others() {
+        let host = |id: &str, used: u32, queue: u32| {
+            let mut h = HostRec {
+                id: id.into(),
+                boots_at_once: Some(2),
+                boot_queue: Some(queue),
+                ..Default::default()
+            };
+            h.capacity.memory_mb = 100_000;
+            h.used.memory_mb = used;
+            h
+        };
+        let second = ["empty".to_string()];
+        let hosts = [host("empty", 0, 0), host("fuller", 80_000, 0)];
+        let none = |_: &HostRec| false;
+        assert_eq!(pick(hosts.iter(), false, none, None, &[]).id, "empty");
+        assert_eq!(pick(hosts.iter(), false, none, None, &second).id, "fuller");
+        assert_eq!(
+            pick(hosts[..1].iter(), false, none, None, &second).id,
+            "empty"
+        );
+        let seeded = |h: &HostRec| h.id == "empty";
+        assert_eq!(pick(hosts.iter(), false, seeded, None, &second).id, "empty");
+        let queued = [host("empty", 0, 0), host("fuller", 80_000, 4)];
+        assert_eq!(
+            pick(queued.iter(), false, none, Some(5), &second).id,
+            "empty"
+        );
     }
 
     /// A host the fleet could not reach loses to one it could, even with the seed (ADR 0169); with
@@ -1185,9 +1230,9 @@ mod tests {
         };
         let hosts = [host("seeded", true), host("reachable", false)];
         let seeded = |h: &HostRec| h.id == "seeded";
-        assert_eq!(pick(hosts.iter(), false, seeded, None).id, "reachable");
+        assert_eq!(pick(hosts.iter(), false, seeded, None, &[]).id, "reachable");
         let all = [host("seeded", true), host("other", true)];
-        assert_eq!(pick(all.iter(), false, seeded, None).id, "seeded");
+        assert_eq!(pick(all.iter(), false, seeded, None, &[]).id, "seeded");
     }
 
     fn admitted(volume_from: Option<VolumeSource>, hit: bool) -> (Registry, Admission) {

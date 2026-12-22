@@ -942,15 +942,15 @@ fn a_host_without_capacity_never_divides_by_zero_and_loses() {
     let zero = host("z", 0, 0, 0);
     let full = host("f", 100, 100, 0);
     let some = host("s", 100, 99, 0);
-    assert_eq!(zero.load_order(&some), Ordering::Less);
-    assert_eq!(some.load_order(&zero), Ordering::Greater);
+    assert_eq!(zero.load_order(&some, &[]), Ordering::Less);
+    assert_eq!(some.load_order(&zero, &[]), Ordering::Greater);
     // Equal share (full, 1/1): free memory ties at 0, the lower id wins.
-    assert_eq!(zero.load_order(&full), Ordering::Less);
-    assert_eq!(full.load_order(&zero), Ordering::Greater);
+    assert_eq!(zero.load_order(&full, &[]), Ordering::Less);
+    assert_eq!(full.load_order(&zero, &[]), Ordering::Greater);
     // Very large figures do not overflow: a is at (N-1)/N, b at (N-2)/(N-1), so b is emptier.
     let a = host("a", u32::MAX, u32::MAX - 1, 0);
     let b = host("b", u32::MAX - 1, u32::MAX - 2, 0);
-    assert_eq!(a.load_order(&b), Ordering::Less);
+    assert_eq!(a.load_order(&b, &[]), Ordering::Less);
     // The order is antisymmetric.
     for (x, y) in [
         (&zero, &some),
@@ -959,7 +959,7 @@ fn a_host_without_capacity_never_divides_by_zero_and_loses() {
         (&some, &full),
         (&a, &a),
     ] {
-        assert_eq!(x.load_order(y), y.load_order(x).reverse());
+        assert_eq!(x.load_order(y, &[]), y.load_order(x, &[]).reverse());
     }
 }
 
@@ -984,6 +984,43 @@ fn avoid(status: bool) -> Condition {
         message: "GET http://127.0.0.1:9/health: connection refused, 3 misses".into(),
         ..condition("registry", status)
     }
+}
+
+/// A second choice is taken only once no other host can take the namespace (ADR 0184): a
+/// preference, so a suspect or avoided host still ranks below it, and it is never refused.
+#[test]
+fn a_new_namespace_takes_a_second_choice_host_only_when_the_others_cannot() {
+    let now = Utc::now();
+    let mut reg = Registry::default();
+    reg.heartbeat(host("a", 100_000, 0, 0), now);
+    reg.heartbeat(host("b", 100_000, 60_000, 6), now);
+    let policy = |ids: &[&str]| Policy {
+        second_choice_hosts: ids.iter().map(|id| id.to_string()).collect(),
+        ..Policy::default()
+    };
+    let placed = |reg: &mut Registry, namespace: &str, p: &Policy| {
+        reg.place(namespace, "", 512, 0, 0, p).unwrap()
+    };
+    // Nothing listed, every host listed or an id no host has: the lowest share.
+    for (namespace, ids) in [("t1", &[][..]), ("t2", &["a", "b"]), ("t3", &["gone"])] {
+        assert_eq!(placed(&mut reg, namespace, &policy(ids)), "a", "{ids:?}");
+    }
+    let p = policy(&["a"]);
+    assert_eq!(placed(&mut reg, "t4", &p), "b");
+    // At the ceiling, b takes nothing new: the second choice does.
+    reg.hosts.get_mut("b").unwrap().used.memory_mb = 85_000;
+    assert_eq!(placed(&mut reg, "t5", &p), "a");
+    // Under the ceiling without the room asked for: the same.
+    reg.hosts.get_mut("b").unwrap().used.memory_mb = 84_000;
+    assert_eq!(reg.place("t6", "", 20_000, 0, 0, &p).as_deref(), Some("a"));
+    // An avoided host and a suspect one lose to a second choice.
+    reg.hosts.get_mut("b").unwrap().conditions = vec![avoid(true)];
+    assert_eq!(placed(&mut reg, "t7", &p), "a");
+    reg.hosts.get_mut("b").unwrap().conditions.clear();
+    reg.hosts.get_mut("b").unwrap().suspect = true;
+    assert_eq!(placed(&mut reg, "t8", &p), "a");
+    // A namespace stays where it is, listed or not.
+    assert_eq!(placed(&mut reg, "t4", &policy(&["b"])), "b");
 }
 
 #[test]
