@@ -22,10 +22,21 @@ Every host runs a checked build of Firecracker v1.17.0: the upstream commit plus
 
 ## Measurements
 
-(Filled in by the qualification run: `native firecracker`, dispatched on the candidate's bundle.)
+`native firecracker`, on the checked bundle of one `firecracker-checked` run (50890685137) and the daemon of main: a GitHub-hosted 4 vCPU runner with nested KVM, so the figures compare the settings with one another, not with a production host. The flood run is 50922230682. Each cell is a 4 vCPU machine with a volume under a guest flood: four direct 4 KiB random read/write workers at depth 64 each and a direct 1 MiB sequential writer at depth 32. 2000 `exec true` calls are timed from the client, three rounds per setting in rotating order. Every cell is `valid` (the guest saw the expected queue count, disk I/O was in flight before the first exec, fio was still running after the last exec, and both job groups reported nonzero I/O, no errors and a runtime of at least 90% of the exec window) and no exec failed: 12 cells, 24000 execs.
+
+| `block_queues` | p50 | p95 (3 rounds) | slowest exec (3 rounds) | flood 4k IOPS | flood sequential MiB/s |
+|---|---|---|---|---|---|
+| off | 5-6 ms | 85-129 ms | 7.1, 8.7, 7.8 s | 990-1095 | 67 |
+| 1 | 5-6 ms | 8-15 ms | 0.16, 0.66, 0.28 s | 1100-4539 | 20-71 |
+| 2 | 5-7 ms | 12-17 ms | 0.23, 0.29, 0.27 s | 991-3375 | 39-80 |
+| 4 | 5-6 ms | 13-16 ms | 0.84, 0.58, 0.29 s | 1544-5421 | 33-84 |
+
+Across matched rounds, enabling the queues made the exec p95 5.3 to 13 times lower and the slowest exec 8.5 to 46 times lower than `off`. Across these three rounds no enabled setting led consistently on exec latency (one queue had the lowest p95 in two rounds and four in the other; one queue had the lowest maximum in the first round, two in the others), and the throughput ranking varied from round to round on the shared runner. Two earlier runs failed the flood validity gate (the flood was still laying out its files) and are not reported.
+
+Suspend, wake, suspend, wake passed for every setting (off, 1, 2, 4) in the flood run: both wakes resume the memory with no cold boot, both test files pass their checksums after the second wake, the guest sees the configured queue count, and an exec answers. A separate run on the same bundle (50899190618) passed the e2e suite (346 checks, none failed) and the fleet smoke (33, none failed).
 
 ## Consequences
 
 - The release that carries this is a Firecracker change: the staging roll holds the production gate, suspended machines boot cold once, and seeds and named templates are sealed again.
-- `block_queues` is off until a measurement says otherwise; turning it on is a host configuration change and a new machine boot.
+- `block_queues` stays off in the release: it is a host configuration change and applies at a machine's next cold boot. The measurement supports trying an enabled setting; it does not pick a count.
 - The series has to be ported again at the next Firecracker bump that touches the block device.
