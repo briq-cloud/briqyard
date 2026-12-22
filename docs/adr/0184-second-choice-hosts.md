@@ -12,13 +12,14 @@ ADR 0133 already has the order wanted, but only for a fault: a probe that fails 
 
 - **A list in the fleet's configuration**, `placement.second_choice_hosts`: host ids. Empty by default: the order is the one before, unchanged.
 - **One more key in `HostRec::load_order`**, after "not suspect" and "not avoided" and before the share of memory used: a host not in the list comes first. `Registry::place` and the admission `pick` both end on it, so the two cannot drift.
-- **A preference, never a refusal.** The filters do not change. A listed host takes a namespace as soon as no other host of the region passes them: ready, under `fill_ceiling`, no condition, the room asked for. When every candidate is listed, the usual order picks among them.
-- **The keys before it keep winning**: a validated seed, no hypervisor of its own (ADR 0088), fewer boot waves for a request that spills (ADR 0130).
+- **A preference, never a refusal.** The filters do not change. A listed host takes a namespace as soon as no other host of the region passes them: ready, under `fill_ceiling`, no condition that refuses it (an `avoid` does not), the room asked for. When every candidate is listed, the usual order picks among them.
+- **Per region, because creates name one.** A create without a region compares every host (ADR 0025), so a listed host then also comes after the other regions' hosts.
+- **The keys before it keep winning**: a validated seed, no hypervisor of its own (ADR 0088), fewer boot waves for a request that spills (ADR 0130). So does what binds a namespace to a host: an existing placement, a fork's source, the lineage of a `volume_from` (ADR 0153).
 - **An id the registry does not have** does nothing. The fleet logs it at start and goes on: a host may be listed before it joins.
 
 ## Consequences
 
-- The hosts not listed fill to the ceiling before the listed ones start. In a region that is rarely full, a listed host is nearly idle. It serves bursts, and the time another host is out.
+- New namespaces fill the hosts not listed before the listed ones, the exceptions above aside. What a host held when it was listed stays there. In a region that is rarely full, a listed host ends up nearly idle. It serves bursts, and the time another host is out.
 - **More refused starts.** A stopped or sleeping machine starts on its own host. With new work kept on fewer hosts, more machines sleep there, and a start is refused 503 `capacity` when the host has no memory left for it.
 - **Draining a listed host asks room of the full ones.** The room left without it is less than with an even spread, so a check of that room before a drain can refuse where it passed before.
 - An older fleet refuses the field. It is set after the fleet is upgraded, and removed before a rollback.

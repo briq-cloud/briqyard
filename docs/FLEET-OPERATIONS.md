@@ -303,16 +303,18 @@ A quota `PUT` with the id is checked the same way and consumes no requirement.
 
 - **Second-choice hosts (ADR 0184).** `placement.second_choice_hosts` (default empty) lists host
   ids that take a new namespace only once no other host of the region can: under
-  `fill_ceiling`, no condition, with the room asked for. It is a preference, for every create and
-  not only an admission. A suspect or avoided host still comes after a second choice; a validated
-  seed and, for a request that spills, fewer boot waves still come before it. Nothing already
-  placed moves. An id no host has does nothing and is logged when the fleet starts.
+  `fill_ceiling`, no condition that refuses it, with the room asked for. A create that names no
+  region compares every host, so the list then ranks across regions. It is a preference, for every
+  create and not only an admission. A suspect or avoided host still comes after a second choice; a
+  validated seed and, for a request that spills, fewer boot waves still come before it. What is
+  bound to a host ignores the list: a namespace already placed, a fork, the host that holds an
+  admission's `volume_from` lineage. Nothing already placed moves. An id no host has does nothing and is logged when the fleet starts.
   - **Wakes.** A machine wakes on its own host. The listed hosts stay emptier and the others
     fuller, so more machines sleep on hosts with little room left, and a start there is refused
     503 `capacity` more often.
-  - **Drains.** `host drain` does not read the list. A second-choice host is the emptiest one:
-    while it is out, what it would have taken needs room on the others, which are the full ones.
-    Drain it when they have room.
+  - **Drains.** `host drain` does not read the list. With time a second-choice host tends to
+    be the emptiest one (not when it has just been listed): while it is out, what it would have
+    taken needs room on the others. Drain it when they have room.
   - **Rollback.** A fleet before this field refuses the configuration: remove it first.
 - **Policy forks (ADR 0176).** `placement.policy_forks` (default `false`) controls the fleet's
   `policy_fork_v1`. On, `PUT /v1/namespaces/{id}/gateway?source_machine=<id>` places a policy
