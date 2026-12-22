@@ -14,7 +14,7 @@ ADR 0133 already has the order wanted, but only for a fault: a probe that fails 
 - **One more key in `HostRec::load_order`**, after "not suspect" and "not avoided" and before the share of memory used: a host not in the list comes first. `Registry::place` and the admission `pick` both end on it, so the two cannot drift.
 - **A preference, never a refusal.** The filters do not change. A listed host takes a namespace as soon as no other host of the region passes them: ready, under `fill_ceiling`, no condition that refuses it (an `avoid` does not), the room asked for. When every candidate is listed, the usual order picks among them.
 - **Per region, because creates name one.** A create without a region compares every host (ADR 0025), so a listed host then also comes after the other regions' hosts.
-- **The keys before it keep winning**: a validated seed, no hypervisor of its own (ADR 0088), fewer boot waves for a request that spills (ADR 0130). So does what binds a namespace to a host: an existing placement, a fork's source, the lineage of a `volume_from` (ADR 0153).
+- **The keys before it keep winning**: a validated seed, no hypervisor of its own (ADR 0088), fewer boot waves for a request that spills (ADR 0130). So does what binds a namespace to a host: an existing placement, a fork's source, a hit on the lineage of a `volume_from` (ADR 0153).
 - **An id the registry does not have** does nothing. The fleet logs it at start and goes on: a host may be listed before it joins.
 
 ## Consequences

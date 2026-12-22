@@ -307,8 +307,8 @@ A quota `PUT` with the id is checked the same way and consumes no requirement.
   region compares every host, so the list then ranks across regions. It is a preference, for every
   create and not only an admission. A suspect or avoided host still comes after a second choice; a
   validated seed and, for a request that spills, fewer boot waves still come before it. What is
-  bound to a host ignores the list: a namespace already placed, a fork, the host that holds an
-  admission's `volume_from` lineage. Nothing already placed moves. An id no host has does nothing and is logged when the fleet starts.
+  bound to a host ignores the list: a namespace already placed, a fork, a hit on
+  an admission's `volume_from` lineage. Nothing already placed moves. An id no host has does nothing and is logged when the fleet starts.
   - **Wakes.** A machine wakes on its own host. The listed hosts stay emptier and the others
     fuller, so more machines sleep on hosts with little room left, and a start there is refused
     503 `capacity` more often.
