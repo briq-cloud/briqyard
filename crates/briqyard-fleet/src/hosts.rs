@@ -519,6 +519,13 @@ pub(super) async fn set_host_state(
 ) -> Result<Response, Refusal> {
     {
         let mut reg = st.reg.lock().unwrap();
+        if reg.peer_loss_pending(id) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "loss_pending",
+                format!("host {id} has a pending permanent-loss claim"),
+            ));
+        }
         match reg.hosts.get_mut(id) {
             Some(h) if h.withdrawn() => return Err(enrollment::held()),
             Some(h) if h.state == "upgrading" || !from(&h.state) => {
@@ -561,6 +568,13 @@ pub(super) async fn add_host(
 
 pub(super) fn check_new_host(reg: &Registry, h: &HostRec) -> Result<(), Refusal> {
     retirement::allow_enrollment(reg, &h.id)?;
+    if reg.peer_loss_pending(&h.id) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "loss_pending",
+            format!("host {} has a pending permanent-loss claim", h.id),
+        ));
+    }
     if let Some(other) = reg.hosts.values().find(|o| {
         o.id == h.id
             || (!o.url.is_empty() && url_host(&o.url) == url_host(&h.url))

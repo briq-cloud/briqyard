@@ -940,6 +940,7 @@ impl Registry {
                 h.state == "retiring"
                     && h.machines == 0
                     && h.namespaces.is_empty()
+                    && !self.peer_loss_pending(&h.id)
                     && !self.holds_stopped_move_custody(&h.id)
             })
             .cloned()
@@ -998,7 +999,8 @@ impl Registry {
         let id = match self.namespaces.get(namespace) {
             Some(h) => {
                 let host = self.hosts.get(h)?;
-                if host.withdrawn() || host.memory_policy_unresolved() {
+                if self.peer_loss_pending(h) || host.withdrawn() || host.memory_policy_unresolved()
+                {
                     return None;
                 }
                 h.clone()
@@ -1009,6 +1011,7 @@ impl Registry {
                     .values()
                     .filter(|h| {
                         !self.vacated_on(namespace, &h.id)
+                            && !self.peer_loss_pending(&h.id)
                             && h.takes_new_namespaces(policy)
                             && h.has_capabilities(policy)
                             && (region.is_empty() || h.region == region)
@@ -1044,6 +1047,9 @@ impl Registry {
         need_disk_mb: u64,
         need_cpu_millis: u32,
     ) -> u64 {
+        if self.peer_loss_pending(host) {
+            return 0;
+        }
         let Some(h) = self.hosts.get_mut(host) else {
             return 0;
         };
@@ -1261,7 +1267,7 @@ impl Registry {
         let mut out: BTreeMap<String, (api::Room, api::Room)> = BTreeMap::new();
         for h in self.hosts.values() {
             let (free, largest) = out.entry(h.region.clone()).or_default();
-            if !h.takes_new_namespaces(policy) {
+            if self.peer_loss_pending(&h.id) || !h.takes_new_namespaces(policy) {
                 continue;
             }
             let (memory, disk) = (h.free_memory_mb() as u64, h.disk_free_mb.unwrap_or(0));

@@ -268,6 +268,13 @@ pub(super) async fn join_host(
             }
         };
         let id = host_id(asked, ip)?;
+        if reg.peer_loss_pending(&id) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "loss_pending",
+                format!("host {id} has a pending permanent-loss claim"),
+            ));
+        }
         retirement::allow_enrollment(&reg, &id)?;
         let url = bootstrap::host_url(&ip.to_string());
         // A host that joined and never heartbeated holds nothing but a token no daemon has (a

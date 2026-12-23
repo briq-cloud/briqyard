@@ -126,11 +126,19 @@ impl<'a> Fence<'a> {
 }
 
 impl Registry {
-    pub fn holds_stopped_move_custody(&self, host: &str) -> bool {
-        self.hosts
+    pub fn peer_loss_pending(&self, host: &str) -> bool {
+        self.peer_losses
             .get(host)
-            .and_then(|rec| rec.stopped_move_custody)
-            == Some(true)
+            .is_some_and(crate::peer_loss::LossIntent::pending)
+    }
+
+    pub fn holds_stopped_move_custody(&self, host: &str) -> bool {
+        self.peer_loss_pending(host)
+            || self
+                .hosts
+                .get(host)
+                .and_then(|rec| rec.stopped_move_custody)
+                == Some(true)
             || self.fenced_moves.iter().any(|m| {
                 let source = m.identity.source == host;
                 let target = m.identity.target == host;
@@ -147,6 +155,11 @@ impl Registry {
         let mut owner: Option<(&'a str, &'a FleetMove)> = None;
         let mut unresolved = None;
         for m in moves {
+            if self.peer_loss_pending(&m.identity.source)
+                || self.peer_loss_pending(&m.identity.target)
+            {
+                return Fence::Unavailable(m);
+            }
             if m.phase == FleetPhase::Lost {
                 return Fence::Lost(m);
             }
@@ -267,5 +280,113 @@ impl Registry {
                 self.note_namespace_create(&namespace);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pending_loss_freezes_settled_moves_but_not_unrelated_namespaces() {
+        let move_entry =
+            |machine: &str, namespace: &str, source: &str, target: &str, phase: &str| {
+                json!({
+                    "format": "v1",
+                    "identity": {
+                        "operation": format!("mv_{machine}"),
+                        "machine": machine,
+                        "namespace": namespace,
+                        "stopped_version": 3,
+                        "source": source,
+                        "target": target,
+                        "endpoints": [format!("ep_{machine}")],
+                    },
+                    "phase": phase,
+                })
+            };
+        let mut reg = Registry::default();
+        reg.fenced_moves = serde_json::from_value(json!({
+            "m_1": move_entry("m_1", "ns_1", "h_lost", "h_live", "published"),
+            "m_2": move_entry("m_2", "ns_2", "h_live", "h_lost", "aborted"),
+        }))
+        .unwrap();
+        reg.peer_losses = serde_json::from_value(json!({
+            "h_lost": {
+                "claim": {
+                    "acknowledge_permanent_loss": true,
+                    "expected_predecessor": {
+                        "tls_fingerprint": "pin",
+                        "enrollment_id": null
+                    },
+                    "operations": [
+                        {
+                            "operation": "mv_m_1",
+                            "machine": "m_1",
+                            "namespace": "ns_1",
+                            "stopped_version": 3,
+                            "source": "h_lost",
+                            "target": "h_live",
+                            "endpoints": ["ep_m_1"]
+                        },
+                        {
+                            "operation": "mv_m_2",
+                            "machine": "m_2",
+                            "namespace": "ns_2",
+                            "stopped_version": 3,
+                            "source": "h_live",
+                            "target": "h_lost",
+                            "endpoints": ["ep_m_2"]
+                        }
+                    ]
+                },
+                "retirement_id": "0123456789abcdef0123456789abcdef",
+                "outcomes": [],
+                "finalized": false
+            }
+        }))
+        .unwrap();
+
+        assert!(matches!(reg.fence_namespace("ns_1"), Fence::Unavailable(_)));
+        assert!(matches!(reg.fence_machine("m_1"), Fence::Unavailable(_)));
+        assert!(matches!(
+            reg.fence_endpoint("ep_m_1"),
+            Fence::Unavailable(_)
+        ));
+        assert!(matches!(reg.fence_namespace("ns_2"), Fence::Unavailable(_)));
+        assert!(matches!(reg.fence_machine("m_2"), Fence::Unavailable(_)));
+        assert!(matches!(
+            reg.fence_endpoint("ep_m_2"),
+            Fence::Unavailable(_)
+        ));
+        assert!(matches!(reg.fence_namespace("unrelated"), Fence::Clear));
+        assert!(reg.peer_loss_pending("h_lost"));
+
+        let live = serde_json::from_value(json!({
+            "id": "h_lost",
+            "url": "http://h_lost:7420",
+            "state": "ready",
+            "last_seen": Utc::now(),
+        }))
+        .unwrap();
+        reg.hosts.insert("h_lost".into(), live);
+        reg.namespaces.insert("unrelated".into(), "h_lost".into());
+        assert!(reg
+            .place("unrelated", "", 1, 0, 0, &Policy::default())
+            .is_none());
+        assert_eq!(reg.hold("h_lost", 1, 0, 0), 0);
+
+        let observed = Utc::now() + chrono::Duration::minutes(1);
+        let report = serde_json::from_value(json!({
+            "id": "h_lost",
+            "url": "http://h_lost:7420",
+            "state": "ready",
+            "last_seen": observed,
+        }))
+        .unwrap();
+        reg.heartbeat(report, observed);
+        assert_eq!(reg.hosts["h_lost"].last_seen, observed);
+        assert!(reg.peer_loss_pending("h_lost"));
     }
 }
