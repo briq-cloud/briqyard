@@ -253,7 +253,7 @@ async fn permanent_loss_sends_the_exact_claim_and_reads_a_valid_receipt() {
         serde_json::from_str::<serde_json::Value>(&seen[0].body).unwrap(),
         serde_json::json!({
             "acknowledge_permanent_loss": true,
-            "expected_predecessor": {"tls_fingerprint": "a".repeat(64)},
+            "expected_predecessor": {"tls_fingerprint": "a".repeat(64), "enrollment_id": null},
             "operations": [operation]
         })
     );

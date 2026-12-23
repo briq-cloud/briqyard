@@ -128,9 +128,8 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
 
     let f = fixture();
     let id = operation();
-    let lost = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let lost = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
     let lost_url = format!("https://{}", lost.local_addr().unwrap());
-    drop(lost);
     let lost_pin = api::tls::fingerprint(b"lost host fixture");
     let (cert, survivor_pin) = certificate();
     let tls = api::tls::server_config(
@@ -140,6 +139,7 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
     .unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let survivor_url = format!("https://{}", listener.local_addr().unwrap());
+    drop(lost);
     let attempts = Arc::new(AtomicUsize::new(0));
     let counter = attempts.clone();
     let expected = id.clone();

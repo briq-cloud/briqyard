@@ -506,6 +506,33 @@ token and pin. The retired pool key remains available only through the existing 
 restore path. Registry backup includes the tombstone on its usual schedule; a receipt
 confirms the local save, not publication of a new backup.
 
+#### Declare a stopped-move participant permanently lost (ADR 0184)
+
+Use this only when the host will never serve again, not during an outage or a partition. The
+command cannot power off the host or revoke direct access. It refuses an answering host,
+uncertain reachability, or unrelated workloads. Ordinary retirement and forced removal still
+refuse a host in move custody.
+
+This requires a token-protected fleet with `retirement_floor` and `stopped_move_floor_epoch`
+configured. Keep the epoch and its configuration outside the registry archives. The backup
+store must support atomic create-if-absent and consistent listings. Do not delete the epoch or
+its facts when pruning archives. Survivors must answer over pinned HTTPS.
+
+Pass the host's exact predecessor and a JSON array of all full `MoveIdentity` objects involving
+it. A changed list or stopped generation is a refusal, not permission to adjust or omit an
+operation. Supply `--expected-enrollment-id` as well for an enrolled predecessor.
+
+```bash
+briqyard host declare-lost h_old --expected-tls-fingerprint "$EXPECTED_PIN" \
+  --operations operations.json --acknowledge-permanent-loss
+briqyard host loss-receipt h_old
+```
+
+A pending receipt means routing remains fenced. Once the survivor is reachable, replay the
+same declaration; do not use `host rm` or `host retire` as a fallback. A sealed receipt preserves
+the proven source or published target, or records `lost` with no owner. It never starts a machine.
+Do not restore an older archive to clear a pending declaration or reuse a lost host or machine ID.
+
 #### A server that joins on its own (ADR 0059)
 
 For a server the fleet cannot reach over SSH, or one made from an image: a bootstrap token, as `kubeadm token create`, and one line on the server (needs `bootstrap.enabled` and `bootstrap.release`). A token joins any number of servers until it expires or is revoked.

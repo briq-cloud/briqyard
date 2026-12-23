@@ -66,7 +66,7 @@ pub struct SettlePeerLoss {
 #[serde(deny_unknown_fields)]
 pub struct HostLossPredecessor {
     pub tls_fingerprint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub enrollment_id: Option<String>,
 }
 
@@ -358,6 +358,13 @@ mod tests {
             operations: vec![identity()],
         };
         assert!(claim.valid_for("h_1"));
+        assert!(
+            serde_json::to_value(&claim).unwrap()["expected_predecessor"]
+                .as_object()
+                .unwrap()
+                .get("enrollment_id")
+                .is_some_and(serde_json::Value::is_null)
+        );
         assert!(claim.valid_for("h_2"));
         assert!(!claim.valid_for("h_3"));
 
