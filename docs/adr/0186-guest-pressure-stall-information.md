@@ -19,9 +19,11 @@ Who gets it:
 | New | At once |
 | Existing | At its next cold boot. The host sends the command line, so the root disk does not matter |
 | Asleep with a memory snapshot | Not at the wake: the kernel in memory was booted without it. The next cold boot |
-| Made from a seed, a warm slot or a named template | Once that seed or template is sealed again: the clone's kernel is the one in its memory. The old one stays valid and gives machines without it |
+| Made from a seed, a warm slot or a named template | Once that is sealed again, from a source that cold booted with it: the clone's kernel is the one in its memory. This change does not refuse the old ones, which give machines without it; a new init does (ADR 0185) |
 
-Going back to an older daemon is safe. The argument is in no record and no digest; a machine booted with it resumes under a daemon that does not send it, and loses it at its next cold boot.
+Going back to an older daemon is safe. The argument is in no record and no digest; a machine booted with it resumes under a daemon that does not send it, and loses it at its next cold boot. Seeds and templates follow the init, as at any change of daemon.
+
+A program that acts on pressure, such as `systemd-oomd` or Android's `lmkd`, can now do so in a guest. Nothing is started by the argument, and the kernel's OOM killer is unchanged.
 
 ## Measurements
 
@@ -36,7 +38,7 @@ Kernel 6.18.54, Firecracker 1.19, one 512 MiB guest with one vCPU under nested v
 | Computing alone, ms | 50 | 75.3 / 78.7 | 75.6 / 81.6 |
 | One byte there and back between two processes, µs | 50 | 1.60 / 1.66 | 1.71 / 1.77 |
 
-The cost is in the scheduler: about 50 ns per switch between tasks, 7 % of a program that does nothing else. The rest is within the spread.
+The one difference beyond the spread: a byte there and back between two processes takes 0.11 µs longer (7 %). Not measured: several vCPUs, many cgroups, programs that ask the kernel to wake them on pressure.
 
 The signal, in a 256 MiB guest with 100 MiB of its own memory in use and four programs reading 200 MiB of mapped file at random: no OOM kill, and after 11 s `some avg10=23.24`, `full avg10=13.37`. Idle, both are 0.
 
