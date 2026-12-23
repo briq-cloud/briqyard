@@ -1,6 +1,8 @@
 use super::*;
 use briqyard_api::move_reader::{HostMove, HostPhase};
 
+mod loss;
+
 pub(super) const RECORDS: &str = "stopped-moves";
 
 #[derive(Default)]
@@ -19,7 +21,10 @@ impl MoveReaders {
         let mut budget = crate::store::InspectionBudget::new(
             tokio::time::Instant::now() + Duration::from_secs(5),
         );
-        let records = store.inspect::<HostMove>(RECORDS, &mut budget)?;
+        Self::from_records(store.inspect::<HostMove>(RECORDS, &mut budget)?, daemon)
+    }
+
+    fn from_records(records: BTreeMap<String, HostMove>, daemon: &str) -> Result<Self> {
         let mut operations = std::collections::HashSet::new();
         let mut namespaces = std::collections::HashSet::new();
         let mut endpoints = std::collections::HashSet::new();
@@ -34,14 +39,18 @@ impl MoveReaders {
                     && (record.cleanup_parent_guid.is_none()
                         || matches!(
                             record.phase,
-                            HostPhase::SourceRetired | HostPhase::TargetAborted
+                            HostPhase::SourceRetired
+                                | HostPhase::TargetStaged
+                                | HostPhase::TargetPublishing
+                                | HostPhase::TargetAborted
+                                | HostPhase::TargetAbandoned
                         ))
                     && operations.insert(&identity.operation)
                     && namespaces.insert(&identity.namespace)
                     && identity.endpoints.iter().all(|id| endpoints.insert(id)),
                 "invalid stopped move custody record"
             );
-            if record.phase.holds_namespace() || record.phase == HostPhase::SourceRetired {
+            if record.phase.holds_namespace() {
                 held_namespaces.insert(identity.namespace.clone());
             }
             if record.phase.hides_machine() {
@@ -111,7 +120,7 @@ impl MoveReaders {
         self.records.values().filter_map(|r| {
             let role = match r.phase {
                 HostPhase::SourceRetired => "source",
-                HostPhase::TargetAborted => "target",
+                HostPhase::TargetAborted | HostPhase::TargetAbandoned => "target",
                 _ => return None,
             };
             Some((
@@ -182,9 +191,11 @@ impl Manager {
 
     pub(crate) fn check_move_listing(&self, namespace: Option<&str>) -> Result<(), MError> {
         let moves = self.inner.stopped_moves.lock().unwrap();
-        if moves.records.values().any(|r| {
-            r.phase.protects_backing() && namespace.is_none_or(|id| id == r.identity.namespace)
-        }) {
+        let held = match namespace {
+            Some(id) => moves.namespaces.contains(id),
+            None => moves.records.values().any(|r| r.phase.protects_backing()),
+        };
+        if held {
             return Err(MError::MoveUnresolved);
         }
         Ok(())

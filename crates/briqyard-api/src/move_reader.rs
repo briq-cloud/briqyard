@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::num::NonZeroU64;
 
 pub const CAPABILITY: &str = "fenced-move-reader-v1";
+pub const SETTLE_PEER_LOSS_PATH: &str = "/internal/stopped-moves/v1/settle-peer-loss";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +52,35 @@ pub struct HostMove {
     pub cleanup_parent_guid: Option<NonZeroU64>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettlePeerLoss {
+    pub identity: MoveIdentity,
+    pub daemon: String,
+    pub lost_host: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Survivor {
+    Source,
+    Target,
+}
+
+impl SettlePeerLoss {
+    pub fn survivor(&self) -> Option<Survivor> {
+        if !self.identity.valid() || !crate::types::valid_id(&self.daemon) {
+            return None;
+        }
+        if self.lost_host == self.identity.source {
+            Some(Survivor::Target)
+        } else if self.lost_host == self.identity.target {
+            Some(Survivor::Source)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostPhase {
@@ -62,6 +92,7 @@ pub enum HostPhase {
     TargetPublishing,
     TargetPublished,
     TargetAborted,
+    TargetAbandoned,
 }
 
 impl HostPhase {
@@ -77,11 +108,11 @@ impl HostPhase {
     }
 
     pub fn holds_namespace(self) -> bool {
-        self.protects_backing()
+        self.protects_backing() || matches!(self, Self::SourceRetired | Self::TargetAbandoned)
     }
 
     pub fn holds_retirement_custody(self) -> bool {
-        self.protects_backing() || matches!(self, Self::SourceRetired | Self::TargetAborted)
+        self.holds_namespace() || self == Self::TargetAborted
     }
 }
 

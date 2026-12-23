@@ -101,6 +101,10 @@ type S = State<Arc<AppState>>;
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
+        .route(
+            api::move_reader::SETTLE_PEER_LOSS_PATH,
+            post(settle_move_peer_loss),
+        )
         .route("/v1/openapi.yaml", get(openapi))
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
@@ -196,6 +200,19 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(namespace_routes("/v1/tenants"))
         .layer(middleware::from_fn_with_state(state.clone(), auth_and_log))
         .with_state(state)
+}
+
+async fn settle_move_peer_loss(
+    State(st): S,
+    Json(claim): Json<api::move_reader::SettlePeerLoss>,
+) -> Result<Json<api::move_reader::HostMove>, AppError> {
+    if st.token.is_empty() {
+        return Err(MError::Unsupported(
+            "stopped-move settlement requires daemon authentication".into(),
+        )
+        .into());
+    }
+    Ok(Json(st.mgr.settle_move_peer_loss(claim).await?))
 }
 
 /// The routes of a namespace, under `prefix`.
