@@ -16,7 +16,7 @@ use object_store::client::{
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::prefix::PrefixStore;
-use object_store::{ClientOptions, ObjectStoreExt, RetryConfig};
+use object_store::{ClientOptions, ObjectStoreExt, PutMode, PutOptions, RetryConfig};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -242,6 +242,41 @@ impl ObjectStore {
         Ok(())
     }
 
+    pub async fn create_verified_bytes(&self, key: &str, data: &[u8]) -> Result<()> {
+        anyhow::ensure!(
+            (1..=65536).contains(&data.len()),
+            "invalid immutable object length"
+        );
+        let path = Self::path(key)?;
+        match self
+            .inner
+            .put_opts(
+                &path,
+                bytes::Bytes::copy_from_slice(data).into(),
+                PutOptions {
+                    mode: PutMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
+            Err(e) => return Err(self.failed("create", key, e)),
+        }
+        let got = self
+            .inner
+            .get(&path)
+            .await
+            .map_err(|e| self.failed("get", key, e))?;
+        anyhow::ensure!(
+            got.meta.size == data.len() as u64,
+            "immutable object differs"
+        );
+        let stored = read_bounded(self.reader(got, key), data.len() as u64, data.len()).await?;
+        anyhow::ensure!(stored == data, "immutable object differs");
+        Ok(())
+    }
+
     pub async fn get_bytes(&self, key: &str) -> Result<Vec<u8>> {
         let r = self.get(key).await?;
         read_all(r).await
@@ -454,6 +489,7 @@ mod tests {
     async fn every_call_fails(store: &ObjectStore) -> Vec<String> {
         let errs = [
             store.put_bytes("a", b"x").await.unwrap_err(),
+            store.create_verified_bytes("a", b"x").await.unwrap_err(),
             store
                 .put("b", std::io::Cursor::new(vec![0u8; PART + 1]))
                 .await
@@ -580,6 +616,27 @@ mod tests {
         // No escaping the root.
         assert!(store.get("../etc/passwd").await.is_err());
         assert!(store.put_bytes("a//b", b"").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_immutable_create_replays_matching_bytes_and_refuses_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            ObjectStore::open(&format!("file://{}", dir.path().display()), "", "", "", "").unwrap();
+        let key = "fleet/floor/entry";
+        let (a, b) = tokio::join!(
+            store.create_verified_bytes(key, b"first"),
+            store.create_verified_bytes(key, b"other")
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let (winner, loser) = if a.is_ok() {
+            (b"first", b"other")
+        } else {
+            (b"other", b"first")
+        };
+        store.create_verified_bytes(key, winner).await.unwrap();
+        assert!(store.create_verified_bytes(key, loser).await.is_err());
+        assert_eq!(store.get_bytes(key).await.unwrap(), winner);
     }
 
     #[tokio::test]

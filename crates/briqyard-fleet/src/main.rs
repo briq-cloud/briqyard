@@ -29,6 +29,7 @@ mod journal;
 mod lists;
 mod locate;
 mod move_fence;
+mod move_floor;
 mod moves;
 mod namespaces;
 mod observation;
@@ -551,7 +552,15 @@ async fn run(args: Args) -> Result<()> {
         std::fs::set_permissions(&cfg.state_dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("mode of {}", cfg.state_dir.display()))?;
     }
-    let reg = load_registry(&cfg, &state_path)?;
+    let raw = Registry::load(&state_path)?;
+    let published = backup::Backup::open(&cfg.backup)?;
+    move_floor::verify(
+        cfg.stopped_move_floor_epoch.as_deref(),
+        published.as_ref().map(backup::Backup::floor_store),
+        &raw,
+    )
+    .await?;
+    let reg = initialize_registry(&cfg, raw)?;
     for id in &cfg.placement.second_choice_hosts {
         if !reg.hosts.contains_key(id) {
             tracing::warn!(host = id, "placement.second_choice_hosts names a host the registry does not have: no effect until it joins");
@@ -571,7 +580,6 @@ async fn run(args: Args) -> Result<()> {
         vacate_window: Duration::seconds(cfg.placement.vacate_window_sec as i64),
     };
     let acks_file = cfg.state_dir.join("published-keys.json");
-    let published = backup::Backup::open(&cfg.backup)?;
     if published.is_none() {
         backup::drop_acks(&acks_file);
     }
@@ -748,8 +756,12 @@ fn provision_execution(
     )
 }
 
+#[cfg(test)]
 fn load_registry(cfg: &config::Config, path: &std::path::Path) -> Result<Registry> {
-    let mut reg = Registry::load(path)?;
+    initialize_registry(cfg, Registry::load(path)?)
+}
+
+fn initialize_registry(cfg: &config::Config, mut reg: Registry) -> Result<Registry> {
     retirement::verify_floor(cfg, &reg)?;
     enrollment::verify_config(cfg, &reg)?;
     let now = Utc::now();
@@ -781,6 +793,12 @@ async fn restore(
         ));
     }
     let mut reg = b.fetch(from, &backup::identity(identity)?).await?;
+    move_floor::verify(
+        cfg.stopped_move_floor_epoch.as_deref(),
+        Some(b.floor_store()),
+        &reg,
+    )
+    .await?;
     retirement::verify_floor(cfg, &reg)?;
     enrollment::verify_config(cfg, &reg)?;
     reg.raise_floor_after_restore();
