@@ -99,11 +99,14 @@ impl Manager {
         let mut first_proof = None;
         let pong = loop {
             self.verify_run_process(&current, &live)?;
-            let ping = match live.resumed && first_proof.is_none() {
-                true => self.inner.guest.ping_awake(&live.vsock),
-                false => self.inner.guest.ping(&live.vsock),
+            let guest = &self.inner.guest;
+            let answer = if live.resumed && first_proof.is_none() {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                guest.ping_awake(&live.vsock, left).await
+            } else {
+                tokio::time::timeout_at(deadline, guest.ping(&live.vsock)).await?
             };
-            let pong = match tokio::time::timeout_at(deadline, ping).await? {
+            let pong = match answer {
                 Ok(pong) => pong,
                 Err(error)
                     if first_proof.is_none()

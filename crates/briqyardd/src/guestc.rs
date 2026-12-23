@@ -41,8 +41,9 @@ pub trait Guest: Send + Sync {
     /// the report.
     async fn wait_ready(&self, vsock: &Path, timeout: Duration) -> Result<String>;
     /// A `ping` that gives a guest just resumed from a memory snapshot the host's wall clock:
-    /// its first exchange, before anything is asked of it (ADR 0185).
-    async fn ping_awake(&self, vsock: &Path) -> Result<Response>;
+    /// its first exchange, before anything is asked of it (ADR 0185). The timeout is for the
+    /// answer: setting the clock more precisely afterwards has a bound of its own.
+    async fn ping_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response>;
     /// [`Self::wait_ready`] for such a guest, over [`Self::ping_awake`].
     async fn wait_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response>;
     /// Bounded sync, including EOF proving the guest handler has closed.
@@ -218,8 +219,9 @@ impl Guest for Vsock {
     async fn wait_ready(&self, vsock: &Path, timeout: Duration) -> Result<String> {
         wait_ready(vsock, timeout).await
     }
-    async fn ping_awake(&self, vsock: &Path) -> Result<Response> {
-        Ok(refine_clock(vsock, ping_with_clock(vsock).await?).await)
+    async fn ping_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response> {
+        let first = tokio::time::timeout(timeout, ping_with_clock(vsock)).await??;
+        Ok(refine_clock(vsock, first).await)
     }
     async fn wait_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response> {
         let first = until_answered(timeout, || ping_with_clock(vsock)).await?;
@@ -1520,7 +1522,8 @@ mod tests {
         for (clock_set, exchanges) in [(true, CLOCK_EXCHANGES as usize), (false, 1)] {
             let (_dir, path) = socket();
             let server = serve_clock(&path, clock_set, vec![slow; exchanges]);
-            let pong = Vsock.ping_awake(&path).await.unwrap();
+            // The answer comes within the timeout, what follows it need not.
+            let pong = Vsock.ping_awake(&path, slow * 2).await.unwrap();
             assert_eq!(pong.clock_set, clock_set);
             assert_eq!(server.await.unwrap().len(), exchanges);
         }

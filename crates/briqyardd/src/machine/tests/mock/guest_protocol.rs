@@ -289,7 +289,7 @@ impl guestc::Guest for Mock {
         Ok(self.init_version.lock().unwrap().clone())
     }
 
-    async fn ping_awake(&self, vsock: &Path) -> Result<guest::Response> {
+    async fn ping_awake(&self, vsock: &Path, _: Duration) -> Result<guest::Response> {
         let (pid, _, _) = self.proc_at(vsock)?;
         self.record(format!("ping_awake {pid}"));
         Ok(guest::Response {

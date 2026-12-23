@@ -20,7 +20,7 @@ Clones were corrected, by the whole second: `clone_activate_v1` carried `realtim
 
 - **In the ping, not an op of its own.** Built first as an op, `set_clock`, it added a round trip to every wake: 1.3 to 1.8 ms at the median below. An init older than the field ignores it.
 - **Precision.** The time is read once the init's connection is up, so the guest is behind by less than the exchange took. An exchange over 20 ms (the guest's memory is still coming from disk) is repeated with a fresh time, at most three in all; a guest slow in all three is served that much behind, with a warning. The guest has answered by then, so a repeat that fails or takes over 500 ms changes nothing else.
-- **Clones.** `clone_activate_v1` carries `realtime_ns` beside `clone_activation_realtime_sec`; the init uses the first. It is read once the connection is up too, and sent once: a replayed activation never sets the clock. The whole seconds stay for an init older than the field.
+- **Clones.** `clone_activate_v1` carries `realtime_ns` beside `clone_activation_realtime_sec`; the init uses the first. It is read once the connection is up too, and sent once: a replayed activation never sets the clock, so a clone slow to handle it starts that much behind. The whole seconds stay for an init older than the field.
 - **An older init** answers without `clock_set`. The machine resumes as before, the daemon logs a warning, and an ordinary wake's `resumed` event says `clock_set: false`. A resume never fails for its clock.
 - **Not in the assigned run's record**, which keeps the checkpoint's `pong` and is checked by its digest: a daemon older than `clock_set` would drop it and refuse the record after a downgrade.
 - **A cold boot is left alone**: the kernel has the time already.
@@ -39,14 +39,14 @@ Kernel 6.18.54, one 512 MiB guest under nested virtualization, wakes alternating
 
 | Firecracker, memory file | Clock | Resumes | Ready p50 / p90 / max | Whole wake p50 / p90 / max | Clock behind p50 / max |
 |---|---|---|---|---|---|
-| 1.19, in the page cache | not set | 80 | 26.2 / 30.2 / 37.2 | 27.8 / 31.6 / 38.7 | 1319 / 5354 |
-| 1.19, in the page cache | set | 80 | 26.5 / 29.0 / 33.6 | 28.3 / 30.5 / 35.2 | 6.4 / 10.2 |
-| 1.17, in the page cache | not set | 80 | 26.7 / 29.6 / 34.7 | 35.3 / 39.2 / 45.7 | 1392 / 3774 |
-| 1.17, in the page cache | set | 80 | 26.9 / 29.8 / 34.3 | 35.3 / 39.0 / 42.5 | 6.1 / 10.5 |
-| 1.19, dropped from it | not set | 60 | 71.8 / 87.5 / 103.0 | 107.8 / 134.3 / 157.3 | 1398 / 6507 |
-| 1.19, dropped from it | set | 60 | 69.7 / 79.8 / 85.7 | 106.9 / 118.5 / 128.0 | 6.7 / 9.5 |
+| 1.19, in the page cache | not set | 80 | 26.4 / 29.2 / 51.8 | 27.8 / 30.6 / 53.5 | 1392 / 3595 |
+| 1.19, in the page cache | set | 80 | 26.6 / 29.1 / 36.0 | 28.4 / 30.7 / 37.5 | 6.3 / 14.3 |
+| 1.17, in the page cache | not set | 80 | 26.9 / 29.0 / 33.9 | 34.5 / 37.7 / 42.0 | 1413 / 3526 |
+| 1.17, in the page cache | set | 80 | 26.8 / 29.4 / 36.3 | 35.4 / 39.9 / 48.5 | 6.4 / 15.9 |
+| 1.19, dropped from it | not set | 60 | 69.1 / 85.2 / 95.6 | 111.5 / 135.3 / 155.3 | 1314 / 3696 |
+| 1.19, dropped from it | set | 60 | 66.3 / 83.7 / 102.4 | 107.9 / 132.4 / 159.4 | 6.5 / 9.3 |
 
-Setting it costs a wake nothing that shows against the spread.
+The clock adds at most 1 ms to the median of a whole wake, and nothing that shows to the time to the init's answer.
 
 ## Consequences
 
