@@ -121,3 +121,115 @@ async fn permanent_loss_refuses_a_host_that_accepts_a_fresh_connection() {
     assert!(f.st.reg.lock().unwrap().peer_losses.is_empty());
     drop(listener);
 }
+
+#[tokio::test]
+async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_replays() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = fixture();
+    let id = operation();
+    let lost = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let lost_url = format!("https://{}", lost.local_addr().unwrap());
+    drop(lost);
+    let lost_pin = api::tls::fingerprint(b"lost host fixture");
+    let (cert, survivor_pin) = certificate();
+    let tls = api::tls::server_config(
+        cert.cert.pem().as_bytes(),
+        cert.key_pair.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let survivor_url = format!("https://{}", listener.local_addr().unwrap());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let expected = id.clone();
+    let survivor = Router::new()
+        .route(
+            "/v1/status",
+            get(|| async { Json(json!({"host_id": "daemon_live"})) }),
+        )
+        .route(
+            api::move_reader::SETTLE_PEER_LOSS_PATH,
+            post(move |Json(claim): Json<api::move_reader::SettlePeerLoss>| {
+                let counter = counter.clone();
+                let expected = expected.clone();
+                async move {
+                    assert_eq!(claim.daemon, "daemon_live");
+                    assert_eq!(claim.lost_host, "h_lost");
+                    assert_eq!(claim.identity, expected);
+                    if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Json(json!({
+                        "format": "v1", "identity": expected,
+                        "daemon": "daemon_live", "phase": "target_abandoned"
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+    let server = tokio::spawn(async move {
+        axum_server::from_tcp_rustls(
+            listener,
+            axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls)),
+        )
+        .serve(survivor.into_make_service())
+        .await
+    });
+    seed(&f.st, "h_lost", 4096, 0, 0, &[]);
+    seed(&f.st, "h_live", 4096, 0, 0, &[]);
+    let prior = {
+        let mut reg = f.st.reg.lock().unwrap();
+        let lost = reg.hosts.get_mut("h_lost").unwrap();
+        lost.url = lost_url;
+        lost.tls_fingerprint = lost_pin.clone();
+        let live = reg.hosts.get_mut("h_live").unwrap();
+        live.url = survivor_url;
+        live.tls_fingerprint = survivor_pin;
+        reg.fenced_moves = serde_json::from_value(json!({
+            "m_1": {"format": "v1", "identity": id, "phase": "routed"}
+        }))
+        .unwrap();
+        (*reg).clone()
+    };
+    let store = f.st.backup.as_ref().unwrap().floor_store();
+    move_floor::tests::seed_intent(store, &prior).await;
+    let input = claim(&lost_pin, json!([id]));
+    let (status, _, body) = call(&f.st, "POST", LOST, "api", Some(input.clone())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let pending = Registry::load(&f.st.state_path).unwrap();
+    assert!(matches!(
+        pending.fence_machine("m_1"),
+        registry::Fence::Unavailable(_)
+    ));
+    assert!(move_floor::verify(Some("epoch_1"), Some(store), &prior)
+        .await
+        .is_err());
+    assert!(move_floor::verify(Some("epoch_1"), Some(store), &pending)
+        .await
+        .is_ok());
+    let (status, _, body) = call(&f.st, "POST", LOST, "api", Some(input.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(json(&body)["outcomes"][0]["fleet"]["phase"], "lost");
+    let terminal = Registry::load(&f.st.state_path).unwrap();
+    assert!(matches!(
+        terminal.fence_machine("m_1"),
+        registry::Fence::Lost(_)
+    ));
+    assert!(!terminal.hosts.contains_key("h_lost"));
+    assert!(terminal.retirements.contains_key("h_lost"));
+    assert!(move_floor::verify(Some("epoch_1"), Some(store), &pending)
+        .await
+        .is_err());
+    assert!(move_floor::verify(Some("epoch_1"), Some(store), &terminal)
+        .await
+        .is_ok());
+    let (status, _, replay) = call(&f.st, "GET", LOST, "api", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body), json(&replay));
+    let (status, _, replay) = call(&f.st, "POST", LOST, "api", Some(input)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body), json(&replay));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    server.abort();
+}

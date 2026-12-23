@@ -339,7 +339,7 @@ async fn verify_epoch(epoch: &str, store: &ObjectStore, registry: &Registry) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -363,6 +363,14 @@ mod tests {
         let store = ObjectStore::open(&format!("file://{}", root.path().display()), "", "", "", "")
             .unwrap();
         (root, store)
+    }
+
+    pub(crate) async fn seed_intent(store: &ObjectStore, reg: &Registry) {
+        store
+            .create_verified_bytes("fleet/stopped-moves/epoch_1/epoch", b"epoch_1")
+            .await
+            .unwrap();
+        anchor(store, reg, Fact::Intent).await;
     }
 
     async fn anchor(store: &ObjectStore, reg: &Registry, fact: Fact) {
