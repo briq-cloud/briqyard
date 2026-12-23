@@ -1,0 +1,150 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+pub const CAPABILITY: &str = "fenced-move-reader-v1";
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveIdentity {
+    pub operation: String,
+    pub machine: String,
+    pub namespace: String,
+    pub stopped_version: u64,
+    pub source: String,
+    pub target: String,
+    pub endpoints: Vec<String>,
+}
+
+impl MoveIdentity {
+    pub fn valid(&self) -> bool {
+        let ids = [&self.operation, &self.machine, &self.namespace];
+        let host =
+            |id: &str| !id.is_empty() && id.len() <= 255 && !id.chars().any(|c| c.is_control());
+        let mut endpoints = HashSet::with_capacity(self.endpoints.len().min(4096));
+        ids.into_iter().all(|id| crate::types::valid_id(id))
+            && host(&self.source)
+            && host(&self.target)
+            && self.source != self.target
+            && self.endpoints.len() <= 4096
+            && self
+                .endpoints
+                .iter()
+                .all(|id| crate::types::valid_id(id) && endpoints.insert(id))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    V1,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostMove {
+    pub format: Format,
+    pub identity: MoveIdentity,
+    pub phase: HostPhase,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostPhase {
+    SourceHeld,
+    SourceFenced,
+    SourceAborted,
+    SourceRetired,
+    TargetStaged,
+    TargetPublishing,
+    TargetPublished,
+    TargetAborted,
+}
+
+impl HostPhase {
+    pub fn hides_machine(self) -> bool {
+        !matches!(self, Self::SourceAborted | Self::TargetPublished)
+    }
+
+    pub fn protects_backing(self) -> bool {
+        matches!(
+            self,
+            Self::SourceHeld | Self::SourceFenced | Self::TargetStaged | Self::TargetPublishing
+        )
+    }
+
+    pub fn holds_namespace(self) -> bool {
+        self.protects_backing()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetMove {
+    pub format: Format,
+    pub identity: MoveIdentity,
+    pub phase: FleetPhase,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetPhase {
+    Preparing,
+    Routed,
+    Published,
+    Aborted,
+}
+
+impl FleetPhase {
+    pub fn owner<'a>(self, identity: &'a MoveIdentity) -> Option<&'a str> {
+        match self {
+            Self::Preparing | Self::Routed => None,
+            Self::Published => Some(&identity.target),
+            Self::Aborted => Some(&identity.source),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> MoveIdentity {
+        MoveIdentity {
+            operation: "mv_1".into(),
+            machine: "m_1".into(),
+            namespace: "n_1".into(),
+            stopped_version: 9,
+            source: "h_1".into(),
+            target: "h_2".into(),
+            endpoints: vec!["ep_1".into()],
+        }
+    }
+
+    #[test]
+    fn validates_identities_before_using_them_as_record_keys() {
+        let original = identity();
+        assert!(original.valid());
+        let mut bad = original.clone();
+        bad.operation = "../mv_1".into();
+        assert!(!bad.valid());
+        let mut bad = original.clone();
+        bad.target = bad.source.clone();
+        assert!(!bad.valid());
+        let mut bad = original;
+        bad.endpoints.push(bad.endpoints[0].clone());
+        assert!(!bad.valid());
+    }
+
+    #[test]
+    fn no_route_is_granted_to_an_unpublished_target() {
+        let identity = identity();
+        assert_eq!(FleetPhase::Preparing.owner(&identity), None);
+        assert_eq!(FleetPhase::Routed.owner(&identity), None);
+        assert_eq!(FleetPhase::Aborted.owner(&identity), Some("h_1"));
+        assert_eq!(FleetPhase::Published.owner(&identity), Some("h_2"));
+        assert!(HostPhase::SourceFenced.hides_machine());
+        assert!(HostPhase::TargetPublishing.protects_backing());
+        assert!(HostPhase::TargetPublishing.hides_machine());
+        assert!(!HostPhase::TargetPublished.hides_machine());
+    }
+}
