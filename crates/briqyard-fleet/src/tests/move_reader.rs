@@ -189,6 +189,8 @@ async fn an_unresolved_move_routes_nothing_and_leaves_other_routes_alone() {
             ("GET", format!("/v1/endpoints/{}", ep.id), None),
             ("GET", "/v1/namespaces/ns".into(), None),
             ("GET", "/v1/namespaces/%6Es".into(), None),
+            ("GET", "/v1/namespaces/ns/warm-catalog".into(), None),
+            ("GET", "/v1/namespaces/ns/warm-pools".into(), None),
             ("PUT", "/v1/namespaces/ns/quota".into(), None),
             ("GET", "/v1/machines?namespace=ns".into(), None),
             (
@@ -422,4 +424,115 @@ async fn a_settled_move_does_not_let_namespace_release_divert_the_next_create() 
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(headers["x-briqyard-host"], "d2");
     assert_eq!(before.2, ds[2].stub.calls());
+}
+
+#[tokio::test]
+async fn an_empty_inventory_does_not_retire_or_forget_a_move_participant() {
+    let (f, _ds) = fleet_with_daemons(3).await;
+    for phase in ["preparing", "routed"] {
+        fence(&f, "m_moved", "ns", &[], phase);
+        {
+            let mut reg = f.st.reg.lock().unwrap();
+            for h in reg.hosts.values_mut() {
+                h.state = "retiring".into();
+                h.machines = 0;
+                h.namespaces.clear();
+            }
+            let retirable: Vec<_> = reg.retirable().into_iter().map(|h| h.id).collect();
+            assert_eq!(retirable, ["d3"]);
+        }
+        for host in ["d1", "d2"] {
+            for (method, path) in [
+                ("POST", format!("/v1/hosts/{host}/retire")),
+                ("DELETE", format!("/v1/hosts/{host}")),
+                ("DELETE", format!("/v1/hosts/{host}?force=true")),
+            ] {
+                let (status, _, body) = call(&f.st, method, &path, "api", None).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert_eq!(json(&body)["code"], "move_custody");
+            }
+            let rec = f.st.reg.lock().unwrap().hosts[host].clone();
+            assert!(retired(&f.st, &rec).await.is_err());
+            assert!(f.st.reg.lock().unwrap().hosts.contains_key(host));
+        }
+    }
+    assert_eq!(
+        call(&f.st, "POST", "/v1/hosts/d3/retire", "api", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert!(!f.st.reg.lock().unwrap().hosts.contains_key("d3"));
+}
+
+#[tokio::test]
+async fn only_an_explicit_newer_report_clears_reported_custody() {
+    let (f, _ds) = fleet_with_daemons(1).await;
+    let mut reg = f.st.reg.lock().unwrap();
+    let mut observation = reg.hosts["d1"].clone();
+    let started = std::time::Instant::now();
+    observation.retirement_observation = Some(registry::RetirementObservation {
+        started,
+        empty: false,
+    });
+    observation.stopped_move_custody = Some(true);
+    reg.heartbeat(observation.clone(), Utc::now());
+    observation.stopped_move_custody = None;
+    observation.retirement_observation = Some(registry::RetirementObservation {
+        started: started + std::time::Duration::from_millis(2),
+        empty: true,
+    });
+    reg.heartbeat(observation.clone(), Utc::now());
+    assert!(reg.holds_stopped_move_custody("d1"));
+    reg.forget("d1");
+    assert!(reg.hosts.contains_key("d1"));
+    observation.stopped_move_custody = Some(false);
+    observation.retirement_observation = Some(registry::RetirementObservation {
+        started: started + std::time::Duration::from_millis(1),
+        empty: true,
+    });
+    reg.heartbeat(observation.clone(), Utc::now());
+    assert!(reg.holds_stopped_move_custody("d1"));
+    observation.retirement_observation = Some(registry::RetirementObservation {
+        started: started + std::time::Duration::from_millis(3),
+        empty: true,
+    });
+    reg.heartbeat(observation, Utc::now());
+    assert!(!reg.holds_stopped_move_custody("d1"));
+}
+
+#[tokio::test]
+async fn registered_custody_survives_a_legacy_heartbeat_and_registry_reload() {
+    let (f, ds) = fleet_with_daemons(1).await;
+    let mut heartbeat = json!({
+        "id": "d1",
+        "url": ds[0].url,
+        "capacity": {"memory_mb": 4096, "vcpus": 4},
+        "used": {"memory_mb": 0, "vcpus": 0},
+        "machines": 0,
+        "namespaces": [],
+        "stopped_move_custody": true,
+    });
+    for report in [Some(true), None, Some(false)] {
+        match report {
+            Some(held) => heartbeat["stopped_move_custody"] = json!(held),
+            None => {
+                heartbeat
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("stopped_move_custody");
+            }
+        }
+        let (status, _, body) = call(
+            &f.st,
+            "POST",
+            "/v1/hosts/register",
+            "tok-1",
+            Some(heartbeat.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let reg = Registry::load(&f.st.state_path).unwrap();
+        assert_eq!(reg.holds_stopped_move_custody("d1"), report != Some(false));
+    }
 }

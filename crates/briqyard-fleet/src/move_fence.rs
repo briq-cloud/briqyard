@@ -51,6 +51,17 @@ pub(super) fn guard_namespace_release(reg: &Registry, namespace: &str) -> Result
     }
 }
 
+pub(super) fn guard_host_release(reg: &Registry, host: &str) -> Result<(), Refusal> {
+    if reg.holds_stopped_move_custody(host) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "move_custody",
+            format!("host {host} has unresolved stopped-move custody"),
+        ));
+    }
+    Ok(())
+}
+
 /// The host a settled move names for a machine or endpoint; `None` when no move names it.
 pub(super) fn routed(reg: &Registry, what: Indexed, id: &str) -> Result<Option<HostRec>, Refusal> {
     let fence = match what {

@@ -458,9 +458,12 @@ pub(super) async fn register_host(
                 used: req.used,
                 memory_policy: req.memory_policy,
                 machines: req.machines,
+                stopped_move_custody: req.stopped_move_custody,
                 retirement_observation: Some(registry::RetirementObservation {
                     started: observed,
-                    empty: req.machines == 0 && req.namespaces.as_ref().is_some_and(Vec::is_empty),
+                    empty: req.machines == 0
+                        && req.stopped_move_custody != Some(true)
+                        && req.namespaces.as_ref().is_some_and(Vec::is_empty),
                 }),
                 namespaces: req.namespaces.unwrap_or_default(),
                 last_seen: now,
@@ -663,6 +666,7 @@ pub(super) fn new_added_host(
         capacity: Default::default(),
         used: Default::default(),
         machines: 0,
+        stopped_move_custody: None,
         namespaces: vec![],
         last_seen: now,
         retirement_observation: None,
@@ -691,6 +695,7 @@ pub(super) fn new_added_host(
 pub(super) async fn retire_host(State(st): S, Path(id): Path<String>) -> Result<Response, Refusal> {
     let host = {
         let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::guard_host_release(&reg, &id)?;
         match reg.hosts.get_mut(&id) {
             Some(h) if h.withdrawn() => return Err(enrollment::held()),
             Some(h) if h.state == "upgrading" => {
@@ -724,7 +729,6 @@ pub(super) async fn retire_host(State(st): S, Path(id): Path<String>) -> Result<
 
 /// Forgets a retired host: `retired` in the answer.
 pub(super) async fn retired(st: &AppState, h: &HostRec) -> Result<api::Host> {
-    tracing::warn!(host = h.id, "host retired");
     {
         let mut reg = st.reg.lock().unwrap();
         anyhow::ensure!(
@@ -735,9 +739,11 @@ pub(super) async fn retired(st: &AppState, h: &HostRec) -> Result<api::Host> {
             !crate::create_replay::host_unresolved(&reg, &h.id),
             "host has an unresolved sandbox dispatch"
         );
+        crate::move_fence::guard_host_release(&reg, &h.id).map_err(|e| anyhow!(e.error))?;
         reg.forget(&h.id);
     }
     st.save().await?;
+    tracing::warn!(host = h.id, "host retired");
     let mut out = h.to_api();
     out.state = "retired".into();
     Ok(out)
@@ -763,6 +769,7 @@ pub(super) async fn forget_host(
 ) -> Result<Response, Refusal> {
     {
         let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::guard_host_release(&reg, &id)?;
         if reg.hosts.get(&id).is_some_and(HostRec::withdrawn) {
             return Err(enrollment::held());
         }
@@ -869,7 +876,9 @@ pub(super) async fn poll_static_hosts_once(st: &AppState) -> bool {
             let (namespaces, empty): (Vec<String>, _) =
                 match get_json::<Vec<api::Namespace>>(st, &h, "/v1/tenants").await {
                     Some(list) => {
-                        let empty = s.machines == 0 && list.is_empty();
+                        let empty = s.machines == 0
+                            && s.stopped_move_custody != Some(true)
+                            && list.is_empty();
                         (list.into_iter().map(|t| t.id).collect(), empty)
                     }
                     None => {
@@ -895,6 +904,7 @@ pub(super) async fn poll_static_hosts_once(st: &AppState) -> bool {
             rec.used = s.used;
             rec.memory_policy = s.memory_policy;
             rec.machines = s.machines;
+            rec.stopped_move_custody = s.stopped_move_custody;
             rec.namespaces = namespaces;
             rec.version = s.version;
             rec.disk_free_mb = s.disk_free_mb;

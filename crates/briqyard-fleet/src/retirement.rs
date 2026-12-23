@@ -257,6 +257,7 @@ async fn retire(
     }
     {
         let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::guard_host_release(&reg, &id)?;
         if let Some(t) = reg.retirements.get(&id) {
             if expected
                 .as_ref()

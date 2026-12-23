@@ -58,6 +58,7 @@ fn host(st: &AppState, namespace: &str, require: bool) -> Result<HostRec, Refusa
         return Err(err(StatusCode::BAD_REQUEST, "invalid", "invalid namespace"));
     }
     let reg = st.reg.lock().unwrap();
+    crate::move_fence::guard(&reg, &[namespace], &[], &[])?;
     let host = reg.host_of_namespace(namespace).cloned().ok_or_else(|| {
         err(
             StatusCode::NOT_FOUND,

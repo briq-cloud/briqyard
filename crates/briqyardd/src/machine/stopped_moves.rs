@@ -123,6 +123,28 @@ impl MoveReaders {
 }
 
 impl Manager {
+    fn stopped_move_custody(&self) -> bool {
+        self.inner
+            .stopped_moves
+            .lock()
+            .unwrap()
+            .records
+            .values()
+            .any(|r| r.phase.protects_backing())
+    }
+
+    pub(crate) fn stopped_move_custody_report(&self) -> Option<bool> {
+        if self.stopped_move_custody() {
+            Some(true)
+        } else if self.recovery_fault().is_none()
+            && self.started().at != api::DaemonStart::default().at
+        {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn check_move_machine(&self, id: &str) -> Result<(), MError> {
         if self.inner.stopped_moves.lock().unwrap().hides_machine(id) {
             return Err(MError::MoveUnresolved);
@@ -269,6 +291,7 @@ mod tests {
         persist(s, &custody(HostPhase::SourceHeld, &held));
         h.m.load_backing_at_start().await.unwrap();
         h.m.recover_and_sweep_at_start().await.unwrap();
+        assert_eq!(h.m.stopped_move_custody_report(), Some(true));
         assert!(matches!(h.m.get(&held.id), Err(MError::MoveUnresolved)));
         assert!(matches!(
             h.m.start(&held.id, None).await,
@@ -379,6 +402,10 @@ mod tests {
             persist(s, &custody(phase, &machine));
             s.put("machines", &machine.id, &machine).unwrap();
             h.m.load_backing_at_start().await.unwrap();
+            assert!(!h.m.stopped_move_custody());
+            assert_eq!(h.m.stopped_move_custody_report(), None);
+            h.m.inner.started.lock().unwrap().at = Utc::now();
+            assert_eq!(h.m.stopped_move_custody_report(), Some(false));
             assert_eq!(h.m.get(&machine.id).unwrap().state, state::STOPPED);
             assert!(h.m.check_move_listing(None).is_ok());
         }

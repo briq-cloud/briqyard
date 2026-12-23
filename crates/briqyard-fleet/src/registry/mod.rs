@@ -102,6 +102,8 @@ pub struct HostRec {
     pub memory_policy: Option<api::MemoryPolicy>,
     #[serde(default)]
     pub machines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_move_custody: Option<bool>,
     #[serde(default)]
     #[serde(alias = "tenants")]
     pub namespaces: Vec<String>,
@@ -747,6 +749,16 @@ impl Registry {
         entry.boots_at_once = h.boots_at_once;
         entry.boot_queue = h.boot_queue;
         entry.machines = h.machines;
+        if h.stopped_move_custody == Some(true)
+            || (h.stopped_move_custody == Some(false)
+                && h.retirement_observation.is_some_and(|incoming| {
+                    entry
+                        .retirement_observation
+                        .is_none_or(|current| incoming.started > current.started)
+                }))
+        {
+            entry.stopped_move_custody = h.stopped_move_custody;
+        }
         entry.namespaces = h.namespaces.clone();
         entry.version = h.version;
         entry.egress_siblings_v1 = h.egress_siblings_v1;
@@ -888,7 +900,7 @@ impl Registry {
     /// Drops a host and everything indexed to it but its pool key, kept as a retired key: its
     /// backups stay readable (ADR 0035).
     pub fn forget(&mut self, id: &str) {
-        if crate::create_replay::host_unresolved(self, id) {
+        if self.holds_stopped_move_custody(id) || crate::create_replay::host_unresolved(self, id) {
             return;
         }
         if let Some(h) = self.hosts.remove(id).filter(|h| !h.pool_key.is_empty()) {
@@ -920,7 +932,12 @@ impl Registry {
     pub fn retirable(&self) -> Vec<HostRec> {
         self.hosts
             .values()
-            .filter(|h| h.state == "retiring" && h.machines == 0 && h.namespaces.is_empty())
+            .filter(|h| {
+                h.state == "retiring"
+                    && h.machines == 0
+                    && h.namespaces.is_empty()
+                    && !self.holds_stopped_move_custody(&h.id)
+            })
             .cloned()
             .collect()
     }

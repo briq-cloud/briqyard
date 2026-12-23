@@ -470,6 +470,7 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         capacity: Default::default(),
         used: Default::default(),
         machines: 0,
+        stopped_move_custody: None,
         namespaces: vec![],
         last_seen: now,
         retirement_observation: None,

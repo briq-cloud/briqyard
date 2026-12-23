@@ -346,6 +346,9 @@ pub struct RegisterHostRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_policy: Option<MemoryPolicy>,
     pub machines: usize,
+    /// Unsettled stopped-move custody, independent of the serving inventory (ADR 0184).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_move_custody: Option<bool>,
     #[serde(
         default,
         alias = "tenants",
@@ -434,6 +437,9 @@ pub struct Status {
     /// Reads the stopped-move journal (ADR 0184). Does not advertise an enabled writer.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub stopped_move_reader_v1: bool,
+    /// Unsettled stopped-move custody, independent of the serving inventory (ADR 0184).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_move_custody: Option<bool>,
     /// Serves `PUT /v1/namespaces/{id}/quota/at/{version}` and returns a version with the quota
     /// (ADR 0161). Absent means unsupported; never infer support from the host version.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]

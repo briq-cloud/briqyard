@@ -110,6 +110,16 @@ impl<'a> Fence<'a> {
 }
 
 impl Registry {
+    pub fn holds_stopped_move_custody(&self, host: &str) -> bool {
+        self.hosts
+            .get(host)
+            .and_then(|rec| rec.stopped_move_custody)
+            == Some(true)
+            || self
+                .unresolved_moves()
+                .any(|m| m.identity.source == host || m.identity.target == host)
+    }
+
     fn resolve<'a>(&'a self, moves: impl Iterator<Item = &'a FleetMove>) -> Fence<'a> {
         let mut owner: Option<(&'a str, &'a FleetMove)> = None;
         for m in moves {

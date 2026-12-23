@@ -30,6 +30,7 @@ fn host(id: &str, cap: u32, used: u32, machines: usize) -> HostRec {
             cpu_millis: None,
         },
         machines,
+        stopped_move_custody: None,
         namespaces: vec![],
         last_seen: Utc::now(),
         retirement_observation: None,

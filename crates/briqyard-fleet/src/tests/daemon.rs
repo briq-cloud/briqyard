@@ -258,6 +258,7 @@ pub(super) async fn start_daemon_on(
         Json(api::Status {
             prepared_upgrade_v1: false,
             stopped_move_reader_v1: false,
+            stopped_move_custody: None,
             observation: None,
             memory_policy: None,
             egress_siblings_v1: d.egress_siblings.load(Ordering::SeqCst),
