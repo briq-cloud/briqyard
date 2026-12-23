@@ -23,6 +23,21 @@ impl FencedMoves {
     pub fn iter(&self) -> impl Iterator<Item = &FleetMove> {
         self.0.values()
     }
+
+    pub fn insert(&mut self, machine: String, entry: FleetMove) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            entry.identity.valid() && entry.identity.machine == machine,
+            "invalid fenced move identity"
+        );
+        if let Some(old) = self.0.get(&machine) {
+            anyhow::ensure!(
+                old.identity == entry.identity,
+                "conflicting fenced move identity"
+            );
+        }
+        self.0.insert(machine, entry);
+        Ok(())
+    }
 }
 
 impl<'de> Deserialize<'de> for FencedMoves {

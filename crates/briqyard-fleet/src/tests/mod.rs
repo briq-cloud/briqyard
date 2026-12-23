@@ -274,6 +274,7 @@ mod locate;
 mod metrics;
 mod move_reader;
 mod observation;
+mod peer_loss;
 mod placement;
 mod placement_admission;
 mod placement_lineage;

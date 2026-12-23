@@ -586,6 +586,8 @@ pub struct Registry {
     pub retired_keys: Vec<RetiredKey>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub retirements: HashMap<String, crate::retirement::Tombstone>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub peer_losses: HashMap<String, crate::peer_loss::LossIntent>,
     /// The join tokens (ADR 0059): their hashes, never a secret.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub join_tokens: Vec<JoinTokenRec>,
@@ -894,6 +896,15 @@ impl Registry {
     /// backups stay readable (ADR 0035).
     pub fn forget(&mut self, id: &str) {
         if self.holds_stopped_move_custody(id) || crate::create_replay::host_unresolved(self, id) {
+            return;
+        }
+        self.forget_peer_loss(id);
+    }
+
+    /// Drops a host only after explicit participant-loss settlement has already written its
+    /// move outcomes. The ordinary custody guard intentionally refuses this transition.
+    pub fn forget_peer_loss(&mut self, id: &str) {
+        if crate::create_replay::host_unresolved(self, id) {
             return;
         }
         if let Some(h) = self.hosts.remove(id).filter(|h| !h.pool_key.is_empty()) {

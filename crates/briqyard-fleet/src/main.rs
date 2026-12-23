@@ -33,6 +33,7 @@ mod move_floor;
 mod moves;
 mod namespaces;
 mod observation;
+mod peer_loss;
 mod registry;
 mod restores;
 mod retirement;
@@ -966,6 +967,10 @@ fn app(state: Arc<AppState>) -> Router {
             get(retirement::get_expected).post(retirement::post_expected),
         )
         .route("/v1/hosts/:id/retirement/floor", get(retirement::floor))
+        .route(
+            "/v1/hosts/:id/declare-lost",
+            get(peer_loss::receipt).post(peer_loss::declare),
+        )
         .route("/v1/hosts/:id/metrics", get(scrape::host_metrics))
         .route("/v1/hosts/:id", axum::routing::delete(forget_host))
         .route("/v1/machines", get(list_machines).post(create_machine))

@@ -19,15 +19,15 @@ struct RecordedPredecessor {
     enrollment_id: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ExpectedPredecessor {
-    tls_fingerprint: String,
-    enrollment_id: Option<String>,
+    pub(super) tls_fingerprint: String,
+    pub(super) enrollment_id: Option<String>,
 }
 
 impl ExpectedPredecessor {
-    fn validate(&self) -> Result<(), Refusal> {
+    pub(super) fn validate(&self) -> Result<(), Refusal> {
         if self
             .enrollment_id
             .as_deref()
@@ -48,7 +48,7 @@ impl ExpectedPredecessor {
         Ok(())
     }
 
-    fn matches(&self, pin: &str, enrollment_id: Option<&str>) -> bool {
+    pub(super) fn matches(&self, pin: &str, enrollment_id: Option<&str>) -> bool {
         self.tls_fingerprint == pin && self.enrollment_id.as_deref() == enrollment_id
     }
 
@@ -59,6 +59,23 @@ impl ExpectedPredecessor {
                 r.enrollment_id.as_deref(),
             )
         })
+    }
+}
+
+pub(super) fn tombstone(
+    tls_fingerprint: Option<String>,
+    enrollment_id: Option<&str>,
+    revision: u64,
+    retirement_id: String,
+) -> Tombstone {
+    Tombstone {
+        retirement_id,
+        retired_at: Utc::now(),
+        tls_fingerprint,
+        predecessor: Some(RecordedPredecessor {
+            enrollment_id: enrollment_id.map(str::to_owned),
+        }),
+        revision,
     }
 }
 
