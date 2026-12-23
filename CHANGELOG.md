@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.34 — 2026-12-23
+
+### Upgrade notes
+
+- **The init changes, so its digest does (ADR 0101).** Seeds and named templates sealed before are refused at launch (a cold start) until they are sealed again. The host's configured init digests move with the upgrade (ADR 0172). Compare each architecture's `briqyard-init` digest in the candidate and v0.2.33 `SHA256SUMS`.
+- **A resumed guest gets the host's wall clock (#368, ADR 0185), only with the new init.** A machine keeps the init on its root disk, over cold boots too: one made before this release, its clones and its forks included, still wakes with the time it went to sleep until its root disk is made again (an image change, ADR 0024). That keeps the volume and loses what was written outside it. The daemon logs a warning at such a resume, and an ordinary wake's `resumed` event says `clock_set: false`.
+- **Guests have pressure stall information (#369, ADR 0186).** `psi=1` is in every machine's boot arguments. An existing machine gets it at its next cold boot, not at a wake; a seed, warm slot or named template once it is sealed again from a source booted with it. `kernel_args: "psi=0"` turns it off on a host.
+- **`placement.second_choice_hosts` (new fleet setting, empty by default; #366, ADR 0184).** Set it after the fleet is upgraded. An older fleet refuses the field: remove it before rolling back.
+- **Rolling back to v0.2.33.** Remove `placement.second_choice_hosts` first. The older daemon sends no time at a resume, so wakes keep the snapshot's time again. Seeds and templates are sealed again for the init the host then runs.
+
+### Features
+
+- guests have pressure stall information (#369) ([b44c5d89](https://github.com/briq-cloud/briqyard/commit/b44c5d89bbadb753159f92087e3dd8025874ff53))
+
+- hosts a new namespace takes after the others (ADR 0184) (#366) ([70b93b8e](https://github.com/briq-cloud/briqyard/commit/70b93b8e46eaff97cf6b156d80ad78e228caa785))
+
+
+### Fixes
+
+- set a guest's wall clock when it resumes from a memory snapshot (#368) ([7f35d394](https://github.com/briq-cloud/briqyard/commit/7f35d394f892828ec1cf512254ddff7fc3eb3228))
+
+- compare machine memory with its configured limit (#367) ([617d1f7e](https://github.com/briq-cloud/briqyard/commit/617d1f7ee0fbbf2a538ff09a7db7e2a530e4f11b))
+
 ## 0.2.33 — 2026-12-22
 
 ### Upgrade notes
