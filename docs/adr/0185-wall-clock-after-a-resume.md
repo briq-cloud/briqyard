@@ -4,7 +4,7 @@ Date: 2026-12-23 · Status: proposed; amends ADR 0005 (it left clocks after a re
 
 ## Context
 
-A machine that slept with a memory snapshot woke with the time it went to sleep, and stayed there: 21.3 s behind after 21 s stopped, 44.9 s after an idle sleep and an automatic wake, unchanged 30 s later (production, 0.2.32). TLS, signed requests, tokens, cron and database timestamps are wrong by as much. Nothing in a guest corrects it: the init did not, and an OCI image rarely runs an NTP client. It has been so since the first suspend (0.1.0).
+A machine that slept with a memory snapshot woke with the time it went to sleep, and stayed there: 21.3 s behind after 21 s stopped, 44.9 s after an idle sleep and an automatic wake, unchanged 30 s later (deployed hosts, 0.2.32). TLS, signed requests, tokens, cron and database timestamps are wrong by as much. Nothing in a guest corrects it: the init did not, and an OCI image rarely runs an NTP client. It has been so since the first suspend (0.1.0).
 
 Three things looked like they would:
 
