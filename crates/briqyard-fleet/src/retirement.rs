@@ -63,8 +63,18 @@ impl ExpectedPredecessor {
 }
 
 impl Tombstone {
-    pub(super) fn matches_loss(&self, id: &str, predecessor: &ExpectedPredecessor) -> bool {
-        self.retirement_id == id && predecessor.matches_tombstone(self) == Some(true)
+    pub(super) fn matches_loss(
+        &self,
+        id: &str,
+        predecessor: &api::move_reader::HostLossPredecessor,
+    ) -> bool {
+        self.retirement_id == id
+            && self.predecessor.as_ref().is_some_and(|rec| {
+                predecessor.matches(
+                    self.tls_fingerprint.as_deref().unwrap_or_default(),
+                    rec.enrollment_id.as_deref(),
+                )
+            })
     }
 }
 

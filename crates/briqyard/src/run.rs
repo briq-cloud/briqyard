@@ -1015,14 +1015,22 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                 expected_enrollment_id,
                 acknowledge_permanent_loss,
             } => {
+                use std::io::Read;
+
                 anyhow::ensure!(
                     acknowledge_permanent_loss,
                     "declare-lost requires --acknowledge-permanent-loss"
                 );
                 anyhow::ensure!(api::valid_id(&id), "invalid stable host ID");
-                let bytes = std::fs::read(&operations).with_context(|| {
+                let file = std::fs::File::open(&operations).with_context(|| {
                     format!("read operation identities from {}", operations.display())
                 })?;
+                let mut bytes = Vec::new();
+                file.take((2 << 20) + 1).read_to_end(&mut bytes)?;
+                anyhow::ensure!(
+                    bytes.len() <= 2 << 20,
+                    "operation identity file exceeds 2 MiB"
+                );
                 let mut operations: Vec<api::move_reader::MoveIdentity> = serde_json::from_slice(
                     &bytes,
                 )

@@ -75,14 +75,21 @@ impl HostLossPredecessor {
         let pin_ok = if self.tls_fingerprint.is_empty() {
             self.enrollment_id.is_some()
         } else {
-            crate::tls::parse_fingerprint(&self.tls_fingerprint)
-                .is_ok_and(|pin| pin == self.tls_fingerprint)
+            self.tls_fingerprint.len() == 64
+                && self
+                    .tls_fingerprint
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         };
         pin_ok
             && self
                 .enrollment_id
                 .as_deref()
                 .is_none_or(crate::valid_host_operation_id)
+    }
+
+    pub fn matches(&self, pin: &str, enrollment_id: Option<&str>) -> bool {
+        self.tls_fingerprint == pin && self.enrollment_id.as_deref() == enrollment_id
     }
 }
 
@@ -167,7 +174,7 @@ impl HostLossReceipt {
     }
 }
 
-fn loss_disposition(
+pub fn loss_disposition(
     identity: &MoveIdentity,
     lost_host: &str,
     phase: HostPhase,
@@ -210,17 +217,11 @@ impl SettlePeerLoss {
     }
 
     pub fn allows_receipt(&self, phase: HostPhase) -> bool {
-        let outcome = match (self.survivor(), phase) {
-            (Some(Survivor::Source), HostPhase::SourceAborted) => FleetPhase::Aborted,
-            (Some(Survivor::Source), HostPhase::SourceFenced | HostPhase::SourceRetired)
-            | (Some(Survivor::Target), HostPhase::TargetAbandoned | HostPhase::TargetAborted) => {
-                FleetPhase::Lost
-            }
-            (Some(Survivor::Target), HostPhase::TargetPublished) => FleetPhase::Published,
-            _ => return false,
-        };
-        self.fleet_phase
-            .allows_loss(&self.identity, &self.lost_host, outcome)
+        self.survivor().is_some()
+            && loss_disposition(&self.identity, &self.lost_host, phase).is_some_and(|outcome| {
+                self.fleet_phase
+                    .allows_loss(&self.identity, &self.lost_host, outcome)
+            })
     }
 }
 

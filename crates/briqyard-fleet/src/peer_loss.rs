@@ -1,11 +1,12 @@
 //! Permanent settlement of stopped moves after a participant is lost (ADR 0184).
 
 use super::*;
-use api::move_reader::{FleetMove, FleetPhase, HostMove, HostPhase, MoveIdentity};
+use api::move_reader::{
+    loss_disposition, FleetMove, FleetPhase, HostLossClaim as Claim,
+    HostLossOutcome as LossOutcome, HostLossReceipt as Receipt, HostMove, HostPhase, MoveIdentity,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering::Acquire;
-
-const MAX_OPERATIONS: usize = 4096;
 
 fn guard_unrelated_work(
     reg: &Registry,
@@ -57,14 +58,6 @@ fn guard_unrelated_work(
     Ok(())
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Claim {
-    pub acknowledge_permanent_loss: bool,
-    pub expected_predecessor: retirement::ExpectedPredecessor,
-    pub operations: Vec<MoveIdentity>,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LossIntent {
@@ -85,17 +78,7 @@ impl LossIntent {
 
     pub(super) fn validate_loaded(&self, reg: &Registry, id: &str) -> Result<()> {
         anyhow::ensure!(
-            api::valid_id(id)
-                && api::valid_host_operation_id(&self.retirement_id)
-                && self.claim.acknowledge_permanent_loss
-                && self.claim.expected_predecessor.validate().is_ok()
-                && !self.claim.operations.is_empty()
-                && self.claim.operations.len() <= MAX_OPERATIONS
-                && self
-                    .claim
-                    .operations
-                    .windows(2)
-                    .all(|pair| pair[0].operation < pair[1].operation),
+            api::valid_host_operation_id(&self.retirement_id) && self.claim.valid_for(id),
             "invalid stopped-move loss claim"
         );
         let mut actual: Vec<_> = reg
@@ -165,22 +148,6 @@ fn compatible(previous: &FleetMove, lost_host: &str, outcome: FleetPhase) -> boo
     previous
         .phase
         .allows_loss(&previous.identity, lost_host, outcome)
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct LossOutcome {
-    pub survivor: HostMove,
-    pub fleet: FleetMove,
-}
-
-#[derive(Serialize)]
-struct Receipt {
-    host_id: String,
-    retirement_id: String,
-    operations: Vec<MoveIdentity>,
-    outcomes: Vec<LossOutcome>,
-    member: bool,
 }
 
 struct SurvivorEvidence {
@@ -337,28 +304,14 @@ pub(super) async fn declare(
     Json(mut claim): Json<Claim>,
 ) -> Result<Response, Refusal> {
     enabled(&st, &id)?;
-    if !claim.acknowledge_permanent_loss
-        || claim.operations.is_empty()
-        || claim.operations.len() > MAX_OPERATIONS
-    {
-        return Err(refusal(
-            StatusCode::BAD_REQUEST,
-            "invalid",
-            "permanent-loss acknowledgement and a bounded complete operation set are required",
-        ));
-    }
-    claim.expected_predecessor.validate()?;
     claim
         .operations
         .sort_by(|a, b| a.operation.cmp(&b.operation));
-    let mut ids = std::collections::HashSet::new();
-    if claim.operations.iter().any(|op| {
-        !op.valid() || (op.source != id && op.target != id) || !ids.insert(op.operation.as_str())
-    }) {
+    if !claim.valid_for(&id) {
         return Err(refusal(
             StatusCode::BAD_REQUEST,
             "invalid",
-            "operation identities must be valid, unique and include the lost host",
+            "permanent-loss acknowledgement, exact predecessor and complete unique move identities are required",
         ));
     }
     let _turn = st.peer_loss_turn.lock().await;
@@ -875,27 +828,13 @@ fn disposition(
     lost_host: &str,
     phase: HostPhase,
 ) -> Result<FleetPhase, Refusal> {
-    if identity.source == lost_host {
-        match phase {
-            HostPhase::TargetPublished => Ok(FleetPhase::Published),
-            HostPhase::TargetAbandoned | HostPhase::TargetAborted => Ok(FleetPhase::Lost),
-            _ => Err(refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "survivor_pending",
-                "target disposition is not durable",
-            )),
-        }
-    } else {
-        match phase {
-            HostPhase::SourceAborted => Ok(FleetPhase::Aborted),
-            HostPhase::SourceFenced | HostPhase::SourceRetired => Ok(FleetPhase::Lost),
-            _ => Err(refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "survivor_pending",
-                "source disposition is not durable",
-            )),
-        }
-    }
+    loss_disposition(identity, lost_host, phase).ok_or_else(|| {
+        refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "survivor_pending",
+            "survivor disposition is not durable",
+        )
+    })
 }
 
 fn pinned_request(
@@ -958,7 +897,7 @@ mod tests {
     fn durable_loss_intent_round_trips_the_exact_claim_and_results() {
         let claim = Claim {
             acknowledge_permanent_loss: true,
-            expected_predecessor: retirement::ExpectedPredecessor {
+            expected_predecessor: api::move_reader::HostLossPredecessor {
                 tls_fingerprint: String::new(),
                 enrollment_id: Some("en_1".into()),
             },
