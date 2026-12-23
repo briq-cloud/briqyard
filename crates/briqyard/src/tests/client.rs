@@ -4,6 +4,14 @@ use super::*;
 
 const ENROLLMENT_ID: &str = "00112233445566778899aabbccddeeff";
 
+struct TempOperationFile(std::path::PathBuf);
+
+impl Drop for TempOperationFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[tokio::test]
 async fn host_enrollment_uses_only_its_dedicated_routes() {
     let receipt =
@@ -172,6 +180,111 @@ async fn permanent_retirement_never_falls_back_to_the_ordinary_write() {
         assert_eq!(seen[0].method, "POST");
         assert_eq!(seen[0].path, "/v1/hosts/h1/retirement");
     }
+}
+
+#[tokio::test]
+async fn permanent_loss_sends_the_exact_claim_and_reads_a_valid_receipt() {
+    let operation = serde_json::json!({
+        "operation": "mv_1",
+        "machine": "m_1",
+        "namespace": "ns_1",
+        "stopped_version": 3,
+        "source": "h1",
+        "target": "h2",
+        "endpoints": ["ep_1"]
+    });
+    let receipt = serde_json::json!({
+        "host_id": "h1",
+        "retirement_id": "0123456789abcdef0123456789abcdef",
+        "operations": [operation],
+        "outcomes": [{
+            "survivor": {
+                "format": "v1",
+                "identity": operation,
+                "daemon": "daemon_1",
+                "phase": "target_published"
+            },
+            "fleet": {
+                "format": "v1",
+                "identity": operation,
+                "phase": "published"
+            }
+        }],
+        "member": false
+    });
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "briqyard-host-loss-{}-{nanos}.json",
+        std::process::id()
+    ));
+    let _file = TempOperationFile(path.clone());
+    std::fs::write(&path, serde_json::to_vec(&[operation.clone()]).unwrap()).unwrap();
+    let body = receipt.to_string();
+    let pin = "a".repeat(64);
+    let (url, stub) = stub(vec![
+        (StatusCode::OK, JSON.to_vec(), &body),
+        (StatusCode::OK, JSON.to_vec(), &body),
+    ])
+    .await;
+    let c = client(&url, Some("fixture-fleet-bearer"));
+    let path_text = path.to_str().unwrap();
+    let args = [
+        "host",
+        "declare-lost",
+        "h1",
+        "--operations",
+        path_text,
+        "--expected-tls-fingerprint",
+        &pin,
+        "--acknowledge-permanent-loss",
+    ];
+    run::run(&c, parse(&args).cmd).await.unwrap();
+    run::run(&c, parse(&["host", "loss-receipt", "h1"]).cmd)
+        .await
+        .unwrap();
+    let seen = stub.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(seen[0].path, "/v1/hosts/h1/declare-lost");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&seen[0].body).unwrap(),
+        serde_json::json!({
+            "acknowledge_permanent_loss": true,
+            "expected_predecessor": {"tls_fingerprint": "a".repeat(64)},
+            "operations": [operation]
+        })
+    );
+    assert_eq!(seen[1].method, "GET");
+    assert_eq!(seen[1].path, "/v1/hosts/h1/declare-lost");
+    drop(seen);
+}
+
+#[tokio::test]
+async fn permanent_loss_requires_ack_and_rejects_a_receipt_for_another_operation_set() {
+    let (url, stub) = stub(vec![(
+        StatusCode::OK,
+        JSON.to_vec(),
+        r#"{"host_id":"h1","retirement_id":"0123456789abcdef0123456789abcdef","operations":[],"outcomes":[],"member":false}"#,
+    )])
+    .await;
+    let c = client(&url, Some("fixture-fleet-bearer"));
+    let pin = "a".repeat(64);
+    let missing_ack = parse(&[
+        "host",
+        "declare-lost",
+        "h1",
+        "--operations",
+        "/does/not/matter.json",
+        "--expected-tls-fingerprint",
+        &pin,
+    ]);
+    assert!(run::run(&c, missing_ack.cmd).await.is_err());
+    let receipt = parse(&["host", "loss-receipt", "h1"]);
+    assert!(run::run(&c, receipt.cmd).await.is_err());
+    assert_eq!(stub.seen.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

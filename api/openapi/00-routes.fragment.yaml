@@ -1032,6 +1032,33 @@ paths:
         "404": { description: "no permanent retirement" }
         "409": { description: "still a member, permanent retirement is disabled, or the loaded configuration does not confirm the pair" }
         "503": { description: "the retirement has not yet been confirmed on disk" }
+  /v1/hosts/{id}/declare-lost:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: Read the committed permanent stopped-move participant-loss receipt (fleet only)
+      description: Requires the fleet API token and configured retirement floor. A pending loss claim is not a receipt. Responses are not cacheable.
+      responses:
+        "200": { description: the committed predecessor-bound loss receipt, headers: { Cache-Control: { schema: { type: string, enum: [no-store] } } }, content: { application/json: { schema: { $ref: "#/components/schemas/HostLossReceipt" } } } }
+        "401": { description: fleet API token required }
+        "404": { description: no permanent-loss receipt }
+        "409": { description: invalid stable host ID or permanent loss is disabled }
+        "503": { description: the claim or final receipt is not durably confirmed }
+    post:
+      summary: Declare permanent loss of a stopped-move participant (fleet only)
+      description: "Requires explicit irreversible acknowledgement, a complete exact operation/generation set and an expected predecessor identity. The fleet refuses a reachable or indeterminate lost host. It writes the pending claim before calling survivors. Missing or contradictory survivor receipts leave the claim pending. The same exact claim resumes; a different or overlapping claim conflicts. This is never an ordinary force-forget."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/HostLossClaim" }
+      responses:
+        "200": { description: the committed predecessor-bound loss receipt, headers: { Cache-Control: { schema: { type: string, enum: [no-store] } } }, content: { application/json: { schema: { $ref: "#/components/schemas/HostLossReceipt" } } } }
+        "400": { description: invalid host, acknowledgement, predecessor or exact operation set }
+        "401": { description: fleet API token required }
+        "404": { description: no registered lost host or committed receipt }
+        "409": { description: reachable or indeterminate host, changed operation set, conflicting claim, busy host, unrelated work, or contradictory evidence }
+        "500": { description: a durable registry write failed; reconcile with GET before retrying }
+        "503": { description: survivor unavailable or pending, or durable claim/receipt not confirmed }
   /v1/hosts/{id}/drain:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:

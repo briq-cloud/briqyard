@@ -62,6 +62,133 @@ pub struct SettlePeerLoss {
     pub fleet_phase: FleetPhase,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostLossPredecessor {
+    pub tls_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment_id: Option<String>,
+}
+
+impl HostLossPredecessor {
+    pub fn valid(&self) -> bool {
+        let pin_ok = if self.tls_fingerprint.is_empty() {
+            self.enrollment_id.is_some()
+        } else {
+            crate::tls::parse_fingerprint(&self.tls_fingerprint)
+                .is_ok_and(|pin| pin == self.tls_fingerprint)
+        };
+        pin_ok
+            && self
+                .enrollment_id
+                .as_deref()
+                .is_none_or(crate::valid_host_operation_id)
+    }
+}
+
+fn valid_operations(operations: &[MoveIdentity], host_id: &str) -> bool {
+    if !crate::valid_id(host_id) || operations.is_empty() || operations.len() > 4096 {
+        return false;
+    }
+    let mut machines = HashSet::new();
+    let mut endpoints = HashSet::new();
+    operations
+        .windows(2)
+        .all(|pair| pair[0].operation < pair[1].operation)
+        && operations.iter().all(|identity| {
+            identity.valid()
+                && (identity.source == host_id || identity.target == host_id)
+                && machines.insert(identity.machine.as_str())
+                && identity
+                    .endpoints
+                    .iter()
+                    .all(|endpoint| endpoints.insert(endpoint.as_str()))
+        })
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostLossClaim {
+    pub acknowledge_permanent_loss: bool,
+    pub expected_predecessor: HostLossPredecessor,
+    pub operations: Vec<MoveIdentity>,
+}
+
+impl HostLossClaim {
+    pub fn valid_for(&self, host_id: &str) -> bool {
+        self.acknowledge_permanent_loss
+            && self.expected_predecessor.valid()
+            && valid_operations(&self.operations, host_id)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostLossOutcome {
+    pub survivor: HostMove,
+    pub fleet: FleetMove,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostLossReceipt {
+    pub host_id: String,
+    pub retirement_id: String,
+    pub operations: Vec<MoveIdentity>,
+    pub outcomes: Vec<HostLossOutcome>,
+    pub member: bool,
+}
+
+impl HostLossReceipt {
+    pub fn valid(&self) -> bool {
+        crate::valid_id(&self.host_id)
+            && crate::valid_host_operation_id(&self.retirement_id)
+            && !self.member
+            && valid_operations(&self.operations, &self.host_id)
+            && self.outcomes.len() == self.operations.len()
+            && self
+                .operations
+                .iter()
+                .zip(&self.outcomes)
+                .all(|(identity, outcome)| {
+                    outcome.survivor.identity == *identity
+                        && outcome.fleet.identity == *identity
+                        && crate::valid_id(&outcome.survivor.daemon)
+                        && loss_disposition(identity, &self.host_id, outcome.survivor.phase)
+                            == Some(outcome.fleet.phase)
+                })
+    }
+
+    pub fn matches_claim(&self, host_id: &str, claim: &HostLossClaim) -> bool {
+        self.valid()
+            && self.host_id == host_id
+            && claim.valid_for(host_id)
+            && self.operations == claim.operations
+    }
+}
+
+fn loss_disposition(
+    identity: &MoveIdentity,
+    lost_host: &str,
+    phase: HostPhase,
+) -> Option<FleetPhase> {
+    if identity.source == lost_host {
+        match phase {
+            HostPhase::TargetPublished => Some(FleetPhase::Published),
+            HostPhase::TargetAbandoned | HostPhase::TargetAborted => Some(FleetPhase::Lost),
+            _ => None,
+        }
+    } else if identity.target == lost_host {
+        match phase {
+            HostPhase::SourceAborted => Some(FleetPhase::Aborted),
+            HostPhase::SourceFenced | HostPhase::SourceRetired => Some(FleetPhase::Lost),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Survivor {
     Source,
@@ -217,5 +344,74 @@ mod tests {
         assert!(HostPhase::TargetPublishing.protects_backing());
         assert!(HostPhase::TargetPublishing.hides_machine());
         assert!(!HostPhase::TargetPublished.hides_machine());
+    }
+
+    #[test]
+    fn permanent_loss_claim_requires_acknowledgement_and_the_canonical_exact_batch() {
+        let claim = HostLossClaim {
+            acknowledge_permanent_loss: true,
+            expected_predecessor: HostLossPredecessor {
+                tls_fingerprint: "a".repeat(64),
+                enrollment_id: None,
+            },
+            operations: vec![identity()],
+        };
+        assert!(claim.valid_for("h_1"));
+        assert!(claim.valid_for("h_2"));
+        assert!(!claim.valid_for("h_3"));
+
+        let mut unacknowledged = claim.clone();
+        unacknowledged.acknowledge_permanent_loss = false;
+        assert!(!unacknowledged.valid_for("h_1"));
+
+        let mut bad_predecessor = claim.clone();
+        bad_predecessor.expected_predecessor.tls_fingerprint = "A".repeat(64);
+        assert!(!bad_predecessor.valid_for("h_1"));
+
+        let mut duplicate_operation = claim.clone();
+        duplicate_operation.operations.push(identity());
+        assert!(!duplicate_operation.valid_for("h_1"));
+
+        let mut wrong_host = claim;
+        wrong_host.operations[0].source = "h_3".into();
+        assert!(!wrong_host.valid_for("h_1"));
+    }
+
+    #[test]
+    fn loss_receipt_matches_the_complete_claim_and_typed_survivor_evidence() {
+        let identity = identity();
+        let claim = HostLossClaim {
+            acknowledge_permanent_loss: true,
+            expected_predecessor: HostLossPredecessor {
+                tls_fingerprint: "a".repeat(64),
+                enrollment_id: None,
+            },
+            operations: vec![identity.clone()],
+        };
+        let receipt = HostLossReceipt {
+            host_id: "h_1".into(),
+            retirement_id: "0".repeat(32),
+            operations: vec![identity.clone()],
+            outcomes: vec![HostLossOutcome {
+                survivor: HostMove {
+                    format: Format::V1,
+                    identity: identity.clone(),
+                    daemon: "daemon_1".into(),
+                    phase: HostPhase::TargetPublished,
+                    cleanup_parent_guid: None,
+                },
+                fleet: FleetMove {
+                    format: Format::V1,
+                    identity,
+                    phase: FleetPhase::Published,
+                },
+            }],
+            member: false,
+        };
+        assert!(receipt.matches_claim("h_1", &claim));
+
+        let mut wrong = receipt;
+        wrong.operations[0].stopped_version += 1;
+        assert!(!wrong.matches_claim("h_1", &claim));
     }
 }

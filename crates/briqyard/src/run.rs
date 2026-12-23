@@ -1008,6 +1008,58 @@ pub(super) async fn run(c: &Client, cmd: Cmd) -> Result<()> {
                 );
                 print_json(&receipt);
             }
+            HostCmd::DeclareLost {
+                id,
+                operations,
+                expected_tls_fingerprint,
+                expected_enrollment_id,
+                acknowledge_permanent_loss,
+            } => {
+                anyhow::ensure!(
+                    acknowledge_permanent_loss,
+                    "declare-lost requires --acknowledge-permanent-loss"
+                );
+                anyhow::ensure!(api::valid_id(&id), "invalid stable host ID");
+                let bytes = std::fs::read(&operations).with_context(|| {
+                    format!("read operation identities from {}", operations.display())
+                })?;
+                let mut operations: Vec<api::move_reader::MoveIdentity> = serde_json::from_slice(
+                    &bytes,
+                )
+                .context("operation file must be a JSON array of full MoveIdentity records")?;
+                operations.sort_by(|a, b| a.operation.cmp(&b.operation));
+                let claim = api::move_reader::HostLossClaim {
+                    acknowledge_permanent_loss,
+                    expected_predecessor: api::move_reader::HostLossPredecessor {
+                        tls_fingerprint: expected_tls_fingerprint,
+                        enrollment_id: expected_enrollment_id,
+                    },
+                    operations,
+                };
+                anyhow::ensure!(
+                    claim.valid_for(&id),
+                    "invalid permanent-loss claim: expected canonical predecessor identity and a nonempty complete, unique set of full move identities involving {id}"
+                );
+                let receipt: api::move_reader::HostLossReceipt = c
+                    .call(POST, &format!("/v1/hosts/{id}/declare-lost"), Some(&claim))
+                    .await?;
+                anyhow::ensure!(
+                    receipt.matches_claim(&id, &claim),
+                    "response does not match the requested permanent-loss host and operation set; read the loss receipt before retrying"
+                );
+                print_json(&receipt);
+            }
+            HostCmd::LossReceipt { id } => {
+                anyhow::ensure!(api::valid_id(&id), "invalid stable host ID");
+                let receipt: api::move_reader::HostLossReceipt = c
+                    .call(GET, &format!("/v1/hosts/{id}/declare-lost"), NONE)
+                    .await?;
+                anyhow::ensure!(
+                    receipt.valid() && receipt.host_id == id,
+                    "response is not a committed permanent-loss receipt for host {id}"
+                );
+                print_json(&receipt);
+            }
             HostCmd::Rm { id, force } => {
                 let q = if force { "?force=true" } else { "" };
                 c.raw(DELETE, &format!("/v1/hosts/{id}{q}"), NONE).await?;
