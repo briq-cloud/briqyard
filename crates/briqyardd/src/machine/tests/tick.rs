@@ -186,6 +186,37 @@ async fn a_suspend_resumes_on_the_next_start() {
 }
 
 #[tokio::test]
+async fn a_resumed_guest_gets_the_wall_clock_and_a_booted_one_does_not() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let guest_calls = || -> Vec<String> {
+        let calls = h.host.calls();
+        calls
+            .into_iter()
+            .filter(|c| c.starts_with("wait_"))
+            .collect()
+    };
+    let m = h.m.create_made(h.request("web")).await.unwrap();
+    assert_eq!(guest_calls(), ["wait_ready 1000"]);
+    let resumed = || h.events_of(&m.id).pop().unwrap();
+    let grace = Duration::from_secs(1);
+    h.m.stop(&m.id, grace, true, None).await.unwrap();
+    h.host.calls();
+    h.m.start(&m.id, None).await.unwrap();
+    assert_eq!(guest_calls(), ["wait_ready 1001", "wait_awake 1001"]);
+    assert_eq!(resumed().data.unwrap()["clock_set"], true);
+    // An init older than the field still resumes; the event says its clock was left.
+    h.host.init_without_clock.store(true, Relaxed);
+    h.m.stop(&m.id, grace, true, None).await.unwrap();
+    let back = h.m.start(&m.id, None).await.unwrap();
+    assert_eq!(back.state, state::RUNNING);
+    let event = resumed();
+    assert_eq!(event.reason, "resumed");
+    assert_eq!(event.data.unwrap()["clock_set"], false);
+}
+
+#[tokio::test]
 async fn touches_are_written_once_by_the_tick() {
     let h = harness("10.64.0.0/22", 4096).await;
     let e = h.add("m_t", state::STOPPED, 256);

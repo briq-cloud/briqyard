@@ -150,6 +150,8 @@ fn kernel_command_line() {
     assert!(a.contains(&format!("init={}", image::INIT_PATH)), "{a}");
     // The kernel stamps its own lines, which is how the console tells them from the program's.
     assert!(a.contains(" printk.time=1 "), "{a}");
+    // The guest kernel has pressure stall information built in and off (ADR 0186).
+    assert!(a.contains(" psi=1 "), "{a}");
     assert!(a.contains(" rootfstype=ext4 rootflags=discard "), "{a}");
     assert!(a.ends_with(" pci=off"), "{a}");
     let b = boot_args(true, "loglevel=7");

@@ -117,7 +117,7 @@ impl CloneConfigure {
         if self.mac[0] & 3 != 2 || self.entropy == [0; 32] {
             return Err("clone requires local unicast MAC and host entropy");
         }
-        if !(1_735_689_600..=4_102_444_800).contains(&self.realtime_sec) {
+        if !super::wall_clock_supported(std::time::Duration::from_secs(self.realtime_sec)) {
             return Err("clone wall clock outside supported interval");
         }
         Ok(())

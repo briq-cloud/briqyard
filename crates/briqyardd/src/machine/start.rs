@@ -370,6 +370,7 @@ impl Manager {
         let _ = self.save(e);
         self.watch(e, &live);
 
+        let clock_set = std::sync::OnceLock::new();
         let ready = Box::pin(async {
             self.persist_launch_provenance(e, &live)?;
             if self.initial_memory_clone(&e.snapshot()) {
@@ -390,13 +391,13 @@ impl Manager {
                 )
                 .await
             } else {
-                self.inner
-                    .guest
-                    .wait_ready(
-                        &live.vsock,
-                        Duration::from_secs(cfg.boot_timeout_sec.max(10)),
-                    )
-                    .await
+                let timeout = Duration::from_secs(cfg.boot_timeout_sec.max(10));
+                if live.resumed {
+                    let pong = self.inner.guest.wait_awake(&live.vsock, timeout).await?;
+                    let _ = clock_set.set(pong.clock_set);
+                    return Ok(pong.version);
+                }
+                self.inner.guest.wait_ready(&live.vsock, timeout).await
             }
         });
         let mut exited = live.exited.clone();
@@ -470,7 +471,11 @@ impl Manager {
                 ),
                 false => Ev::normal(reason::STARTED, format!("running, pid {pid}")),
             };
-            Some(ev.data(json!({ "pid": pid })))
+            // A clone's first start has none: its activation sets the clock.
+            Some(ev.data(match clock_set.get() {
+                Some(set) => json!({ "pid": pid, "clock_set": set }),
+                None => json!({ "pid": pid }),
+            }))
         });
         if rec.template_birth.as_ref().is_none_or(|b| b.is_service()) {
             self.spawn_probes(e, &live, generation, asked);
@@ -701,9 +706,10 @@ pub(super) fn jail_uid(base: u32, subnet_index: u32, host_num: u8) -> u32 {
 /// and the kernel's ring buffer keeps everything (ADR 0093). An operator's `kernel_args` come
 /// last, so `loglevel=7` brings the messages back. `printk.time=1` puts the time since boot in
 /// front of each kernel line, so the console can tell them from the program's (ADR 0115).
+/// `psi=1` turns on `/proc/pressure`, which the guest kernel has built in and off (ADR 0186).
 pub(super) fn boot_args(pci: bool, extra: &str) -> String {
     let mut args = format!(
-        "console=ttyS0 quiet reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 rootflags=discard i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd random.trust_cpu=on printk.time=1 init={}",
+        "console=ttyS0 quiet reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 rootflags=discard i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd random.trust_cpu=on printk.time=1 psi=1 init={}",
         image::INIT_PATH
     );
     if !pci {

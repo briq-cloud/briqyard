@@ -195,11 +195,11 @@ pub(super) async fn configure(st: &State, request: Option<CloneConfigure>) -> Re
 pub(super) async fn activate(
     st: &Arc<State>,
     generation: &str,
-    realtime_sec: Option<u64>,
+    realtime: Option<Duration>,
 ) -> Response {
     let mut gate = st.clone_gate.lock().await;
     if let Gate::Sandbox(b) = &mut *gate {
-        return b.activate(st, generation, realtime_sec);
+        return b.activate(st, generation, realtime);
     }
     match &mut *gate {
         Gate::Configured {
@@ -211,8 +211,8 @@ pub(super) async fn activate(
         } if identity.generation == generation => {
             let first = !*active && !*activating;
             if first {
-                if let Some(seconds) = realtime_sec {
-                    if let Err(err) = clone_identity::set_clock(seconds) {
+                if let Some(now) = realtime {
+                    if let Err(err) = clone_identity::set_clock(now) {
                         return Response::error(format!("clone activation clock: {err:#}"));
                     }
                 }

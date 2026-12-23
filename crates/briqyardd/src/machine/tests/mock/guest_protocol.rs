@@ -289,6 +289,26 @@ impl guestc::Guest for Mock {
         Ok(self.init_version.lock().unwrap().clone())
     }
 
+    async fn ping_awake(&self, vsock: &Path, _: Duration) -> Result<guest::Response> {
+        let (pid, _, _) = self.proc_at(vsock)?;
+        self.record(format!("ping_awake {pid}"));
+        Ok(guest::Response {
+            clock_set: !self.init_without_clock.load(Relaxed),
+            ..self.ping(vsock).await?
+        })
+    }
+
+    async fn wait_awake(&self, vsock: &Path, timeout: Duration) -> Result<guest::Response> {
+        let version = self.wait_ready(vsock, timeout).await?;
+        let (pid, _, _) = self.proc_at(vsock)?;
+        self.record(format!("wait_awake {pid}"));
+        Ok(guest::Response {
+            version,
+            clock_set: !self.init_without_clock.load(Relaxed),
+            ..guest::Response::new("pong")
+        })
+    }
+
     async fn shutdown(&self, vsock: &Path, grace: Duration) -> Result<()> {
         let (pid, _, _) = self.proc_at(vsock)?;
         self.record(format!("shutdown {pid} {}s", grace.as_secs()));

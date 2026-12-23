@@ -24,11 +24,13 @@ mod assigned_run;
 pub use assigned_run::AssignedRunProof;
 mod clone;
 mod destination;
+mod wall_clock;
 pub use clone::{
     CloneConfigure, CloneHooks, CloneIdentity, CloneStatus, CLONE_HOOK_FAILED, INIT_READY_V1,
     PARK_QUIESCE_S, PARK_UNRECOVERABLE, SERVICE_PARK_OP, SERVICE_READY_V1,
 };
 pub use destination::{DestinationBind, DestinationFile, SANDBOX_READY_V1};
+pub use wall_clock::wall_clock_supported;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -190,6 +192,12 @@ pub struct Request {
     /// Fresh host wall time applied only before the first activation, never on replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clone_activation_realtime_sec: Option<u64>,
+    /// The host's wall clock as the request is sent, in nanoseconds since the epoch (ADR 0185).
+    /// With a `ping`, sent to a guest just resumed from a memory snapshot: the init sets its
+    /// clock to it, then answers. With a first activation: used instead of the whole seconds
+    /// above, which an init older than this field still reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime_ns: Option<u64>,
 }
 
 /// `Response::cause` of a file transfer the caller's path makes impossible: a missing or
@@ -220,6 +228,10 @@ pub struct Response {
     pub uptime: f64,
     #[serde(default)]
     pub main_pid: i32,
+    /// The `ping` carried a wall clock and the guest's was set to it. False from an init older
+    /// than the field, whose clock stays at the snapshot's time.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clock_set: bool,
     /// The init's guest version, in a `pong` (ADR 0027, 0101): a release at or after every gate
     /// the daemon checks, not the release it was built in. Empty from an init older than the field.
     #[serde(default, skip_serializing_if = "String::is_empty")]

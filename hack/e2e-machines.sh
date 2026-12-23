@@ -10,6 +10,8 @@ check "alpine running (${boot}s)" '[ "$state" = running ]'
 check "uname"        'briqyard machine exec "$A" -- uname -r | grep -q "^6\."'
 # ADR 0087. Meaningful on x86_64 only; no arm64 guest lists either flag, so it holds there too.
 check "no vmx or svm in the guest" 'briqyard machine exec "$A" -- sh -c "! grep -Ewq \"vmx|svm\" /proc/cpuinfo"'
+# ADR 0186. As a user without privileges: what a program has to be to read it.
+check "memory pressure is readable" 'briqyard machine exec "$A" -- su -s /bin/sh nobody -c "cat /proc/pressure/memory" | grep -q "^full avg10="'
 check "hostname"     '[ "$(briqyard machine exec "$A" -- hostname)" = alp ]'
 check "exit code"    'briqyard machine exec "$A" -- sh -c "exit 3"; [ $? = 3 ]'
 check "stdin"        '[ "$(echo hello | briqyard machine exec -i "$A" -- cat)" = hello ]'
@@ -250,7 +252,10 @@ briqyard machine set-disk-limits "$DK" --disk-bw 0 >/dev/null
 check "lifted at once: 32 MiB read in under 3 s" '[ "$(took if=/dev/vdc of=/dev/null count=32 iflag=direct)" -lt 3 ]'
 briqyard machine stop --suspend "$DK" >/dev/null
 briqyard machine set-disk-limits "$DK" --disk-bw 4 >/dev/null
+# Long enough asleep that a clock left at the snapshot's time is far outside the bound.
+sleep 5
 briqyard machine start "$DK" >/dev/null
+check "wall clock within 100 ms of the host's after 5 s asleep" '[ "$(clock_off_ms "$DK")" -le 100 ]'
 check "resumed with the limit set while it slept" '[ "$(briqyard events --machine "$DK" | awk "\$4 == \"resumed\"" | wc -l)" = 1 ] && [ "$(took if=/dev/zero of=/data/f count=32 oflag=direct)" -ge 5 ]'
 # Kept until the metrics section: Firecracker writes its metrics a line a minute.
 

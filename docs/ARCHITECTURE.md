@@ -399,10 +399,13 @@ A stop can keep a memory snapshot instead (`POST /machines/{id}/stop {"suspend":
 `suspend_on_sleep: true` for the sleeper): the machine is paused, Firecracker writes its memory
 and state into its jail (on the pool), and the next start loads them into a fresh Firecracker and
 resumes, in about a quarter of a second under nested virtualization, without a boot: processes,
-connections and uptime carry on. The snapshot is used once; if it cannot be loaded, or was taken
+connections and uptime carry on, and the init sets the wall clock to the host's before the machine
+counts as running (ADR 0185). The snapshot is used once; if it cannot be loaded, or was taken
 under another Firecracker or host kernel (the machine's `vmm_version`), or with another CPU template (the boot identity's `cpu_config`), the start is a cold boot.
 
 Every x86_64 cold boot sends Firecracker a CPU template that clears VMX and SVM from the guest's CPUID (ADR 0087): no guest runs a hypervisor.
+
+Every cold boot passes `psi=1`, so a program in the guest reads how long tasks wait for memory, CPU and disk in `/proc/pressure`, unless the host's `kernel_args` has `psi=0` (ADR 0186).
 
 A host can serve **runtime classes** (ADR 0088): named kernels in its configuration, one per `runtime_classes` entry. A machine names its class when it is created (`runtime_class`, absent: `default`, the host's `kernel`) and keeps it for life; a fork, a restore and a backup carry their source's. A class has a kernel, optionally a modules image (attached read-only as the last drive and mounted at `/lib/modules/<release>`), and `nested`. A `nested` class boots without the CPU template, so its machines see `/dev/kvm`; Firecracker saves no nested-virtualization state, so such a machine takes no memory snapshot: a stop that asks to suspend is a plain stop (`suspend: refused (runtime class nested)`), a memory snapshot or memory fork is 409 `bad_state`, and it is never a warm slot or a seed. The boot identity is per class. Each host lists its classes in its status and heartbeat; the fleet places a new namespace naming a class only on a host that serves it, refuses a namespace pinned to one that does not (400), and puts a `default` namespace on a host without `nested` when one has room.
 

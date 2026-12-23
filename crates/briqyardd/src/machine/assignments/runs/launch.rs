@@ -99,9 +99,14 @@ impl Manager {
         let mut first_proof = None;
         let pong = loop {
             self.verify_run_process(&current, &live)?;
-            let pong = match tokio::time::timeout_at(deadline, self.inner.guest.ping(&live.vsock))
-                .await?
-            {
+            let guest = &self.inner.guest;
+            let answer = if live.resumed && first_proof.is_none() {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                guest.ping_awake(&live.vsock, left).await
+            } else {
+                tokio::time::timeout_at(deadline, guest.ping(&live.vsock)).await?
+            };
+            let pong = match answer {
                 Ok(pong) => pong,
                 Err(error)
                     if first_proof.is_none()
@@ -148,7 +153,12 @@ impl Manager {
                 if assigned_lineage.is_some() {
                     current.observed_guest = pong.assigned_run
                 } else {
-                    current.observed_checkpoint = Some(pong)
+                    // Not a proof, and left out: a daemon older than the field would drop it
+                    // and find another digest for this record.
+                    current.observed_checkpoint = Some(guest::Response {
+                        clock_set: false,
+                        ..pong
+                    })
                 }
             }
         }
