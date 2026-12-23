@@ -229,10 +229,11 @@ impl Manager {
         executable: &Path,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
-        if !MoveReaders::load(&self.inner.store, &self.inner.host_id)?
-            .records
-            .is_empty()
-        {
+        let armed = crate::assignment_compatibility::stopped_move_floor_present(
+            &self.inner.cfg.state_dir(),
+        )?;
+        let has_custody = MoveReaders::load(&self.inner.store, &self.inner.host_id)?.has_custody();
+        if armed || has_custody {
             crate::assignment_compatibility::require_stopped_move_reader(executable, deadline)
                 .await?;
         }
@@ -479,6 +480,23 @@ mod tests {
             .check_stopped_move_candidate(&exe, deadline())
             .await
             .is_ok());
+        let floor =
+            h.m.inner
+                .cfg
+                .state_dir()
+                .join("meta/required-stopped-move-reader");
+        std::fs::create_dir_all(floor.parent().unwrap()).unwrap();
+        std::fs::write(
+            &floor,
+            format!("{}\n", briqyard_api::move_reader::ROLLBACK_CAPABILITY),
+        )
+        .unwrap();
+        assert!(h
+            .m
+            .check_stopped_move_candidate(&exe, deadline())
+            .await
+            .is_err());
+        std::fs::remove_file(&floor).unwrap();
         persist(
             &h.m.inner.store,
             &custody(HostPhase::SourceRetired, &record()),
@@ -493,6 +511,19 @@ mod tests {
             format!(
                 "#!/bin/sh\n[ \"$1\" = stopped-move-capabilities ] && printf '%s\\n' '{}'\n",
                 briqyard_api::move_reader::CAPABILITY
+            ),
+        )
+        .unwrap();
+        assert!(h
+            .m
+            .check_stopped_move_candidate(&exe, deadline())
+            .await
+            .is_err());
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = stopped-move-rollback-capability ] && printf '%s\\n' '{}'\n",
+                briqyard_api::move_reader::ROLLBACK_CAPABILITY
             ),
         )
         .unwrap();

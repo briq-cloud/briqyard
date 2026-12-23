@@ -282,6 +282,7 @@ impl Manager {
 
     // Shared by new and the fake-host startup tests; keep all durable backing recovery here.
     pub(super) async fn load_backing_at_start(&self) -> Result<()> {
+        crate::assignment_compatibility::stopped_move_floor_present(&self.inner.cfg.state_dir())?;
         let phase = std::time::Instant::now();
         self.load()?;
         startup_phase("load", phase);

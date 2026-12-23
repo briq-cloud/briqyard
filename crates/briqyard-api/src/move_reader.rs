@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::num::NonZeroU64;
 
 pub const CAPABILITY: &str = "fenced-move-reader-v1";
+pub const ROLLBACK_CAPABILITY: &str = "stopped-move-rollback-v1";
 pub const SETTLE_PEER_LOSS_PATH: &str = "/internal/stopped-moves/v1/settle-peer-loss";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

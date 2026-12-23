@@ -1339,8 +1339,33 @@ PYKERNEL
 # Kept standalone: this gate must also protect stopped daemons and custom data_dir.
 runtime_assignment_compatible() {
   python3 - "$@" <<'PYASSIGNMENT'
-import json, os, pathlib, selectors, subprocess, sys, time
+import json, os, pathlib, selectors, stat, subprocess, sys, time
 import yaml
+
+MOVE_ROLLBACK = b"stopped-move-rollback-v1\n"
+
+def stopped_move_floor(root):
+    marker = root / "meta/required-stopped-move-reader"
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        armed = False
+    else:
+        if not stat.S_ISREG(info.st_mode) or info.st_size != len(MOVE_ROLLBACK):
+            raise ValueError("invalid stopped move reader floor")
+        with marker.open("rb") as source:
+            if source.read(len(MOVE_ROLLBACK) + 1) != MOVE_ROLLBACK:
+                raise ValueError("invalid stopped move reader floor")
+        armed = True
+    records = root / "stopped-moves"
+    try:
+        info = records.lstat()
+    except FileNotFoundError:
+        return armed
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("invalid stopped move journal directory")
+    with os.scandir(records) as entries:
+        return next(entries, None) is not None or armed
 
 def required(config):
     path = pathlib.Path(config)
@@ -1349,7 +1374,7 @@ def required(config):
     except FileNotFoundError:
         if path.is_symlink():
             raise ValueError("dangling configuration")
-        return False
+        return 0, False
     value = yaml.safe_load(source)
     if not isinstance(value, dict):
         raise ValueError("invalid configuration mapping")
@@ -1431,7 +1456,7 @@ def required(config):
                     raise ValueError("invalid warm slot")
                 if isinstance(warm, dict) and warm.get("claimed") is not None:
                     needed = max(needed, 1)
-    return needed
+    return needed, stopped_move_floor(root)
 
 def probe(binary, command, *expected):
     child = subprocess.Popen([binary, command], stdin=subprocess.DEVNULL,
@@ -1452,7 +1477,7 @@ def probe(binary, command, *expected):
             if len(output) >= 128:
                 raise ValueError("assignment capability output too long")
         if output not in expected or child.wait(timeout=max(.001, deadline - time.monotonic())) != 0:
-            raise ValueError("candidate lacks destination assignment support")
+            raise ValueError("candidate lacks a required runtime protocol")
     finally:
         if child.poll() is None:
             child.kill()
@@ -1469,6 +1494,8 @@ try:
     probe(sys.argv[1], "assigned-run-lifecycle-capabilities", b"assigned-run-lifecycle-v1\n")
     probe(sys.argv[1], "assigned-update-capabilities", b"assigned-update-v3\n")
     probe(sys.argv[1], "scoped-execution-capabilities", b"scoped-execution-v2\n")
+    if any(move_floor for _, move_floor in states):
+        probe(sys.argv[1], "stopped-move-rollback-capability", MOVE_ROLLBACK)
     # ADR 0193: a journal with a live log outlives the runtime that wrote it, so nothing that
     # cannot read one is installed, whatever is installed now. A writer says a second line.
     # The authority opens its journal with the fleet binary put beside this daemon.

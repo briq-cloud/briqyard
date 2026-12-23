@@ -76,6 +76,8 @@ enum Cmd {
     PolicyForkCapabilities,
     /// Print stopped-move journal reader support without opening host state.
     StoppedMoveCapabilities,
+    /// Print stopped-move rollback support without opening host state.
+    StoppedMoveRollbackCapability,
 }
 
 fn main() {
@@ -183,6 +185,10 @@ async fn run(args: Args) -> Result<()> {
     }
     if matches!(args.cmd, Some(Cmd::StoppedMoveCapabilities)) {
         println!("{}", briqyard_api::move_reader::CAPABILITY);
+        return Ok(());
+    }
+    if matches!(args.cmd, Some(Cmd::StoppedMoveRollbackCapability)) {
+        println!("{}", briqyard_api::move_reader::ROLLBACK_CAPABILITY);
         return Ok(());
     }
     // Capture before an installer replaces this path; /proc/self/exe later names old bytes.

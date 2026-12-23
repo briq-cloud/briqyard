@@ -399,15 +399,40 @@ pub(crate) async fn require_stopped_move_reader(
     executable: &Path,
     deadline: tokio::time::Instant,
 ) -> Result<()> {
-    let expected = format!("{}\n", briqyard_api::move_reader::CAPABILITY);
+    let expected = format!("{}\n", briqyard_api::move_reader::ROLLBACK_CAPABILITY);
     probe(
         executable,
-        "stopped-move-capabilities",
+        "stopped-move-rollback-capability",
         expected.as_bytes(),
         deadline,
     )
     .await
-    .map_err(|_| anyhow::anyhow!("replacement cannot read stopped move custody"))
+    .map_err(|_| anyhow::anyhow!("replacement cannot settle stopped move custody"))
+}
+
+pub(crate) fn stopped_move_floor_present(root: &Path) -> Result<bool> {
+    use std::io::Read;
+
+    let path = root.join("meta/required-stopped-move-reader");
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("inspect stopped move reader floor"),
+    };
+    let expected = format!("{}\n", briqyard_api::move_reader::ROLLBACK_CAPABILITY);
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() == expected.len() as u64,
+        "invalid stopped move reader floor"
+    );
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)?
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes == expected.as_bytes(),
+        "invalid stopped move reader floor"
+    );
+    Ok(true)
 }
 
 #[cfg(test)]
