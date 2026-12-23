@@ -191,5 +191,6 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0181: A host's refusal settles its seed route](0181-refused-seed-routes-are-settled.md)
 - [0182: A machine's TAP is made for the uid its Firecracker runs as](0182-taps-are-made-for-the-jailed-uid.md)
 - [0183: Firecracker 1.19: the checked series on the threaded block device, `block_queues`](0183-firecracker-1-19.md)
+- [0184: Hosts a new namespace takes after the others](0184-second-choice-hosts.md)
 - [0185: A resumed guest gets the host's wall clock before it is served](0185-wall-clock-after-a-resume.md)
 - [0186: Guests have pressure stall information](0186-guest-pressure-stall-information.md)

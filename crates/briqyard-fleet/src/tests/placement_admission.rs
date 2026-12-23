@@ -1224,3 +1224,25 @@ async fn invalid_bodies_are_400_and_store_nothing() {
     }
     assert_eq!(snapshot(&f), before);
 }
+
+/// `placement.second_choice_hosts` reaches both paths: an admission and a plain create's
+/// placement take the other host of the region while it can, then the second choice (ADR 0184).
+#[tokio::test]
+async fn a_second_choice_host_is_taken_after_the_others() {
+    let mut c = cfg();
+    c.placement.second_choice_hosts = vec!["h1".into()];
+    let f = fleet(c);
+    put_host(&f, "h1", "bhs", 10_000, 0);
+    put_host(&f, "h2", "bhs", 10_000, 6_000);
+    let place = |namespace: &str| {
+        let mut reg = f.st.reg.lock().unwrap();
+        reg.place(namespace, "bhs", 256, 0, 1000, &f.st.policy)
+    };
+    let (s, d) = admit(&f, "ns-1", "req_1", both(&["bhs"])).await;
+    assert_eq!((s, d["host"].as_str()), (StatusCode::OK, Some("h2")), "{d}");
+    assert_eq!(place("ns-2").as_deref(), Some("h2"));
+    fill(&f, "h2");
+    let (s, d) = admit(&f, "ns-3", "req_3", both(&["bhs"])).await;
+    assert_eq!((s, d["host"].as_str()), (StatusCode::OK, Some("h1")), "{d}");
+    assert_eq!(place("ns-4").as_deref(), Some("h1"));
+}

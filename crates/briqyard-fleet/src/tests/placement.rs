@@ -108,6 +108,28 @@ async fn a_burst_of_creates_is_spread_by_what_each_one_reserved() {
     assert_eq!(used, [30_000, 40_000, 40_000]);
 }
 
+/// A plain create reads `placement.second_choice_hosts` too (ADR 0184): both hosts are empty, and
+/// `d1` wins the tie by its id unless it is listed.
+#[tokio::test]
+async fn a_create_takes_a_second_choice_host_after_the_others() {
+    for (listed, host) in [(vec![], "d1"), (vec!["d1".to_string()], "d2")] {
+        let (f, _ds) = fleet_in_regions_with(&["fsn"; 2], |c| {
+            c.placement.second_choice_hosts = listed;
+        })
+        .await;
+        let (s, headers, body) = call(
+            &f.st,
+            "POST",
+            "/v1/machines",
+            "api",
+            Some(create_body("t1", "web", 512)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+        assert_eq!(headers["x-briqyard-host"], host);
+    }
+}
+
 /// ADR 0044: what a create held is given back when the host does not make it, and what a
 /// destroy freed is room at once, not at the host's next heartbeat.
 #[tokio::test]

@@ -255,11 +255,13 @@ impl HostRec {
     }
 
     /// Which of two hosts a new namespace prefers once the other keys tie (ADR
-    /// 0132, 0133, 0169): `Greater` is the host to pick. The host that is not suspect, then the one
-    /// that is not avoided, then the lower share of memory
+    /// 0132, 0133, 0169, 0184): `Greater` is the host to pick. The host that is not suspect, then
+    /// the one that is not avoided, then the one not in `second_choice`
+    /// (`placement.second_choice_hosts`), then the lower share of memory
     /// used, compared exactly by cross-multiplication (holds are in `used`), then the more free
     /// memory, then the lower id. A host without memory capacity counts as full.
-    pub fn load_order(&self, other: &HostRec) -> std::cmp::Ordering {
+    pub fn load_order(&self, other: &HostRec, second_choice: &[String]) -> std::cmp::Ordering {
+        let preferred = |h: &HostRec| !second_choice.contains(&h.id);
         let share = |h: &HostRec| match h.capacity.memory_mb {
             0 => (1u64, 1u64),
             cap => (u64::from(h.used.memory_mb), u64::from(cap)),
@@ -269,6 +271,7 @@ impl HostRec {
         (!self.suspect)
             .cmp(&!other.suspect)
             .then_with(|| (!self.avoided()).cmp(&!other.avoided()))
+            .then_with(|| preferred(self).cmp(&preferred(other)))
             .then_with(|| {
                 (u128::from(used_b) * u128::from(cap_a))
                     .cmp(&(u128::from(used_a) * u128::from(cap_b)))
@@ -514,6 +517,8 @@ pub struct Policy {
     pub runtime_class: String,
     /// A host above this share of its memory takes no new namespace.
     pub fill_ceiling: f64,
+    /// Hosts a new namespace takes after the others (ADR 0184).
+    pub second_choice_hosts: Vec<String>,
     /// A host silent for this long is down.
     pub down_after: Duration,
     /// How long a placement admission holds capacity for a requirement not dispatched yet (ADR
@@ -535,6 +540,7 @@ impl Default for Policy {
             named_memory_profile: "init-ready-v1".into(),
             runtime_class: String::new(),
             fill_ceiling: 0.85,
+            second_choice_hosts: Vec::new(),
             down_after: Duration::seconds(60),
             admission_hold: Duration::minutes(4),
             spill_waves: 2,
@@ -979,12 +985,14 @@ impl Registry {
                                 .is_some_and(|need| h.has_room(need, need_disk_mb, need_cpu_millis))
                     })
                     // A default machine goes where nothing runs a hypervisor of its own when
-                    // such a host has room (ADR 0088); then the lowest share of memory used
-                    // (ADR 0132).
+                    // such a host has room (ADR 0088); then a host that is not a second choice
+                    // (ADR 0184); then the lowest share of memory used (ADR 0132).
                     .max_by(|a, b| {
                         let default = api::class_name(&policy.runtime_class) == api::DEFAULT_CLASS;
                         let key = |h: &HostRec| (!h.suspect, !(default && h.serves_nested()));
-                        key(a).cmp(&key(b)).then_with(|| a.load_order(b))
+                        key(a)
+                            .cmp(&key(b))
+                            .then_with(|| a.load_order(b, &policy.second_choice_hosts))
                     })?;
                 let id = best.id.clone();
                 self.namespaces.insert(namespace.to_string(), id.clone());

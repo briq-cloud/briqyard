@@ -531,6 +531,11 @@ async fn run(args: Args) -> Result<()> {
             .with_context(|| format!("mode of {}", cfg.state_dir.display()))?;
     }
     let reg = load_registry(&cfg, &state_path)?;
+    for id in &cfg.placement.second_choice_hosts {
+        if !reg.hosts.contains_key(id) {
+            tracing::warn!(host = id, "placement.second_choice_hosts names a host the registry does not have: no effect until it joins");
+        }
+    }
     let policy = Policy {
         require_egress_siblings: false,
         require_named_memory: false,
@@ -538,6 +543,7 @@ async fn run(args: Args) -> Result<()> {
         named_memory_profile: "init-ready-v1".into(),
         runtime_class: String::new(),
         fill_ceiling: cfg.placement.fill_ceiling,
+        second_choice_hosts: cfg.placement.second_choice_hosts.clone(),
         down_after: Duration::seconds(cfg.placement.down_after_sec as i64),
         admission_hold: Duration::seconds(cfg.placement.admission_hold_sec as i64),
         spill_waves: cfg.placement.spill_waves,
