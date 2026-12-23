@@ -38,6 +38,10 @@ pub(super) async fn list_machines(State(st): S, headers: HeaderMap, uri: Uri) ->
     let namespace = query_namespace(&uri);
     let hosts: Vec<HostRec> = {
         let reg = st.reg.lock().unwrap();
+        match crate::move_fence::listing(&reg, namespace.as_deref(), partial) {
+            Ok(held) => unanswered = held,
+            Err(refused) => return refused.into_response(),
+        }
         match namespace.as_deref().and_then(|t| reg.host_of_namespace(t)) {
             Some(h) => vec![h.clone()],
             None => reg
@@ -79,7 +83,11 @@ pub(super) async fn list_machines(State(st): S, headers: HeaderMap, uri: Uri) ->
             Ok(ms) => {
                 let mut reg = st.reg.lock().unwrap();
                 for mut m in ms {
-                    if reg.vacated_value(&h.id, &m) {
+                    let (namespace, id) = (
+                        m["namespace"].as_str().unwrap_or(""),
+                        m["id"].as_str().unwrap_or(""),
+                    );
+                    if reg.vacated_value(&h.id, &m) || reg.hidden_report(&h.id, namespace, id) {
                         continue;
                     }
                     if let Some(id) = m["id"].as_str() {
@@ -89,7 +97,11 @@ pub(super) async fn list_machines(State(st): S, headers: HeaderMap, uri: Uri) ->
                     all.push(m);
                 }
             }
-            Err(_) if partial => unanswered.push(h.id.clone()),
+            Err(_) if partial => {
+                if !unanswered.contains(&h.id) {
+                    unanswered.push(h.id.clone())
+                }
+            }
             Err(e) => return unreadable(&h, e),
         }
     }
@@ -115,12 +127,14 @@ pub(super) async fn list_machines(State(st): S, headers: HeaderMap, uri: Uri) ->
 }
 
 /// Every host a listing asks, but those a namespace-scoped listing may not ask about it.
-fn listed_for(st: &AppState, namespace: Option<&str>) -> Vec<HostRec> {
+fn listed_for(st: &AppState, namespace: Option<&str>) -> Result<Vec<HostRec>, Refusal> {
     let reg = st.reg.lock().unwrap();
-    reg.listed()
+    crate::move_fence::listing(&reg, namespace, false)?;
+    Ok(reg
+        .listed()
         .into_iter()
         .filter(|h| !reg.left_out(&h.id, namespace))
-        .collect()
+        .collect())
 }
 
 /// A status that says the host is unwell or misconfigured, not that the request is wrong:
@@ -145,7 +159,13 @@ pub(super) fn unreadable(h: &HostRec, e: serde_json::Error) -> Response {
 
 /// Lists endpoints, never partially, like machines; each one is indexed to its host.
 pub(super) async fn list_endpoints(State(st): S, headers: HeaderMap) -> Response {
-    let hosts = st.reg.lock().unwrap().listed();
+    let hosts = {
+        let reg = st.reg.lock().unwrap();
+        if let Err(refused) = crate::move_fence::listing(&reg, None, false) {
+            return refused.into_response();
+        }
+        reg.listed()
+    };
     let mut all: Vec<api::Endpoint> = Vec::new();
     for h in hosts {
         let resp = forward(
@@ -165,7 +185,9 @@ pub(super) async fn list_endpoints(State(st): S, headers: HeaderMap) -> Response
             Ok(eps) => {
                 let reg = &mut *st.reg.lock().unwrap();
                 for e in eps {
-                    if !reg.vacated_machine_on(&h.id, &e.machine_id) {
+                    if !reg.vacated_machine_on(&h.id, &e.machine_id)
+                        && !reg.hidden_endpoint(&h.id, &e.id, &e.machine_id)
+                    {
                         reg.endpoints.insert(e.id.clone(), h.id.clone());
                         all.push(e);
                     }
@@ -182,7 +204,10 @@ pub(super) async fn list_endpoints(State(st): S, headers: HeaderMap) -> Response
 /// backups of the machines destroyed there (ADR 0045).
 pub(super) async fn all_backups(State(st): S, headers: HeaderMap, uri: Uri) -> Response {
     let namespace = query_namespace(&uri);
-    let hosts = listed_for(&st, namespace.as_deref());
+    let hosts = match listed_for(&st, namespace.as_deref()) {
+        Ok(hosts) => hosts,
+        Err(refused) => return refused.into_response(),
+    };
     let path = match uri.query() {
         Some(q) => format!("/v1/backups?{q}"),
         None => "/v1/backups".into(),
@@ -199,7 +224,7 @@ pub(super) async fn all_backups(State(st): S, headers: HeaderMap, uri: Uri) -> R
                 let reg = st.reg.lock().unwrap();
                 all.extend(
                     bs.into_iter()
-                        .filter(|b| !reg.vacated_item(&h.id, &b.namespace, &b.machine_id)),
+                        .filter(|b| !reg.withheld(&h.id, &b.namespace, &b.machine_id)),
                 )
             }
             Err(e) => return unreadable(&h, e),
@@ -212,7 +237,10 @@ pub(super) async fn all_backups(State(st): S, headers: HeaderMap, uri: Uri) -> R
 /// Every listed host is asked, the query as it came (the hosts check it), and
 /// each bucket says which host measured it.
 pub(super) async fn usage(State(st): S, headers: HeaderMap, uri: Uri) -> Response {
-    let hosts = listed_for(&st, query_namespace(&uri).as_deref());
+    let hosts = match listed_for(&st, query_namespace(&uri).as_deref()) {
+        Ok(hosts) => hosts,
+        Err(refused) => return refused.into_response(),
+    };
     let path = match uri.query() {
         Some(q) => format!("/v1/usage?{q}"),
         None => "/v1/usage".into(),
@@ -229,7 +257,7 @@ pub(super) async fn usage(State(st): S, headers: HeaderMap, uri: Uri) -> Respons
                 let reg = st.reg.lock().unwrap();
                 all.extend(
                     bs.into_iter()
-                        .filter(|b| !reg.vacated_item(&h.id, &b.namespace, &b.machine_id))
+                        .filter(|b| !reg.withheld(&h.id, &b.namespace, &b.machine_id))
                         .map(|b| api::UsageBucket {
                             host: h.id.clone(),
                             ..b
@@ -248,6 +276,9 @@ pub(super) async fn top(State(st): S, headers: HeaderMap, uri: Uri) -> Response 
     let namespace = query_namespace(&uri);
     let hosts: Vec<HostRec> = {
         let reg = st.reg.lock().unwrap();
+        if let Err(refused) = crate::move_fence::listing(&reg, namespace.as_deref(), false) {
+            return refused.into_response();
+        }
         match namespace.as_deref().and_then(|t| reg.host_of_namespace(t)) {
             Some(h) => vec![h.clone()],
             None => reg
@@ -273,7 +304,7 @@ pub(super) async fn top(State(st): S, headers: HeaderMap, uri: Uri) -> Response 
                 let reg = st.reg.lock().unwrap();
                 all.extend(
                     ms.into_iter()
-                        .filter(|m| !reg.vacated_item(&h.id, &m.namespace, &m.machine_id))
+                        .filter(|m| !reg.withheld(&h.id, &m.namespace, &m.machine_id))
                         .map(|m| api::TopMachine {
                             host: h.id.clone(),
                             ..m
@@ -325,7 +356,7 @@ pub(super) async fn egress_signals(
                 resp,
                 |reg, host, mut page: api::EgressSignals| {
                     page.raised
-                        .retain(|s| !reg.vacated_item(host, &s.namespace, &s.machine_id));
+                        .retain(|s| !reg.withheld(host, &s.namespace, &s.machine_id));
                     page
                 },
             )
@@ -388,13 +419,13 @@ pub(super) async fn events(
         (None, Some(t), _) => st.reg.lock().unwrap().host_of_namespace(t).cloned().ok_or_else(|| {
             err(StatusCode::NOT_FOUND, "not_found", format!("namespace {t} not found"))
         }),
-        (None, None, Some(m)) => locate(&st, Indexed::Machine, m).await.ok_or_else(|| {
+        (None, None, Some(m)) => locate(&st, Indexed::Machine, m).await.and_then(|found| found.ok_or_else(|| {
             err(
                 StatusCode::NOT_FOUND,
                 "not_found",
                 format!("machine {m} not found: a destroyed machine's events are read with its namespace, ?namespace=…&machine={m}"),
             )
-        }),
+        })),
         (None, None, None) if q.watch => Err(err(
             StatusCode::BAD_REQUEST,
             "invalid",
@@ -427,7 +458,7 @@ pub(super) async fn events(
             let resp = forward(&st, &h, Method::GET, &path, &headers, Bytes::new()).await;
             without_vacated(&st, &h.id, resp, |reg, host, mut page: api::EventsPage| {
                 page.events
-                    .retain(|e| !reg.vacated_item(host, &e.namespace, &e.machine_id));
+                    .retain(|e| !reg.withheld(host, &e.namespace, &e.machine_id));
                 page
             })
             .await
@@ -505,7 +536,10 @@ pub(super) async fn events_of_every_host(
         .filter(|kv| !kv.is_empty() && !kv.starts_with("since="))
         .map(|kv| format!("&{kv}"))
         .collect();
-    let hosts = listed_for(st, q.namespace.as_deref());
+    let hosts = match listed_for(st, q.namespace.as_deref()) {
+        Ok(hosts) => hosts,
+        Err(refused) => return refused.into_response(),
+    };
     let mut all: Vec<api::Event> = Vec::new();
     let mut next = std::collections::BTreeMap::new();
     let mut logs = std::collections::BTreeMap::new();
@@ -530,7 +564,7 @@ pub(super) async fn events_of_every_host(
                 all.extend(
                     page.events
                         .into_iter()
-                        .filter(|e| !reg.vacated_item(&h.id, &e.namespace, &e.machine_id))
+                        .filter(|e| !reg.withheld(&h.id, &e.namespace, &e.machine_id))
                         .map(|e| api::Event {
                             host: h.id.clone(),
                             ..e
@@ -565,7 +599,10 @@ pub(super) async fn events_of_every_host(
 
 /// Every host's lineages. Missing a host fails the listing rather than silently losing a cache.
 pub(super) async fn list_lineages(State(st): S, headers: HeaderMap, uri: Uri) -> Response {
-    let hosts = st.reg.lock().unwrap().listed();
+    let hosts = match listed_for(&st, None) {
+        Ok(hosts) => hosts,
+        Err(refused) => return refused.into_response(),
+    };
     let path = match uri.query() {
         Some(query) => format!("/v1/lineages?{query}"),
         None => "/v1/lineages".into(),
@@ -583,7 +620,7 @@ pub(super) async fn list_lineages(State(st): S, headers: HeaderMap, uri: Uri) ->
                 all.extend(
                     lineages
                         .into_iter()
-                        .filter(|lineage| !reg.vacated_on(&lineage.team, &host.id))
+                        .filter(|lineage| !reg.withheld(&host.id, &lineage.team, ""))
                         .map(|lineage| api::Lineage {
                             host: host.id.clone(),
                             ..lineage

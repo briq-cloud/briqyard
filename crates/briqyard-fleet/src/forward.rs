@@ -608,7 +608,7 @@ pub(super) async fn exec_session(
             )
         })?;
     let host = locate(&st, Indexed::Machine, &id)
-        .await
+        .await?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "machine not found"))?;
     if let Some(refused) = down(&host) {
         return Ok(refused);
@@ -768,7 +768,7 @@ pub(super) async fn file_stream(
 ) -> Result<Response, Refusal> {
     use briqyard_api::files as wire;
     let host = locate(&st, Indexed::Machine, &id)
-        .await
+        .await?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "machine not found"))?;
     if let Some(refused) = down(&host) {
         return Ok(refused);

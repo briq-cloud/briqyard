@@ -108,7 +108,7 @@ pub(super) async fn put_warm_pool(
         .map_err(|e| err(StatusCode::BAD_REQUEST, "invalid", e.to_string()))?;
     let host = host(&st, &namespace, true)?;
     let source = locate(&st, Indexed::Machine, &request.source_machine)
-        .await
+        .await?
         .ok_or_else(|| {
             err(
                 StatusCode::NOT_FOUND,

@@ -28,6 +28,7 @@ mod join;
 mod journal;
 mod lists;
 mod locate;
+mod move_fence;
 mod moves;
 mod namespaces;
 mod observation;
@@ -110,6 +111,9 @@ enum Cmd {
     },
     /// Print the journal log format this build reads; an older build does not know the command.
     ExecutionJournalCapabilities,
+    /// Print the stopped-move reader capability this build has; an older build does not know the
+    /// command.
+    StoppedMoveReaderCapability,
     /// Serve only the scoped authority listener, using a separate strict configuration.
     Authority {
         #[command(subcommand)]
@@ -421,7 +425,11 @@ fn main() {
     if authority_projection(&args).is_some()
         || matches!(
             args.cmd,
-            Some(Cmd::Journal { .. } | Cmd::ExecutionJournalCapabilities)
+            Some(
+                Cmd::Journal { .. }
+                    | Cmd::ExecutionJournalCapabilities
+                    | Cmd::StoppedMoveReaderCapability
+            )
         )
     {
         diagnostics.with_writer(std::io::stderr).init();
@@ -493,6 +501,10 @@ async fn run(args: Args) -> Result<()> {
         );
         return Ok(());
     }
+    if matches!(args.cmd, Some(Cmd::StoppedMoveReaderCapability)) {
+        println!("{}", api::move_reader::CAPABILITY);
+        return Ok(());
+    }
     if let Some(Cmd::Journal { command }) = &args.cmd {
         return journal::run(command);
     }
@@ -522,7 +534,11 @@ async fn run(args: Args) -> Result<()> {
         Some(Cmd::Authority { .. }) => {
             unreachable!("authority dispatched before fleet configuration")
         }
-        Some(Cmd::Journal { .. } | Cmd::ExecutionJournalCapabilities) => {
+        Some(
+            Cmd::Journal { .. }
+            | Cmd::ExecutionJournalCapabilities
+            | Cmd::StoppedMoveReaderCapability,
+        ) => {
             unreachable!("journal commands dispatched before fleet configuration")
         }
         None => {}
@@ -964,6 +980,10 @@ fn app(state: Arc<AppState>) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             vacate::gone,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            move_fence::gate,
         ))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)

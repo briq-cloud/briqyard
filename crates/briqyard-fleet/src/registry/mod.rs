@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 mod admission_holds;
+mod fence;
 mod shared;
 mod tokens;
 mod vacate;
+pub use fence::*;
 pub use shared::*;
 pub use tokens::*;
 
@@ -591,6 +593,10 @@ pub struct Registry {
     /// namespace → the host it was vacated from and may not be placed on again (ADR 0173).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub vacated: HashMap<String, Vacated>,
+    /// The moves of a stopped machine between hosts, by machine (ADR 0184). This version reads
+    /// them; none starts here.
+    #[serde(default, skip_serializing_if = "FencedMoves::is_empty")]
+    pub fenced_moves: FencedMoves,
     /// Fields this fleet does not know, written back as they were.
     #[serde(flatten)]
     pub unknown: Unknown,
@@ -793,7 +799,10 @@ impl Registry {
             }
         }
         for t in &h.namespaces {
-            if !self.namespaces.contains_key(t) && !self.vacated_on(t, &id) {
+            if !self.namespaces.contains_key(t)
+                && !self.vacated_on(t, &id)
+                && self.learnable(t, &id)
+            {
                 self.namespaces.insert(t.clone(), id.clone());
                 self.note_namespace_create(t);
             }
@@ -810,6 +819,7 @@ impl Registry {
     /// that no unsettled request, move or admission names. Idempotent; the heartbeat runs it, and
     /// so does the start, on the registry as loaded.
     pub fn prune(&mut self, now: DateTime<Utc>) {
+        self.settle_fences();
         crate::sandbox_admissions::expire(self, now, REPLAY_WINDOW);
         self.expire_holds(now);
         crate::create_replay::prune(self, now, REPLAY_WINDOW);
@@ -1108,9 +1118,14 @@ impl Registry {
             .unwrap_or(&self.namespace_version_floor)
     }
     pub fn host_of_namespace(&self, namespace: &str) -> Option<&HostRec> {
-        self.namespaces
-            .get(namespace)
-            .and_then(|id| self.hosts.get(id))
+        match self.fence_namespace(namespace) {
+            Fence::Clear => self
+                .namespaces
+                .get(namespace)
+                .and_then(|id| self.hosts.get(id)),
+            Fence::Owner(owner) => self.hosts.get(owner),
+            Fence::Unavailable(_) => None,
+        }
     }
 
     /// A namespace's region: its host's. No second record of it, so the two cannot disagree.
@@ -1119,7 +1134,11 @@ impl Registry {
     }
 
     pub fn host_of_machine(&self, machine: &str) -> Option<&HostRec> {
-        self.machines.get(machine).and_then(|id| self.hosts.get(id))
+        match self.fence_machine(machine) {
+            Fence::Clear => self.machines.get(machine).and_then(|id| self.hosts.get(id)),
+            Fence::Owner(owner) => self.hosts.get(owner),
+            Fence::Unavailable(_) => None,
+        }
     }
 
     /// Hosts that answer requests.

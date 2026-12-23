@@ -1,0 +1,362 @@
+//! The fleet's reader of a stopped machine's move between hosts (ADR 0184): the registry entry,
+//! and the fence every route, listing and heartbeat answers to.
+
+use super::*;
+use registry::{Fence, FencedMoves};
+use serde_json::{json, Value};
+
+fn entry(machine: &str, namespace: &str, endpoints: &[&str], phase: &str) -> Value {
+    json!({
+        "format": "v1",
+        "identity": {
+            "operation": format!("mv_{machine}"),
+            "machine": machine,
+            "namespace": namespace,
+            "stopped_version": 3,
+            "source": "d1",
+            "target": "d2",
+            "endpoints": endpoints,
+        },
+        "phase": phase,
+    })
+}
+
+fn moves(entries: &[(&str, Value)]) -> FencedMoves {
+    let map: serde_json::Map<String, Value> = entries
+        .iter()
+        .map(|(machine, entry)| (machine.to_string(), entry.clone()))
+        .collect();
+    serde_json::from_value(Value::Object(map)).unwrap()
+}
+
+fn fence(f: &Fleet, machine: &str, namespace: &str, endpoints: &[&str], phase: &str) {
+    f.st.reg.lock().unwrap().fenced_moves =
+        moves(&[(machine, entry(machine, namespace, endpoints, phase))]);
+}
+
+async fn get(f: &Fleet, path: &str) -> (StatusCode, HeaderMap, Value) {
+    let (s, h, b) = call(&f.st, "GET", path, "api", None).await;
+    (s, h, serde_json::from_str(&b).unwrap_or(Value::String(b)))
+}
+
+fn unavailable(s: StatusCode, b: &Value) {
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(b["code"], "move_unresolved", "{b}");
+}
+
+#[test]
+fn a_registry_entry_that_cannot_be_read_in_full_is_refused() {
+    let good = entry("m_1", "ns", &["ep_1"], "preparing");
+    let parse = |text: String| serde_json::from_str::<FencedMoves>(&text);
+    assert!(parse(json!({ "m_1": good }).to_string()).is_ok());
+    let with = |edit: &dyn Fn(&mut Value)| {
+        let mut e = good.clone();
+        edit(&mut e);
+        json!({ "m_1": e }).to_string()
+    };
+    for (what, text) in [
+        ("another machine's key", json!({ "m_2": good }).to_string()),
+        (
+            "an unknown phase",
+            with(&|e| e["phase"] = "committed".into()),
+        ),
+        ("an unknown format", with(&|e| e["format"] = "v2".into())),
+        (
+            "an unknown field",
+            with(&|e| e["identity"]["extra"] = 1.into()),
+        ),
+        (
+            "a target that is the source",
+            with(&|e| e["identity"]["target"] = "d1".into()),
+        ),
+        (
+            "a bad namespace",
+            with(&|e| e["identity"]["namespace"] = "../ns".into()),
+        ),
+        (
+            "an endpoint twice",
+            with(&|e| e["identity"]["endpoints"] = json!(["ep_1", "ep_1"])),
+        ),
+    ] {
+        assert!(parse(text).is_err(), "{what}");
+    }
+    let twice = format!(
+        r#"{{"m_1":{good},"m_1":{good}}}"#,
+        good = serde_json::to_string(&good).unwrap()
+    );
+    assert!(parse(twice).unwrap_err().to_string().contains("twice"));
+    let other = entry("m_2", "ns2", &[], "preparing");
+    let mut same_operation = other.clone();
+    same_operation["identity"]["operation"] = good["identity"]["operation"].clone();
+    let same_endpoint = entry("m_2", "ns2", &["ep_1"], "preparing");
+    for text in [
+        json!({ "m_1": good, "m_2": same_operation }).to_string(),
+        json!({ "m_1": good, "m_2": same_endpoint }).to_string(),
+    ] {
+        assert!(parse(text).is_err());
+    }
+    assert!(parse(json!({ "m_1": good, "m_2": other }).to_string()).is_ok());
+}
+
+#[test]
+fn a_registry_that_holds_a_bad_entry_does_not_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.json");
+    let bad = json!({
+        "hosts": {}, "namespaces": {}, "machines": {},
+        "fenced_moves": { "m_1": entry("m_2", "ns", &[], "routed") },
+    });
+    std::fs::write(&path, bad.to_string()).unwrap();
+    assert!(Registry::load(&path).is_err());
+    let good = json!({
+        "hosts": {}, "namespaces": {}, "machines": {},
+        "fenced_moves": { "m_1": entry("m_1", "ns", &[], "routed") },
+    });
+    std::fs::write(&path, good.to_string()).unwrap();
+    let reg = Registry::load(&path).unwrap();
+    let saved = serde_json::to_value(&reg).unwrap();
+    assert_eq!(saved["fenced_moves"]["m_1"]["phase"], "routed");
+}
+
+#[tokio::test]
+async fn only_a_settled_move_has_an_owner_and_only_the_expected_one() {
+    let (f, _ds) = fleet_with_daemons(2).await;
+    let owner = |f: &Fleet, phase: &str| {
+        fence(f, "m_1", "ns", &["ep_1"], phase);
+        let reg = f.st.reg.lock().unwrap();
+        let fences = [
+            reg.fence_machine("m_1"),
+            reg.fence_namespace("ns"),
+            reg.fence_endpoint("ep_1"),
+        ];
+        let owners: Vec<Option<String>> = fences
+            .iter()
+            .map(|fence| match fence {
+                Fence::Owner(host) => Some(host.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            owners.iter().all(|o| *o == owners[0]),
+            "one answer for every key: {owners:?}"
+        );
+        owners[0].clone()
+    };
+    assert_eq!(owner(&f, "preparing"), None);
+    assert_eq!(owner(&f, "routed"), None);
+    assert_eq!(owner(&f, "published").as_deref(), Some("d2"));
+    assert_eq!(owner(&f, "aborted").as_deref(), Some("d1"));
+    // An owner the fleet does not know is no owner.
+    f.st.reg.lock().unwrap().hosts.remove("d2");
+    assert_eq!(owner(&f, "published"), None);
+    // Two settled moves of one namespace that disagree leave it with no owner.
+    f.st.reg.lock().unwrap().fenced_moves = moves(&[
+        ("m_1", entry("m_1", "ns", &[], "aborted")),
+        ("m_2", entry("m_2", "ns", &[], "published")),
+    ]);
+    let reg = f.st.reg.lock().unwrap();
+    assert!(matches!(reg.fence_namespace("ns"), Fence::Unavailable(_)));
+    assert_eq!(reg.fence_machine("m_1"), Fence::Owner("d1"));
+}
+
+#[tokio::test]
+async fn an_unresolved_move_routes_nothing_and_leaves_other_routes_alone() {
+    for phase in ["preparing", "routed"] {
+        let (f, ds) = fleet_with_daemons(2).await;
+        let m = ds[0].stub.add("ns", "web", 256);
+        let ep = ds[0].stub.add_endpoint(&m.id);
+        let other = ds[1].stub.add("other", "web", 256);
+        {
+            let mut reg = f.st.reg.lock().unwrap();
+            reg.machines.insert(m.id.clone(), "d1".into());
+            reg.endpoints.insert(ep.id.clone(), "d1".into());
+            reg.machines.insert(other.id.clone(), "d2".into());
+            reg.pin("ns", "d1");
+            reg.pin("other", "d2");
+        }
+        fence(&f, &m.id, "ns", &[&ep.id], phase);
+        let before = (ds[0].stub.calls(), ds[1].stub.calls());
+        for (method, path, body) in [
+            ("GET", format!("/v1/machines/{}", m.id), None),
+            ("POST", format!("/v1/machines/{}/start", m.id), None),
+            ("POST", format!("/v1/machines/{}/exec", m.id), None),
+            ("GET", format!("/v1/machines/{}/backups", m.id), None),
+            (
+                "DELETE",
+                format!("/v1/machines/{}?namespace=ns", m.id),
+                None,
+            ),
+            ("GET", format!("/v1/endpoints/{}", ep.id), None),
+            ("GET", "/v1/namespaces/ns".into(), None),
+            ("PUT", "/v1/namespaces/ns/quota".into(), None),
+            ("GET", "/v1/machines?namespace=ns".into(), None),
+            ("GET", "/v1/events?namespace=ns".into(), None),
+            ("GET", format!("/v1/events?machine={}", m.id), None),
+            (
+                "POST",
+                "/v1/machines".into(),
+                Some(create_body("ns", "late", 256)),
+            ),
+            (
+                "POST",
+                format!("/v1/machines/{}/move", other.id),
+                Some(json!({ "namespace": "ns" })),
+            ),
+            (
+                "POST",
+                "/v1/machines".into(),
+                Some(json!({ "namespace": "other", "name": "f", "fork": { "machine_id": m.id } })),
+            ),
+        ] {
+            let (s, _, text) = call(&f.st, method, &path, "api", body).await;
+            unavailable(s, &json(&text));
+        }
+        assert_eq!(
+            (ds[0].stub.calls(), ds[1].stub.calls()),
+            before,
+            "no host was asked, {phase}"
+        );
+        // What the move does not name is served as before.
+        let (s, h, b) = get(&f, &format!("/v1/machines/{}", other.id)).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(h["x-briqyard-host"], "d2");
+        let (s, _, b) = get(&f, "/v1/machines?namespace=other").await;
+        assert_eq!((s, b.as_array().map(Vec::len)), (StatusCode::OK, Some(1)));
+        let (s, _, b) = get(&f, "/v1/namespaces/other").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        // A listing that must be complete is not, and says so.
+        for path in ["/v1/machines", "/v1/endpoints", "/v1/top", "/v1/usage"] {
+            let (s, _, b) = get(&f, path).await;
+            unavailable(s, &b);
+        }
+        // A partial one leaves the machine out and names the hosts it cannot answer for.
+        let (s, h, b) = get(&f, "/v1/machines?partial=true").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(h[registry_header()], "d1,d2");
+        let ids: Vec<&str> = b
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(ids, [other.id.as_str()], "{b}");
+    }
+}
+
+fn registry_header() -> &'static str {
+    crate::lists::UNANSWERED_HOSTS
+}
+
+#[tokio::test]
+async fn a_published_move_routes_to_its_target_and_an_aborted_one_to_its_source() {
+    let (f, ds) = fleet_with_daemons(2).await;
+    let moved = ds[1].stub.add("ns", "web", 256);
+    let ep = ds[1].stub.add_endpoint(&moved.id);
+    {
+        let mut reg = f.st.reg.lock().unwrap();
+        reg.machines.insert(moved.id.clone(), "d1".into());
+        reg.endpoints.insert(ep.id.clone(), "d1".into());
+        reg.pin("ns", "d1");
+    }
+    fence(&f, &moved.id, "ns", &[&ep.id], "published");
+    let before = ds[0].stub.calls();
+    let (s, h, b) = get(&f, &format!("/v1/machines/{}", moved.id)).await;
+    assert_eq!(
+        (s, h["x-briqyard-host"].to_str().unwrap()),
+        (StatusCode::OK, "d2"),
+        "{b}"
+    );
+    let (s, h, b) = get(&f, &format!("/v1/endpoints/{}", ep.id)).await;
+    assert_eq!(
+        (s, h["x-briqyard-host"].to_str().unwrap()),
+        (StatusCode::OK, "d2"),
+        "{b}"
+    );
+    let (s, h, _) = get(&f, "/v1/namespaces/ns").await;
+    assert_eq!(
+        (s, h["x-briqyard-host"].to_str().unwrap()),
+        (StatusCode::OK, "d2")
+    );
+    assert_eq!(ds[0].stub.calls(), before, "the source is never asked");
+
+    // The registry's indexes are the owner's too, once it is pruned.
+    f.st.reg.lock().unwrap().prune(Utc::now());
+    assert_eq!(pinned(&f.st, "ns").as_deref(), Some("d2"));
+    assert_eq!(
+        f.st.reg
+            .lock()
+            .unwrap()
+            .machines
+            .get(&moved.id)
+            .map(String::as_str),
+        Some("d2")
+    );
+
+    // An abort goes back to the source alone.
+    let kept = ds[0].stub.add("back", "web", 256);
+    f.st.reg
+        .lock()
+        .unwrap()
+        .machines
+        .insert(kept.id.clone(), "d2".into());
+    fence(&f, &kept.id, "back", &[], "aborted");
+    let (s, h, b) = get(&f, &format!("/v1/machines/{}", kept.id)).await;
+    assert_eq!(
+        (s, h["x-briqyard-host"].to_str().unwrap()),
+        (StatusCode::OK, "d1"),
+        "{b}"
+    );
+}
+
+#[tokio::test]
+async fn a_host_never_teaches_the_fleet_a_stale_observation() {
+    let (f, ds) = fleet_with_daemons(2).await;
+    // d1 still lists the machine and its namespace after the move was published to d2.
+    let stale = ds[0].stub.add("ns", "web", 256);
+    let live = ds[1].stub.add("ns", "web", 256);
+    let ep = ds[0].stub.add_endpoint(&stale.id);
+    fence(&f, &stale.id, "ns", &[&ep.id], "published");
+    let (s, _, b) = get(&f, "/v1/machines").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let ids: Vec<&str> = b
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(ids, [live.id.as_str()], "{b}");
+    let (s, _, b) = get(&f, "/v1/endpoints").await;
+    assert_eq!(
+        (s, b.as_array().map(Vec::len)),
+        (StatusCode::OK, Some(0)),
+        "{b}"
+    );
+    {
+        let reg = f.st.reg.lock().unwrap();
+        assert_ne!(reg.machines.get(&stale.id).map(String::as_str), Some("d1"));
+        assert!(!reg.endpoints.contains_key(&ep.id) || reg.endpoints[&ep.id] == "d2");
+    }
+
+    // A heartbeat from the source does not pin the namespace back; one from a host with an
+    // unresolved move's namespace pins nothing.
+    fence(&f, &stale.id, "ns", &[&ep.id], "routed");
+    f.st.reg.lock().unwrap().unpin("ns");
+    let now = Utc::now();
+    let mut rec = f.st.reg.lock().unwrap().hosts["d1"].clone();
+    rec.namespaces = vec!["ns".into(), "free".into()];
+    f.st.reg.lock().unwrap().heartbeat(rec, now);
+    assert_eq!(pinned(&f.st, "ns"), None);
+    assert_eq!(pinned(&f.st, "free").as_deref(), Some("d1"));
+}
+
+#[tokio::test]
+async fn the_status_advertises_the_reader() {
+    let f = fleet(config::Config {
+        token: "api".into(),
+        ..Default::default()
+    });
+    let (s, _, b) = get(&f, "/v1/status").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b["stopped_move_reader_v1"], true, "{b}");
+    assert_eq!(b["fenced_move_reader_v1"], true, "{b}");
+}

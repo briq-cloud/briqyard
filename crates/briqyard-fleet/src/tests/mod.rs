@@ -272,6 +272,7 @@ mod join_trust;
 mod listings;
 mod locate;
 mod metrics;
+mod move_reader;
 mod observation;
 mod placement;
 mod placement_admission;

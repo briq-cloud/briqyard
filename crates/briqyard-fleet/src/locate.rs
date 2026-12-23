@@ -29,12 +29,19 @@ impl Indexed {
 }
 
 /// Finds the host of a machine or an endpoint: from the index, else by asking every host.
-pub(super) async fn locate(st: &AppState, what: Indexed, id: &str) -> Option<HostRec> {
+pub(super) async fn locate(
+    st: &AppState,
+    what: Indexed,
+    id: &str,
+) -> Result<Option<HostRec>, Refusal> {
     let hosts = {
         let mut reg = st.reg.lock().unwrap();
+        if let Some(owner) = crate::move_fence::routed(&reg, what, id)? {
+            return Ok(Some(owner));
+        }
         let known = what.index(&mut reg).get(id).cloned();
         if let Some(h) = known.and_then(|hid| reg.hosts.get(&hid)) {
-            return Some(h.clone());
+            return Ok(Some(h.clone()));
         }
         reg.ready()
     };
@@ -55,14 +62,18 @@ pub(super) async fn locate(st: &AppState, what: Indexed, id: &str) -> Option<Hos
         // What a vacated namespace left on a host that came back is not learned (ADR 0173).
         let (_, data) = read(resp).await;
         let mut reg = st.reg.lock().unwrap();
+        // A move may have been recorded while the host answered: its owner decides, not the answer.
+        if let Some(owner) = crate::move_fence::routed(&reg, what, id)? {
+            return Ok(Some(owner));
+        }
         let answered: serde_json::Value = serde_json::from_slice(&data).unwrap_or_default();
         if reg.vacated_value(&h.id, &answered) {
             continue;
         }
         what.index(&mut reg).insert(id.to_string(), h.id.clone());
-        return Some(h);
+        return Ok(Some(h));
     }
-    None
+    Ok(None)
 }
 
 /// The backups of a machine id, from whichever host answers: the store is shared, and the
@@ -201,7 +212,7 @@ pub(super) async fn by_machine(
     let is_delete = method == Method::DELETE && uri.path() == own;
     // A destroyed machine is its backups alone (ADR 0023): reached on the host that holds
     // them, which a moved namespace left (ADR 0045).
-    let host = match locate(&st, Indexed::Machine, &id).await {
+    let host = match locate(&st, Indexed::Machine, &id).await? {
         Some(h) => h,
         None if uri
             .path()
@@ -323,7 +334,7 @@ pub(super) async fn by_endpoint(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refusal> {
-    let host = locate(&st, Indexed::Endpoint, &id).await.ok_or_else(|| {
+    let host = locate(&st, Indexed::Endpoint, &id).await?.ok_or_else(|| {
         err(
             StatusCode::NOT_FOUND,
             "not_found",
