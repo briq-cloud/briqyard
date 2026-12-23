@@ -1201,8 +1201,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Memory against its size",
-      "description": "What it holds over its size. Above 1: Firecracker's own memory on top of a guest that touched all of its own.",
+      "title": "Memory against its configured limit",
+      "description": "What it holds over its size plus 256 MiB (Firecracker and host disk cache): 100% is the limit set at launch, the live one may differ. Dashed: 90%.",
       "datasource": {
         "type": "prometheus",
         "uid": "briqyard-prometheus"
@@ -1214,7 +1214,7 @@
             "type": "prometheus",
             "uid": "briqyard-prometheus"
           },
-          "expr": "sum by (machine, name, namespace) (briqyard_machine_memory_bytes{host=~\"$host\", namespace=~\"$namespace\", machine=~\"$machine\"}) / sum by (machine, name, namespace) (briqyard_machine_memory_limit_bytes{host=~\"$host\", namespace=~\"$namespace\", machine=~\"$machine\"})",
+          "expr": "sum by (machine, name, namespace) (briqyard_machine_memory_bytes{host=~\"$host\", namespace=~\"$namespace\", machine=~\"$machine\"}) / sum by (machine, name, namespace) (briqyard_machine_memory_limit_bytes{host=~\"$host\", namespace=~\"$namespace\", machine=~\"$machine\"} + 256 * 1024 * 1024)",
           "legendFormat": "{{name}} \u00b7 {{namespace}}",
           "range": true,
           "instant": false
