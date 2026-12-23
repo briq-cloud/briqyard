@@ -99,7 +99,7 @@ pub enum FleetPhase {
 }
 
 impl FleetPhase {
-    pub fn owner<'a>(self, identity: &'a MoveIdentity) -> Option<&'a str> {
+    pub fn owner(self, identity: &MoveIdentity) -> Option<&str> {
         match self {
             Self::Preparing | Self::Routed => None,
             Self::Published => Some(&identity.target),

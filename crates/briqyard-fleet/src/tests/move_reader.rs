@@ -348,7 +348,7 @@ async fn a_host_never_teaches_the_fleet_a_stale_observation() {
     // A heartbeat from the source does not pin the namespace back; one from a host with an
     // unresolved move's namespace pins nothing.
     fence(&f, &stale.id, "ns", &[&ep.id], "routed");
-    f.st.reg.lock().unwrap().unpin("ns");
+    f.st.reg.lock().unwrap().namespaces.remove("ns");
     let now = Utc::now();
     let mut rec = f.st.reg.lock().unwrap().hosts["d1"].clone();
     rec.namespaces = vec!["ns".into(), "free".into()];
@@ -390,4 +390,36 @@ async fn published_move_does_not_hide_historical_usage_on_the_source() {
         .unwrap()
         .iter()
         .any(|bucket| { bucket["machine_id"] == "m_d1" && bucket["host"] == "d1" }));
+}
+
+#[tokio::test]
+async fn a_settled_move_does_not_let_namespace_release_divert_the_next_create() {
+    let (f, ds) = fleet_with_daemons(3).await;
+    fence(&f, "m_moved", "ns", &[], "published");
+    f.st.reg.lock().unwrap().prune(Utc::now());
+    let before = (ds[0].stub.calls(), ds[1].stub.calls(), ds[2].stub.calls());
+    for (method, route) in [
+        ("POST", "/v1/namespaces/ns/unpin"),
+        ("DELETE", "/v1/namespaces/ns"),
+    ] {
+        let (status, _, body) = call(&f.st, method, route, "api", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(json(&body)["code"], "move_owned");
+    }
+    assert_eq!(
+        before,
+        (ds[0].stub.calls(), ds[1].stub.calls(), ds[2].stub.calls())
+    );
+    assert_eq!(pinned(&f.st, "ns").as_deref(), Some("d2"));
+    let (status, headers, body) = call(
+        &f.st,
+        "POST",
+        "/v1/machines",
+        "api",
+        Some(create_body("ns", "new", 256)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(headers["x-briqyard-host"], "d2");
+    assert_eq!(before.2, ds[2].stub.calls());
 }

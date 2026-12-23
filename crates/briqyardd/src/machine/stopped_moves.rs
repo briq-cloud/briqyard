@@ -11,6 +11,10 @@ pub(super) struct MoveReaders {
 }
 
 impl MoveReaders {
+    pub(super) fn has_custody(&self) -> bool {
+        !self.records.is_empty()
+    }
+
     pub(super) fn load(store: &Store, daemon: &str) -> Result<Self> {
         let mut budget = crate::store::InspectionBudget::new(
             tokio::time::Instant::now() + Duration::from_secs(5),

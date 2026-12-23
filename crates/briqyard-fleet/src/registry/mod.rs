@@ -1097,7 +1097,9 @@ impl Registry {
     /// Releases a namespace from its host: its next machine is placed afresh. The host's next
     /// heartbeat pins it again if the namespace still has machines there.
     pub fn unpin(&mut self, namespace: &str) {
-        if crate::create_replay::namespace_unresolved(self, namespace) {
+        if !matches!(self.fence_namespace(namespace), Fence::Clear)
+            || crate::create_replay::namespace_unresolved(self, namespace)
+        {
             return;
         }
         if self.namespaces.remove(namespace).is_some() {

@@ -411,16 +411,9 @@ impl Manager {
     pub(super) fn load_records(&self, read_only: bool) -> Result<()> {
         let st = &self.inner.store;
         let moves = stopped_moves::MoveReaders::load(st, &self.inner.host_id)?;
-        let records = st.list::<Record>("machines")?;
-        let endpoints = st.list::<EndpointRec>("endpoints")?;
-        moves.check_at_load(&records, &endpoints)?;
-        for r in &records {
-            self.inner.events.floor(r.version);
+        if !read_only && moves.has_custody() {
+            moves.check_at_load(&st.list("machines")?, &st.list("endpoints")?)?;
         }
-        let records: Vec<_> = records
-            .into_iter()
-            .filter(|r| !moves.hides_machine(&r.id))
-            .collect();
         *self.inner.stopped_moves.lock().unwrap() = moves;
         for mut rec in st.list::<NamespaceRec>(crate::store::NAMESPACES)? {
             if rec.quota_version == 0 && !read_only {
@@ -460,6 +453,23 @@ impl Manager {
             self.recover_destination_assignments()?;
             self.recover_launch_transitions()?;
         }
+        let records = st.list::<Record>("machines")?;
+        let endpoints = st.list::<EndpointRec>("endpoints")?;
+        let records: Vec<_> = {
+            let moves = self.inner.stopped_moves.lock().unwrap();
+            moves.check_at_load(&records, &endpoints)?;
+            records
+                .into_iter()
+                .filter(|r| {
+                    if moves.hides_machine(&r.id) {
+                        self.inner.events.floor(r.version);
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect()
+        };
         let records = if read_only {
             records
         } else {
@@ -488,6 +498,7 @@ impl Manager {
         };
         for mut r in records {
             r.migrate();
+            self.inner.events.floor(r.version);
             let id = r.id.clone();
             self.inner
                 .machines

@@ -115,7 +115,7 @@ pub(super) async fn delete_namespace(
 ) -> Result<Response, Refusal> {
     let (host, version) = {
         let reg = st.reg.lock().unwrap();
-        crate::move_fence::guard(&reg, &[&id], &[], &[])?;
+        crate::move_fence::guard_namespace_release(&reg, &id)?;
         if reg.namespace_inflight(&id) {
             return Err(err(
                 StatusCode::CONFLICT,
@@ -593,7 +593,7 @@ pub(super) async fn unpin_namespace(
 ) -> Result<Response, Refusal> {
     {
         let mut reg = st.reg.lock().unwrap();
-        crate::move_fence::guard(&reg, &[&id], &[], &[])?;
+        crate::move_fence::guard_namespace_release(&reg, &id)?;
         if crate::create_replay::namespace_unresolved(&reg, &id) {
             return Err(err(
                 StatusCode::CONFLICT,

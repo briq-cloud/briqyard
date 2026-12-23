@@ -39,6 +39,18 @@ pub(super) fn guard_create(reg: &Registry, req: &api::CreateMachineRequest) -> R
     guard(reg, &[&req.namespace], &sources, &[])
 }
 
+pub(super) fn guard_namespace_release(reg: &Registry, namespace: &str) -> Result<(), Refusal> {
+    match reg.fence_namespace(namespace) {
+        Fence::Clear => Ok(()),
+        Fence::Unavailable(m) => Err(unavailable(m)),
+        Fence::Owner(_) => Err(err(
+            StatusCode::CONFLICT,
+            "move_owned",
+            "the stopped move journal still owns this namespace's placement",
+        )),
+    }
+}
+
 /// The host a settled move names for a machine or endpoint; `None` when no move names it.
 pub(super) fn routed(reg: &Registry, what: Indexed, id: &str) -> Result<Option<HostRec>, Refusal> {
     let fence = match what {
