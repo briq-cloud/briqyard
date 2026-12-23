@@ -90,12 +90,13 @@ pub enum Fence<'a> {
     /// No host may answer for it: the move is unresolved, its owners disagree, or its owner is
     /// not a host the fleet knows.
     Unavailable(&'a FleetMove),
+    Lost(&'a FleetMove),
 }
 
 impl<'a> Fence<'a> {
     fn held(self) -> Option<&'a FleetMove> {
         match self {
-            Fence::Unavailable(m) => Some(m),
+            Fence::Unavailable(m) | Fence::Lost(m) => Some(m),
             _ => None,
         }
     }
@@ -104,7 +105,7 @@ impl<'a> Fence<'a> {
         match self {
             Fence::Clear => false,
             Fence::Owner(owner) => *owner != host,
-            Fence::Unavailable(_) => true,
+            Fence::Unavailable(_) | Fence::Lost(_) => true,
         }
     }
 }
@@ -121,7 +122,7 @@ impl Registry {
                 (source || target)
                     && (matches!(
                         self.fence_machine(&m.identity.machine),
-                        Fence::Unavailable(_)
+                        Fence::Unavailable(_) | Fence::Lost(_)
                     ) || (source && m.phase == FleetPhase::Published)
                         || (target && m.phase == FleetPhase::Aborted))
             })
@@ -129,14 +130,21 @@ impl Registry {
 
     fn resolve<'a>(&'a self, moves: impl Iterator<Item = &'a FleetMove>) -> Fence<'a> {
         let mut owner: Option<(&'a str, &'a FleetMove)> = None;
+        let mut unresolved = None;
         for m in moves {
-            let Some(host) = m.phase.owner(&m.identity) else {
-                return Fence::Unavailable(m);
-            };
-            match owner {
-                Some((previous, _)) if previous != host => return Fence::Unavailable(m),
-                _ => owner = Some((host, m)),
+            if m.phase == FleetPhase::Lost {
+                return Fence::Lost(m);
             }
+            match (m.phase.owner(&m.identity), owner) {
+                (Some(host), Some((previous, _))) if previous == host => {}
+                (Some(host), None) => owner = Some((host, m)),
+                _ => {
+                    unresolved.get_or_insert(m);
+                }
+            }
+        }
+        if let Some(m) = unresolved {
+            return Fence::Unavailable(m);
         }
         match owner {
             None => Fence::Clear,
@@ -171,7 +179,7 @@ impl Registry {
         }
     }
 
-    /// The first unresolved move that names any of these, if one does.
+    /// The first unresolved or lost move that names any of these, if one does.
     pub fn fenced(
         &self,
         namespaces: &[&str],
@@ -185,7 +193,7 @@ impl Registry {
             .or_else(|| endpoints.iter().find_map(|e| self.fence_endpoint(e).held()))
     }
 
-    /// Moves whose machine has no host to answer for it.
+    /// Moves whose machine has no current host to answer for it, but is not known lost.
     pub fn unresolved_moves(&self) -> impl Iterator<Item = &FleetMove> {
         self.fenced_moves.iter().filter(|m| {
             matches!(

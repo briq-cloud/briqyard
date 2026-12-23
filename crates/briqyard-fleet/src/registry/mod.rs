@@ -1139,7 +1139,7 @@ impl Registry {
                 .get(namespace)
                 .and_then(|id| self.hosts.get(id)),
             Fence::Owner(owner) => self.hosts.get(owner),
-            Fence::Unavailable(_) => None,
+            Fence::Unavailable(_) | Fence::Lost(_) => None,
         }
     }
 
@@ -1152,7 +1152,7 @@ impl Registry {
         match self.fence_machine(machine) {
             Fence::Clear => self.machines.get(machine).and_then(|id| self.hosts.get(id)),
             Fence::Owner(owner) => self.hosts.get(owner),
-            Fence::Unavailable(_) => None,
+            Fence::Unavailable(_) | Fence::Lost(_) => None,
         }
     }
 

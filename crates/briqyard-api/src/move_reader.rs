@@ -100,12 +100,13 @@ pub enum FleetPhase {
     Routed,
     Published,
     Aborted,
+    Lost,
 }
 
 impl FleetPhase {
     pub fn owner(self, identity: &MoveIdentity) -> Option<&str> {
         match self {
-            Self::Preparing | Self::Routed => None,
+            Self::Preparing | Self::Routed | Self::Lost => None,
             Self::Published => Some(&identity.target),
             Self::Aborted => Some(&identity.source),
         }
@@ -148,6 +149,7 @@ mod tests {
         let identity = identity();
         assert_eq!(FleetPhase::Preparing.owner(&identity), None);
         assert_eq!(FleetPhase::Routed.owner(&identity), None);
+        assert_eq!(FleetPhase::Lost.owner(&identity), None);
         assert_eq!(FleetPhase::Aborted.owner(&identity), Some("h_1"));
         assert_eq!(FleetPhase::Published.owner(&identity), Some("h_2"));
         assert!(HostPhase::SourceFenced.hides_machine());

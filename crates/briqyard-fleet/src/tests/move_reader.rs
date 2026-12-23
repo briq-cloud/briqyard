@@ -258,6 +258,49 @@ fn registry_header() -> &'static str {
 }
 
 #[tokio::test]
+async fn a_lost_move_never_routes_or_allows_replacement_from_stale_indexes() {
+    let (f, ds) = fleet_with_daemons(2).await;
+    let m = ds[0].stub.add("ns", "web", 256);
+    let ep = ds[0].stub.add_endpoint(&m.id);
+    let other = ds[1].stub.add("other", "web", 256);
+    {
+        let mut reg = f.st.reg.lock().unwrap();
+        reg.machines.insert(m.id.clone(), "d1".into());
+        reg.endpoints.insert(ep.id.clone(), "d1".into());
+        reg.pin("ns", "d1");
+    }
+    fence(&f, &m.id, "ns", &[&ep.id], "lost");
+    let before = (ds[0].stub.calls(), ds[1].stub.calls());
+    for (method, path, body) in [
+        ("GET", format!("/v1/machines/{}", m.id), None),
+        ("POST", format!("/v1/machines/{}/start", m.id), None),
+        ("GET", format!("/v1/endpoints/{}", ep.id), None),
+        ("GET", "/v1/machines?namespace=ns".into(), None),
+        ("GET", "/v1/namespaces/ns/warm-pools".into(), None),
+        ("DELETE", "/v1/namespaces/ns".into(), None),
+        (
+            "POST",
+            "/v1/machines".into(),
+            Some(create_body("ns", "replacement", 256)),
+        ),
+    ] {
+        let (status, _, result) = call(&f.st, method, &path, "api", body).await;
+        assert_eq!(status, StatusCode::GONE, "{path}: {result}");
+        assert_eq!(json(&result)["code"], "move_lost", "{path}");
+    }
+    assert_eq!((ds[0].stub.calls(), ds[1].stub.calls()), before);
+    let (status, _, body) = get(&f, "/v1/machines").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<_> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|machine| machine["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [other.id]);
+}
+
+#[tokio::test]
 async fn a_published_move_routes_to_its_target_and_an_aborted_one_to_its_source() {
     let (f, ds) = fleet_with_daemons(2).await;
     let moved = ds[1].stub.add("ns", "web", 256);

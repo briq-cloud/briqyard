@@ -3,10 +3,20 @@
 //! so it answers 503 and is never a 404 or an empty listing; a settled move has one owner.
 
 use super::*;
-use api::move_reader::FleetMove;
+use api::move_reader::{FleetMove, FleetPhase};
 use registry::Fence;
 
-pub(super) fn unavailable(m: &FleetMove) -> Refusal {
+fn blocked(m: &FleetMove) -> Refusal {
+    if m.phase == FleetPhase::Lost {
+        return err(
+            StatusCode::GONE,
+            "move_lost",
+            format!(
+                "machine {} of namespace {} was lost during move {}",
+                m.identity.machine, m.identity.namespace, m.identity.operation
+            ),
+        );
+    }
     err(
         StatusCode::SERVICE_UNAVAILABLE,
         "move_unresolved",
@@ -24,7 +34,7 @@ pub(super) fn guard(
     endpoints: &[&str],
 ) -> Result<(), Refusal> {
     match reg.fenced(namespaces, machines, endpoints) {
-        Some(m) => Err(unavailable(m)),
+        Some(m) => Err(blocked(m)),
         None => Ok(()),
     }
 }
@@ -42,7 +52,7 @@ pub(super) fn guard_create(reg: &Registry, req: &api::CreateMachineRequest) -> R
 pub(super) fn guard_namespace_release(reg: &Registry, namespace: &str) -> Result<(), Refusal> {
     match reg.fence_namespace(namespace) {
         Fence::Clear => Ok(()),
-        Fence::Unavailable(m) => Err(unavailable(m)),
+        Fence::Unavailable(m) | Fence::Lost(m) => Err(blocked(m)),
         Fence::Owner(_) => Err(err(
             StatusCode::CONFLICT,
             "move_owned",
@@ -94,7 +104,7 @@ pub(super) fn routed(reg: &Registry, what: Indexed, id: &str) -> Result<Option<H
     match fence {
         Fence::Clear => Ok(None),
         Fence::Owner(owner) => Ok(reg.hosts.get(owner).cloned()),
-        Fence::Unavailable(m) => Err(unavailable(m)),
+        Fence::Unavailable(m) | Fence::Lost(m) => Err(blocked(m)),
     }
 }
 
@@ -112,7 +122,7 @@ pub(super) fn listing(
     let mut hosts = Vec::new();
     for m in reg.unresolved_moves() {
         if !partial {
-            return Err(unavailable(m));
+            return Err(blocked(m));
         }
         for host in [&m.identity.source, &m.identity.target] {
             if !hosts.contains(host) {
