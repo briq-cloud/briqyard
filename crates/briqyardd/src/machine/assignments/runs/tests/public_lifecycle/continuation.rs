@@ -218,6 +218,9 @@ async fn checkpoint_suspend_start_preserves_current_files_guest_lineage_and_publ
         assert!(!resumed_calls
             .iter()
             .any(|c| c.starts_with("boot ") && c.ends_with("resume=false")));
+        // The restored guest gets the wall clock before it is asked anything.
+        let first = resumed_calls.iter().find(|c| c.starts_with("ping"));
+        assert!(first.is_some_and(|c| c.starts_with("ping_awake ")));
         assert_eq!(
             resumed_calls
                 .iter()

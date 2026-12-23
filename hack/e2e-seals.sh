@@ -264,7 +264,7 @@ for seal_gb in 0 1; do
   seal_api -X POST "$BRIQYARD_URL/v1/machines/$seal_builder/wait?for=running&timeout=120" >/dev/null
   seal_snapshot=$(seal_api -H 'Content-Type: application/json' -d '{"memory":true,"template":true}' "$BRIQYARD_URL/v1/machines/$seal_builder/snapshots")
   check "seed $seal_gb sealed" '[ "$(echo "$seal_snapshot" | jq -r .clone_generation)" != null ]'
-  # A stale restored wall clock must fall outside the one-second rounding allowance below.
+  # A stale restored wall clock must fall far outside the bound below.
   sleep 5
   seal_source=$(seal_api "$BRIQYARD_URL/v1/machines/$seal_builder" | jq --arg snapshot "$(echo "$seal_snapshot" | jq -r .id)" --arg generation "$(echo "$seal_snapshot" | jq -r .clone_generation)" '{id,ip,snapshot:$snapshot,generation:$generation}')
   seal_namespace=$(seal_api "$BRIQYARD_URL/v1/namespaces/$T" | jq '{subnet,router}')
@@ -277,10 +277,7 @@ for seal_gb in 0 1; do
     seal_api -H 'Content-Type: application/json' -d @- "$BRIQYARD_URL/v1/machines" | jq -er .id)
     seal_api -X POST "$BRIQYARD_URL/v1/machines/$seal_machine/wait?for=running&timeout=120" >/dev/null
     check "seed $seal_gb $seal_sibling first command" '[ "$(briqyard machine exec "$seal_machine" -- echo sealed-first-command)" = sealed-first-command ]'
-    seal_before=$(date +%s)
-    seal_guest_time=$(briqyard machine exec "$seal_machine" -- date +%s)
-    seal_after=$(date +%s)
-    check "seed $seal_gb $seal_sibling wall clock matches host after aged restore" '[[ "$seal_guest_time" =~ ^[0-9]+$ ]] && [ "$seal_guest_time" -ge "$((seal_before - 1))" ] && [ "$seal_guest_time" -le "$((seal_after + 1))" ]'
+    check "seed $seal_gb $seal_sibling wall clock matches host after aged restore" '[ "$(clock_off_ms "$seal_machine")" -le 100 ]'
     seal_siblings+=("$seal_machine")
     seal_views+=("$(seal_api "$BRIQYARD_URL/v1/machines/$seal_machine" | jq '{name,ip,hostname,memory_origin}')")
     seal_observations+=("$(briqyard machine exec "$seal_machine" -- sh -ec 'cat /sys/class/net/eth0/address; ip -4 addr show dev eth0 | awk '\''$1 == "inet" {print $2}'\''; hostname; ip -4 route show')")

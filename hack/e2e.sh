@@ -95,6 +95,16 @@ handover() {
   for i in $(seq 1 30); do briqyard status >/dev/null 2>&1 && break; sleep 1; done
 }
 
+# Milliseconds from the machine's wall clock to the host's: 0 when it shows a time the host had
+# during the exec. busybox's date stops at the second, its adjtimex does not.
+clock_off_ms() {
+  local before after guest
+  before=$(date +%s%3N)
+  guest=$(briqyard machine exec "$1" -- adjtimex | awk '$1 == "time.tv_sec:" { s = $2 } $1 == "time.tv_usec:" { u = $2 } END { if (s) printf "%d%03d", s, u / 1000 }')
+  after=$(date +%s%3N)
+  [ -n "$guest" ] || { echo 999999; return; }
+  if [ "$guest" -lt "$before" ]; then echo $((before - guest)); elif [ "$guest" -gt "$after" ]; then echo $((guest - after)); else echo 0; fi
+}
 
 if [ "${BRIQYARD_TEST_SEALS_ONLY:-}" != 1 ]; then
   if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then

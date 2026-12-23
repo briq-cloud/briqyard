@@ -99,9 +99,11 @@ impl Manager {
         let mut first_proof = None;
         let pong = loop {
             self.verify_run_process(&current, &live)?;
-            let pong = match tokio::time::timeout_at(deadline, self.inner.guest.ping(&live.vsock))
-                .await?
-            {
+            let ping = match live.resumed && first_proof.is_none() {
+                true => self.inner.guest.ping_awake(&live.vsock),
+                false => self.inner.guest.ping(&live.vsock),
+            };
+            let pong = match tokio::time::timeout_at(deadline, ping).await? {
                 Ok(pong) => pong,
                 Err(error)
                     if first_proof.is_none()

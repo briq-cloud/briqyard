@@ -168,6 +168,8 @@ pub(super) struct Mock {
     pub(in crate::machine) fs_sync_fault: std::sync::atomic::AtomicU32,
     /// 1: the park hook fails; 2: an established socket; 3: the resume hook fails.
     pub(in crate::machine) service_fault: std::sync::atomic::AtomicU32,
+    /// The init is older than a ping's wall clock.
+    pub(in crate::machine) init_without_clock: std::sync::atomic::AtomicBool,
     pub(in crate::machine) assigned_resume_loss: AtomicBool,
     pub(in crate::machine) assigned_resume_credentials: AtomicBool,
     pub(in crate::machine) destination_ack_loss: AtomicBool,
@@ -273,6 +275,7 @@ impl Mock {
             fs_freeze_fault: std::sync::atomic::AtomicU32::new(0),
             fs_sync_fault: std::sync::atomic::AtomicU32::new(0),
             service_fault: std::sync::atomic::AtomicU32::new(0),
+            init_without_clock: std::sync::atomic::AtomicBool::new(false),
             assigned_resume_loss: AtomicBool::new(false),
             assigned_resume_credentials: AtomicBool::new(false),
             destination_ack_loss: AtomicBool::new(false),

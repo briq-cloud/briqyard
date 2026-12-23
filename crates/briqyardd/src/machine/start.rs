@@ -370,6 +370,7 @@ impl Manager {
         let _ = self.save(e);
         self.watch(e, &live);
 
+        let clock_set = std::sync::OnceLock::new();
         let ready = Box::pin(async {
             self.persist_launch_provenance(e, &live)?;
             if self.initial_memory_clone(&e.snapshot()) {
@@ -390,13 +391,13 @@ impl Manager {
                 )
                 .await
             } else {
-                self.inner
-                    .guest
-                    .wait_ready(
-                        &live.vsock,
-                        Duration::from_secs(cfg.boot_timeout_sec.max(10)),
-                    )
-                    .await
+                let timeout = Duration::from_secs(cfg.boot_timeout_sec.max(10));
+                if live.resumed {
+                    let pong = self.inner.guest.wait_awake(&live.vsock, timeout).await?;
+                    let _ = clock_set.set(pong.clock_set);
+                    return Ok(pong.version);
+                }
+                self.inner.guest.wait_ready(&live.vsock, timeout).await
             }
         });
         let mut exited = live.exited.clone();
@@ -470,7 +471,11 @@ impl Manager {
                 ),
                 false => Ev::normal(reason::STARTED, format!("running, pid {pid}")),
             };
-            Some(ev.data(json!({ "pid": pid })))
+            // A clone's first start has none: its activation sets the clock.
+            Some(ev.data(match clock_set.get() {
+                Some(set) => json!({ "pid": pid, "clock_set": set }),
+                None => json!({ "pid": pid }),
+            }))
         });
         if rec.template_birth.as_ref().is_none_or(|b| b.is_service()) {
             self.spawn_probes(e, &live, generation, asked);
