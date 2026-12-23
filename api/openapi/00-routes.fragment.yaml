@@ -8,6 +8,9 @@ info:
 
     Authentication: `Authorization: Bearer <token>` when the server has a token configured.
     Every response carries `x-request-id`; error bodies repeat it as `request_id`.
+    `503 move_unresolved` means stopped-move custody withholds an affected machine, namespace,
+    endpoint, or strict inventory read (ADR 0184). It is not evidence of absence or permission
+    to recreate a machine. The reader capability does not enable moves.
 servers:
   - url: http://127.0.0.1:7420
     description: a daemon

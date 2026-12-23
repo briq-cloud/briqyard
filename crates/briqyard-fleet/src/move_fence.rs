@@ -29,6 +29,16 @@ pub(super) fn guard(
     }
 }
 
+pub(super) fn guard_create(reg: &Registry, req: &api::CreateMachineRequest) -> Result<(), Refusal> {
+    let sources = [
+        req.fork.as_ref().map(|f| f.machine_id.as_str()),
+        req.restore.as_ref().map(|r| r.machine_id.as_str()),
+        req.sandbox_seed.as_ref().map(|s| s.machine_id.as_str()),
+    ];
+    let sources: Vec<_> = sources.into_iter().flatten().collect();
+    guard(reg, &[&req.namespace], &sources, &[])
+}
+
 /// The host a settled move names for a machine or endpoint; `None` when no move names it.
 pub(super) fn routed(reg: &Registry, what: Indexed, id: &str) -> Result<Option<HostRec>, Refusal> {
     let fence = match what {
@@ -66,90 +76,4 @@ pub(super) fn listing(
     }
     hosts.sort();
     Ok(hosts)
-}
-
-fn collect(value: &serde_json::Value, namespaces: &mut Vec<String>, machines: &mut Vec<String>) {
-    match value {
-        serde_json::Value::Object(fields) => {
-            for (key, value) in fields {
-                match (key.as_str(), value.as_str()) {
-                    ("namespace" | "tenant", Some(id)) => namespaces.push(id.into()),
-                    ("machine_id" | "machine" | "source_machine", Some(id)) => {
-                        machines.push(id.into())
-                    }
-                    _ => {}
-                }
-                collect(value, namespaces, machines);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect(item, namespaces, machines);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Refuses a request that names an affected machine, endpoint or namespace: in its path, its
-/// query or a JSON body. With no move recorded it does nothing.
-pub(super) async fn gate(State(st): S, req: Request, next: axum::middleware::Next) -> Response {
-    if st.reg.lock().unwrap().fenced_moves.is_empty() {
-        return next.run(req).await;
-    }
-    let (parts, body) = req.into_parts();
-    let (mut namespaces, mut machines, mut endpoints) = (Vec::new(), Vec::new(), Vec::new());
-    let mut segments = parts
-        .uri
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .skip(1);
-    if let (Some(kind), Some(id)) = (segments.next(), segments.next()) {
-        match kind {
-            "machines" => machines.push(id.to_string()),
-            "endpoints" => endpoints.push(id.to_string()),
-            "namespaces" | "tenants" => namespaces.push(id.to_string()),
-            _ => {}
-        }
-    }
-    for pair in parts.uri.query().unwrap_or("").split('&') {
-        match pair.split_once('=') {
-            Some(("namespace" | "tenant", id)) => namespaces.push(id.to_string()),
-            Some(("machine" | "source_machine", id)) => machines.push(id.to_string()),
-            _ => {}
-        }
-    }
-    let streamed =
-        parts.uri.path().ends_with("/files/content") || parts.uri.path().contains("/exec");
-    let bodied = matches!(parts.method, Method::POST | Method::PUT | Method::PATCH) && !streamed;
-    let body = if bodied {
-        match axum::body::to_bytes(body, 2 * 1024 * 1024).await {
-            Ok(bytes) => {
-                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    collect(&value, &mut namespaces, &mut machines);
-                }
-                Body::from(bytes)
-            }
-            Err(_) => {
-                return err(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "invalid",
-                    "request body too large",
-                )
-                .into_response()
-            }
-        }
-    } else {
-        body
-    };
-    let refused = {
-        let reg = st.reg.lock().unwrap();
-        let ids = |v: &[String]| v.iter().map(String::as_str).collect::<Vec<_>>();
-        guard(&reg, &ids(&namespaces), &ids(&machines), &ids(&endpoints)).err()
-    };
-    match refused {
-        Some(refusal) => refusal.into_response(),
-        None => next.run(Request::from_parts(parts, body)).await,
-    }
 }

@@ -981,10 +981,6 @@ fn app(state: Arc<AppState>) -> Router {
             state.clone(),
             vacate::gone,
         ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            move_fence::gate,
-        ))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
 }

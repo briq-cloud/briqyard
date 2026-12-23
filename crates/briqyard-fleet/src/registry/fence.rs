@@ -129,7 +129,10 @@ impl Registry {
     }
 
     pub fn fence_machine(&self, id: &str) -> Fence<'_> {
-        self.resolve(self.fenced_moves.0.get(id).into_iter())
+        match self.fenced_moves.0.get(id) {
+            Some(m) => self.fence_namespace(&m.identity.namespace),
+            None => Fence::Clear,
+        }
     }
 
     pub fn fence_namespace(&self, namespace: &str) -> Fence<'_> {
@@ -141,11 +144,14 @@ impl Registry {
     }
 
     pub fn fence_endpoint(&self, id: &str) -> Fence<'_> {
-        self.resolve(
-            self.fenced_moves
-                .iter()
-                .filter(|m| m.identity.endpoints.iter().any(|e| e == id)),
-        )
+        match self
+            .fenced_moves
+            .iter()
+            .find(|m| m.identity.endpoints.iter().any(|e| e == id))
+        {
+            Some(m) => self.fence_namespace(&m.identity.namespace),
+            None => Fence::Clear,
+        }
     }
 
     /// The first unresolved move that names any of these, if one does.

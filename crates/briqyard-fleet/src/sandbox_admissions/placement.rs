@@ -811,6 +811,7 @@ pub(crate) async fn admit(
     let will_retry = crate::create::will_retry(&headers);
     check_ids(&namespace, &id)?;
     validate(&request)?;
+    crate::move_fence::guard(&st.reg.lock().unwrap(), &[&namespace], &[], &[])?;
     // Struct serialization gives stable field order, independent of caller JSON key order.
     let fingerprint = serde_json::to_string(&request).expect("request serializes");
     let prior = replay(&st.reg.lock().unwrap(), &namespace, &id, &fingerprint)?;
@@ -895,6 +896,7 @@ pub(crate) async fn admit(
     }
     let decision = {
         let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::guard(&reg, &[&namespace], &[], &[])?;
         if let Some(decision) = replay(&reg, &namespace, &id, &fingerprint)? {
             decision
         } else {

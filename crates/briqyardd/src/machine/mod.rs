@@ -74,6 +74,7 @@ mod shutdown;
 mod snapshots;
 mod start;
 mod startup;
+mod stopped_moves;
 mod stopped_update;
 mod templates;
 #[cfg(test)]
@@ -106,6 +107,8 @@ pub enum MError {
     ExecStreamUnsupported,
     #[error("machine not found")]
     NotFound,
+    #[error("stopped move ownership is not available here")]
+    MoveUnresolved,
     #[error("backup {0} not found")]
     NoBackup(String),
     /// The key a backup is under is not held by the fleet or was refused (the backup's id).
@@ -1063,6 +1066,7 @@ struct Inner {
     /// The address TCP endpoints are reported at, resolved once.
     advertise: String,
     machines: Mutex<HashMap<String, Arc<Entry>>>,
+    stopped_moves: Mutex<stopped_moves::MoveReaders>,
     /// Destination slots reserved by moves before their record commits. Allocated under machines.
     address_holds: Mutex<std::collections::HashSet<(u32, u8)>>,
     launch_holds: Mutex<BTreeMap<String, launch_identity::LaunchIdentity>>,

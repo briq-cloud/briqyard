@@ -74,6 +74,8 @@ enum Cmd {
     AssignedUpdateCapabilities,
     /// Print policy fork support (ADR 0176) without opening host state.
     PolicyForkCapabilities,
+    /// Print stopped-move journal reader support without opening host state.
+    StoppedMoveCapabilities,
 }
 
 fn main() {
@@ -177,6 +179,10 @@ async fn run(args: Args) -> Result<()> {
     }
     if matches!(args.cmd, Some(Cmd::PolicyForkCapabilities)) {
         println!("policy-fork-v1");
+        return Ok(());
+    }
+    if matches!(args.cmd, Some(Cmd::StoppedMoveCapabilities)) {
+        println!("{}", briqyard_api::move_reader::CAPABILITY);
         return Ok(());
     }
     // Capture before an installer replaces this path; /proc/self/exe later names old bytes.

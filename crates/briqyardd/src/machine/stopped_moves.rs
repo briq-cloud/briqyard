@@ -1,0 +1,438 @@
+use super::*;
+use briqyard_api::move_reader::{HostMove, HostPhase};
+
+pub(super) const RECORDS: &str = "stopped-moves";
+
+#[derive(Default)]
+pub(super) struct MoveReaders {
+    records: BTreeMap<String, HostMove>,
+    namespaces: std::collections::HashSet<String>,
+    endpoints: std::collections::HashSet<String>,
+}
+
+impl MoveReaders {
+    pub(super) fn load(store: &Store, daemon: &str) -> Result<Self> {
+        let mut budget = crate::store::InspectionBudget::new(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        );
+        let records = store.inspect::<HostMove>(RECORDS, &mut budget)?;
+        let mut operations = std::collections::HashSet::new();
+        let mut namespaces = std::collections::HashSet::new();
+        let mut endpoints = std::collections::HashSet::new();
+        let mut held_namespaces = std::collections::HashSet::new();
+        let mut held_endpoints = std::collections::HashSet::new();
+        for (machine, record) in &records {
+            let identity = &record.identity;
+            anyhow::ensure!(
+                record.daemon == daemon
+                    && *machine == identity.machine
+                    && identity.valid()
+                    && (record.cleanup_parent_guid.is_none()
+                        || matches!(
+                            record.phase,
+                            HostPhase::SourceRetired | HostPhase::TargetAborted
+                        ))
+                    && operations.insert(&identity.operation)
+                    && namespaces.insert(&identity.namespace)
+                    && identity.endpoints.iter().all(|id| endpoints.insert(id)),
+                "invalid stopped move custody record"
+            );
+            if record.phase.holds_namespace() || record.phase == HostPhase::SourceRetired {
+                held_namespaces.insert(identity.namespace.clone());
+            }
+            if record.phase.hides_machine() {
+                held_endpoints.extend(identity.endpoints.iter().cloned());
+            }
+        }
+        Ok(Self {
+            records,
+            namespaces: held_namespaces,
+            endpoints: held_endpoints,
+        })
+    }
+
+    pub(super) fn hides_machine(&self, id: &str) -> bool {
+        self.records
+            .get(id)
+            .is_some_and(|r| r.phase.hides_machine())
+    }
+
+    pub(super) fn check_at_load(
+        &self,
+        records: &[Record],
+        endpoints: &[EndpointRec],
+    ) -> Result<()> {
+        for r in records {
+            if let Some(m) = self.records.get(&r.id).filter(|m| m.phase.hides_machine()) {
+                anyhow::ensure!(
+                    r.namespace == m.identity.namespace
+                        && r.state == state::STOPPED
+                        && r.pid == 0
+                        && r.role.is_none()
+                        && r.launch_identity.is_none()
+                        && r.assigned_run.is_none()
+                        && (!matches!(m.phase, HostPhase::SourceHeld | HostPhase::SourceFenced)
+                            || r.version == m.identity.stopped_version),
+                    "stopped move custody does not match machine record"
+                );
+            } else if self.namespaces.contains(&r.namespace) {
+                anyhow::bail!("stopped move custody requires a singleton namespace");
+            }
+        }
+        for e in endpoints {
+            if let Some(m) = self
+                .records
+                .get(&e.machine_id)
+                .filter(|m| m.phase.hides_machine())
+            {
+                anyhow::ensure!(
+                    e.namespace == m.identity.namespace && m.identity.endpoints.contains(&e.id),
+                    "stopped move custody does not match endpoint record"
+                );
+            } else {
+                anyhow::ensure!(
+                    !self.endpoints.contains(&e.id),
+                    "stopped move endpoint id belongs to another machine"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn keep_ids(&self) -> impl Iterator<Item = &String> {
+        self.records.keys().filter(|id| self.hides_machine(id))
+    }
+
+    fn terminal_backing(&self) -> impl Iterator<Item = (String, u64)> + '_ {
+        self.records.values().filter_map(|r| {
+            let role = match r.phase {
+                HostPhase::SourceRetired => "source",
+                HostPhase::TargetAborted => "target",
+                _ => return None,
+            };
+            Some((
+                format!("moves/{role}/{}", r.identity.operation),
+                r.cleanup_parent_guid?.get(),
+            ))
+        })
+    }
+}
+
+impl Manager {
+    pub(super) fn check_move_machine(&self, id: &str) -> Result<(), MError> {
+        if self.inner.stopped_moves.lock().unwrap().hides_machine(id) {
+            return Err(MError::MoveUnresolved);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_move_namespace(&self, id: &str) -> Result<(), MError> {
+        if self
+            .inner
+            .stopped_moves
+            .lock()
+            .unwrap()
+            .namespaces
+            .contains(id)
+        {
+            return Err(MError::MoveUnresolved);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_move_endpoint(&self, id: &str) -> Result<(), MError> {
+        if self
+            .inner
+            .stopped_moves
+            .lock()
+            .unwrap()
+            .endpoints
+            .contains(id)
+        {
+            return Err(MError::MoveUnresolved);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_move_listing(&self, namespace: Option<&str>) -> Result<(), MError> {
+        let moves = self.inner.stopped_moves.lock().unwrap();
+        if moves.records.values().any(|r| {
+            r.phase.protects_backing() && namespace.is_none_or(|id| id == r.identity.namespace)
+        }) {
+            return Err(MError::MoveUnresolved);
+        }
+        Ok(())
+    }
+
+    pub(super) fn move_endpoint_visible(&self, endpoint: &EndpointRec) -> bool {
+        let moves = self.inner.stopped_moves.lock().unwrap();
+        !moves.endpoints.contains(&endpoint.id) && !moves.hides_machine(&endpoint.machine_id)
+    }
+
+    pub(super) async fn reap_terminal_move_backing(&self) {
+        let parents: Vec<_> = self
+            .inner
+            .stopped_moves
+            .lock()
+            .unwrap()
+            .terminal_backing()
+            .collect();
+        for (parent, expected) in parents {
+            if !matches!(self.inner.zfs.guid(&parent).await, Ok(actual) if actual == expected) {
+                continue;
+            }
+            if let Err(error) = self.inner.zfs.destroy(&parent).await {
+                tracing::warn!(%error, "stopped move cleanup deferred");
+            }
+        }
+    }
+
+    pub(super) async fn check_stopped_move_candidate(
+        &self,
+        executable: &Path,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        if !MoveReaders::load(&self.inner.store, &self.inner.host_id)?
+            .records
+            .is_empty()
+        {
+            crate::assignment_compatibility::require_stopped_move_reader(executable, deadline)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::tests::{harness, record};
+    use briqyard_api::move_reader::{Format, MoveIdentity};
+
+    fn custody(phase: HostPhase, record: &Record) -> HostMove {
+        HostMove {
+            format: Format::V1,
+            identity: MoveIdentity {
+                operation: "mv_1".into(),
+                machine: record.id.clone(),
+                namespace: record.namespace.clone(),
+                stopped_version: record.version,
+                source: "fleet_source".into(),
+                target: "fleet_target".into(),
+                endpoints: vec!["ep_held".into()],
+            },
+            daemon: "h_test".into(),
+            phase,
+            cleanup_parent_guid: None,
+        }
+    }
+
+    fn persist(store: &Store, record: &HostMove) {
+        store
+            .put_durable(RECORDS, &record.identity.machine, record)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn parked_source_refuses_lifecycle_without_losing_endpoint_reservations() {
+        let h = harness("10.64.0.0/22", 4096).await;
+        h.ready().await;
+        let s = &h.m.inner.store;
+        let mut held = record();
+        held.id = "m_held".into();
+        held.state = state::STOPPED.into();
+        held.pid = 0;
+        held.suspended = true;
+        let t = h.m.namespace_of(&held.namespace).unwrap();
+        s.put(crate::store::NAMESPACES, &t.rec.id, &t.rec).unwrap();
+        s.put("machines", &held.id, &held).unwrap();
+        let (first, _) = port_range(&h.m.inner.cfg.ingress.tcp_ports).unwrap();
+        s.put(
+            "endpoints",
+            "ep_held",
+            &EndpointRec {
+                id: "ep_held".into(),
+                machine_id: held.id.clone(),
+                namespace: held.namespace.clone(),
+                port: 1234,
+                protocol: "tcp".into(),
+                host_port: Some(first),
+                host: String::new(),
+                created_at: Utc::now(),
+            },
+        )
+        .unwrap();
+        persist(s, &custody(HostPhase::SourceHeld, &held));
+        h.m.load_backing_at_start().await.unwrap();
+        h.m.recover_and_sweep_at_start().await.unwrap();
+        assert!(matches!(h.m.get(&held.id), Err(MError::MoveUnresolved)));
+        assert!(matches!(
+            h.m.start(&held.id, None).await,
+            Err(MError::MoveUnresolved)
+        ));
+        assert!(matches!(
+            h.m.wake(&held.id, None).await,
+            Err(MError::MoveUnresolved)
+        ));
+        assert!(matches!(
+            h.m.destroy(&held.id, None).await,
+            Err(MError::MoveUnresolved)
+        ));
+        assert!(matches!(
+            h.m.namespace(&held.namespace),
+            Err(MError::MoveUnresolved)
+        ));
+        assert!(matches!(
+            h.m.delete_namespace(&held.namespace).await,
+            Err(MError::MoveUnresolved)
+        ));
+        assert!(matches!(
+            h.m.check_move_listing(None),
+            Err(MError::MoveUnresolved)
+        ));
+        assert!(matches!(
+            h.m.backups(&held.id).await,
+            Err(MError::MoveUnresolved)
+        ));
+        assert!(h.m.endpoint("ep_held").is_none());
+        assert!(h.m.all_endpoints().is_empty());
+        assert!(matches!(
+            h.m.delete_endpoint("ep_held"),
+            Err(MError::MoveUnresolved)
+        ));
+        assert!(h.m.check_move_listing(Some("other")).is_ok());
+        h.namespace("other");
+        let mut request = h.request("unrelated");
+        request.namespace = "other".into();
+        let unrelated = h.m.create_made(request).await.unwrap();
+        let ep =
+            h.m.create_endpoint(
+                &unrelated.id,
+                api::CreateEndpointRequest {
+                    port: 1234,
+                    protocol: "tcp".into(),
+                    host: String::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(ep.host_port, Some(first + 1));
+        assert_eq!(h.m.get(&unrelated.id).unwrap().namespace, "other");
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_keeps_recordless_publishing_disks_and_only_reaps_exact_terminal_stage()
+    {
+        let h = harness("10.64.0.0/22", 4096).await;
+        let mut machine = record();
+        machine.id = "m_publishing".into();
+        let publishing = custody(HostPhase::TargetPublishing, &machine);
+        let mut aborted = custody(HostPhase::TargetAborted, &machine);
+        aborted.identity.operation = "mv_2".into();
+        aborted.identity.machine = "m_aborted".into();
+        aborted.identity.namespace = "other".into();
+        aborted.identity.endpoints.clear();
+        let zfs = &h.pool.zfs;
+        for dataset in [
+            "m/m_publishing",
+            "m/m_orphan",
+            "moves/target/mv_1",
+            "moves/target/mv_2",
+        ] {
+            zfs.create(&format!("{dataset}/root"), 1 << 20)
+                .await
+                .unwrap();
+        }
+        persist(&h.m.inner.store, &publishing);
+        let guid = zfs.guid("moves/target/mv_2").await.unwrap();
+        aborted.cleanup_parent_guid = std::num::NonZeroU64::new(guid ^ 1);
+        persist(&h.m.inner.store, &aborted);
+        h.m.load_backing_at_start().await.unwrap();
+        h.m.reap_terminal_move_backing().await;
+        assert!(zfs.exists("moves/target/mv_2/root").await.unwrap());
+        aborted.cleanup_parent_guid = std::num::NonZeroU64::new(guid);
+        persist(&h.m.inner.store, &aborted);
+        h.m.load_backing_at_start().await.unwrap();
+        assert!(matches!(
+            h.m.get("m_publishing"),
+            Err(MError::MoveUnresolved)
+        ));
+        h.m.sweep_orphans().await.unwrap();
+        h.m.reap_terminal_move_backing().await;
+        assert!(zfs.exists("m/m_publishing/root").await.unwrap());
+        assert!(!zfs.exists("m/m_orphan/root").await.unwrap());
+        assert!(zfs.exists("moves/target/mv_1/root").await.unwrap());
+        assert!(!zfs.exists("moves/target/mv_2/root").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn completed_target_and_aborted_source_load_as_ordinary_machines() {
+        for phase in [HostPhase::TargetPublished, HostPhase::SourceAborted] {
+            let h = harness("10.64.0.0/22", 4096).await;
+            let mut machine = record();
+            machine.state = state::STOPPED.into();
+            machine.pid = 0;
+            let s = &h.m.inner.store;
+            persist(s, &custody(phase, &machine));
+            s.put("machines", &machine.id, &machine).unwrap();
+            h.m.load_backing_at_start().await.unwrap();
+            assert_eq!(h.m.get(&machine.id).unwrap().state, state::STOPPED);
+            assert!(h.m.check_move_listing(None).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_daemon_or_running_held_record_is_never_an_empty_journal() {
+        let h = harness("10.64.0.0/22", 4096).await;
+        let mut r = record();
+        r.state = state::RUNNING.into();
+        let mut held = custody(HostPhase::SourceFenced, &r);
+        let s = &h.m.inner.store;
+        held.daemon = "another_daemon".into();
+        persist(s, &held);
+        assert!(h.m.load_records(true).is_err());
+        assert!(h.m.load_backing_at_start().await.is_err());
+        held.daemon = "h_test".into();
+        persist(s, &held);
+        s.put("machines", &r.id, &r).unwrap();
+        assert!(h.m.load_records(true).is_err());
+        assert!(h.m.load_backing_at_start().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_finished_marker_still_refuses_an_older_handover_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = harness("10.64.0.0/22", 4096).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("candidate");
+        std::fs::write(&exe, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(h
+            .m
+            .check_stopped_move_candidate(&exe, deadline())
+            .await
+            .is_ok());
+        persist(
+            &h.m.inner.store,
+            &custody(HostPhase::SourceRetired, &record()),
+        );
+        assert!(h
+            .m
+            .check_stopped_move_candidate(&exe, deadline())
+            .await
+            .is_err());
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = stopped-move-capabilities ] && printf '%s\\n' '{}'\n",
+                briqyard_api::move_reader::CAPABILITY
+            ),
+        )
+        .unwrap();
+        assert!(h
+            .m
+            .check_stopped_move_candidate(&exe, deadline())
+            .await
+            .is_ok());
+    }
+}

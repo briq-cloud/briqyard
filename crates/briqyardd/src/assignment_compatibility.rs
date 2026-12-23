@@ -395,6 +395,21 @@ async fn answer(
         .context("assignment compatibility probe timed out")?
 }
 
+pub(crate) async fn require_stopped_move_reader(
+    executable: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let expected = format!("{}\n", briqyard_api::move_reader::CAPABILITY);
+    probe(
+        executable,
+        "stopped-move-capabilities",
+        expected.as_bytes(),
+        deadline,
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("replacement cannot read stopped move custody"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -16,6 +16,7 @@ impl Manager {
             .lock()
             .unwrap()
             .values()
+            .filter(|e| self.move_endpoint_visible(e))
             .cloned()
             .collect();
         out.sort_by_key(|a| a.created_at);
@@ -23,7 +24,13 @@ impl Manager {
     }
 
     pub fn endpoint(&self, id: &str) -> Option<EndpointRec> {
-        self.inner.endpoints.lock().unwrap().get(id).cloned()
+        self.inner
+            .endpoints
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|e| self.move_endpoint_visible(e))
+            .cloned()
     }
 
     pub fn endpoints_of(&self, machine_id: &str) -> Vec<api::Endpoint> {
@@ -124,6 +131,7 @@ impl Manager {
     }
 
     pub fn delete_endpoint(&self, id: &str) -> Result<(), MError> {
+        self.check_move_endpoint(id)?;
         let ep = self.inner.endpoints.lock().unwrap().remove(id);
         if let Some(ep) = ep {
             self.inner.store.delete("endpoints", id)?;

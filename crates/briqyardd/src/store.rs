@@ -110,6 +110,7 @@ impl Store {
             "assigned-run-updates",
             "execution-idle-protection",
             "execution-namespace-fence",
+            "stopped-moves",
         ] {
             private_dir(&root.join(d))?;
         }

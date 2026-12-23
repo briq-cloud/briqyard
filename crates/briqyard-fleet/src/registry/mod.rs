@@ -1084,7 +1084,10 @@ impl Registry {
     /// host without a placement (a move or a fork into a new one, ADR 0056). Kept at least as
     /// long as a placement's, until the host lists the namespace.
     pub fn pin(&mut self, namespace: &str, host: &str) {
-        if !self.namespaces.contains_key(namespace) && !self.vacated_on(namespace, host) {
+        if !self.namespaces.contains_key(namespace)
+            && !self.vacated_on(namespace, host)
+            && self.learnable(namespace, host)
+        {
             self.namespaces.insert(namespace.into(), host.into());
             self.note_namespace_create(namespace);
             self.pinned_at.insert(namespace.into(), Utc::now());

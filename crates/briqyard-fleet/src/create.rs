@@ -90,6 +90,7 @@ async fn create(
     mut exact: Option<crate::enrollment_dispatch::Exact>,
 ) -> Result<Response, Refusal> {
     let mut req = request::decode(&body)?;
+    crate::move_fence::guard_create(&st.reg.lock().unwrap(), &req)?;
     if let Some(exact) = &exact {
         exact.check(&st.reg.lock().unwrap(), &req)?;
     }
@@ -271,6 +272,7 @@ async fn create(
     }
     let placement_result = {
         let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::guard_create(&reg, &req)?;
         let admission_id = if let Some(exact) = &exact {
             exact.check(&reg, &req)?;
             None

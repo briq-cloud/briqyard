@@ -156,7 +156,7 @@ async fn only_a_settled_move_has_an_owner_and_only_the_expected_one() {
     ]);
     let reg = f.st.reg.lock().unwrap();
     assert!(matches!(reg.fence_namespace("ns"), Fence::Unavailable(_)));
-    assert_eq!(reg.fence_machine("m_1"), Fence::Owner("d1"));
+    assert!(matches!(reg.fence_machine("m_1"), Fence::Unavailable(_)));
 }
 
 #[tokio::test]
@@ -188,8 +188,14 @@ async fn an_unresolved_move_routes_nothing_and_leaves_other_routes_alone() {
             ),
             ("GET", format!("/v1/endpoints/{}", ep.id), None),
             ("GET", "/v1/namespaces/ns".into(), None),
+            ("GET", "/v1/namespaces/%6Es".into(), None),
             ("PUT", "/v1/namespaces/ns/quota".into(), None),
             ("GET", "/v1/machines?namespace=ns".into(), None),
+            (
+                "GET",
+                "/v1/machines?namespace=other&tenant=%6Es".into(),
+                None,
+            ),
             ("GET", "/v1/events?namespace=ns".into(), None),
             ("GET", format!("/v1/events?machine={}", m.id), None),
             (
@@ -225,10 +231,12 @@ async fn an_unresolved_move_routes_nothing_and_leaves_other_routes_alone() {
         let (s, _, b) = get(&f, "/v1/namespaces/other").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         // A listing that must be complete is not, and says so.
-        for path in ["/v1/machines", "/v1/endpoints", "/v1/top", "/v1/usage"] {
+        for path in ["/v1/machines", "/v1/endpoints", "/v1/top", "/v1/namespaces"] {
             let (s, _, b) = get(&f, path).await;
             unavailable(s, &b);
         }
+        let (s, _, usage) = get(&f, "/v1/usage?from=2026-10-20T14:00:00Z").await;
+        assert_eq!(s, StatusCode::OK, "{usage}");
         // A partial one leaves the machine out and names the hosts it cannot answer for.
         let (s, h, b) = get(&f, "/v1/machines?partial=true").await;
         assert_eq!(s, StatusCode::OK, "{b}");
@@ -358,5 +366,28 @@ async fn the_status_advertises_the_reader() {
     let (s, _, b) = get(&f, "/v1/status").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b["stopped_move_reader_v1"], true, "{b}");
-    assert_eq!(b["fenced_move_reader_v1"], true, "{b}");
+}
+
+#[tokio::test]
+async fn a_daemon_fence_missing_from_the_registry_is_not_a_not_found() {
+    let (f, ds) = fleet_with_daemons(1).await;
+    *ds[0].stub.machine_get_reply.lock().unwrap() = Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"code": "move_unresolved", "error": "stopped move ownership is not available here"}),
+    ));
+    let (status, _, body) = get(&f, "/v1/machines/m_unknown").await;
+    unavailable(status, &body);
+}
+
+#[tokio::test]
+async fn published_move_does_not_hide_historical_usage_on_the_source() {
+    let (f, _ds) = fleet_with_daemons(2).await;
+    fence(&f, "m_d1", "t1", &[], "published");
+    let (s, _, usage) = get(&f, "/v1/usage?from=2026-10-20T14:00:00Z").await;
+    assert_eq!(s, StatusCode::OK, "{usage}");
+    assert!(usage
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|bucket| { bucket["machine_id"] == "m_d1" && bucket["host"] == "d1" }));
 }

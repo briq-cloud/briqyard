@@ -56,6 +56,7 @@ impl Manager {
     /// Callers hold `namespace_lifecycle` shared, so a delete never runs over a namespace being made.
     pub(super) async fn ensure_namespace(&self, id: &str) -> Result<Namespace> {
         let _turn = self.inner.namespace_turns.take(id, "").await;
+        self.check_move_namespace(id)?;
         let (t, reserved) = {
             let _picking = self.inner.namespace_create.lock().await;
             self.refuse_unresolved_rename(id)?;

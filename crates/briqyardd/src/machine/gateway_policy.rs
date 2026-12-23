@@ -259,6 +259,7 @@ impl Manager {
         request: api::GatewayPolicyStatusRequest,
     ) -> Result<api::GatewayPolicyStatus, MError> {
         check_namespace_id(namespace)?;
+        self.check_move_namespace(namespace)?;
         request.check().map_err(invalid)?;
         let t = self.namespace_of(namespace).ok_or(MError::NotFound)?;
         let read = async {

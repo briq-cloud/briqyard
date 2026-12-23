@@ -56,6 +56,19 @@ pub(super) async fn locate(
             Bytes::new(),
         )
         .await;
+        if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+            let (_, data) = read(resp).await;
+            if serde_json::from_slice::<api::ApiError>(&data)
+                .is_ok_and(|e| e.code == "move_unresolved")
+            {
+                return Err(err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "move_unresolved",
+                    "a host reports stopped move custody without a fleet owner",
+                ));
+            }
+            continue;
+        }
         if !resp.status().is_success() {
             continue;
         }
@@ -89,10 +102,15 @@ pub(super) async fn list_backups(
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
     let path = format!("/v1/machines/{id}/backups");
-    let known = st.reg.lock().unwrap().host_of_machine(&id).cloned();
-    let hosts: Vec<HostRec> = match known {
-        Some(h) => vec![h],
-        None => st.reg.lock().unwrap().ready(),
+    let hosts: Vec<HostRec> = {
+        let reg = st.reg.lock().unwrap();
+        if let Err(refused) = crate::move_fence::guard(&reg, &[], &[&id], &[]) {
+            return refused.into_response();
+        }
+        match reg.host_of_machine(&id) {
+            Some(h) => vec![h.clone()],
+            None => reg.ready(),
+        }
     };
     let mut last = err(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -238,6 +256,9 @@ pub(super) async fn by_machine(
                 ));
             }
             let reg = st.reg.lock().unwrap();
+            if let Some(ns) = namespace.as_deref() {
+                crate::move_fence::guard(&reg, &[ns], &[&id], &[])?;
+            }
             let host_id = namespace
                 .as_deref()
                 .and_then(|ns| reg.namespaces.get(ns))

@@ -431,6 +431,9 @@ pub struct Status {
     /// is false. Off by configuration until rollout.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub policy_fork_v1: bool,
+    /// Reads the stopped-move journal (ADR 0184). Does not advertise an enabled writer.
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub stopped_move_reader_v1: bool,
     /// Serves `PUT /v1/namespaces/{id}/quota/at/{version}` and returns a version with the quota
     /// (ADR 0161). Absent means unsupported; never infer support from the host version.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]

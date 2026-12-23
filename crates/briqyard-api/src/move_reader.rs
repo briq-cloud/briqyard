@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::num::NonZeroU64;
 
 pub const CAPABILITY: &str = "fenced-move-reader-v1";
 
@@ -44,7 +45,10 @@ pub enum Format {
 pub struct HostMove {
     pub format: Format,
     pub identity: MoveIdentity,
+    pub daemon: String,
     pub phase: HostPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_parent_guid: Option<NonZeroU64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

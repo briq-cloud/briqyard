@@ -9,12 +9,12 @@ pub(super) fn query_namespace(uri: &Uri) -> Option<String> {
 
 /// The `namespace` of a query string; `tenant`, its former name, is read the same.
 pub(super) fn namespace_param(q: &str) -> Option<String> {
-    q.split('&')
-        .find_map(|kv| {
-            kv.strip_prefix("namespace=")
-                .or_else(|| kv.strip_prefix("tenant="))
-        })
-        .map(|t| t.to_string())
+    let mut url = reqwest::Url::parse("http://localhost").expect("static URL");
+    url.set_query(Some(q));
+    url.query_pairs()
+        .filter(|(k, _)| k == "namespace" || k == "tenant")
+        .last()
+        .map(|(_, v)| v.into_owned())
 }
 
 /// Whether a query opts in to a partial listing, `partial=true` (ADR 0114).
@@ -34,7 +34,7 @@ pub(super) const UNANSWERED_HOSTS: &str = "x-briqyard-unanswered-hosts";
 /// (ADR 0114).
 pub(super) async fn list_machines(State(st): S, headers: HeaderMap, uri: Uri) -> Response {
     let partial = uri.query().is_some_and(partial_param);
-    let mut unanswered: Vec<String> = Vec::new();
+    let mut unanswered;
     let namespace = query_namespace(&uri);
     let hosts: Vec<HostRec> = {
         let reg = st.reg.lock().unwrap();
@@ -237,9 +237,13 @@ pub(super) async fn all_backups(State(st): S, headers: HeaderMap, uri: Uri) -> R
 /// Every listed host is asked, the query as it came (the hosts check it), and
 /// each bucket says which host measured it.
 pub(super) async fn usage(State(st): S, headers: HeaderMap, uri: Uri) -> Response {
-    let hosts = match listed_for(&st, query_namespace(&uri).as_deref()) {
-        Ok(hosts) => hosts,
-        Err(refused) => return refused.into_response(),
+    let hosts = {
+        let reg = st.reg.lock().unwrap();
+        let namespace = query_namespace(&uri);
+        reg.listed()
+            .into_iter()
+            .filter(|h| !reg.left_out(&h.id, namespace.as_deref()))
+            .collect::<Vec<_>>()
     };
     let path = match uri.query() {
         Some(q) => format!("/v1/usage?{q}"),
@@ -257,7 +261,7 @@ pub(super) async fn usage(State(st): S, headers: HeaderMap, uri: Uri) -> Respons
                 let reg = st.reg.lock().unwrap();
                 all.extend(
                     bs.into_iter()
-                        .filter(|b| !reg.withheld(&h.id, &b.namespace, &b.machine_id))
+                        .filter(|b| !reg.vacated_item(&h.id, &b.namespace, &b.machine_id))
                         .map(|b| api::UsageBucket {
                             host: h.id.clone(),
                             ..b
@@ -396,6 +400,17 @@ pub(super) async fn events(
     uri: Uri,
     Query(q): Query<EventsQuery>,
 ) -> Response {
+    if q.host.is_none() {
+        let reg = st.reg.lock().unwrap();
+        if let Err(refused) = crate::move_fence::guard(
+            &reg,
+            q.namespace.as_deref().as_slice(),
+            q.machine.as_deref().as_slice(),
+            &[],
+        ) {
+            return refused.into_response();
+        }
+    }
     // The host is the fleet's to read: it does not go on to the daemon.
     let path = match uri.query() {
         Some(query) => {
@@ -458,7 +473,7 @@ pub(super) async fn events(
             let resp = forward(&st, &h, Method::GET, &path, &headers, Bytes::new()).await;
             without_vacated(&st, &h.id, resp, |reg, host, mut page: api::EventsPage| {
                 page.events
-                    .retain(|e| !reg.withheld(host, &e.namespace, &e.machine_id));
+                    .retain(|e| !reg.vacated_item(host, &e.namespace, &e.machine_id));
                 page
             })
             .await
@@ -564,7 +579,7 @@ pub(super) async fn events_of_every_host(
                 all.extend(
                     page.events
                         .into_iter()
-                        .filter(|e| !reg.withheld(&h.id, &e.namespace, &e.machine_id))
+                        .filter(|e| !reg.vacated_item(&h.id, &e.namespace, &e.machine_id))
                         .map(|e| api::Event {
                             host: h.id.clone(),
                             ..e
