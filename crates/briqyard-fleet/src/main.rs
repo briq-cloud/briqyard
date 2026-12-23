@@ -116,6 +116,8 @@ enum Cmd {
     /// Print the stopped-move reader capability this build has; an older build does not know the
     /// command.
     StoppedMoveReaderCapability,
+    /// Print stopped-move rollback support without opening fleet state.
+    StoppedMoveRollbackCapability,
     /// Serve only the scoped authority listener, using a separate strict configuration.
     Authority {
         #[command(subcommand)]
@@ -156,6 +158,7 @@ struct AppState {
     upgrade: Arc<tokio::sync::Mutex<()>>,
     /// The registry's backup, when `backup.store` is set (ADR 0032).
     backup: Option<backup::Backup>,
+    peer_loss_turn: tokio::sync::Mutex<()>,
     /// Key creation and local save/rollback take turns (ADR 0026). Publication
     /// waits release this gate; exact ACK and authenticated identity are rechecked.
     key_turn: tokio::sync::Mutex<()>,
@@ -431,6 +434,7 @@ fn main() {
                 Cmd::Journal { .. }
                     | Cmd::ExecutionJournalCapabilities
                     | Cmd::StoppedMoveReaderCapability
+                    | Cmd::StoppedMoveRollbackCapability
             )
         )
     {
@@ -508,6 +512,10 @@ async fn run(args: Args) -> Result<()> {
         println!("{}", api::move_reader::CAPABILITY);
         return Ok(());
     }
+    if matches!(args.cmd, Some(Cmd::StoppedMoveRollbackCapability)) {
+        println!("{}", api::move_reader::ROLLBACK_CAPABILITY);
+        return Ok(());
+    }
     if let Some(Cmd::Journal { command }) = &args.cmd {
         return journal::run(command);
     }
@@ -540,7 +548,8 @@ async fn run(args: Args) -> Result<()> {
         Some(
             Cmd::Journal { .. }
             | Cmd::ExecutionJournalCapabilities
-            | Cmd::StoppedMoveReaderCapability,
+            | Cmd::StoppedMoveReaderCapability
+            | Cmd::StoppedMoveRollbackCapability,
         ) => {
             unreachable!("journal commands dispatched before fleet configuration")
         }
@@ -553,15 +562,18 @@ async fn run(args: Args) -> Result<()> {
         std::fs::set_permissions(&cfg.state_dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("mode of {}", cfg.state_dir.display()))?;
     }
+    let epoch = cfg.stopped_move_floor_epoch.as_deref();
+    move_floor::verify_local(&cfg.state_dir, epoch)?;
     let raw = Registry::load(&state_path)?;
     let published = backup::Backup::open(&cfg.backup)?;
     move_floor::verify(
-        cfg.stopped_move_floor_epoch.as_deref(),
+        epoch,
         published.as_ref().map(backup::Backup::floor_store),
         &raw,
     )
     .await?;
     let reg = initialize_registry(&cfg, raw)?;
+    move_floor::record_local(&cfg.state_dir, epoch)?;
     for id in &cfg.placement.second_choice_hosts {
         if !reg.hosts.contains_key(id) {
             tracing::warn!(host = id, "placement.second_choice_hosts names a host the registry does not have: no effect until it joins");
@@ -597,6 +609,7 @@ async fn run(args: Args) -> Result<()> {
         state_path,
         upgrade: Default::default(),
         backup: published.map(|b| b.with_acks(acks_file)),
+        peer_loss_turn: Default::default(),
         key_turn: Default::default(),
         list_timeout: LIST_TIMEOUT,
         answer_timeout: ANSWER_TIMEOUT,
@@ -793,17 +806,15 @@ async fn restore(
             state_path.display()
         ));
     }
+    let epoch = cfg.stopped_move_floor_epoch.as_deref();
+    move_floor::verify_local(&cfg.state_dir, epoch)?;
     let mut reg = b.fetch(from, &backup::identity(identity)?).await?;
-    move_floor::verify(
-        cfg.stopped_move_floor_epoch.as_deref(),
-        Some(b.floor_store()),
-        &reg,
-    )
-    .await?;
+    move_floor::verify(epoch, Some(b.floor_store()), &reg).await?;
     retirement::verify_floor(cfg, &reg)?;
     enrollment::verify_config(cfg, &reg)?;
     reg.raise_floor_after_restore();
     std::fs::create_dir_all(&cfg.state_dir)?;
+    move_floor::record_local(&cfg.state_dir, epoch)?;
     write_registry(state_path, &backup::encode(&reg))
         .with_context(|| format!("write {}", state_path.display()))?;
     print!(

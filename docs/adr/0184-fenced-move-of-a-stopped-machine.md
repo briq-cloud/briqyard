@@ -53,6 +53,10 @@ The previous runtime is not a safe reader of these transitional states. Capabili
 
 Use the existing rollout machinery (see [0175](0175-append-only-execution-journals.md) for precedent), with no special installation, credentials, host joins or host roles.
 
+The daemon and fleet distinguish `stopped-move-rollback-v1` from the initial journal reader. A daemon handover, stopped installation or automatic installer fallback checks the current state root; installation also checks the candidate root. A move journal, including completed entries, or a durable pre-writer reader requirement suffices to refuse an older binary.
+
+The fleet's `stopped_move_floor_epoch` selects an operator-provisioned epoch in the fleet backup store. The epoch marker and the move intents and dispositions are outside the encrypted registry archives and `LATEST`. The local fleet state pins an accepted epoch separately from `registry.json`. On a replacement fleet the operator must retain the epoch and trusted store configuration. Both startup and restore of an explicitly selected archive verify the complete epoch before making it authoritative. The store must provide consistent listing and atomic create-if-absent; immutable facts must not be overwritten or pruned by backup retention. Refuse malformed, missing or contradictory evidence rather than serving from a partial listing.
+
 ### Failure table
 
 | Last durable evidence | If the source, target or fleet stops answering | Recovery |
@@ -81,7 +85,7 @@ Use the same local decision turn for target publication and abandonment, and for
 
 The authenticated survivor call binds the full move identity, the lost fleet host ID and the surviving daemon's intrinsic ID. The daemon syncs its receipt before answering. `target_abandoned` bars late staging and publication without claiming that the source aborted. It keeps any exact private stage or incomplete live backing out of serving views; neither this receipt nor re-reading it starts a machine. A source abort restores only the exact original stopped record with its matching disks and endpoint reservations, or keeps an ordinary source that never took custody.
 
-Finalize the move dispositions and a predecessor-bound permanent host tombstone in one durable revision. Reuse the retirement floor to make a restored registry prove it still contains the loss outcomes before serving. A lost move reads as terminal `410 move_lost`, not an index miss or permission to create or place under its IDs. The surviving daemon may only clean up a matching private stage, never live disks or backups by declaration. Refuse a host with unrelated workloads or unresolved dispatches instead of implicitly discarding them. The fleet tombstone prevents later re-admission of the old host ID; it does not power off a machine or revoke a direct connection to its address.
+Anchor the exact predecessor and operation set before touching a survivor. Hold the affected routes and placement while pending. Sync the complete survivor decisions to the registry without publishing them, then create and read back a write-once anchor for those exact decisions. Finally commit the move dispositions and a predecessor-bound host tombstone together. A restart between the anchor and final commit may accept the exact staged registry, but it keeps the routes fenced while the operator retries the same claim. A backup without the anchored claim or decision cannot serve. A lost move reads as terminal `410 move_lost`, not an index miss or permission to reuse its IDs. Refuse to drop unrelated workloads or unresolved dispatches. The tombstone prevents readmission; it does not power off or revoke direct access to the lost host.
 
 ## Start and delivery contract
 

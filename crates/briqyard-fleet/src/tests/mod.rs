@@ -54,6 +54,7 @@ fn fleet_at(mut cfg: config::Config, dir: tempfile::TempDir, state_path: PathBuf
         pinned: Mutex::new(HashMap::new()),
         upgrade: Default::default(),
         backup,
+        peer_loss_turn: Default::default(),
         key_turn: Default::default(),
         list_timeout: LIST_TIMEOUT,
         answer_timeout: ANSWER_TIMEOUT,

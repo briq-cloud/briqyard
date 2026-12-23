@@ -6,7 +6,7 @@
 //! without landing on the host's disk or in its memory.
 
 use anyhow::{anyhow, Context, Result};
-use futures::{StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::buffered::BufWriter;
 use object_store::client::{
@@ -282,6 +282,18 @@ impl ObjectStore {
         read_all(r).await
     }
 
+    pub async fn get_small_bytes(&self, key: &str, limit: usize) -> Result<Vec<u8>> {
+        anyhow::ensure!((1..=65536).contains(&limit), "invalid small object limit");
+        let got = self
+            .inner
+            .get(&Self::path(key)?)
+            .await
+            .map_err(|e| self.failed("get", key, e))?;
+        let size = got.meta.size;
+        anyhow::ensure!(size <= limit as u64, "object exceeds the read limit");
+        read_bounded(self.reader(got, key), size, limit).await
+    }
+
     /// `get_bytes`, an object that is not there `None`: one deleted since it was listed.
     pub async fn get_bytes_if_present(&self, key: &str) -> Result<Option<Vec<u8>>> {
         match self.inner.get(&Self::path(key)?).await {
@@ -310,23 +322,33 @@ impl ObjectStore {
     /// buffering is owned by the SDK; callers must also impose a deadline.
     pub async fn list_bounded(&self, prefix: &str, limit: usize) -> Result<BoundedList> {
         anyhow::ensure!((1..=4096).contains(&limit), "invalid census object limit");
-        let p = Self::path(prefix.trim_end_matches('/'))?;
-        let mut stream = self.inner.list(Some(&p));
+        let mut stream = self.list_checked(prefix)?;
         let mut objects = Vec::new();
         while let Some(meta) = stream.next().await {
-            let meta = meta.map_err(|e| self.failed("list", prefix, e))?;
+            let meta = meta?;
             if objects.len() == limit {
                 return Ok(BoundedList {
                     objects,
                     complete: false,
                 });
             }
-            objects.push(ListedObject::of(&meta)?);
+            objects.push(meta);
         }
         Ok(BoundedList {
             objects,
             complete: true,
         })
+    }
+
+    pub fn list_checked<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> Result<impl Stream<Item = Result<ListedObject>> + 'a> {
+        let path = Self::path(prefix.trim_end_matches('/'))?;
+        Ok(self.inner.list(Some(&path)).map(move |meta| {
+            let meta = meta.map_err(|e| self.failed("list", prefix, e))?;
+            ListedObject::of(&meta)
+        }))
     }
 
     /// Strict bounded metadata read. Missing, oversized or changed-since-list objects fail;

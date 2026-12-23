@@ -1,14 +1,49 @@
-use crate::registry::Registry;
+use crate::{peer_loss::LossIntent, registry::Registry};
 use anyhow::{Context, Result};
 use briqyard_api::move_reader::{FleetPhase, Format, MoveIdentity};
 use briqyard_objstore::ObjectStore;
-use futures::{stream, StreamExt, TryStreamExt};
+use futures::{pin_mut, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::Path;
 
-const OBJECTS: usize = 4096;
 const BYTES: usize = 4096;
+const LOCAL_FLOOR: &str = "required-stopped-move-epoch";
+
+pub(super) fn verify_local(dir: &Path, epoch: Option<&str>) -> Result<bool> {
+    let path = dir.join(LOCAL_FLOOR);
+    let info = match std::fs::symlink_metadata(&path) {
+        Ok(info) => info,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("inspect the local stopped-move floor"),
+    };
+    anyhow::ensure!(
+        info.is_file() && info.len() <= BYTES as u64,
+        "invalid local stopped-move floor"
+    );
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        epoch.is_some_and(|e| e.as_bytes() == bytes),
+        "configuration cannot remove or replace the required stopped-move floor epoch"
+    );
+    Ok(true)
+}
+
+pub(super) fn record_local(dir: &Path, epoch: Option<&str>) -> Result<()> {
+    if verify_local(dir, epoch)? {
+        return Ok(());
+    }
+    if let Some(epoch) = epoch {
+        crate::write_registry(&dir.join(LOCAL_FLOOR), epoch.as_bytes())
+            .context("persist the checked stopped-move floor epoch")?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -17,6 +52,35 @@ enum Fact {
     Published,
     Aborted,
     Lost,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LossFact {
+    Claim,
+    Decision,
+}
+
+impl LossFact {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Claim => "claim",
+            Self::Decision => "decision",
+        }
+    }
+
+    fn digest(self, loss: &LossIntent) -> Result<String> {
+        match self {
+            Self::Claim => digest(&(&loss.retirement_id, &loss.claim)),
+            Self::Decision => {
+                anyhow::ensure!(
+                    !loss.outcomes.is_empty(),
+                    "stopped-move loss decision must be staged"
+                );
+                digest(&(&loss.retirement_id, &loss.claim, &loss.outcomes))
+            }
+        }
+    }
 }
 
 impl Fact {
@@ -48,6 +112,16 @@ struct Anchor {
     fact: Fact,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LossAnchor {
+    format: Format,
+    epoch: String,
+    host: String,
+    digest: String,
+    fact: LossFact,
+}
+
 fn prefix(epoch: &str) -> String {
     format!("fleet/stopped-moves/{epoch}")
 }
@@ -57,10 +131,61 @@ fn key(prefix: &str, operation: &str, fact: Fact) -> String {
 }
 
 fn identity_digest(identity: &MoveIdentity) -> Result<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(identity)?)
-    ))
+    digest(identity)
+}
+
+fn digest(value: &impl Serialize) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+}
+
+fn loss_key(prefix: &str, host: &str, fact: LossFact) -> String {
+    format!("{prefix}/peer-loss/{host}/{}.json", fact.key())
+}
+
+pub(super) async fn anchor_loss(
+    epoch: &str,
+    store: &ObjectStore,
+    host: &str,
+    fact: LossFact,
+    loss: &LossIntent,
+) -> Result<()> {
+    let record = LossAnchor {
+        format: Format::V1,
+        epoch: epoch.to_owned(),
+        host: host.to_owned(),
+        digest: fact.digest(loss)?,
+        fact,
+    };
+    let prefix = prefix(epoch);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let epoch_key = format!("{prefix}/epoch");
+        anyhow::ensure!(
+            store.get_small_bytes(&epoch_key, BYTES).await? == epoch.as_bytes(),
+            "trusted stopped-move floor epoch is missing or changed"
+        );
+        if fact == LossFact::Claim {
+            for identity in &loss.claim.operations {
+                let intent_key = key(&prefix, &identity.operation, Fact::Intent);
+                let intent: Anchor =
+                    serde_json::from_slice(&store.get_small_bytes(&intent_key, BYTES).await?)?;
+                anyhow::ensure!(
+                    intent.epoch == epoch
+                        && intent.operation == identity.operation
+                        && intent.fact == Fact::Intent
+                        && intent.identity_digest == identity_digest(identity)?,
+                    "stopped-move loss requires an exact anchored move intent"
+                );
+            }
+        }
+        store
+            .create_verified_bytes(
+                &loss_key(&prefix, host, fact),
+                &serde_json::to_vec(&record)?,
+            )
+            .await
+    })
+    .await
+    .context("stopped-move loss anchor write timed out")?
 }
 
 pub(super) async fn verify(
@@ -71,6 +196,7 @@ pub(super) async fn verify(
     let Some(epoch) = epoch else {
         anyhow::ensure!(
             registry.fenced_moves.is_empty()
+                && registry.peer_losses.is_empty()
                 && !registry
                     .hosts
                     .values()
@@ -95,16 +221,14 @@ pub(super) async fn verify(
 async fn verify_epoch(epoch: &str, store: &ObjectStore, registry: &Registry) -> Result<()> {
     let prefix = prefix(epoch);
     let sentinel = format!("{prefix}/epoch");
-    let listing = store.list_bounded(&prefix, OBJECTS).await?;
-    anyhow::ensure!(listing.complete, "stopped-move floor is incomplete");
-    let facts: Vec<(String, Vec<u8>)> = stream::iter(listing.objects)
-        .map(|item| async move {
+    let facts = store
+        .list_checked(&prefix)?
+        .map_ok(|item| async move {
             let body = store.get_bytes_bounded(&item, BYTES).await?;
             Ok::<_, anyhow::Error>((item.key, body))
         })
-        .buffer_unordered(16)
-        .try_collect()
-        .await?;
+        .try_buffer_unordered(16);
+    pin_mut!(facts);
 
     let moves: HashMap<_, _> = registry
         .fenced_moves
@@ -112,14 +236,45 @@ async fn verify_epoch(epoch: &str, store: &ObjectStore, registry: &Registry) -> 
         .map(|m| (m.identity.operation.as_str(), m))
         .collect();
     let mut seen = HashMap::<&str, HashSet<Fact>>::new();
+    let mut losses = HashMap::<&str, HashSet<LossFact>>::new();
+    let mut decided = HashSet::<(&str, Fact)>::new();
     let mut found_epoch = false;
-    for (path, body) in facts {
+    let loss_prefix = format!("{prefix}/peer-loss/");
+    while let Some((path, body)) = facts.try_next().await? {
         if path == sentinel {
             anyhow::ensure!(
                 !found_epoch && body == epoch.as_bytes(),
                 "stopped-move floor epoch mismatch"
             );
             found_epoch = true;
+            continue;
+        }
+        if path
+            .strip_prefix(&loss_prefix)
+            .is_some_and(|relative| relative.contains('/'))
+        {
+            let anchor: LossAnchor =
+                serde_json::from_slice(&body).context("invalid stopped-move loss anchor")?;
+            anyhow::ensure!(
+                anchor.epoch == epoch && path == loss_key(&prefix, &anchor.host, anchor.fact),
+                "stopped-move loss anchor is in the wrong epoch or path"
+            );
+            let (host, loss) = registry
+                .peer_losses
+                .get_key_value(&anchor.host)
+                .context("registry is missing an anchored stopped-move loss declaration")?;
+            anyhow::ensure!(
+                anchor.digest == anchor.fact.digest(loss)?
+                    && losses.entry(host).or_default().insert(anchor.fact),
+                "registry disagrees with a stopped-move loss declaration"
+            );
+            if anchor.fact == LossFact::Decision {
+                for outcome in &loss.outcomes {
+                    let fact = Fact::outcome(outcome.fleet.phase)
+                        .context("anchored stopped-move loss decision is not terminal")?;
+                    decided.insert((&outcome.fleet.identity.operation, fact));
+                }
+            }
             continue;
         }
         let anchor: Anchor =
@@ -152,6 +307,18 @@ async fn verify_epoch(epoch: &str, store: &ObjectStore, registry: &Registry) -> 
         );
     }
     anyhow::ensure!(found_epoch, "trusted stopped-move floor epoch is missing");
+    for (host, claim) in &registry.peer_losses {
+        let recorded = losses.get(host.as_str());
+        claim.validate_loaded(registry, host)?;
+        if claim.finalized || recorded.is_some_and(|facts| facts.contains(&LossFact::Decision)) {
+            anyhow::ensure!(
+                recorded
+                    .is_some_and(|facts| facts.contains(&LossFact::Claim)
+                        && facts.contains(&LossFact::Decision)),
+                "trusted stopped-move loss claim or decision is missing"
+            );
+        }
+    }
     for (operation, entry) in moves {
         let recorded = seen.get(operation);
         if entry.phase != FleetPhase::Preparing {
@@ -162,7 +329,8 @@ async fn verify_epoch(epoch: &str, store: &ObjectStore, registry: &Registry) -> 
         }
         if let Some(outcome) = Fact::outcome(entry.phase) {
             anyhow::ensure!(
-                recorded.is_some_and(|s| s.contains(&outcome)),
+                recorded.is_some_and(|s| s.contains(&outcome))
+                    || decided.contains(&(operation, outcome)),
                 "trusted stopped-move outcome is missing for {operation}"
             );
         }
@@ -242,5 +410,91 @@ mod tests {
         assert!(verify(configured, Some(&store), &published).await.is_err());
         assert!(verify(configured, Some(&store), &lost).await.is_ok());
         assert!(verify(None, None, &lost).await.is_err());
+    }
+
+    #[test]
+    fn a_local_floor_survives_a_config_rollback_or_an_empty_registry() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!verify_local(root.path(), None).unwrap());
+        record_local(root.path(), Some("epoch_1")).unwrap();
+        assert!(verify_local(root.path(), Some("epoch_1")).unwrap());
+        assert!(verify_local(root.path(), Some("epoch_2")).is_err());
+        assert!(verify_local(root.path(), None).is_err());
+        assert!(record_local(root.path(), Some("epoch_2")).is_err());
+        assert!(verify_local(root.path(), Some("epoch_1")).unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_anchored_loss_requires_the_exact_claim_and_staged_decision_on_restart() {
+        let (_root, store) = fixture();
+        let mut prior = registry("routed");
+        prior.hosts.insert(
+            "h_a".into(),
+            crate::registry::HostRec {
+                id: "h_a".into(),
+                tls_fingerprint: briqyard_api::tls::fingerprint(b"lost fixture"),
+                ..Default::default()
+            },
+        );
+        let identity = prior.fenced_moves.iter().next().unwrap().identity.clone();
+        let claim: LossIntent = serde_json::from_value(json!({
+            "claim": {
+                "acknowledge_permanent_loss": true,
+                "expected_predecessor": {
+                    "tls_fingerprint": briqyard_api::tls::fingerprint(b"lost fixture"),
+                    "enrollment_id": null,
+                },
+                "operations": [identity],
+            },
+            "retirement_id": "1234567890abcdef1234567890abcdef",
+        }))
+        .unwrap();
+        let epoch = "epoch_1";
+        store
+            .create_verified_bytes("fleet/stopped-moves/epoch_1/epoch", epoch.as_bytes())
+            .await
+            .unwrap();
+        assert!(anchor_loss(epoch, &store, "h_a", LossFact::Claim, &claim)
+            .await
+            .is_err());
+        anchor(&store, &prior, Fact::Intent).await;
+        assert!(verify(Some(epoch), Some(&store), &prior).await.is_ok());
+        let mut pending = prior.clone();
+        pending.peer_losses.insert("h_a".into(), claim.clone());
+        anchor_loss(epoch, &store, "h_a", LossFact::Claim, &claim)
+            .await
+            .unwrap();
+        assert!(verify(Some(epoch), Some(&store), &prior).await.is_err());
+        assert!(verify(Some(epoch), Some(&store), &pending).await.is_ok());
+
+        let mut staged = claim;
+        staged.outcomes = vec![serde_json::from_value(json!({
+            "survivor": {
+                "format": "v1", "identity": identity, "daemon": "h_b", "phase": "target_abandoned"
+            },
+            "fleet": {"format": "v1", "identity": identity, "phase": "lost"}
+        }))
+        .unwrap()];
+        anchor_loss(epoch, &store, "h_a", LossFact::Decision, &staged)
+            .await
+            .unwrap();
+        assert!(verify(Some(epoch), Some(&store), &pending).await.is_err());
+        pending.peer_losses.insert("h_a".into(), staged.clone());
+        assert!(verify(Some(epoch), Some(&store), &pending).await.is_ok());
+
+        let mut settled = registry("lost");
+        staged.finalized = true;
+        settled.peer_losses.insert("h_a".into(), staged.clone());
+        assert!(verify(Some(epoch), Some(&store), &settled).await.is_err());
+        settled.retirements.insert(
+            "h_a".into(),
+            crate::retirement::tombstone(
+                Some(staged.claim.expected_predecessor.tls_fingerprint.clone()),
+                None,
+                1,
+                staged.retirement_id.clone(),
+            ),
+        );
+        assert!(verify(Some(epoch), Some(&store), &settled).await.is_ok());
     }
 }

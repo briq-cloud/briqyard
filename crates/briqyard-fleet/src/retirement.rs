@@ -52,13 +52,19 @@ impl ExpectedPredecessor {
         self.tls_fingerprint == pin && self.enrollment_id.as_deref() == enrollment_id
     }
 
-    fn matches_tombstone(&self, t: &Tombstone) -> Option<bool> {
+    pub(super) fn matches_tombstone(&self, t: &Tombstone) -> Option<bool> {
         t.predecessor.as_ref().map(|r| {
             self.matches(
                 t.tls_fingerprint.as_deref().unwrap_or_default(),
                 r.enrollment_id.as_deref(),
             )
         })
+    }
+}
+
+impl Tombstone {
+    pub(super) fn matches_loss(&self, id: &str, predecessor: &ExpectedPredecessor) -> bool {
+        self.retirement_id == id && predecessor.matches_tombstone(self) == Some(true)
     }
 }
 

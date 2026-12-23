@@ -240,7 +240,7 @@ impl Registry {
     }
 
     /// Points the indexes of every settled move at its owner.
-    pub(super) fn settle_fences(&mut self) {
+    pub(crate) fn settle_fences(&mut self) {
         let settled: Vec<(String, String, Vec<String>, String)> = self
             .fenced_moves
             .iter()
