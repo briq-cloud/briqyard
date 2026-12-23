@@ -18,6 +18,7 @@ pub(super) struct Daemon {
     pub(super) keep_namespace: String,
     /// When set, the machine list answers this status and body instead of the machines.
     pub(super) list_answer: Mutex<Option<(StatusCode, String)>>,
+    pub(super) stopped_move_custody: Mutex<Option<bool>>,
     pub(super) lineage_answer: Mutex<Option<(StatusCode, String)>>,
     /// Its event log, and the `If-Match` of each request that had one.
     pub(super) events: Mutex<Vec<api::Event>>,
@@ -190,6 +191,7 @@ pub(super) async fn start_daemon_on(
         next: AtomicUsize::new(0),
         keep_namespace: "kept".into(),
         list_answer: Mutex::new(None),
+        stopped_move_custody: Mutex::new(None),
         lineage_answer: Mutex::new(None),
         events: Mutex::new(vec![]),
         if_match: Mutex::new(vec![]),
@@ -258,7 +260,7 @@ pub(super) async fn start_daemon_on(
         Json(api::Status {
             prepared_upgrade_v1: false,
             stopped_move_reader_v1: false,
-            stopped_move_custody: None,
+            stopped_move_custody: *d.stopped_move_custody.lock().unwrap(),
             observation: None,
             memory_policy: None,
             egress_siblings_v1: d.egress_siblings.load(Ordering::SeqCst),

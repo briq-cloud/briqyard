@@ -749,15 +749,8 @@ impl Registry {
         entry.boots_at_once = h.boots_at_once;
         entry.boot_queue = h.boot_queue;
         entry.machines = h.machines;
-        if h.stopped_move_custody == Some(true)
-            || (h.stopped_move_custody == Some(false)
-                && h.retirement_observation.is_some_and(|incoming| {
-                    entry
-                        .retirement_observation
-                        .is_none_or(|current| incoming.started > current.started)
-                }))
-        {
-            entry.stopped_move_custody = h.stopped_move_custody;
+        if h.stopped_move_custody == Some(true) {
+            entry.stopped_move_custody = Some(true);
         }
         entry.namespaces = h.namespaces.clone();
         entry.version = h.version;

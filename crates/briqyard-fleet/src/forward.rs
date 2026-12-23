@@ -514,6 +514,14 @@ async fn require_status_flag(
         .await
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    crate::move_fence::latch_host_custody(
+        st,
+        host,
+        status
+            .as_ref()
+            .and_then(|s| s["stopped_move_custody"].as_bool()),
+    )
+    .await;
     match status.is_some_and(|doc| doc[flag] == true) {
         true => Ok(()),
         false => Err(unsupported()),

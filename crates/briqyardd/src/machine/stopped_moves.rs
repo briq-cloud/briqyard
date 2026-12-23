@@ -130,7 +130,7 @@ impl Manager {
             .unwrap()
             .records
             .values()
-            .any(|r| r.phase.protects_backing())
+            .any(|r| r.phase.holds_retirement_custody())
     }
 
     pub(crate) fn stopped_move_custody_report(&self) -> Option<bool> {
@@ -389,6 +389,31 @@ mod tests {
         assert!(!zfs.exists("m/m_orphan/root").await.unwrap());
         assert!(zfs.exists("moves/target/mv_1/root").await.unwrap());
         assert!(!zfs.exists("moves/target/mv_2/root").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn terminal_move_with_unreleased_backing_or_addresses_still_holds_custody() {
+        for (phase, role) in [
+            (HostPhase::SourceRetired, "source"),
+            (HostPhase::TargetAborted, "target"),
+        ] {
+            let h = harness("10.64.0.0/22", 4096).await;
+            let mut held = record();
+            held.state = state::STOPPED.into();
+            held.pid = 0;
+            let mut journal = custody(phase, &held);
+            let parent = format!("moves/{role}/{}", journal.identity.operation);
+            let root = format!("{parent}/root");
+            h.pool.zfs.create(&root, 1 << 20).await.unwrap();
+            let guid = h.pool.zfs.guid(&parent).await.unwrap();
+            journal.cleanup_parent_guid = std::num::NonZeroU64::new(if guid == 1 { 2 } else { 1 });
+            persist(&h.m.inner.store, &journal);
+            h.m.load_backing_at_start().await.unwrap();
+            h.m.recover_and_sweep_at_start().await.unwrap();
+            h.m.inner.started.lock().unwrap().at = Utc::now();
+            assert!(h.pool.zfs.exists(&root).await.unwrap());
+            assert_eq!(h.m.stopped_move_custody_report(), Some(true), "{phase:?}");
+        }
     }
 
     #[tokio::test]

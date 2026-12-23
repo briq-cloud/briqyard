@@ -79,6 +79,10 @@ impl HostPhase {
     pub fn holds_namespace(self) -> bool {
         self.protects_backing()
     }
+
+    pub fn holds_retirement_custody(self) -> bool {
+        self.protects_backing() || matches!(self, Self::SourceRetired | Self::TargetAborted)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

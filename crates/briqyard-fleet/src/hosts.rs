@@ -870,6 +870,7 @@ pub(super) async fn poll_static_hosts_once(st: &AppState) -> bool {
     for h in hosts {
         let started = std::time::Instant::now();
         if let Some(s) = get_json::<api::Status>(st, &h, "/v1/status").await {
+            crate::move_fence::latch_host_custody(st, &h, s.stopped_move_custody).await;
             // The deprecated path, which every daemon serves (ADR 0055): a host not yet upgraded
             // has no /v1/namespaces. A host that does not answer keeps the namespaces it had,
             // since a heartbeat's list is the truth and an empty one would drop their pins.

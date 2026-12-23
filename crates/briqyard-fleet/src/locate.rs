@@ -196,6 +196,12 @@ pub(crate) async fn refresh_within(
     let Ok(Read::Answered(status)) = tokio::time::timeout(within, read).await else {
         return false;
     };
+    crate::move_fence::latch_host_custody(
+        st,
+        host,
+        status.as_ref().and_then(|s| s.stopped_move_custody),
+    )
+    .await;
     let mut reg = st.reg.lock().unwrap();
     if let Some(s) = status {
         if let Some(h) = reg.hosts.get_mut(&host.id) {

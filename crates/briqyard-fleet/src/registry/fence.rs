@@ -4,7 +4,7 @@
 //! move.
 
 use super::*;
-use api::move_reader::FleetMove;
+use api::move_reader::{FleetMove, FleetPhase};
 use serde::de::{Deserializer, Error as _, MapAccess, Visitor};
 use std::collections::BTreeSet;
 
@@ -115,9 +115,16 @@ impl Registry {
             .get(host)
             .and_then(|rec| rec.stopped_move_custody)
             == Some(true)
-            || self
-                .unresolved_moves()
-                .any(|m| m.identity.source == host || m.identity.target == host)
+            || self.fenced_moves.iter().any(|m| {
+                let source = m.identity.source == host;
+                let target = m.identity.target == host;
+                (source || target)
+                    && (matches!(
+                        self.fence_machine(&m.identity.machine),
+                        Fence::Unavailable(_)
+                    ) || (source && m.phase == FleetPhase::Published)
+                        || (target && m.phase == FleetPhase::Aborted))
+            })
     }
 
     fn resolve<'a>(&'a self, moves: impl Iterator<Item = &'a FleetMove>) -> Fence<'a> {

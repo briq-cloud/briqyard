@@ -62,6 +62,29 @@ pub(super) fn guard_host_release(reg: &Registry, host: &str) -> Result<(), Refus
     Ok(())
 }
 
+pub(super) async fn latch_host_custody(st: &AppState, host: &HostRec, reported: Option<bool>) {
+    if reported != Some(true) {
+        return;
+    }
+    {
+        let mut reg = st.reg.lock().unwrap();
+        let same = reg.hosts.get(&host.id).is_some_and(|current| {
+            current.url == host.url
+                && current.tls_fingerprint == host.tls_fingerprint
+                && current.token == host.token
+                && current.enrollment.as_ref().map(enrollment::Enrollment::id)
+                    == host.enrollment.as_ref().map(enrollment::Enrollment::id)
+        });
+        if !same {
+            return;
+        }
+        if reg.hosts[&host.id].stopped_move_custody != Some(true) {
+            reg.hosts.get_mut(&host.id).unwrap().stopped_move_custody = Some(true);
+        }
+    }
+    let _ = st.save().await;
+}
+
 /// The host a settled move names for a machine or endpoint; `None` when no move names it.
 pub(super) fn routed(reg: &Registry, what: Indexed, id: &str) -> Result<Option<HostRec>, Refusal> {
     let fence = match what {

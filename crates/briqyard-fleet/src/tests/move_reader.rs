@@ -466,7 +466,26 @@ async fn an_empty_inventory_does_not_retire_or_forget_a_move_participant() {
 }
 
 #[tokio::test]
-async fn only_an_explicit_newer_report_clears_reported_custody() {
+async fn a_settled_route_does_not_clear_the_nonowner_participants_custody() {
+    let (f, _ds) = fleet_with_daemons(2).await;
+    for (phase, nonowner) in [("published", "d1"), ("aborted", "d2")] {
+        fence(&f, "m_moved", "ns", &[], phase);
+        let (status, _, body) = call(
+            &f.st,
+            "DELETE",
+            &format!("/v1/hosts/{nonowner}?force=true"),
+            "api",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(json(&body)["code"], "move_custody");
+        assert!(f.st.reg.lock().unwrap().hosts.contains_key(nonowner));
+    }
+}
+
+#[tokio::test]
+async fn a_newer_received_heartbeat_cannot_clear_reported_custody() {
     let (f, _ds) = fleet_with_daemons(1).await;
     let mut reg = f.st.reg.lock().unwrap();
     let mut observation = reg.hosts["d1"].clone();
@@ -498,7 +517,7 @@ async fn only_an_explicit_newer_report_clears_reported_custody() {
         empty: true,
     });
     reg.heartbeat(observation, Utc::now());
-    assert!(!reg.holds_stopped_move_custody("d1"));
+    assert!(reg.holds_stopped_move_custody("d1"));
 }
 
 #[tokio::test]
@@ -533,6 +552,43 @@ async fn registered_custody_survives_a_legacy_heartbeat_and_registry_reload() {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         let reg = Registry::load(&f.st.state_path).unwrap();
-        assert_eq!(reg.holds_stopped_move_custody("d1"), report != Some(false));
+        assert!(reg.holds_stopped_move_custody("d1"));
     }
+}
+
+#[tokio::test]
+async fn a_status_probe_latches_custody_before_a_delayed_negative_heartbeat() {
+    let (f, ds) = fleet_with_daemons(1).await;
+    let heartbeat = json!({
+        "id": "d1",
+        "url": ds[0].url,
+        "capacity": {"memory_mb": 4096, "vcpus": 4},
+        "used": {"memory_mb": 0, "vcpus": 0},
+        "machines": 0,
+        "namespaces": [],
+        "stopped_move_custody": false,
+    });
+    *ds[0].stub.stopped_move_custody.lock().unwrap() = Some(true);
+    let host = f.st.reg.lock().unwrap().hosts["d1"].clone();
+    assert!(
+        crate::locate::refresh_within(&f.st, &host, std::time::Duration::from_secs(5), "read")
+            .await
+    );
+    let reg = Registry::load(&f.st.state_path).unwrap();
+    assert!(reg.holds_stopped_move_custody("d1"));
+    let (status, _, body) = call(
+        &f.st,
+        "POST",
+        "/v1/hosts/register",
+        "tok-1",
+        Some(heartbeat),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(Registry::load(&f.st.state_path)
+        .unwrap()
+        .holds_stopped_move_custody("d1"));
+    let (status, _, body) = call(&f.st, "DELETE", "/v1/hosts/d1?force=true", "api", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(json(&body)["code"], "move_custody");
 }
