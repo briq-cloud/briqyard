@@ -260,6 +260,7 @@ where
         let id = the_host(&reg, &req.url, &headers, caller, "pool key")?
             .id
             .clone();
+        crate::peer_loss::guard_member(&reg, &id)?;
         let (key, made) = reg.pool_key(&id).expect("the record was just found");
         (id, key, made)
     };
@@ -300,6 +301,7 @@ where
     let response = {
         let reg = st.reg.lock().unwrap();
         let current = the_host(&reg, &req.url, &headers, caller, "pool key")?;
+        crate::peer_loss::guard_member(&reg, &current.id)?;
         if current.id != id || current.pool_key != key {
             return Err(err(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -332,6 +334,7 @@ pub(super) fn backup_key(
     let host = the_host(&reg, &req.url, headers, caller, "backup key")?
         .id
         .clone();
+    crate::peer_loss::guard_member(&reg, &host)?;
     let Some((owner, key)) = reg.key_by_id(key_id) else {
         return Err(err(
             StatusCode::NOT_FOUND,

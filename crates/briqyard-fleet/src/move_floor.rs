@@ -59,6 +59,7 @@ enum Fact {
 pub(super) enum LossFact {
     Claim,
     Decision,
+    Finalized,
 }
 
 impl LossFact {
@@ -66,15 +67,16 @@ impl LossFact {
         match self {
             Self::Claim => "claim",
             Self::Decision => "decision",
+            Self::Finalized => "finalized",
         }
     }
 
     fn digest(self, loss: &LossIntent) -> Result<String> {
         match self {
             Self::Claim => digest(&(&loss.retirement_id, &loss.claim)),
-            Self::Decision => {
+            Self::Decision | Self::Finalized => {
                 anyhow::ensure!(
-                    !loss.outcomes.is_empty(),
+                    !loss.outcomes.is_empty() && (self != Self::Finalized || loss.finalized),
                     "stopped-move loss decision must be staged"
                 );
                 digest(&(&loss.retirement_id, &loss.claim, &loss.outcomes))
@@ -148,6 +150,7 @@ pub(super) async fn anchor_loss(
     host: &str,
     fact: LossFact,
     loss: &LossIntent,
+    create: bool,
 ) -> Result<()> {
     let record = LossAnchor {
         format: Format::V1,
@@ -177,12 +180,17 @@ pub(super) async fn anchor_loss(
                 );
             }
         }
-        store
-            .create_verified_bytes(
-                &loss_key(&prefix, host, fact),
-                &serde_json::to_vec(&record)?,
-            )
-            .await
+        let key = loss_key(&prefix, host, fact);
+        let bytes = serde_json::to_vec(&record)?;
+        if create {
+            store.create_verified_bytes(&key, &bytes).await
+        } else {
+            anyhow::ensure!(
+                store.get_small_bytes(&key, BYTES).await? == bytes,
+                "stopped-move loss anchor differs"
+            );
+            Ok(())
+        }
     })
     .await
     .context("stopped-move loss anchor write timed out")?
@@ -318,6 +326,12 @@ async fn verify_epoch(epoch: &str, store: &ObjectStore, registry: &Registry) -> 
                 "trusted stopped-move loss claim or decision is missing"
             );
         }
+        if recorded.is_some_and(|facts| facts.contains(&LossFact::Finalized)) {
+            anyhow::ensure!(
+                claim.finalized,
+                "registry is missing the finalized stopped-move host loss"
+            );
+        }
     }
     for (operation, entry) in moves {
         let recorded = seen.get(operation);
@@ -433,6 +447,63 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn selected_archive_restore_refuses_stale_bytes_before_writing_the_registry() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = root.path().join("identity");
+        let cfg = crate::config::Config {
+            state_dir: root.path().join("state"),
+            stopped_move_floor_epoch: Some("epoch_1".into()),
+            backup: crate::config::Backup {
+                store: format!("file://{}/objects", root.path().display()),
+                recipient: crate::backup::keygen(&identity).unwrap(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let backups = crate::backup::Backup::open(&cfg.backup).unwrap().unwrap();
+        let store = backups.floor_store();
+        let state = cfg.state_dir.join("registry.json");
+        let latest = crate::backup::LATEST;
+        let stale = "fleet/registry.before.json.age";
+        let current = "fleet/registry.current.json.age";
+        backups
+            .push(&crate::registry::RegLock::new(Registry::default()))
+            .await
+            .unwrap();
+        store
+            .put_bytes(stale, &store.get_bytes(latest).await.unwrap())
+            .await
+            .unwrap();
+
+        let published = registry("published");
+        seed_intent(store, &published).await;
+        anchor(store, &published, Fact::Published).await;
+        backups
+            .push(&crate::registry::RegLock::new(published))
+            .await
+            .unwrap();
+        store
+            .put_bytes(current, &store.get_bytes(latest).await.unwrap())
+            .await
+            .unwrap();
+        assert!(crate::restore(&cfg, &state, &identity, stale)
+            .await
+            .is_err());
+        assert!(!state.exists());
+        assert!(!cfg.state_dir.join(LOCAL_FLOOR).exists());
+
+        crate::restore(&cfg, &state, &identity, current)
+            .await
+            .unwrap();
+        assert!(verify_local(&cfg.state_dir, Some("epoch_1")).unwrap());
+        let restored = Registry::load(&state).unwrap();
+        assert_eq!(
+            restored.fenced_moves.iter().next().unwrap().phase,
+            FleetPhase::Published
+        );
+    }
+
+    #[tokio::test]
     async fn an_anchored_loss_requires_the_exact_claim_and_staged_decision_on_restart() {
         let (_root, store) = fixture();
         let mut prior = registry("routed");
@@ -462,14 +533,16 @@ pub(super) mod tests {
             .create_verified_bytes("fleet/stopped-moves/epoch_1/epoch", epoch.as_bytes())
             .await
             .unwrap();
-        assert!(anchor_loss(epoch, &store, "h_a", LossFact::Claim, &claim)
-            .await
-            .is_err());
+        assert!(
+            anchor_loss(epoch, &store, "h_a", LossFact::Claim, &claim, true)
+                .await
+                .is_err()
+        );
         anchor(&store, &prior, Fact::Intent).await;
         assert!(verify(Some(epoch), Some(&store), &prior).await.is_ok());
         let mut pending = prior.clone();
         pending.peer_losses.insert("h_a".into(), claim.clone());
-        anchor_loss(epoch, &store, "h_a", LossFact::Claim, &claim)
+        anchor_loss(epoch, &store, "h_a", LossFact::Claim, &claim, true)
             .await
             .unwrap();
         assert!(verify(Some(epoch), Some(&store), &prior).await.is_err());
@@ -483,7 +556,7 @@ pub(super) mod tests {
             "fleet": {"format": "v1", "identity": identity, "phase": "lost"}
         }))
         .unwrap()];
-        anchor_loss(epoch, &store, "h_a", LossFact::Decision, &staged)
+        anchor_loss(epoch, &store, "h_a", LossFact::Decision, &staged, true)
             .await
             .unwrap();
         assert!(verify(Some(epoch), Some(&store), &pending).await.is_err());
@@ -503,6 +576,29 @@ pub(super) mod tests {
                 staged.retirement_id.clone(),
             ),
         );
+        assert!(verify(Some(epoch), Some(&store), &settled).await.is_ok());
+        let final_record = settled.peer_losses.get("h_a").unwrap();
+        assert!(anchor_loss(
+            epoch,
+            &store,
+            "h_a",
+            LossFact::Finalized,
+            final_record,
+            false
+        )
+        .await
+        .is_err());
+        anchor_loss(
+            epoch,
+            &store,
+            "h_a",
+            LossFact::Finalized,
+            final_record,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(verify(Some(epoch), Some(&store), &pending).await.is_err());
         assert!(verify(Some(epoch), Some(&store), &settled).await.is_ok());
     }
 }

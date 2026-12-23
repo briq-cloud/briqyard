@@ -32,7 +32,7 @@ fn guard_unrelated_work(
         .iter()
         .filter(|(machine, owner)| *owner == id && move_machines.contains(machine.as_str()))
         .count();
-    if host.machines as usize > indexed_machines
+    if host.machines > indexed_machines
         || !host.holds.is_empty()
         || host
             .namespaces
@@ -162,14 +162,9 @@ impl LossIntent {
 }
 
 fn compatible(previous: &FleetMove, lost_host: &str, outcome: FleetPhase) -> bool {
-    match previous.phase {
-        FleetPhase::Preparing | FleetPhase::Routed => true,
-        phase => {
-            phase == outcome
-                || (outcome == FleetPhase::Lost
-                    && phase.owner(&previous.identity) == Some(lost_host))
-        }
-    }
+    previous
+        .phase
+        .allows_loss(&previous.identity, lost_host, outcome)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -224,7 +219,12 @@ impl SurvivorEvidence {
     }
 }
 
-async fn anchor(st: &AppState, id: &str, fact: move_floor::LossFact) -> Result<(), Refusal> {
+async fn anchor(
+    st: &AppState,
+    id: &str,
+    fact: move_floor::LossFact,
+    create: bool,
+) -> Result<(), Refusal> {
     let loss = st
         .reg
         .lock()
@@ -246,13 +246,24 @@ async fn anchor(st: &AppState, id: &str, fact: move_floor::LossFact) -> Result<(
         .context("stopped-move floor requires the fleet backup store")
         .map_err(registry_error)?
         .floor_store();
-    move_floor::anchor_loss(epoch, store, id, fact, &loss)
+    move_floor::anchor_loss(epoch, store, id, fact, &loss, create)
         .await
         .map_err(registry_error)
 }
 
 fn refusal(status: StatusCode, code: &'static str, message: impl Into<String>) -> Refusal {
     err(status, code, message)
+}
+
+pub(super) fn guard_member(reg: &Registry, id: &str) -> Result<(), Refusal> {
+    if reg.peer_loss_pending(id) {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            "loss_pending",
+            "host has a pending permanent-loss claim",
+        ));
+    }
+    Ok(())
 }
 
 fn enabled(st: &AppState, id: &str) -> Result<(), Refusal> {
@@ -288,21 +299,25 @@ fn host_identity_pin(pin: &str) -> Result<String, Refusal> {
 
 pub(super) async fn receipt(State(st): S, Path(id): Path<String>) -> Result<Response, Refusal> {
     enabled(&st, &id)?;
-    let reg = st.reg.lock().unwrap();
-    let loss = reg.peer_losses.get(&id).ok_or_else(|| {
-        refusal(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "no permanent-loss receipt",
-        )
-    })?;
-    if !loss.finalized || st.written_rev.load(Acquire) < loss.revision.max(1) {
-        return Err(refusal(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "loss_pending",
-            "permanent-loss settlement is not yet confirmed on disk",
-        ));
-    }
+    let loss = {
+        let reg = st.reg.lock().unwrap();
+        let loss = reg.peer_losses.get(&id).ok_or_else(|| {
+            refusal(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "no permanent-loss receipt",
+            )
+        })?;
+        if !loss.finalized || st.written_rev.load(Acquire) < loss.revision.max(1) {
+            return Err(refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "loss_pending",
+                "permanent-loss settlement is not yet confirmed on disk",
+            ));
+        }
+        loss.clone()
+    };
+    anchor(&st, &id, move_floor::LossFact::Finalized, false).await?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(Receipt {
@@ -425,6 +440,7 @@ pub(super) async fn declare(
     };
     if complete {
         st.save().await.map_err(registry_error)?;
+        anchor(&st, &id, move_floor::LossFact::Finalized, true).await?;
         return receipt(State(st.clone()), Path(id)).await;
     }
     let host = host.expect("new claim has a registered host");
@@ -537,7 +553,7 @@ pub(super) async fn declare(
         }
     }
     st.save().await.map_err(registry_error)?;
-    anchor(&st, &id, move_floor::LossFact::Claim).await?;
+    anchor(&st, &id, move_floor::LossFact::Claim, true).await?;
     check_unreachable(&host, "the host became reachable before settling its moves").await?;
 
     // The durable intent precedes every mutating survivor call. A failure remains unresolved
@@ -636,7 +652,7 @@ pub(super) async fn declare(
             .outcomes = outcomes.clone();
     }
     st.save().await.map_err(registry_error)?;
-    anchor(&st, &id, move_floor::LossFact::Decision).await?;
+    anchor(&st, &id, move_floor::LossFact::Decision, true).await?;
     check_unreachable(
         &host,
         "the host became reachable before publishing its loss decision",
@@ -690,6 +706,7 @@ pub(super) async fn declare(
         reg.settle_fences();
     }
     st.save().await.map_err(registry_error)?;
+    anchor(&st, &id, move_floor::LossFact::Finalized, true).await?;
     receipt(State(st.clone()), Path(id)).await
 }
 
@@ -718,20 +735,28 @@ async fn settle_survivors(
         } else {
             &identity.source
         };
-        let host = st
-            .reg
-            .lock()
-            .unwrap()
-            .hosts
-            .get(survivor_id)
-            .cloned()
-            .ok_or_else(|| {
+        let (host, fleet_phase) = {
+            let reg = st.reg.lock().unwrap();
+            let host = reg.hosts.get(survivor_id).cloned().ok_or_else(|| {
                 refusal(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "survivor_unknown",
                     "survivor is not registered",
                 )
             })?;
+            let entry = reg
+                .fenced_moves
+                .iter()
+                .find(|m| m.identity == *identity)
+                .ok_or_else(|| {
+                    refusal(
+                        StatusCode::CONFLICT,
+                        "operation_set_changed",
+                        "the exact move is no longer registered",
+                    )
+                })?;
+            (host, entry.phase)
+        };
         survivors.push(SurvivorEvidence::from_host(&host));
         if host.state == "down"
             || host.withdrawn()
@@ -780,6 +805,7 @@ async fn settle_survivors(
             identity: identity.clone(),
             daemon: daemon.to_owned(),
             lost_host: lost_host.to_owned(),
+            fleet_phase,
         };
         let path = api::move_reader::SETTLE_PEER_LOSS_PATH;
         let response = pinned_request(st, &host, Method::POST, path)?
@@ -808,6 +834,13 @@ async fn settle_survivors(
             )
         })?;
         let phase = validate_proof(&proof, identity, daemon, lost_host)?;
+        if !req.allows_receipt(proof.phase) {
+            return Err(refusal(
+                StatusCode::CONFLICT,
+                "settled_phase_conflict",
+                "survivor receipt conflicts with the fleet predecessor phase",
+            ));
+        }
         let format = proof.format;
         outcomes.push(LossOutcome {
             survivor: proof,

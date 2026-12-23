@@ -157,6 +157,7 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
                     assert_eq!(claim.daemon, "daemon_live");
                     assert_eq!(claim.lost_host, "h_lost");
                     assert_eq!(claim.identity, expected);
+                    assert_eq!(claim.fleet_phase, api::move_reader::FleetPhase::Routed);
                     if counter.fetch_add(1, Ordering::SeqCst) == 0 {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
@@ -181,8 +182,9 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
     let prior = {
         let mut reg = f.st.reg.lock().unwrap();
         let lost = reg.hosts.get_mut("h_lost").unwrap();
-        lost.url = lost_url;
+        lost.url = lost_url.clone();
         lost.tls_fingerprint = lost_pin.clone();
+        lost.token = "lost-fixture".into();
         let live = reg.hosts.get_mut("h_live").unwrap();
         live.url = survivor_url;
         live.tls_fingerprint = survivor_pin;
@@ -208,6 +210,16 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
     assert!(move_floor::verify(Some("epoch_1"), Some(store), &pending)
         .await
         .is_ok());
+    let (status, _, body) = call(
+        &f.st,
+        "POST",
+        "/v1/hosts/key",
+        "lost-fixture",
+        Some(json!({"url": lost_url})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(json(&body)["code"], "loss_pending");
     let (status, _, body) = call(&f.st, "POST", LOST, "api", Some(input.clone())).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(json(&body)["outcomes"][0]["fleet"]["phase"], "lost");
@@ -227,6 +239,10 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
     let (status, _, replay) = call(&f.st, "GET", LOST, "api", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json(&body), json(&replay));
+    let (status, _, other_receipt) =
+        call(&f.st, "GET", "/v1/hosts/h_lost/retirement", "api", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{other_receipt}");
+    assert_eq!(json(&other_receipt)["code"], "use_loss_receipt");
     let (status, _, replay) = call(&f.st, "POST", LOST, "api", Some(input)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json(&body), json(&replay));

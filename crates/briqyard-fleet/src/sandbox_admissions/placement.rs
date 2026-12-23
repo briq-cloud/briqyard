@@ -451,7 +451,10 @@ fn decide(
                 reason: Some("host_unavailable".into()),
             };
         };
-        if !host.volume_lineage_v1 || !request.regions.contains(&host.region) {
+        if reg.peer_loss_pending(&host.id)
+            || !host.volume_lineage_v1
+            || !request.regions.contains(&host.region)
+        {
             return VolumeDecision {
                 hit: false,
                 reason: Some("host_unavailable".into()),
@@ -552,9 +555,10 @@ fn decide(
     // split.
     if let Some(pinned) = reg.namespaces.get(namespace) {
         let host = reg.hosts.get(pinned);
-        if let Some(h) =
-            host.filter(|h| classify(h, reqs, &st.policy, now, false) == HostClass::Candidate)
-        {
+        if let Some(h) = host.filter(|h| {
+            !reg.peer_loss_pending(&h.id)
+                && classify(h, reqs, &st.policy, now, false) == HostClass::Candidate
+        }) {
             let regions = vec![Outcome {
                 region: h.region.clone(),
                 outcome: Class::Placed,
@@ -591,7 +595,11 @@ fn decide(
         let hosts: Vec<(&HostRec, HostClass)> = reg
             .hosts
             .values()
-            .filter(|h| h.region == *region && !reg.vacated_on(namespace, &h.id))
+            .filter(|h| {
+                h.region == *region
+                    && !reg.peer_loss_pending(&h.id)
+                    && !reg.vacated_on(namespace, &h.id)
+            })
             .map(|h| (h, classify(h, reqs, &st.policy, now, true)))
             .collect();
         let classes: Vec<HostClass> = hosts.iter().map(|(_, c)| *c).collect();
@@ -687,7 +695,12 @@ fn commit(
     fingerprint: String,
     plan: Plan,
     now: DateTime<Utc>,
-) -> Decision {
+) -> Result<Decision, Refusal> {
+    if reg.peer_loss_pending(&plan.host) {
+        return Err(conflict(
+            "admission host has a pending permanent-loss claim",
+        ));
+    }
     // The flag matters to the decision alone: a fleet rolled back past ADR 0130 could not load
     // a record that carries it.
     let request = Request {
@@ -740,7 +753,7 @@ fn commit(
             }),
         },
     );
-    decision
+    Ok(decision)
 }
 
 /// The stored decision for the same id and body; a different body or kind, or an id cancelled
@@ -914,7 +927,7 @@ pub(crate) async fn admit(
                 fingerprint,
                 plan,
                 now,
-            )
+            )?
         }
     };
     st.save().await.map_err(registry_error)?;

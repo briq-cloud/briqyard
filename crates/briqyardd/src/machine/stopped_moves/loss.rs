@@ -36,6 +36,15 @@ impl Manager {
             cleanup_parent_guid: None,
         });
         let phase = before.as_ref().map(|r| r.phase);
+        if role == Survivor::Source
+            && !matches!(
+                phase,
+                Some(HostPhase::SourceFenced | HostPhase::SourceRetired)
+            )
+            && !claim.allows_receipt(HostPhase::SourceAborted)
+        {
+            return Err(conflict());
+        }
         let mut source_to_publish = None;
         let ordinary = self.inner.machines.lock().unwrap().get(id).cloned();
         let _ordinary_turn = match (role, phase, &ordinary) {
@@ -62,18 +71,24 @@ impl Manager {
             (Survivor::Source, None) => {
                 let ordinary = ordinary.as_ref().ok_or_else(conflict)?;
                 let record = ordinary.snapshot();
+                let current = self
+                    .inner
+                    .machines
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .is_some_and(|current| Arc::ptr_eq(current, ordinary));
                 if record.namespace != claim.identity.namespace
-                    || record.version < claim.identity.stopped_version
+                    || record.version != claim.identity.stopped_version
+                    || record.state != state::STOPPED
+                    || record.pid != 0
                     || record.role.is_some()
                     || record.launch_identity.is_some()
                     || record.assigned_run.is_some()
-                    || !self
-                        .inner
-                        .machines
-                        .lock()
-                        .unwrap()
-                        .get(id)
-                        .is_some_and(|current| Arc::ptr_eq(current, ordinary))
+                    || !current
+                    || !self.inner.zfs.exists(&record.root_dataset()).await?
+                    || (record.volume.is_some()
+                        && !self.inner.zfs.exists(&record.data_dataset()).await?)
                 {
                     return Err(conflict());
                 }
@@ -102,6 +117,9 @@ impl Manager {
             _ => return Err(conflict()),
         }
 
+        if !claim.allows_receipt(after.phase) {
+            return Err(conflict());
+        }
         if before.as_ref() != Some(&after) {
             moves.records.insert(id.clone(), after.clone());
             moves = MoveReaders::from_records(moves.records, &self.inner.host_id)?;
@@ -204,6 +222,7 @@ mod tests {
             },
             daemon: "h_test".into(),
             lost_host: lost_host.into(),
+            fleet_phase: briqyard_api::move_reader::FleetPhase::Preparing,
         }
     }
 
@@ -271,6 +290,22 @@ mod tests {
             .create(&record.data_dataset(), 1 << 20)
             .await
             .unwrap();
+        let mut routed = claim.clone();
+        routed.fleet_phase = briqyard_api::move_reader::FleetPhase::Routed;
+        assert!(matches!(
+            h.m.settle_move_peer_loss(routed).await,
+            Err(MError::Conflict(_))
+        ));
+        assert!(matches!(h.m.get(&record.id), Err(MError::MoveUnresolved)));
+        assert_eq!(
+            h.m.inner
+                .store
+                .get::<HostMove>(RECORDS, &record.id)
+                .unwrap()
+                .unwrap()
+                .phase,
+            HostPhase::SourceHeld
+        );
         let receipt = h.m.settle_move_peer_loss(claim.clone()).await.unwrap();
         assert_eq!(receipt.phase, HostPhase::SourceAborted);
         assert_eq!(h.m.get(&record.id).unwrap().state, state::STOPPED);
@@ -283,6 +318,44 @@ mod tests {
                 .unwrap(),
             Some(receipt)
         );
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_surviving_source_must_match_the_exact_stopped_generation() {
+        for newer in [false, true] {
+            let h = harness("10.64.0.0/22", 4096).await;
+            let mut record = stopped();
+            let claim = claim(&record, "h_target");
+            record.version += u64::from(newer);
+            let store = &h.m.inner.store;
+            store.put("machines", &record.id, &record).unwrap();
+            for dataset in [record.root_dataset(), record.data_dataset()] {
+                h.pool.zfs.create(&dataset, 1 << 20).await.unwrap();
+            }
+            h.m.inner.machines.lock().unwrap().insert(
+                record.id.clone(),
+                Entry::new(record.clone(), h.m.inner.events.clone()),
+            );
+            h.m.inner.started.lock().unwrap().at = Utc::now();
+            let result = h.m.settle_move_peer_loss(claim).await;
+            if newer {
+                assert!(matches!(result, Err(MError::Conflict(_))));
+                assert!(store
+                    .get::<HostMove>(RECORDS, &record.id)
+                    .unwrap()
+                    .is_none());
+            } else {
+                assert_eq!(result.unwrap().phase, HostPhase::SourceAborted);
+            }
+            assert_eq!(
+                store
+                    .get::<Record>("machines", &record.id)
+                    .unwrap()
+                    .unwrap()
+                    .version,
+                record.version
+            );
+        }
     }
 
     #[tokio::test]

@@ -412,7 +412,8 @@ pub(super) async fn bootstrap_script(
     let caller = Caller::of(&st, info, &headers);
     {
         let reg = st.reg.lock().unwrap();
-        the_host(&reg, &q.url, &headers, caller, "bootstrap script")?;
+        let host = the_host(&reg, &q.url, &headers, caller, "bootstrap script")?;
+        crate::peer_loss::guard_member(&reg, &host.id)?;
     }
     let script = bootstrap::script(&st.cfg.bootstrap).map_err(|e| {
         err(

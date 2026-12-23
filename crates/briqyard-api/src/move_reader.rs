@@ -59,6 +59,7 @@ pub struct SettlePeerLoss {
     pub identity: MoveIdentity,
     pub daemon: String,
     pub lost_host: String,
+    pub fleet_phase: FleetPhase,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,6 +80,20 @@ impl SettlePeerLoss {
         } else {
             None
         }
+    }
+
+    pub fn allows_receipt(&self, phase: HostPhase) -> bool {
+        let outcome = match (self.survivor(), phase) {
+            (Some(Survivor::Source), HostPhase::SourceAborted) => FleetPhase::Aborted,
+            (Some(Survivor::Source), HostPhase::SourceFenced | HostPhase::SourceRetired)
+            | (Some(Survivor::Target), HostPhase::TargetAbandoned | HostPhase::TargetAborted) => {
+                FleetPhase::Lost
+            }
+            (Some(Survivor::Target), HostPhase::TargetPublished) => FleetPhase::Published,
+            _ => return false,
+        };
+        self.fleet_phase
+            .allows_loss(&self.identity, &self.lost_host, outcome)
     }
 }
 
@@ -136,6 +151,20 @@ pub enum FleetPhase {
 }
 
 impl FleetPhase {
+    pub fn allows_loss(self, id: &MoveIdentity, lost_host: &str, outcome: Self) -> bool {
+        match outcome {
+            Self::Preparing | Self::Routed => false,
+            _ => match self {
+                Self::Preparing => true,
+                Self::Routed => outcome != Self::Aborted,
+                phase => {
+                    phase == outcome
+                        || (outcome == Self::Lost && phase.owner(id) == Some(lost_host))
+                }
+            },
+        }
+    }
+
     pub fn owner(self, identity: &MoveIdentity) -> Option<&str> {
         match self {
             Self::Preparing | Self::Routed | Self::Lost => None,

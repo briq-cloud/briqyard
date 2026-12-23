@@ -159,6 +159,13 @@ fn committed_receipt(
     id: &str,
     expected: Option<&ExpectedPredecessor>,
 ) -> Result<api::HostRetirement, Refusal> {
+    if reg.peer_losses.contains_key(id) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "use_loss_receipt",
+            "use the permanent-loss receipt for this host",
+        ));
+    }
     if reg.hosts.contains_key(id) {
         return Err(err(
             StatusCode::CONFLICT,
