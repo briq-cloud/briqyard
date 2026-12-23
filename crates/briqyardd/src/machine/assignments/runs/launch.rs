@@ -150,7 +150,12 @@ impl Manager {
                 if assigned_lineage.is_some() {
                     current.observed_guest = pong.assigned_run
                 } else {
-                    current.observed_checkpoint = Some(pong)
+                    // Not a proof, and left out: a daemon older than the field would drop it
+                    // and find another digest for this record.
+                    current.observed_checkpoint = Some(guest::Response {
+                        clock_set: false,
+                        ..pong
+                    })
                 }
             }
         }

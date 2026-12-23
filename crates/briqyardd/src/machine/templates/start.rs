@@ -335,7 +335,6 @@ impl Manager {
             op: "clone_activate_v1".into(),
             clone_generation: c.generation.clone(),
             clone_activation_realtime_sec: Some(Utc::now().timestamp().try_into()?),
-            realtime_ns: Some(crate::guestc::wall_clock_ns()?),
             ..Default::default()
         };
         if origin.sandbox.is_some() {

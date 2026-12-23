@@ -19,9 +19,10 @@ Clones were corrected, by the whole second: `clone_activate_v1` carried `realtim
 **The readiness ping of a resumed machine carries the host's wall clock** (`realtime_ns`), and the init steps `CLOCK_REALTIME` to it before it answers `clock_set`. It is the daemon's first exchange with the guest, before the `running` state, probes, execs and ingress. It is sent in both places a kept snapshot is resumed: an ordinary start or wake, and the checkpoint start of an assigned machine. A memory restore (ADR 0031) and the wake after a daemon stop go through the first.
 
 - **In the ping, not an op of its own.** Built first as an op, `set_clock`, it added a round trip to every wake: 1.3 to 1.8 ms at the median below. An init older than the field ignores it.
-- **Precision.** The time is read once the init's connection is up, so the guest is behind by less than the exchange took. An exchange over 20 ms (the guest's memory is still coming from disk) is repeated with a fresh time, at most three in all.
-- **Clones.** `clone_activate_v1` carries `realtime_ns` beside `clone_activation_realtime_sec`; the init uses the first. The whole seconds stay for an init older than the field.
-- **An older init** answers without `clock_set`. The machine resumes as before, the daemon logs a warning, and the `resumed` event says `clock_set: false`. A resume never fails for its clock.
+- **Precision.** The time is read once the init's connection is up, so the guest is behind by less than the exchange took. An exchange over 20 ms (the guest's memory is still coming from disk) is repeated with a fresh time, at most three in all; a guest slow in all three is served that much behind, with a warning. The guest has answered by then, so a repeat that fails or takes over 500 ms changes nothing else.
+- **Clones.** `clone_activate_v1` carries `realtime_ns` beside `clone_activation_realtime_sec`; the init uses the first. It is read once the connection is up too, and sent once: a replayed activation never sets the clock. The whole seconds stay for an init older than the field.
+- **An older init** answers without `clock_set`. The machine resumes as before, the daemon logs a warning, and an ordinary wake's `resumed` event says `clock_set: false`. A resume never fails for its clock.
+- **Not in the assigned run's record**, which keeps the checkpoint's `pong` and is checked by its digest: a daemon older than `clock_set` would drop it and refuse the record after a downgrade.
 - **A cold boot is left alone**: the kernel has the time already.
 
 No package, agent or device is needed in the image: the init is in every machine.
