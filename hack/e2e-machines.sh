@@ -10,6 +10,8 @@ check "alpine running (${boot}s)" '[ "$state" = running ]'
 check "uname"        'briqyard machine exec "$A" -- uname -r | grep -q "^6\."'
 # ADR 0087. Meaningful on x86_64 only; no arm64 guest lists either flag, so it holds there too.
 check "no vmx or svm in the guest" 'briqyard machine exec "$A" -- sh -c "! grep -Ewq \"vmx|svm\" /proc/cpuinfo"'
+# ADR 0186. As a user without privileges: what a program has to be to read it.
+check "memory pressure is readable" 'briqyard machine exec "$A" -- su -s /bin/sh nobody -c "cat /proc/pressure/memory" | grep -q "^full avg10="'
 check "hostname"     '[ "$(briqyard machine exec "$A" -- hostname)" = alp ]'
 check "exit code"    'briqyard machine exec "$A" -- sh -c "exit 3"; [ $? = 3 ]'
 check "stdin"        '[ "$(echo hello | briqyard machine exec -i "$A" -- cat)" = hello ]'
