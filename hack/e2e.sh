@@ -99,9 +99,9 @@ handover() {
 # during the exec. busybox's date stops at the second, its adjtimex does not.
 clock_off_ms() {
   local before after guest
-  before=$(date +%s%3N)
+  before=$((${EPOCHREALTIME/[.,]/} / 1000))
   guest=$(briqyard machine exec "$1" -- adjtimex | awk '$1 == "time.tv_sec:" { s = $2 } $1 == "time.tv_usec:" { u = $2 } END { if (s) printf "%d%03d", s, u / 1000 }')
-  after=$(date +%s%3N)
+  after=$((${EPOCHREALTIME/[.,]/} / 1000))
   [ -n "$guest" ] || { echo 999999; return; }
   if [ "$guest" -lt "$before" ]; then echo $((before - guest)); elif [ "$guest" -gt "$after" ]; then echo $((guest - after)); else echo 0; fi
 }
