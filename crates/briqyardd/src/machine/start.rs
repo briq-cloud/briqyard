@@ -706,9 +706,10 @@ pub(super) fn jail_uid(base: u32, subnet_index: u32, host_num: u8) -> u32 {
 /// and the kernel's ring buffer keeps everything (ADR 0093). An operator's `kernel_args` come
 /// last, so `loglevel=7` brings the messages back. `printk.time=1` puts the time since boot in
 /// front of each kernel line, so the console can tell them from the program's (ADR 0115).
+/// `psi=1` turns on `/proc/pressure`, which the guest kernel has built in and off (ADR 0186).
 pub(super) fn boot_args(pci: bool, extra: &str) -> String {
     let mut args = format!(
-        "console=ttyS0 quiet reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 rootflags=discard i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd random.trust_cpu=on printk.time=1 init={}",
+        "console=ttyS0 quiet reboot=k panic=1 root=/dev/vda rw rootfstype=ext4 rootflags=discard i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd random.trust_cpu=on printk.time=1 psi=1 init={}",
         image::INIT_PATH
     );
     if !pci {
