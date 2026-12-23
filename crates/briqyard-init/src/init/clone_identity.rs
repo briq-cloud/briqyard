@@ -46,7 +46,7 @@ pub(super) async fn configure(c: &CloneConfigure) -> Result<CloneIdentity> {
     c.validate().map_err(|e| anyhow!(e))?;
     reset_network(Some(c.mac)).await?;
     reseed(&c.entropy)?;
-    set_clock(c.realtime_sec)?;
+    set_clock(Duration::from_secs(c.realtime_sec))?;
     remove_identity_files()?;
     let machine_id = hex::encode(random_id()?);
     replace("/etc/machine-id", format!("{machine_id}\n").as_bytes())?;
@@ -212,13 +212,14 @@ pub(super) fn random_id() -> Result<[u8; 16]> {
     Ok(bytes)
 }
 
-pub(super) fn set_clock(seconds: u64) -> Result<()> {
+/// Steps the wall clock. The monotonic and boot clocks go on as they were.
+pub(super) fn set_clock(since_epoch: Duration) -> Result<()> {
     let time = libc::timespec {
-        tv_sec: seconds as _,
-        tv_nsec: 0,
+        tv_sec: since_epoch.as_secs() as _,
+        tv_nsec: since_epoch.subsec_nanos() as _,
     };
     if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &time) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("clone realtime clock");
+        return Err(std::io::Error::last_os_error()).context("set the wall clock");
     }
     Ok(())
 }

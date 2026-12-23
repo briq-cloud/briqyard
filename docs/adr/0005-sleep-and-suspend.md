@@ -1,6 +1,6 @@
 # ADR 0005: Sleep: stop on idle, wake on connect, a memory snapshot for a quarter-second resume
 
-Date: 2026-10-19 · Status: accepted; amended by ADR 0027 (a stop's machines are booted again at the next start; a snapshot resumes only under the Firecracker and host kernel that took it; SIGUSR2 hands the machines over) and by ADR 0053 (a connection is use until it reaches the program)
+Date: 2026-10-19 · Status: accepted; amended by ADR 0027 (a stop's machines are booted again at the next start; a snapshot resumes only under the Firecracker and host kernel that took it; SIGUSR2 hands the machines over), by ADR 0053 (a connection is use until it reaches the program) and by ADR 0185 (the host sets the wall clock after a resume)
 
 ## Context
 
@@ -22,4 +22,4 @@ The control plane's rule: one `sleep` window, use is an API call or ingress traf
 
 - A suspend costs the machine's memory in disk, on the pool (ADR 0014).
 - The snapshot ties the machine to the host's Firecracker and CPU: it is never sent anywhere.
-- Firecracker's VMClock (1.15) tells the guest it was restored; clocks and random numbers after a resume are the guest's problem, as on every platform.
+- Firecracker's VMClock (1.15) tells the guest it was restored; random numbers after a resume are the guest's problem, as on every platform. The wall clock is the host's to set (ADR 0185).

@@ -184,6 +184,9 @@ async fn checkpoint_suspend_start_preserves_current_files_guest_lineage_and_publ
         } else {
             let before = observed.observed_checkpoint.as_ref().unwrap();
             let after = resumed.observed_checkpoint.as_ref().unwrap();
+            // The guest said `clock_set`: kept, it would change the record's digest for a
+            // daemon that does not know the field.
+            assert!(!before.clock_set && !after.clock_set);
             assert_eq!(
                 saved_generation,
                 &observed
@@ -218,6 +221,9 @@ async fn checkpoint_suspend_start_preserves_current_files_guest_lineage_and_publ
         assert!(!resumed_calls
             .iter()
             .any(|c| c.starts_with("boot ") && c.ends_with("resume=false")));
+        // The restored guest gets the wall clock before it is asked anything.
+        let first = resumed_calls.iter().find(|c| c.starts_with("ping"));
+        assert!(first.is_some_and(|c| c.starts_with("ping_awake ")));
         assert_eq!(
             resumed_calls
                 .iter()

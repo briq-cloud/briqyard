@@ -80,7 +80,7 @@ impl Barrier {
         &mut self,
         st: &State,
         generation: &str,
-        realtime: Option<u64>,
+        realtime: Option<Duration>,
     ) -> Response {
         match self {
             Self::Bound {
@@ -90,15 +90,15 @@ impl Barrier {
                 ..
             } if identity.generation == generation => {
                 if !*active && !*activating {
-                    let Some(seconds) = realtime else {
+                    let Some(now) = realtime else {
                         return Response::error("sandbox activation requires fresh wall time");
                     };
-                    if !(1_735_689_600..=4_102_444_800).contains(&seconds) {
+                    if !guest::wall_clock_supported(now) {
                         return Response::error(
                             "sandbox activation clock outside supported interval",
                         );
                     }
-                    if let Err(e) = clone_identity::set_clock(seconds) {
+                    if let Err(e) = clone_identity::set_clock(now) {
                         return Response::error(format!("sandbox activation clock: {e:#}"));
                     }
                 }
@@ -382,7 +382,7 @@ mod replay_tests {
         assert!(!st.clone_gate.lock().await.allows("exec"));
         assert!(!st.clone_gate.lock().await.activation_requested());
         assert_eq!(
-            clone::activate(&st, "sandbox-1", Some(1_793_404_800))
+            clone::activate(&st, "sandbox-1", Some(Duration::from_secs(1_793_404_800)))
                 .await
                 .kind,
             "error"
@@ -452,7 +452,7 @@ mod device_failure_tests {
         assert!(receipt.exists());
         assert!(!st.clone_gate.lock().await.allows("exec"));
         assert_eq!(
-            clone::activate(&st, "sandbox-1", Some(1_793_404_800))
+            clone::activate(&st, "sandbox-1", Some(Duration::from_secs(1_793_404_800)))
                 .await
                 .kind,
             "error"

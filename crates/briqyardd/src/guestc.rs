@@ -40,6 +40,12 @@ pub trait Guest: Send + Sync {
     /// Waits for the init to answer; its version (ADR 0027), empty from an init older than
     /// the report.
     async fn wait_ready(&self, vsock: &Path, timeout: Duration) -> Result<String>;
+    /// A `ping` that gives a guest just resumed from a memory snapshot the host's wall clock:
+    /// its first exchange, before anything is asked of it (ADR 0185). The timeout is for the
+    /// answer: setting the clock more precisely afterwards has a bound of its own.
+    async fn ping_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response>;
+    /// [`Self::wait_ready`] for such a guest, over [`Self::ping_awake`].
+    async fn wait_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response>;
     /// Bounded sync, including EOF proving the guest handler has closed.
     async fn fs_sync(&self, _vsock: &Path) -> Result<()> {
         Err(anyhow!("filesystem sync unavailable"))
@@ -148,9 +154,13 @@ impl Guest for Vsock {
         .context("guest fs_freeze timeout")?
     }
 
-    async fn destination_control(&self, vsock: &Path, request: Request) -> Result<Response> {
+    async fn destination_control(&self, vsock: &Path, mut request: Request) -> Result<Response> {
         let exchange = async {
             let mut connection = dial(vsock).await?;
+            if request.op == "clone_activate_v1" {
+                // Read once the connection is up, as in `ping_with_clock`.
+                request.realtime_ns = wall_clock_ns();
+            }
             write_request(&mut connection, &request).await?;
             let response: Response = read_frame(&mut connection).await?;
             anyhow::ensure!(response.kind == "ok", "guest control refused");
@@ -208,6 +218,14 @@ impl Guest for Vsock {
     }
     async fn wait_ready(&self, vsock: &Path, timeout: Duration) -> Result<String> {
         wait_ready(vsock, timeout).await
+    }
+    async fn ping_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response> {
+        let first = tokio::time::timeout(timeout, ping_with_clock(vsock)).await??;
+        Ok(refine_clock(vsock, first).await)
+    }
+    async fn wait_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response> {
+        let first = until_answered(timeout, || ping_with_clock(vsock)).await?;
+        Ok(refine_clock(vsock, first).await)
     }
     async fn shutdown(&self, vsock: &Path, grace: Duration) -> Result<()> {
         shutdown(vsock, grace).await
@@ -644,11 +662,21 @@ const SLOW_POLL: Duration = Duration::from_millis(100);
 
 /// Polls `ping` until the init answers or the timeout passes; the version its `pong` says.
 pub async fn wait_ready(uds: &Path, timeout: Duration) -> Result<String> {
+    until_answered(timeout, || ping(uds))
+        .await
+        .map(|pong| pong.version)
+}
+
+/// Repeats an exchange until the init answers it or the timeout passes.
+async fn until_answered<T, F>(timeout: Duration, mut exchange: impl FnMut() -> F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
     let start = tokio::time::Instant::now();
     let deadline = start + timeout;
     loop {
-        let last = match tokio::time::timeout(Duration::from_secs(2), ping(uds)).await {
-            Ok(Ok(pong)) => return Ok(pong.version),
+        let last = match tokio::time::timeout(Duration::from_secs(2), exchange()).await {
+            Ok(Ok(answer)) => return Ok(answer),
             Ok(Err(e)) => e.to_string(),
             Err(_) => "timeout".to_string(),
         };
@@ -660,6 +688,59 @@ pub async fn wait_ready(uds: &Path, timeout: Duration) -> Result<String> {
         }
         tokio::time::sleep(poll_interval(now - start)).await;
     }
+}
+
+/// An exchange this short leaves the guest's clock right: it is behind by less than the
+/// exchange took.
+const CLOCK_EXCHANGE: Duration = Duration::from_millis(20);
+/// The first exchange with a restored guest can wait on memory still on disk; the next do not.
+const CLOCK_EXCHANGES: u32 = 3;
+/// What a repeated exchange may take: the guest has answered already, the wake goes on.
+const CLOCK_REPEAT: Duration = Duration::from_millis(500);
+
+/// Pings with the host's wall clock, read once the connection is up: what is left on the way
+/// is the guest's own turn. The answer and how long that took.
+async fn ping_with_clock(uds: &Path) -> Result<(Response, Duration)> {
+    let mut conn = dial(uds).await?;
+    let sent = std::time::Instant::now();
+    let request = Request {
+        op: "ping".into(),
+        realtime_ns: wall_clock_ns(),
+        ..Default::default()
+    };
+    write_request(&mut conn, &request).await?;
+    let pong: Response = read_frame(&mut conn).await?;
+    if pong.kind != "pong" {
+        return Err(anyhow!("guest answered {}", pong.kind));
+    }
+    Ok((pong, sent.elapsed()))
+}
+
+/// Repeats a slow exchange with a fresh time. The guest is ready whatever becomes of a repeat,
+/// so none fails the wake; an init older than the field is not asked again.
+async fn refine_clock(uds: &Path, first: (Response, Duration)) -> Response {
+    let (mut pong, mut took) = first;
+    for _ in 1..CLOCK_EXCHANGES {
+        if !pong.clock_set || took <= CLOCK_EXCHANGE {
+            break;
+        }
+        match tokio::time::timeout(CLOCK_REPEAT, ping_with_clock(uds)).await {
+            Ok(Ok(next)) => (pong, took) = next,
+            _ => break,
+        }
+    }
+    if !pong.clock_set {
+        tracing::warn!(vsock = %uds.display(), init = pong.version, "guest clock not set after a resume");
+    } else if took > CLOCK_EXCHANGE {
+        tracing::warn!(vsock = %uds.display(), ?took, "guest clock set over a slow exchange");
+    }
+    pong
+}
+
+/// The host's wall clock, for a request sent now; None from a clock before the epoch.
+fn wall_clock_ns() -> Option<u64> {
+    let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since_epoch.ok()?.as_nanos().try_into().ok()
 }
 
 /// Every guest control exchange is bounded independently of other machines.
@@ -1392,6 +1473,103 @@ mod tests {
         let _server = serve(&path, OK, vec![frame(&Response::error("no such file"))]);
         let err = with_init(get(&path, "/x").await.unwrap_err(), "0.1.0+a");
         assert_eq!(err.to_string(), "no such file");
+    }
+
+    /// Answers a ping on each connection after a delay, `clock_set` as said; how far behind the
+    /// host the time each ping carried was when its answer went out.
+    fn serve_clock(
+        uds: &Path,
+        clock_set: bool,
+        delays: Vec<Duration>,
+    ) -> tokio::task::JoinHandle<Vec<Duration>> {
+        let ln = UnixListener::bind(uds).unwrap();
+        tokio::spawn(async move {
+            let mut behind = Vec::new();
+            for delay in delays {
+                let (s, _) = ln.accept().await.unwrap();
+                let mut r = BufReader::new(s);
+                let mut line = String::new();
+                r.read_line(&mut line).await.unwrap();
+                r.get_mut().write_all(OK.as_bytes()).await.unwrap();
+                let req: Request = read_frame(&mut r).await.unwrap();
+                assert_eq!(req.op, "ping");
+                tokio::time::sleep(delay).await;
+                let late = wall_clock_ns().unwrap() - req.realtime_ns.unwrap();
+                behind.push(Duration::from_nanos(late));
+                let pong = Response {
+                    clock_set,
+                    ..Response::new("pong")
+                };
+                r.get_mut().write_all(&frame(&pong)).await.unwrap();
+            }
+            behind
+        })
+    }
+
+    #[tokio::test]
+    async fn a_resumed_guests_clock_is_sent_again_after_a_slow_exchange() {
+        let slow = Duration::from_millis(150);
+        let (_dir, path) = socket();
+        let server = serve_clock(&path, true, vec![slow, Duration::ZERO]);
+        let pong = Vsock.wait_awake(&path, Duration::from_secs(5)).await;
+        assert!(pong.unwrap().clock_set);
+        // The slow answer left the clock behind; the time sent again was read then, not kept.
+        let behind = server.await.unwrap();
+        assert!(behind[0] >= slow, "{behind:?}");
+        assert!(behind[1] < slow, "{behind:?}");
+
+        // A guest that stays slow is not asked for ever, nor is an init older than the field.
+        for (clock_set, exchanges) in [(true, CLOCK_EXCHANGES as usize), (false, 1)] {
+            let (_dir, path) = socket();
+            let server = serve_clock(&path, clock_set, vec![slow; exchanges]);
+            // The answer comes within the timeout, what follows it need not.
+            let pong = Vsock.ping_awake(&path, slow * 2).await.unwrap();
+            assert_eq!(pong.clock_set, clock_set);
+            assert_eq!(server.await.unwrap().len(), exchanges);
+        }
+
+        // Nobody answers the repeat: the guest had, so the wake goes on with that.
+        let (_dir, path) = socket();
+        let server = serve_clock(&path, true, vec![slow]);
+        let pong = Vsock.wait_awake(&path, Duration::from_secs(5)).await;
+        assert!(pong.unwrap().clock_set);
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_clones_clock_is_read_after_a_slow_handshake() {
+        let (_dir, path) = socket();
+        let ln = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (s, _) = ln.accept().await.unwrap();
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let up = wall_clock_ns().unwrap();
+            r.get_mut().write_all(OK.as_bytes()).await.unwrap();
+            let req: Request = read_frame(&mut r).await.unwrap();
+            r.get_mut()
+                .write_all(&frame(&Response::new("ok")))
+                .await
+                .unwrap();
+            (up, req.realtime_ns.unwrap())
+        });
+        let activation = Request {
+            op: "clone_activate_v1".into(),
+            ..Default::default()
+        };
+        Vsock.destination_control(&path, activation).await.unwrap();
+        let (up, sent) = server.await.unwrap();
+        assert!(sent >= up, "{sent} read before the connection was up, {up}");
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_ping_carries_no_clock() {
+        let (_dir, path) = socket();
+        let server = serve(&path, OK, vec![frame(&Response::new("pong"))]);
+        wait_ready(&path, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(server.await.unwrap().realtime_ns, None);
     }
 
     #[tokio::test]

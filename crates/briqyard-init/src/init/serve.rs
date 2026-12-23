@@ -163,12 +163,15 @@ where
             let response = clone::activate(
                 &st,
                 &req.clone_generation,
-                req.clone_activation_realtime_sec,
+                req.realtime_ns
+                    .map(Duration::from_nanos)
+                    .or(req.clone_activation_realtime_sec.map(Duration::from_secs)),
             )
             .await;
             send(&stream, &response).await;
         }
         "ping" => {
+            let clock_set = req.realtime_ns.is_some_and(set_clock);
             let uptime = fs::read_to_string("/proc/uptime")
                 .ok()
                 .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse().ok()))
@@ -184,6 +187,7 @@ where
                     kind: "pong".into(),
                     uptime,
                     main_pid,
+                    clock_set,
                     version: briqyard_api::version::GUEST_VERSION.into(),
                     file_stream_v1: true,
                     exec_stream_v1: true,
@@ -249,6 +253,22 @@ where
             }
         }
         other => send(&stream, &Response::error(format!("unknown op {other}"))).await,
+    }
+}
+
+/// Whether the wall clock is now the one given. A refusal is logged and does not fail the ping.
+fn set_clock(realtime_ns: u64) -> bool {
+    let now = Duration::from_nanos(realtime_ns);
+    if !guest::wall_clock_supported(now) {
+        log!("wall clock not set: {realtime_ns} ns is outside the supported interval");
+        return false;
+    }
+    match clone_identity::set_clock(now) {
+        Ok(()) => true,
+        Err(e) => {
+            log!("wall clock not set: {e:#}");
+            false
+        }
     }
 }
 
@@ -444,6 +464,21 @@ mod tests {
             client.write_all(&bad).await.unwrap();
             drop(client);
             task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ping_with_no_clock_or_an_impossible_one_leaves_the_clock_alone() {
+        // Nothing here sets the clock of the machine the test runs on.
+        for realtime_ns in [None, Some(0), Some(u64::MAX)] {
+            let request = Request {
+                op: "ping".into(),
+                realtime_ns,
+                ..Default::default()
+            };
+            let answers = roundtrip(&state(), request).await;
+            assert_eq!(answers[0].kind, "pong");
+            assert!(!answers[0].clock_set);
         }
     }
 
