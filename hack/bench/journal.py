@@ -374,6 +374,9 @@ def upgrade_and_fallback(old):
     time.sleep(8)
     log = sh('journalctl', '-u', 'briqyardd', '--since', f'@{since}', '--no-pager', '-o', 'cat', check=False)
     check(f'hand-over to {old} with a live log is taken', 'refused' not in log and wait_daemon(), log[-200:])
+    # A hand-over opens a new journal instance, so the authority registers it again (SYL-453).
+    stop_all()
+    start_all(old, None, 'after the hand-over')
     d = Driver()
     verify(d, f'after the hand-over to {old}', [(f'{p}e', 50)])
     run_commands(d, f'{old} after the hand-over', f'{p}f', 20, 5)

@@ -37,7 +37,7 @@ jobs:
       - name: Journal log
         run: |
           uname -r; nproc; free -g; lscpu | grep 'Model name'
-          sudo env RUNNER_ENVIRONMENT=github-hosted python3 -u hack/bench/journal.py timing upgrade kills
+          sudo env RUNNER_ENVIRONMENT=github-hosted python3 -u hack/bench/journal.py upgrade kills
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
