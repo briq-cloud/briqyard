@@ -121,20 +121,26 @@ def traced_syscalls(trace_prefix):
 
 @contextlib.contextmanager
 def zfs_reads(pid, tmp, times):
-    probe = subprocess.run(("bpftrace", "-l", "kprobe:zpl_read*"), check=True, text=True,
+    probe = subprocess.run(("bpftrace", "-l", "kprobe:zpl_*"), check=True, text=True,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15).stdout.splitlines()
-    symbol = next((line.removeprefix("kprobe:") for line in probe
-                   if line.startswith("kprobe:") and line.rsplit(":", 1)[-1] in ZFS_READ_PROBES), None)
-    if symbol is None:
+    symbols = {line.rsplit(":", 1)[-1]: line.removeprefix("kprobe:")
+               for line in probe if line.startswith("kprobe:")}
+    mapped = next((symbols[name] for name in ZFS_READ_PROBES if name in symbols), None)
+    if mapped is None:
         raise RuntimeError("ZFS did not expose a mapped-read probe")
-    program = f'''
-        BEGIN {{ printf("ready\\n"); }}
-        kprobe:{symbol} /pid == {pid}/ {{ @started[tid] = nsecs; }}
-        kretprobe:{symbol} /@started[tid]/ {{
-            @ns = sum(nsecs - @started[tid]); @count = count(); delete(@started[tid]);
-        }}
-        END {{ clear(@started); }}
-    '''
+    probes = {"mapped_read": mapped, "file_write": symbols.get("zpl_iter_write"),
+              "file_sync": symbols.get("zpl_fsync")}
+    program = 'BEGIN { printf("ready\\n"); }\n'
+    for label, symbol in probes.items():
+        if symbol:
+            program += f'''
+                kprobe:{symbol} /pid == {pid}/ {{ @start_{label}[tid] = nsecs; }}
+                kretprobe:{symbol} /@start_{label}[tid]/ {{
+                    @{label}_ns = sum(nsecs - @start_{label}[tid]);
+                    @{label}_count = count(); delete(@start_{label}[tid]);
+                }}
+                END {{ clear(@start_{label}); }}
+            '''
     path = Path(tmp) / "mapped-reads"
     with path.open("w") as raw:
         proc = subprocess.Popen(("bpftrace", "-q", "-B", "line", "-e", program),
@@ -157,9 +163,11 @@ def zfs_reads(pid, tmp, times):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
-    values = dict(re.findall(r"^@(ns|count): (\d+)$", path.read_text(), re.M))
-    times.update(zfs_mapped_read_us=int(values.get("ns", "0")) // 1000,
-                 zfs_mapped_read_calls=int(values.get("count", "0")))
+    values = dict(re.findall(r"^@([a-z_]+): (\d+)$", path.read_text(), re.M))
+    for label, symbol in probes.items():
+        if symbol:
+            times[f"zfs_{label}_us"] = int(values.get(f"{label}_ns", "0")) // 1000
+            times[f"zfs_{label}_calls"] = int(values.get(f"{label}_count", "0"))
 
 
 def sample_stop(out, revision, machine_id, data_dir, jail, mib, round_no, mode, wake_ms):
@@ -209,7 +217,10 @@ def sample_stop(out, revision, machine_id, data_dir, jail, mib, round_no, mode, 
                 tracer.wait(timeout=5)
         if tracer is not None:
             emit(out, kind="mapped_trace", mib=mib, mode=mode, **syscalls)
-            syscalls.update(traced_syscalls(trace))
+            try:
+                syscalls.update(traced_syscalls(trace))
+            except RuntimeError:
+                emit(out, kind="syscall_trace_unclassified", mib=mib, mode=mode)
 
     logs = run("journalctl", "--unit", "briqyardd", "--since", f"@{since}", "--output", "cat")
     profile = summarize(logs.splitlines(), machine_id, pid, revision)

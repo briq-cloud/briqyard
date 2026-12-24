@@ -51,9 +51,10 @@ class UnixHTTP(http.client.HTTPConnection):
 
 
 class Firecracker:
-    def __init__(self, binary, bus_path):
+    def __init__(self, binary, bus_path, group=None):
         self.binary = binary
         self.bus_path = bus_path
+        self.group = group
         self.proc = None
         self.tty = None
         self.pending = bytearray()
@@ -67,6 +68,8 @@ class Firecracker:
                     (self.binary, "--api-sock", str(self.bus_path), "--level", "Error"),
                     stdin=slave, stdout=slave, stderr=subprocess.DEVNULL,
                 )
+                if self.group is not None:
+                    (self.group / "cgroup.procs").write_text(str(self.proc.pid))
             finally:
                 os.close(slave)
             for _ in range(240):
@@ -235,6 +238,36 @@ def page_out(pid, address):
     return False, None
 
 
+def swap_cached(group):
+    values = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
+    return int(values["swapcached"])
+
+
+def reclaim_swap_cache(group):
+    for _ in range(8):
+        if swap_cached(group) == 0:
+            return
+        try:
+            (group / "memory.reclaim").write_text("4M swappiness=max")
+        except OSError as e:
+            if e.errno != errno.EAGAIN:
+                raise
+        time.sleep(0.05)
+
+
+@contextlib.contextmanager
+def memory_group():
+    root = Path("/sys/fs/cgroup")
+    if "memory" not in (root / "cgroup.subtree_control").read_text().split():
+        raise RuntimeError("the disposable runner did not enable the memory controller")
+    group = root / f"briqyard-diff-oracle-{os.getpid()}"
+    group.mkdir()
+    try:
+        yield group
+    finally:
+        group.rmdir()
+
+
 @contextlib.contextmanager
 def swap_fixture():
     if len(Path("/proc/swaps").read_text().splitlines()) > 1:
@@ -288,7 +321,7 @@ def read_value(path, offset):
         return os.pread(mem.fileno(), 64, offset)
 
 
-def cell(out, root, bus, fc, kernel, oracle, mib, round_no, tracked, eviction):
+def cell(out, root, bus, fc, kernel, oracle, mib, round_no, tracked, eviction_group=None):
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         tmp = Path(tmp)
         bus = bus / "fc.sock"
@@ -307,7 +340,7 @@ def cell(out, root, bus, fc, kernel, oracle, mib, round_no, tracked, eviction):
         original = read_value(base, offset)
         os.sync()
         Path("/proc/sys/vm/drop_caches").write_text("3\n")
-        with Firecracker(fc, bus) as vm:
+        with Firecracker(fc, bus, group=eviction_group) as vm:
             start = time.monotonic()
             vm.load(base_state, base, track=tracked)
             wake = ms(start)
@@ -322,13 +355,20 @@ def cell(out, root, bus, fc, kernel, oracle, mib, round_no, tracked, eviction):
             vm.pause()
             pause = ms(start)
             swapped, swap_error = False, None
-            if eviction:
+            if eviction_group is not None:
                 address = host_page(vm.proc.pid, base, offset)
                 swapped, swap_error = page_out(vm.proc.pid, address)
+                if swapped:
+                    reclaim_swap_cache(eviction_group)
             start = time.monotonic()
             method, clone_error = clone_or_copy(base, merged)
             clone = ms(start)
             resident = stats(vm.proc.pid)
+            uncached = None
+            if eviction_group is not None:
+                uncached = swap_cached(eviction_group) == 0
+                swapped = swapped and resident["VmSwap"] >= PAGE // 1024 and bool(
+                    pagemap(vm.proc.pid, address) & (1 << 62))
             start = time.monotonic()
             vm.save(merged_state, merged, "Diff")
             diff = ms(start)
@@ -348,8 +388,10 @@ def cell(out, root, bus, fc, kernel, oracle, mib, round_no, tracked, eviction):
             load = ms(start)
             bad_bytes = vm.oracle("GET", "get 177")
             usable = ms(start)
-        emit(out, kind="sample", mib=mib, round=round_no, tracked=tracked, eviction_test=eviction,
+        emit(out, kind="sample", mib=mib, round=round_no, tracked=tracked,
+             eviction_test=eviction_group is not None, swap_cache_empty=uncached,
              swapped=swapped, swap_error=swap_error, method=method, clone_error=clone_error,
+             timings_with_reflink=method == "reflink", observed_uncached_eviction=swapped and uncached,
              base_wake_ms=wake, guest_write_and_sync_ms=dirty, pause_ms=pause, base_copy_ms=clone,
              diff_ms=diff, through_durable_diff_ms=pause + clone + diff,
              reference_full_ms=reference_full, merged_load_ms=load, merged_usable_ms=usable,
@@ -358,6 +400,7 @@ def cell(out, root, bus, fc, kernel, oracle, mib, round_no, tracked, eviction):
              changed_marker_in_diff=marker_in_diff, guest_mismatches=bad_bytes)
         if tracked and (comparison != 0 or bad_bytes != 0):
             raise RuntimeError("tracked Diff changed memory relative to Full")
+        return swapped and uncached
 
 
 def interrupted(sig, _frame):
@@ -377,7 +420,7 @@ def main():
     cfg = yaml.safe_load(Path("/etc/briqyard/config.yaml").read_bytes())
     if cfg.get("listen") != "127.0.0.1:7420" or cfg.get("token"):
         ap.error("requires the native CI loopback fixture")
-    root = Path(cfg.get("jail_dir") or Path(cfg["data_dir"]) / "jail")
+    root = Path(cfg.get("jail_dir") or Path(cfg.get("data_dir", "/var/lib/briqyard")) / "jail")
     if run("findmnt", "-n", "-o", "FSTYPE", "--target", str(root)).strip() != "zfs":
         ap.error("the experiment must run on ZFS")
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -394,14 +437,20 @@ def main():
                     for tracked in (round_no % 2 == 0, round_no % 2 != 0):
                         emit(out, kind="cell", mib=mib, tracked=tracked, round=round_no)
                         cell(out, root, Path(bus), fc, cfg["kernel"], args.oracle, mib, round_no,
-                             tracked, eviction=False)
+                             tracked)
             with swap_fixture() as available:
                 emit(out, kind="swap_available", available=available)
                 if available:
+                    observed = True
                     for tracked in (False, True):
                         emit(out, kind="cell", mib=2048, tracked=tracked, round=0, eviction_test=True)
-                        cell(out, root, Path(bus), fc, cfg["kernel"], args.oracle, 2048, 0, tracked,
-                             eviction=True)
+                        with memory_group() as group:
+                            observed &= cell(out, root, Path(bus), fc, cfg["kernel"], args.oracle,
+                                             2048, 0, tracked, eviction_group=group)
+                    if not observed:
+                        raise RuntimeError("did not observe a swapped marker with empty swap cache in both modes")
+                else:
+                    raise RuntimeError("could not create the disposable swap control")
         except Exception as error:
             emit(out, kind="failure", error=str(error)[:390])
             raise SystemExit("Diff fixture failed; see bounded receipt") from None
