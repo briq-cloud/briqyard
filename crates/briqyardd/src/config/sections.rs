@@ -32,7 +32,8 @@ pub struct Templates {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Conditions {
-    /// `memory_pressure`: committed memory over this share of capacity.
+    /// `memory_pressure`: committed memory over this share of capacity. Admission never commits
+    /// past capacity, so at the default, 100, it stays false.
     pub memory_pct: u32,
     /// `disk_pressure`: the pool's free space under this share of its size.
     pub disk_free_pct: u32,
@@ -43,7 +44,7 @@ pub struct Conditions {
 impl Default for Conditions {
     fn default() -> Self {
         Self {
-            memory_pct: 95,
+            memory_pct: 100,
             disk_free_pct: 10,
             probes: Vec::new(),
         }

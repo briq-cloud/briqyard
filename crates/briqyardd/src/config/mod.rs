@@ -405,7 +405,7 @@ mod tests {
         assert_eq!(
             c.conditions,
             Conditions {
-                memory_pct: 95,
+                memory_pct: 100,
                 disk_free_pct: 10,
                 probes: Vec::new(),
             }

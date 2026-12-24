@@ -9,6 +9,8 @@ mod balloon;
 mod boot_queue;
 mod classes;
 mod close;
+#[cfg(target_os = "linux")]
+mod connections;
 mod egress;
 mod event_log;
 mod gateway;

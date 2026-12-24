@@ -19,6 +19,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 #[derive(Clone)]
@@ -286,8 +287,12 @@ impl Ingress {
     /// Connects to the machine's port, waking it, waiting for it to be ready (ADR 0022) and
     /// for the port to listen, all within the wake timeout. The machine is in use while the
     /// connection waits (ADR 0053), so it cannot go back to sleep under it; one that stops
-    /// meanwhile (a stop, an exit) ends the wait.
-    pub(crate) async fn dial(&self, ep: &EndpointRec) -> Result<TcpStream> {
+    /// meanwhile (a stop, an exit) ends the wait. The connection comes with its hold on the
+    /// machine's network (ADR 0196), to be dropped once the connection is closed.
+    pub(crate) async fn dial(
+        &self,
+        ep: &EndpointRec,
+    ) -> Result<(TcpStream, watch::Receiver<bool>)> {
         let _waiting = self.mgr.in_use(&ep.machine_id)?;
         let deadline = tokio::time::Instant::now() + self.wake_timeout;
         let ip = tokio::time::timeout(
@@ -297,6 +302,24 @@ impl Ingress {
         .await
         .map_err(|_| anyhow!("wake timed out"))??;
         let addr = SocketAddr::from((ip, ep.port));
+        let mut held = self
+            .mgr
+            .hold_address(&ep.machine_id, ip)
+            .ok_or_else(|| anyhow!("{addr}: the machine stopped"))?;
+        let connected = tokio::select! {
+            biased;
+            _ = held.changed() => Err(anyhow!("{addr}: the machine stopped")),
+            connected = self.connect(&ep.machine_id, addr, deadline) => connected,
+        };
+        Ok((connected?, held))
+    }
+
+    async fn connect(
+        &self,
+        machine: &str,
+        addr: SocketAddr,
+        deadline: tokio::time::Instant,
+    ) -> Result<TcpStream> {
         loop {
             let tried =
                 tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await;
@@ -305,7 +328,7 @@ impl Ingress {
                 Ok(Err(e)) => format!("{addr} did not answer: {e}"),
                 Err(_) => format!("{addr} did not answer"),
             };
-            if !self.mgr.is_running(&ep.machine_id) {
+            if !self.mgr.is_running(machine) {
                 return Err(anyhow!("{why}: the machine stopped"));
             }
             if tokio::time::Instant::now() > deadline {
@@ -315,13 +338,46 @@ impl Ingress {
         }
     }
 
+    /// Splices a client to its machine, after `head`, until they are done or the machine's
+    /// network is revoked. A revocation resets the machine's side, which discards what is
+    /// still queued on it (ADR 0196).
+    async fn splice(
+        &self,
+        machine: &str,
+        conn: TcpStream,
+        (mut target, mut held): (TcpStream, watch::Receiver<bool>),
+        head: &[u8],
+    ) {
+        let traffic = self.mgr.traffic(machine).unwrap_or_default();
+        let mut conn = Counted { conn, traffic };
+        let signalled = tokio::select! {
+            biased;
+            _ = held.changed() => true,
+            _ = async {
+                if target.write_all(head).await.is_ok() {
+                    conn.traffic.received(head.len() as u64);
+                    let _ = tokio::io::copy_bidirectional(&mut conn, &mut target).await;
+                }
+            } => false,
+        };
+        {
+            // A revocation's signal waits while this is read: the close below either sees it,
+            // also one that came as the copy ended, or is done before it.
+            let now = held.borrow();
+            if signalled || now.has_changed() {
+                if let Err(err) = target.set_zero_linger() {
+                    tracing::warn!(machine, %err, "endpoint connection closed without a reset");
+                }
+            }
+            drop(target);
+        }
+        drop(conn);
+        drop(held);
+    }
+
     async fn proxy_tcp(&self, ep: EndpointRec, conn: TcpStream) {
         match self.dial(&ep).await {
-            Ok(mut target) => {
-                let traffic = self.mgr.traffic(&ep.machine_id).unwrap_or_default();
-                let mut conn = Counted { conn, traffic };
-                let _ = tokio::io::copy_bidirectional(&mut conn, &mut target).await;
-            }
+            Ok(target) => self.splice(&ep.machine_id, conn, target, &[]).await,
             Err(e) => {
                 tracing::warn!(endpoint = ep.id, machine = ep.machine_id, err = %e, "tcp endpoint: cannot reach machine")
             }
@@ -341,7 +397,7 @@ impl Ingress {
                 return;
             }
         };
-        let mut target = match self.dial(&ep).await {
+        let target = match self.dial(&ep).await {
             Ok(t) => t,
             Err(e) => {
                 let body = format!("the machine did not answer: {e}\n");
@@ -349,13 +405,7 @@ impl Ingress {
                 return;
             }
         };
-        if target.write_all(&head).await.is_err() {
-            return;
-        }
-        let traffic = self.mgr.traffic(&ep.machine_id).unwrap_or_default();
-        traffic.received(head.len() as u64);
-        let mut conn = Counted { conn, traffic };
-        let _ = tokio::io::copy_bidirectional(&mut conn, &mut target).await;
+        self.splice(&ep.machine_id, conn, target, &head).await;
     }
 }
 
