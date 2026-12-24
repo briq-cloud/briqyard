@@ -42,7 +42,7 @@ pub(super) async fn create_machine(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refusal> {
-    create(st, headers, body, None).await
+    Ok(unmarked(create(st, headers, body, None).await?).await)
 }
 
 pub(super) async fn create_machine_on_host(
@@ -53,7 +53,26 @@ pub(super) async fn create_machine_on_host(
 ) -> Result<Response, Refusal> {
     crate::enrollment::authenticated(&st)?;
     let exact = crate::enrollment_dispatch::Exact::new(&st, host, &headers, &body)?;
-    create(st, headers, body, Some(exact)).await
+    Ok(unmarked(create(st, headers, body, Some(exact)).await?).await)
+}
+
+/// Marks a `capacity` refusal of a create that asked no host for the machine: `dispatched: false`,
+/// this call made nothing (ADR 0190). Only the fleet says it: `unmarked` takes the field off a
+/// host's answer.
+fn undispatched(refusal: Refusal) -> Refusal {
+    match refusal.code {
+        "capacity" => refusal.with_fields(serde_json::json!({ "dispatched": false })),
+        _ => refusal,
+    }
+}
+
+/// A relayed refusal without `dispatched`: the create reached a host, whatever that host says.
+async fn unmarked(resp: Response) -> Response {
+    if resp.status().is_success() {
+        return resp;
+    }
+    let (parts, data) = read(resp).await;
+    Response::from_parts(parts, Body::from(without_field(data, "dispatched")))
 }
 
 async fn create(
@@ -373,7 +392,7 @@ async fn create(
                 &req.runtime_class,
                 &req.region,
             )?;
-            refuse_under_pressure(&st, &reg, bound.as_deref(), &ask)?;
+            refuse_under_pressure(&st, &reg, bound.as_deref(), &ask).map_err(undispatched)?;
             let plain = first
                 && exact.is_none()
                 && admission_id.is_none()
@@ -401,7 +420,7 @@ async fn create(
                     )
                 });
             let Some(host) = chosen.and_then(|id| reg.hosts.get(&id).cloned()) else {
-                return Err(no_room(&st, &reg, &ask));
+                return Err(undispatched(no_room(&st, &reg, &ask)));
             };
             crate::vacate::refuse_vacated(&reg, &req.namespace, &host.id)?;
             if needs_siblings {
@@ -423,18 +442,18 @@ async fn create(
             }
             let physical = host
                 .reservation_mb(ask.memory_mb)
-                .ok_or_else(|| no_room(&st, &reg, &ask))?;
+                .ok_or_else(|| undispatched(no_room(&st, &reg, &ask)))?;
             if exact.is_some()
                 && (Utc::now() - host.last_seen >= placement.down_after
                     || (first && host.fill() >= placement.fill_ceiling)
                     || !host.has_capabilities(&placement)
                     || !host.has_room(physical, ask.disk_mb, ask.cpu_millis))
             {
-                return Err(err(
+                return Err(undispatched(err(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "capacity",
                     "enrollment host is stale or cannot admit the machine",
-                ));
+                )));
             }
             // Under a placement admission the host's room is checked for its requirement before
             // anything is marked or pinned (ADR 0128).
@@ -445,7 +464,8 @@ async fn create(
                 admission_id.as_deref(),
                 &host.id,
                 &ask,
-            )?;
+            )
+            .map_err(undispatched)?;
             if let Some(exact) = &exact {
                 exact.record(&mut reg, &req.namespace);
             }

@@ -440,6 +440,23 @@ async fn dispatch_after_the_hold_expired_and_the_host_filled() {
 }
 
 #[tokio::test]
+async fn an_admitted_create_refused_at_dispatch_is_marked() {
+    let (f, ds) = fleet_in_regions(&["bhs", "gra"]).await;
+    let (_, b) = admit(&f, "ns", "req_one", both(&["bhs", "gra"])).await;
+    let host = b["host"].as_str().unwrap().to_string();
+    {
+        let mut reg = f.st.reg.lock().unwrap();
+        let h = reg.hosts.get_mut(&host).unwrap();
+        h.used.memory_mb = h.capacity.memory_mb + 1_000;
+    }
+    let (s, _, text) = create_under(&f, "ns", "bhs", "req_one", 256).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    assert_eq!(json(&text)["code"], "capacity", "{text}");
+    assert_eq!(json(&text)["dispatched"], false, "{text}");
+    assert!(ds.iter().all(|d| d.stub.creates.lock().unwrap().is_empty()));
+}
+
+#[tokio::test]
 async fn a_dispatch_without_room_puts_the_hold_it_took_back_and_marks_no_role() {
     let (f, ds) = fleet_in_regions(&["bhs", "gra"]).await;
     let (_, b) = admit(&f, "ns", "req_one", both(&["bhs", "gra"])).await;
@@ -456,6 +473,8 @@ async fn a_dispatch_without_room_puts_the_hold_it_took_back_and_marks_no_role() 
     let (s, text) = put_gateway(&f, "ns", "bhs", "req_one").await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{text}");
     assert_eq!(json(&text)["code"], "capacity");
+    // A create's mark only: a gateway's `PUT` carries none.
+    assert_eq!(json(&text).get("dispatched"), None, "{text}");
     // The gateway's hold was taken off for the check and is back, as it was: both holds,
     // the same figure, no role marked, nothing sent.
     assert_eq!(holds(&f, &host), 2);

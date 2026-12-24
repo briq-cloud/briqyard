@@ -738,6 +738,18 @@ pub(super) fn with_field(body: Bytes, key: &str, value: &str) -> Bytes {
     }
 }
 
+/// Drops a field of a JSON object body; any other body, or one without it, is sent on as it is.
+pub(super) fn without_field(body: Bytes, key: &str) -> Bytes {
+    let Ok(mut fields) = serde_json::from_slice::<serde_json::Map<_, serde_json::Value>>(&body)
+    else {
+        return body;
+    };
+    match fields.remove(key) {
+        Some(_) => Bytes::from(serde_json::to_vec(&fields).unwrap_or_default()),
+        None => body,
+    }
+}
+
 /// The `code` of an error body, empty when it is not one.
 pub(super) fn error_code(body: &[u8]) -> String {
     serde_json::from_slice::<api::ApiError>(body)
