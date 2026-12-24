@@ -15,18 +15,19 @@ Bound the forwards in flight. A query above a bound is dropped with no answer, c
 
 | Bound | In flight | Why |
 |---|---|---|
-| a machine | 128 | a resolver asks A and AAAA at once: 64 lookups in parallel, enough for a parallel install or a busy CI job |
+| a machine | 128 | a resolver asks A and AAAA at once: 64 lookups in parallel, meant for a parallel install or a busy CI job |
 | a gateway (namespace) | 256 | two machines at their bound |
 | the host | 1024 | under 2 % of the daemon's descriptors |
 
 The bounds are constants, not config. Internal names are answered from memory and are not
 counted.
 
-A dropped query looks like a lost datagram: glibc, musl and Go send it again within 5 s, and no
-negative answer is cached. `SERVFAIL` would reach the program as a failed lookup.
+A dropped query looks like a lost datagram, and no negative answer is cached. A guest's
+`/etc/resolv.conf` sets no timeout, so glibc, musl and Go ask again within their default of 5 s;
+a program with its own resolver settings follows those. `SERVFAIL` would reach the program as a failed lookup.
 
 A bound of 32 a machine was considered. It is 16 lookups in parallel, which an ordinary install
 passes, and each drop then costs the program a resolver timeout.
 
-The numbers are chosen from resolver behaviour, not measured under load: the drop counter says
-when they are too low.
+The numbers are chosen from resolver behaviour, not measured under load. The drop counter shows
+when a bound is reached.
