@@ -19,8 +19,10 @@ TIMEOUT = 8
 
 
 def run(args, *, data=None, check=True):
-    return subprocess.run(args, input=data, text=True, capture_output=True,
-                          timeout=TIMEOUT, check=check)
+    result = subprocess.run(args, input=data, text=True, capture_output=True, timeout=TIMEOUT)
+    if check and result.returncode:
+        raise RuntimeError(f"{args}: exit {result.returncode}: {result.stderr}")
+    return result
 
 
 def ns(name, *args, **kwargs):
