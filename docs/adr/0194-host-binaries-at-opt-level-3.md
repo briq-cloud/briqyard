@@ -1,4 +1,4 @@
-# ADR 0193: The host binaries are built at opt-level 3
+# ADR 0194: The host binaries are built at opt-level 3
 
 Date: 2026-12-24 · Status: accepted
 
