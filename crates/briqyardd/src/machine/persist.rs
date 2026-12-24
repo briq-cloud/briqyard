@@ -86,6 +86,7 @@ impl Manager {
     /// Under `removed`, finish the already-renamed acceptance before another writer
     /// captures or edits a record. Never rewrite possibly newer memory to repair sync.
     fn sync_stopped_update(&self, e: &Entry) -> Result<()> {
+        self.confirm_suspend_record(e)?;
         if e.stopped_update_unsynced.load(Relaxed) {
             self.inner.store.sync_dir("machines")?;
             e.stopped_update_unsynced.store(false, Relaxed);

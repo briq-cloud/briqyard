@@ -161,7 +161,7 @@ impl Manager {
             })
             .collect();
         gated.sort();
-        let running = all.iter().filter(|r| r.state == state::RUNNING);
+        let running = all.iter().filter(|r| r.live_network());
         let mut egress_tags = Vec::new();
         for record in running.clone() {
             if let Some(tag) = self.entry(&record.id)?.reclaim_egress_attachment()? {
@@ -642,11 +642,7 @@ impl Manager {
 }
 
 pub(super) fn startup_egress_bindings(records: &[Record]) -> Vec<egress::Binding> {
-    egress::unique_bindings(
-        records
-            .iter()
-            .filter(|record| record.state == state::RUNNING),
-    )
+    egress::unique_bindings(records.iter().filter(|record| record.live_network()))
 }
 
 fn checked_via_target(

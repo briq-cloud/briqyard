@@ -82,6 +82,8 @@ async fn a_closed_false_exit_channel_is_not_process_death() {
         incarnation: None,
         exited,
         vmm_oom: Default::default(),
+        #[cfg(target_os = "linux")]
+        diff_epoch: None,
         exit,
     };
     *e.live.lock().unwrap() = Some(live);
@@ -116,6 +118,8 @@ async fn a_live_unsettled_process_times_out_without_releasing_ownership() {
         incarnation: None,
         exited,
         vmm_oom: Default::default(),
+        #[cfg(target_os = "linux")]
+        diff_epoch: None,
         exit,
     };
     *e.live.lock().unwrap() = Some(live);

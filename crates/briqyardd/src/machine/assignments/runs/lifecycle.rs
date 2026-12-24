@@ -206,6 +206,7 @@ impl Manager {
                 why,
                 tokio::time::Instant::now() + grace + Duration::from_secs(20),
                 Ev::normal(reason::STOPPING, format!("stopping ({why})")),
+                false,
             ) {
                 return Ok(());
             }

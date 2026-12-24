@@ -159,3 +159,39 @@ async fn a_clone_without_its_reader_is_refused_before_any_zfs_clone() {
     assert!(!h.pool.calls().iter().any(|c| c.starts_with("clone ")));
     assert!(h.m.entry(&builder.id).unwrap().lock.try_lock().is_ok());
 }
+
+#[tokio::test]
+async fn only_an_active_clone_may_suspend_over_its_restore_memory() {
+    let (h, builder, snapshot) = seed().await;
+    let made =
+        h.m.create_made(clone_of(&builder, &snapshot, "one"))
+            .await
+            .unwrap();
+    let e = h.m.entry(&made.id).unwrap();
+    assert!(e.snapshot().resuspend_scope());
+    e.rec.lock().unwrap().clone_origin.as_mut().unwrap().stage = CloneStage::Configuring;
+    assert!(!e.snapshot().resuspend_scope());
+    assert!(!h.m.entry(&builder.id).unwrap().snapshot().resuspend_scope());
+}
+
+#[tokio::test]
+async fn an_interrupted_suspend_of_a_clone_releases_its_mapping_of_the_seed() {
+    let (h, builder, snapshot) = seed().await;
+    let made =
+        h.m.create_made(clone_of(&builder, &snapshot, "one"))
+            .await
+            .unwrap();
+    let e = h.m.entry(&made.id).unwrap();
+    // As the next daemon finds it: the process is not its child, the intent is on the record.
+    *e.live.lock().unwrap() = None;
+    e.set_state(state::STOPPING, |r| {
+        r.resuspend_intent = Some(stop::USER.into());
+        None
+    });
+    assert!(!h.m.recover_resuspend(&e, false).await.unwrap());
+    let r = e.snapshot();
+    assert_eq!(r.state, state::STOPPED);
+    assert!(r.clone_origin.unwrap().mapping_exited);
+    h.m.destroy(&made.id, None).await.unwrap();
+    assert!(h.m.clone_readers().unwrap().is_empty());
+}

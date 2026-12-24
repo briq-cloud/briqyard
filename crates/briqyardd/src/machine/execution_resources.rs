@@ -517,6 +517,8 @@ mod tests {
             exited,
             exit,
             vmm_oom: fc::VmmOom::default(),
+            #[cfg(target_os = "linux")]
+            diff_epoch: None,
         });
         h.m.inner.machines.lock().unwrap().insert(record.id, entry);
         assert!(matches!(

@@ -25,6 +25,7 @@ async fn final_idle_admission_rejects_activity_after_an_earlier_idle_snapshot() 
             stop::IDLE,
             tokio::time::Instant::now() + Duration::from_secs(20),
             Ev::normal(reason::STOPPING, "idle stop"),
+            false,
         ));
         assert_eq!(entry.snapshot().state, state::RUNNING);
         assert_eq!(entry.snapshot().version, version);

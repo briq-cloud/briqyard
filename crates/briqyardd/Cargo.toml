@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+suspend-qualification = []
+
 [dependencies]
 briqyard-api = { workspace = true, features = ["tls", "listeners", "host-process", "execution-admission"] }
 briqyard-version = { workspace = true }

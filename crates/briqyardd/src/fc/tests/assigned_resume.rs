@@ -17,6 +17,8 @@ fn owned(dir: &Path, api: &Path) -> (Firecracker, Vm, watch::Sender<bool>) {
             pci: false,
             block_queues: None,
             console_max: 0,
+            #[cfg(target_os = "linux")]
+            resuspend_diff: false,
             version: String::new(),
             identity: BootIdentity::ambiguous(LEGACY_PROFILE),
             classes: Default::default(),
@@ -36,6 +38,8 @@ fn owned(dir: &Path, api: &Path) -> (Firecracker, Vm, watch::Sender<bool>) {
             exited,
             exit,
             vmm_oom: Default::default(),
+            #[cfg(target_os = "linux")]
+            diff_epoch: None,
         },
         gone,
     )
