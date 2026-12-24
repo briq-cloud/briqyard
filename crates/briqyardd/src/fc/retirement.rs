@@ -321,16 +321,16 @@ impl Leaf {
         Ok(members)
     }
 
-    /// A VMM on its way out: the leaf is still populated while its process no longer shows
-    /// as a member, or its one member has begun to exit.
-    pub(super) fn exiting(&self, id: &str) -> bool {
-        match self.membership(id) {
-            Ok((members, populated)) => match members.as_slice() {
-                [] => populated,
-                [pid] => exiting_process(*pid),
-                _ => false,
-            },
-            Err(_) => false,
+    /// Who is in the leaf. A VMM is on its way out while the leaf is still populated and its
+    /// process no longer shows as a member, or its one member has begun to exit.
+    pub(super) fn occupant(&self, id: &str) -> io::Result<Occupant> {
+        let (members, populated) = self.membership(id)?;
+        match members.as_slice() {
+            [] if populated => Ok(Occupant::Exiting),
+            [] => Ok(Occupant::Nobody),
+            [pid] if exiting_process(*pid) => Ok(Occupant::Exiting),
+            [pid] if populated => Ok(Occupant::Running(*pid)),
+            _ => Err(invalid()),
         }
     }
 
@@ -438,8 +438,16 @@ impl Leaf {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Occupant {
+    Nobody,
+    Running(u32),
+    /// Its leaf does not add up until it is gone.
+    Exiting,
+}
+
 /// The kernel's `PF_EXITING` in `/proc/PID/stat`, or no such process.
-fn exiting_process(pid: u32) -> bool {
+pub(super) fn exiting_process(pid: u32) -> bool {
     const PF_EXITING: u64 = 0x4;
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat
@@ -453,24 +461,18 @@ fn exiting_process(pid: u32) -> bool {
     }
 }
 
-/// Looks again while `exiting` says a process is on its way out: its cgroup does not add up
-/// until it is gone. At `deadline` the last look's error stands.
+/// Looks again while `look` finds a process on its way out (`None`); its errors stand at
+/// once. `None` when it is still exiting at `deadline`.
 pub(super) async fn look_until_gone<T, E>(
     deadline: tokio::time::Instant,
-    mut look: impl FnMut() -> Result<T, E>,
-    mut exiting: impl FnMut() -> bool,
-) -> Result<T, E> {
+    mut look: impl FnMut() -> Result<Option<T>, E>,
+) -> Result<Option<T>, E> {
     loop {
-        let seen = look();
-        if seen.is_ok() {
-            return seen;
-        }
-        if !exiting() {
-            // It may have finished exiting between the two looks.
-            return look();
+        if let Some(seen) = look()? {
+            return Ok(Some(seen));
         }
         if tokio::time::Instant::now() >= deadline {
-            return seen;
+            return Ok(None);
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

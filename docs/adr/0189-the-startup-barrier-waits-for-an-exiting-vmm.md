@@ -15,7 +15,11 @@ and a 4 GiB VMM together did it in 12 of 12 rounds
 
 - The barrier looks again at a leaf whose process is exiting, for 60 s across the whole
   inventory. Only that reading is retried: a populated leaf with no member, or one member with
-  the kernel's exiting flag. A foreign, live or second member still closes the host, as before.
+  the kernel's exiting flag. Every other refusal stands at once, as before: a foreign or
+  second member, a change of member.
+- The same holds at its last look: a VMM that began to exit since the first one is waited for,
+  and its leaf, empty, is accepted as gone.
+- While it waits the daemon answers nothing; a fleet may treat the host as a suspect.
 - A VMM not gone by then closes the host, as before. The machine, pid, process state and time
   waited are logged.
 
