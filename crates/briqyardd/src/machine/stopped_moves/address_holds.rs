@@ -1,11 +1,14 @@
 use super::*;
 use briqyard_api::move_reader::{
-    ConfirmUnreservedAbort, FleetPhase, Format, MoveIdentity, TcpDeliveryAcknowledgment,
-    TcpDeliveryObserved, UnreservedAbortReceipt,
+    ConfirmPrivateSubnetAbort, ConfirmUnreservedAbort, FleetPhase, Format, MoveIdentity,
+    PrivateSubnetAbortReceipt, TcpDeliveryAcknowledgment, TcpDeliveryObserved,
+    UnreservedAbortReceipt,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+
+mod private_subnet;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +27,10 @@ pub(super) struct AddressHold {
     tcp_publisher_policy_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tcp_delivery_acknowledgment: Option<TcpDeliveryAcknowledgment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_subnet_abort: Option<ConfirmPrivateSubnetAbort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_subnet_receipt: Option<PrivateSubnetAbortReceipt>,
 }
 
 impl AddressHold {
@@ -113,16 +120,18 @@ impl AddressHolds {
             ..Self::default()
         };
         for (id, hold) in &view.records {
-            let valid_owner = moves.get(id).is_some_and(|m| {
-                m.identity == hold.identity
-                    && m.daemon == hold.daemon
-                    && matches!(
-                        (m.phase, hold.disposition),
-                        (HostPhase::SourceRetired, FleetPhase::Published)
-                            | (HostPhase::TargetAborted, FleetPhase::Aborted)
-                    )
-            });
-            anyhow::ensure!(valid_owner, "address hold has no exact terminal move");
+            let host = moves
+                .get(id)
+                .filter(|m| {
+                    m.identity == hold.identity
+                        && m.daemon == hold.daemon
+                        && matches!(
+                            (m.phase, hold.disposition),
+                            (HostPhase::SourceRetired, FleetPhase::Published)
+                                | (HostPhase::TargetAborted, FleetPhase::Aborted)
+                        )
+                })
+                .context("address hold has no exact terminal move")?;
             let id = &hold.identity;
             if let Some(receipt) = &hold.unreserved_abort_receipt {
                 anyhow::ensure!(
@@ -139,14 +148,16 @@ impl AddressHolds {
                     "TCP delivery acknowledgment conflicts with stopped-move reservations"
                 );
             }
+            hold.check_private_subnet_abort(host)?;
             anyhow::ensure!(
                 hold.disposition != FleetPhase::Published
                     || (hold.subnet.is_some() && hold.never_reserved.is_empty()),
                 "retired source address hold is incomplete"
             );
+            let subnet = hold.held_subnet();
             view.namespaces
-                .insert(id.namespace.clone(), hold.subnet.clone());
-            if let Some(subnet) = &hold.subnet {
+                .insert(id.namespace.clone(), subnet.cloned());
+            if let Some(subnet) = subnet {
                 anyhow::ensure!(
                     view.subnets.insert(subnet.index),
                     "duplicate stopped-move subnet hold"
@@ -233,7 +244,7 @@ impl AddressHolds {
         if let Some(old) = self.namespaces.get(&rec.id) {
             let old = old
                 .as_ref()
-                .context("namespace was not reserved for this stopped move")?;
+                .context("namespace has no usable stopped-move reservation")?;
             anyhow::ensure!(
                 rec.subnet_index == old.index && rec.created_at == old.created_at,
                 "namespace does not match its stopped-move reservation"
@@ -247,10 +258,16 @@ impl AddressHolds {
         Ok(())
     }
 
-    pub(super) fn has_unreserved_receipt(&self, machine: &str) -> bool {
+    pub(super) fn has_cleared_backing(&self, machine: &str) -> bool {
+        self.records.get(machine).is_some_and(|hold| {
+            hold.unreserved_abort_receipt.is_some() || hold.private_subnet_receipt.is_some()
+        })
+    }
+
+    pub(super) fn has_private_subnet_receipts(&self) -> bool {
         self.records
-            .get(machine)
-            .is_some_and(|hold| hold.unreserved_abort_receipt.is_some())
+            .values()
+            .any(|hold| hold.private_subnet_receipt.is_some())
     }
 
     pub(super) fn tcp_ports(&self) -> impl Iterator<Item = u16> + '_ {

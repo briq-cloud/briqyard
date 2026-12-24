@@ -594,6 +594,19 @@ impl Harness {
         }
     }
 
+    pub(super) fn set_bridge_present(&self, index: u32, present: bool) {
+        let mut bridges = self.host.bridge_inventory.lock().unwrap();
+        if present {
+            bridges.insert(index);
+        } else {
+            bridges.remove(&index);
+        }
+    }
+
+    pub(super) fn fail_bridge_inventory(&self, fail: bool) {
+        self.host.refuse_bridge_inventory.store(fail, Relaxed);
+    }
+
     pub(super) fn host_calls(&self) -> Vec<String> {
         self.host.calls()
     }

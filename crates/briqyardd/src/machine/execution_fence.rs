@@ -392,6 +392,16 @@ impl ExecutionFence {
         Ok(())
     }
 
+    pub(super) fn ensure_never_tracked(&self, namespace: &str) -> Result<()> {
+        anyhow::ensure!(!self.poisoned, "namespace fence persistence unresolved");
+        anyhow::ensure!(
+            !self.record.generations.contains_key(namespace)
+                && !self.record.protected_until_ms.contains_key(namespace),
+            "namespace has execution history"
+        );
+        self.ensure_clear(&[namespace.to_owned()])
+    }
+
     fn check_clock(&self, now_ms: u64) -> Result<()> {
         anyhow::ensure!(!self.poisoned, "namespace fence persistence unresolved");
         anyhow::ensure!(

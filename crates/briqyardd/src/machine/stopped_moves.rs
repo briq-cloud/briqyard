@@ -32,11 +32,15 @@ impl MoveReaders {
         let mut budget = crate::store::InspectionBudget::new(
             tokio::time::Instant::now() + Duration::from_secs(5),
         );
-        Self::from_records(
+        let moves = Self::from_records(
             store.inspect(RECORDS, &mut budget)?,
             store.inspect(STOPPED_MOVE_ADDRESS_HOLDS, &mut budget)?,
             daemon,
-        )
+        )?;
+        if moves.address_holds.has_private_subnet_receipts() {
+            store.sync_dir(STOPPED_MOVE_ADDRESS_HOLDS)?;
+        }
+        Ok(moves)
     }
 
     fn from_records(
@@ -98,8 +102,8 @@ impl MoveReaders {
     ) -> Result<()> {
         for r in records {
             anyhow::ensure!(
-                !self.address_holds.has_unreserved_receipt(&r.id),
-                "unreserved target still has an ordinary machine record"
+                !self.address_holds.has_cleared_backing(&r.id),
+                "settled target still has an ordinary machine record"
             );
             if let Some(m) = self.records.get(&r.id).filter(|m| m.phase.hides_machine()) {
                 anyhow::ensure!(
@@ -666,7 +670,7 @@ mod tests {
         assert!(MoveReaders::load(s, &h.m.inner.host_id)
             .unwrap()
             .address_holds
-            .has_unreserved_receipt(key));
+            .has_cleared_backing(key));
 
         h.m.load_records(true).unwrap();
         h.pool.calls();

@@ -8,6 +8,8 @@ pub const ROLLBACK_CAPABILITY: &str = "stopped-move-rollback-v1";
 pub const SETTLE_PEER_LOSS_PATH: &str = "/internal/stopped-moves/v1/settle-peer-loss";
 pub const CONFIRM_UNRESERVED_ABORT_PATH: &str =
     "/internal/stopped-moves/v1/confirm-unreserved-abort";
+pub const CONFIRM_PRIVATE_SUBNET_ABORT_PATH: &str =
+    "/internal/stopped-moves/v1/confirm-private-subnet-abort";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -298,6 +300,21 @@ impl UnreservedAbortReceipt {
             && self.host.identity.valid()
             && self.host.phase == HostPhase::TargetAborted
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmPrivateSubnetAbort {
+    pub fleet: FleetMove,
+    pub daemon: String,
+    pub reservations_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateSubnetAbortReceipt {
+    pub claim: ConfirmPrivateSubnetAbort,
+    pub host: HostMove,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

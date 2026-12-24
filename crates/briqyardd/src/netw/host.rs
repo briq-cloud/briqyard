@@ -27,6 +27,7 @@ pub trait Net: Send + Sync {
         Err(anyhow!("quarantined TAP activation unavailable"))
     }
     async fn delete_bridge(&self, index: u32) -> Result<()>;
+    async fn bridge_absent(&self, index: u32) -> Result<bool>;
     /// Pin, policy and namespace membership become visible in one transaction.
     #[allow(clippy::too_many_arguments)]
     async fn attach(
@@ -108,6 +109,14 @@ impl HostNet {
 
 #[async_trait]
 impl Net for HostNet {
+    async fn bridge_absent(&self, index: u32) -> Result<bool> {
+        let name = bridge_name(index);
+        let exists = tokio::time::timeout(Duration::from_secs(5), listed_bridge(&name))
+            .await
+            .with_context(|| format!("bridge {name} absence check timed out"))??;
+        Ok(!exists)
+    }
+
     async fn quarantine(&self, machine: &str, owner: Option<TapOwner>) -> Result<String> {
         let _turn = self.update.lock().await;
         let name = tap_name(machine);
