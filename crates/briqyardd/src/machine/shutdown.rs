@@ -822,11 +822,6 @@ impl Manager {
         let e = e.clone();
         self.check_version(&e, at)?;
         self.check_gateway_isolation(&e)?;
-        if e.snapshot().resuspend_intent.is_some() {
-            return Err(MError::Conflict(
-                "interrupted suspend must settle before destruction".into(),
-            ));
-        }
         if e.snapshot().launch_identity.is_some() && self.destination_assignment_pending(id)? {
             return Err(MError::Conflict(
                 "destination assignment must settle before destruction".into(),
@@ -845,7 +840,10 @@ impl Manager {
             e.rec.lock().unwrap().publishing = Some(lineage);
         }
         // No event: the destroy is one step, and `destroyed` ends it.
-        e.set_state(state::DESTROYING, |_| None);
+        e.set_state(state::DESTROYING, |r| {
+            r.resuspend_intent = None;
+            None
+        });
         self.save(&e)?;
         let live = e.live.lock().unwrap().clone();
         if let Some(live) = live {

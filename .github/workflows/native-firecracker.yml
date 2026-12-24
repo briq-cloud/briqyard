@@ -20,7 +20,7 @@ on:
         required: false
         type: string
       suites:
-        description: Space-separated, any of e2e, fleet, flood, resuspend, snapshot-diff, resuspend-daemon, resuspend-interrupt
+        description: Space-separated, any of e2e, fleet, flood, resuspend, snapshot-diff, resuspend-daemon, resuspend-interrupt, resuspend-rollback, resuspend-overhead
         required: false
         default: 'e2e fleet flood'
         type: string
@@ -77,7 +77,7 @@ jobs:
           [[ "$BUNDLE_RUN" =~ ^[1-9][0-9]*$ ]] || { echo 'bundle_run must be a run ID' >&2; exit 1; }
           [[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo 'rounds must be a positive integer' >&2; exit 1; }
           [ -n "${SUITES//[[:space:]]/}" ] || { echo 'suites is empty' >&2; exit 1; }
-          for s in $SUITES; do case "$s" in e2e|fleet|flood|resuspend|snapshot-diff|resuspend-daemon|resuspend-interrupt) ;; *) echo "unknown suite $s" >&2; exit 1 ;; esac; done
+          for s in $SUITES; do case "$s" in e2e|fleet|flood|resuspend|snapshot-diff|resuspend-daemon|resuspend-interrupt|resuspend-rollback|resuspend-overhead) ;; *) echo "unknown suite $s" >&2; exit 1 ;; esac; done
           for q in $QUEUES; do [[ "$q" = off || "$q" =~ ^[1-9][0-9]*$ ]] || { echo "queues: $q is not off or a number" >&2; exit 1; }; done
           if [[ " $SUITES " == *" flood "* ]]; then [ -n "${QUEUES// /}" ] || { echo 'queues is empty' >&2; exit 1; }; fi
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUNDLE_RUN" > "$RUNNER_TEMP/bundle-run.json"
@@ -137,7 +137,7 @@ jobs:
         env:
           NATIVE_FIRECRACKER_BUNDLE: ${{ github.workspace }}/bundle/firecracker-checked-linux-x86_64.tar.gz
           RESUSPEND: ${{ contains(inputs.suites, 'resuspend') }}
-          NATIVE_RESUSPEND_DIFF: ${{ contains(inputs.suites, 'resuspend-daemon') || contains(inputs.suites, 'resuspend-interrupt') }}
+          NATIVE_RESUSPEND_DIFF: ${{ contains(inputs.suites, 'resuspend-daemon') || contains(inputs.suites, 'resuspend-interrupt') || contains(inputs.suites, 'resuspend-rollback') || contains(inputs.suites, 'resuspend-overhead') }}
           INTERRUPT: ${{ contains(inputs.suites, 'resuspend-interrupt') }}
         run: |
           test -s "$NATIVE_FIRECRACKER_BUNDLE"
@@ -221,12 +221,38 @@ jobs:
             --revision "$(git rev-parse HEAD)" --out "$PWD/native-logs/resuspend-daemon.jsonl"
       - name: Interrupt ordinary suspend at each commit phase
         if: ${{ steps.install.outputs.ready == 'true' && contains(inputs.suites, 'resuspend-interrupt') }}
-        timeout-minutes: 25
+        timeout-minutes: 30
         run: |
           mkdir -p native-logs
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" python3 \
             .native-harness/hack/profiling/resuspend_interrupt.py \
             --out "$PWD/native-logs/resuspend-interrupt.jsonl"
+      - name: Wake a suspend of this head with the published daemon
+        if: ${{ !cancelled() && steps.install.outputs.ready == 'true' && contains(inputs.suites, 'resuspend-rollback') }}
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p native-logs
+          dir=$(mktemp -d)
+          gh release download v0.2.33 -R "$GITHUB_REPOSITORY" \
+            -p briqyardd-linux-x86_64 -p SHA256SUMS-x86_64 -D "$dir"
+          (cd "$dir" && grep -E '  briqyardd-linux-x86_64$' SHA256SUMS-x86_64 | sha256sum -c -)
+          chmod 0755 "$dir/briqyardd-linux-x86_64"
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" python3 \
+            .native-harness/hack/profiling/resuspend_rollback.py \
+            --previous "$dir/briqyardd-linux-x86_64" --revision "$(git rev-parse HEAD)" \
+            --out "$PWD/native-logs/resuspend-rollback.jsonl"
+      - name: Measure what dirty tracking costs
+        if: ${{ !cancelled() && steps.install.outputs.ready == 'true' && contains(inputs.suites, 'resuspend-overhead') }}
+        timeout-minutes: 45
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          mkdir -p native-logs
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" python3 \
+            .native-harness/hack/profiling/resuspend_overhead.py --rounds "$ROUNDS" \
+            --revision "$(git rev-parse HEAD)" --out "$PWD/native-logs/resuspend-overhead.jsonl"
       - name: Result
         if: always()
         run: |
@@ -254,8 +280,16 @@ jobs:
               native-logs/resuspend-daemon.jsonl >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -f native-logs/resuspend-interrupt.jsonl ]; then
-            jq -r 'select(.kind == "verified" or .kind == "phase_failed") | [.phase, .kind, .kept, .detail] | @tsv' \
+            jq -r 'select(.kind == "verified" or .kind == "phase_failed") | [.phase, .fault, .kind, .kept, .detail] | @tsv' \
               native-logs/resuspend-interrupt.jsonl >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f native-logs/resuspend-rollback.jsonl ]; then
+            jq -c 'select(.kind == "rollback_verified" or .kind == "failure")' \
+              native-logs/resuspend-rollback.jsonl >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f native-logs/resuspend-overhead.jsonl ]; then
+            jq -c 'select(.kind | IN("cold_boot", "writes", "seed_clone", "verified", "overhead_failed"))' \
+              native-logs/resuspend-overhead.jsonl >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

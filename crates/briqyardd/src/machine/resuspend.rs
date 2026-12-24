@@ -74,9 +74,24 @@ impl Manager {
         Ok(())
     }
 
+    /// Undoes a suspend before its record commits. A guest that cannot run on is ended, as
+    /// after any failed stop, and the watcher settles it.
     pub(super) async fn abort_resuspend(&self, e: &Arc<Entry>, vm: &fc::Vm) -> Result<()> {
+        if let Err(error) = self.revert_resuspend(e, vm).await {
+            if let Err(err) = self.inner.vmm.kill_checked(vm) {
+                tracing::warn!(machine = e.snapshot().id, err = %err, "end unresumable guest");
+            }
+            return Err(error);
+        }
+        self.record_resumed(e)
+    }
+
+    async fn revert_resuspend(&self, e: &Entry, vm: &fc::Vm) -> Result<()> {
         self.discard_uncommitted_suspend(&e.snapshot()).await?;
-        self.inner.vmm.resume_assigned(vm).await?;
+        self.inner.vmm.resume_assigned(vm).await
+    }
+
+    fn record_resumed(&self, e: &Entry) -> Result<()> {
         *e.stop_req.lock().unwrap() = None;
         *e.stop_deadline.lock().unwrap() = None;
         e.set_state(state::RUNNING, |r| {
@@ -89,55 +104,60 @@ impl Manager {
         self.save_execution_publication(e)
     }
 
+    /// A suspend the previous daemon did not finish. Before the record says `suspended` the
+    /// original guest runs on; after it, or once its process is gone, the stop settles. A
+    /// guest that cannot be resumed ends alone, as one a start cannot adopt does.
     pub(super) async fn recover_resuspend(&self, e: &Arc<Entry>, ready: bool) -> Result<bool> {
         let record = e.snapshot();
-        let why = record
+        let mut why = record
             .resuspend_intent
-            .as_deref()
+            .clone()
             .context("suspend intent missing")?;
-        anyhow::ensure!(
-            record.resuspend_scope() && record.state == state::STOPPING,
-            "invalid interrupted suspend scope"
-        );
+        self.inner.store.sync_dir("machines")?;
+        let gone = self.inner.vmm.launch_settlement(&record.id) == fc::LaunchSettlement::Settled;
+        if !record.suspended && !gone {
+            match self.resume_interrupted(e, &record).await {
+                Ok(vm) => {
+                    self.record_resumed(e)?;
+                    self.finish_adoption(e, vm, ready).await?;
+                    return Ok(true);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        machine = record.id,
+                        err = %format!("{err:#}"),
+                        "interrupted suspend: guest not resumable, ended"
+                    );
+                    why = stop::HOST.into();
+                }
+            }
+        }
+        self.inner.vmm.recover_stopped(&record.id).await?;
+        let _ = self.unplug(&record.id, &record.ip).await;
+        if !record.suspended {
+            self.discard_uncommitted_suspend(&record).await?;
+        }
+        self.settle_stopped_record(e, &why)?;
+        Ok(false)
+    }
+
+    async fn resume_interrupted(&self, e: &Entry, record: &Record) -> Result<fc::Vm> {
         let jail = self
-            .jail_for(&record)
+            .jail_for(record)
             .context("interrupted suspend jail missing")?;
         let saved = record
             .boot_incarnation
             .as_ref()
             .filter(|saved| saved.pid == record.pid && saved.pid != 0)
             .context("interrupted suspend incarnation missing")?;
-        self.inner.store.sync_dir("machines")?;
-        let gone = self.inner.vmm.launch_settlement(&record.id) == fc::LaunchSettlement::Settled;
-        if record.suspended || gone {
-            anyhow::ensure!(
-                gone || self
-                    .inner
-                    .vmm
-                    .verify_process(&record.id, saved, jail.uid, jail.gid),
-                "interrupted suspend exit ownership is unconfirmed"
-            );
-            self.inner.vmm.recover_stopped(&record.id).await?;
-            self.unplug(&record.id, &record.ip).await?;
-            if !record.suspended {
-                self.discard_uncommitted_suspend(&record).await?;
-                tracing::warn!(
-                    machine = record.id,
-                    "guest already exited before suspend commit"
-                );
-            }
-            self.settle_stopped_record(e, why)?;
-            return Ok(false);
-        }
         let dir = self.inner.cfg.run_dir().join(&record.id);
         let vm = self
             .inner
             .vmm
             .adopt_suspending(&record.id, &dir, &jail, saved, e.disk_io.clone())
             .await?;
-        self.abort_resuspend(e, &vm).await?;
-        self.finish_adoption(e, vm, ready).await?;
-        Ok(true)
+        self.revert_resuspend(e, &vm).await?;
+        Ok(vm)
     }
 }
 
@@ -193,5 +213,48 @@ mod tests {
         assert_eq!(record["suspended"], true);
         assert_eq!(record["state"], state::STOPPED);
         assert!(record.get("resuspend_intent").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unresumable_interrupted_suspend_ends_that_machine_alone() {
+        let h = harness("10.64.0.0/22", 4096).await;
+        h.namespace("t1");
+        let [stuck, other] = ["m_stuck", "m_other"].map(|id| {
+            let e = h.add(id, state::RUNNING, 256);
+            let pid = h.host.left_running(id, &h.m.inner.cfg.run_dir().join(id));
+            e.rec.lock().unwrap().pid = pid;
+            e
+        });
+        stuck.set_state(state::STOPPING, |r| {
+            r.resuspend_intent = Some(stop::IDLE.into());
+            None
+        });
+        assert_eq!(h.m.recover().await.unwrap(), (1, 1, 0));
+        let r = stuck.snapshot();
+        assert_eq!(
+            (r.state.as_str(), r.stopped_reason.as_str(), r.pid),
+            (state::STOPPED, stop::HOST, 0)
+        );
+        assert!(!r.suspended && r.resuspend_intent.is_none());
+        assert_eq!(other.snapshot().state, state::RUNNING);
+        let calls = h.host.calls();
+        assert!(
+            calls.contains(&"recover-stopped m_stuck".to_string()),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_suspend_does_not_keep_a_machine_from_being_destroyed() {
+        let h = harness("10.64.0.0/22", 4096).await;
+        h.ready().await;
+        let made = h.m.create_made(h.request("pending")).await.unwrap();
+        let e = h.m.entry(&made.id).unwrap();
+        e.set_state(state::STOPPING, |r| {
+            r.resuspend_intent = Some(stop::USER.into());
+            None
+        });
+        h.m.destroy(&made.id, None).await.unwrap();
+        assert!(h.m.entry(&made.id).is_err());
     }
 }

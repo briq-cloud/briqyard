@@ -505,7 +505,7 @@ impl Manager {
         let ready = self.take_handed_ready();
         for e in entries {
             let rec = e.snapshot();
-            if rec.resuspend_intent.is_some() {
+            if rec.resuspend_intent.is_some() && rec.state == state::STOPPING {
                 if self.recover_resuspend(&e, ready.contains(&rec.id)).await? {
                     adopted += 1;
                 } else {

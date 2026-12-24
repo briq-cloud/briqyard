@@ -24,6 +24,11 @@ PHASES = (
     "vmm_exited", "stopped_record", "failed_record_save",
 )
 BEFORE_COMMIT = set(PHASES[:11]) | {"failed_record_save"}
+# The same cut with the VMM lost too (killed) or unresponsive (stopped) when the daemon dies.
+FAULTS = (
+    "paused+vmm", "memory_renamed+vmm", "before_record+vmm", "record_renamed+vmm",
+    "record_accepted+vmm", "paused+hung", "record_accepted+hung",
+)
 
 
 def daemon_pid():
@@ -31,7 +36,7 @@ def daemon_pid():
 
 
 def service_ready(old_pid):
-    deadline = time.monotonic() + 150
+    deadline = time.monotonic() + 220
     while time.monotonic() < deadline:
         try:
             if daemon_pid() not in (0, old_pid):
@@ -56,7 +61,7 @@ def cut_socket():
             CUT_SOCKET.unlink()
 
 
-def cut(out, server, machine_id, phase, record):
+def cut(out, server, machine_id, phase, fault, record):
     pid = daemon_pid()
     if pid <= 1:
         raise RuntimeError("no daemon process to qualify")
@@ -68,6 +73,8 @@ def cut(out, server, machine_id, phase, record):
     with contextlib.ExitStack() as stack:
         fd = os.pidfd_open(pid)
         stack.callback(os.close, fd)
+        vmm = os.pidfd_open(json.loads(record.read_bytes())["pid"])
+        stack.callback(os.close, vmm)
         child = subprocess.Popen(
             ("briqyard", "machine", "stop", "--suspend", machine_id),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -99,9 +106,13 @@ def cut(out, server, machine_id, phase, record):
                         persisted = json.loads(record.read_bytes())
                         if bool(persisted["suspended"]) == (phase in BEFORE_COMMIT):
                             raise RuntimeError("published record disagrees with cut phase")
+                        if fault == "hung":
+                            signal.pidfd_send_signal(vmm, signal.SIGSTOP)
                         signal.pidfd_send_signal(fd, signal.SIGKILL)
+                        if fault == "vmm":
+                            signal.pidfd_send_signal(vmm, signal.SIGKILL)
                         crashed = True
-                        emit(out, kind="phase_interrupted", phase=phase,
+                        emit(out, kind="phase_interrupted", phase=phase, fault=fault,
                              persisted_state=persisted["state"], suspended=persisted["suspended"])
                         break
                     conn.sendall(b"x")
@@ -121,7 +132,8 @@ def cut(out, server, machine_id, phase, record):
                 child.wait(timeout=5)
 
 
-def cell(out, base, phase, index):
+def cell(out, base, case, index):
+    phase, _, fault = case.partition("+")
     machine_id = json.loads(machine(
         "run", "--image", IMAGE, "--name", f"interrupt-{index}", "--namespace", "resuspend-ci",
         "--memory", "2048", "--vcpus", "2", "--volume", "1G:/data", "--sleep", "never",
@@ -137,10 +149,21 @@ def cell(out, base, phase, index):
         guest(machine_id, "test \"$(cat /dev/shm/mark)\" = old; echo new >> /dev/shm/mark; "
               "echo new >> /data/mark; sync")
         prior = json.loads(record.read_bytes())
-        emit(out, kind="cell", phase=phase)
+        emit(out, kind="cell", phase=phase, fault=fault)
         with cut_socket() as server:
-            cut(out, server, machine_id, phase, record)
+            cut(out, server, machine_id, phase, fault, record)
         recovered = json.loads(record.read_bytes())
+        if phase in BEFORE_COMMIT and fault:
+            # No suspend committed and no guest to resume: the memory is gone, the disk is not.
+            if recovered["suspended"] or recovered["state"] != "stopped" or recovered["pid"] != 0:
+                raise RuntimeError("lost guest was not settled as a plain stop")
+            machine("start", machine_id)
+            machine("wait", "--for", "running", machine_id)
+            if guest(machine_id, "test ! -e /dev/shm/mark; cat /data/mark") != "old\nnew":
+                raise RuntimeError("interruption lost the disk or loaded an uncommitted memory image")
+            emit(out, kind="verified", phase=phase, fault=fault, kept="disk", same_pid=False,
+                 memory=False, disk=True)
+            return
         if phase in BEFORE_COMMIT:
             if recovered["suspended"] or recovered["state"] != "running" or recovered["pid"] != prior["pid"]:
                 raise RuntimeError("pre-commit interruption did not keep the original live VM")
@@ -151,7 +174,8 @@ def cell(out, base, phase, index):
             machine("wait", "--for", "running", machine_id)
         if guest(machine_id, "cat /dev/shm/mark /data/mark") != "old\nnew\nold\nnew":
             raise RuntimeError("interruption lost or rolled back guest memory or disk")
-        emit(out, kind="verified", phase=phase, kept="live" if phase in BEFORE_COMMIT else "snapshot",
+        emit(out, kind="verified", phase=phase, fault=fault,
+             kept="live" if phase in BEFORE_COMMIT else "snapshot",
              same_pid=recovered["pid"] == prior["pid"], memory=True, disk=True)
     finally:
         machine("rm", machine_id)
@@ -160,7 +184,7 @@ def cell(out, base, phase, index):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--phase", choices=PHASES, nargs="+", default=PHASES)
+    ap.add_argument("--phase", choices=PHASES + FAULTS, nargs="+", default=PHASES + FAULTS)
     args = ap.parse_args()
     if (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.geteuid() != 0
             or not Path("/dev/kvm").is_char_device()):
