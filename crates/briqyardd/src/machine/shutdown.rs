@@ -1,7 +1,7 @@
 //! A machine ends: its exit, a stop, a destroy, and the restart policy that follows an exit.
 
 use super::*;
-use crate::profile::stage;
+use crate::profile::{stage, suspend_cut};
 use std::time::Instant;
 
 /// Preserve host-forced termination even if an init report raced the kill. Reports
@@ -50,6 +50,7 @@ impl Manager {
         let machine = e.rec.lock().unwrap().id.clone();
         let started = Instant::now();
         stage("settle", "exit_observed", &machine, pid, started, true);
+        suspend_cut(&machine, "vmm_exited");
         let started = Instant::now();
         let _guard = e.lock.lock().await;
         stage("settle", "lock", &machine, pid, started, true);
@@ -191,6 +192,7 @@ impl Manager {
             started,
             saved.is_ok(),
         );
+        suspend_cut(&machine, "stopped_record");
     }
 
     /// A process that ended on its own, or that a probe ended (`failed` whatever its code):
@@ -587,6 +589,7 @@ impl Manager {
                 // times out.
                 let started = Instant::now();
                 let identity = self.memory_identity(e, &e.snapshot());
+                suspend_cut(&machine, "before_record");
                 {
                     let mut rec = e.rec.lock().unwrap();
                     rec.suspended = true;
@@ -594,6 +597,14 @@ impl Manager {
                     rec.boot_identity = identity;
                 }
                 let saved = self.save(e);
+                suspend_cut(
+                    &machine,
+                    if saved.is_ok() {
+                        "record_accepted"
+                    } else {
+                        "record_failed"
+                    },
+                );
                 stage(
                     operation,
                     "record_suspended",

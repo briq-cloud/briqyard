@@ -49,6 +49,8 @@ impl DiffEpoch {
     }
 
     pub(super) async fn capture(&self, vm: &Vm, base: &File, c: &Client) -> Result<()> {
+        use crate::profile::suspend_cut;
+        let machine = vm.dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let dir = vm.outside(SCRATCH);
         fs::DirBuilder::new()
             .mode(0o700)
@@ -67,9 +69,11 @@ impl DiffEpoch {
         let gid = rustix::fs::Gid::from_raw(self.gid);
         rustix::fs::fchown(&out, Some(uid), Some(gid))?;
         rustix::fs::fchown(&scratch, Some(uid), Some(gid))?;
+        suspend_cut(machine, "cloned");
         c.snapshot_create_diff(&vm.inside(STATE), &vm.inside(MEMORY))
             .await
             .context("write durable Diff")?;
+        suspend_cut(machine, "diff_synced");
         let pinned = out.metadata()?;
         let merged = fs::symlink_metadata(vm.outside(MEMORY))?;
         anyhow::ensure!(
@@ -83,11 +87,14 @@ impl DiffEpoch {
         let memory = vm.outside("snap.mem");
         let parent = File::open(state.parent().context("snapshot parent")?)?;
         fs::rename(vm.outside(STATE), &state).context("publish Diff state")?;
+        suspend_cut(machine, "state_renamed");
         fs::rename(vm.outside(MEMORY), &memory).context("publish merged memory")?;
+        suspend_cut(machine, "memory_renamed");
         scratch.sync_all().context("sync Diff scratch directory")?;
         parent
             .sync_all()
             .context("sync published snapshot directory")?;
+        suspend_cut(machine, "pair_synced");
         Ok(())
     }
 }

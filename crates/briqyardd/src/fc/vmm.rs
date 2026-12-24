@@ -1124,6 +1124,10 @@ impl Firecracker {
         } else {
             "snapshot_unsynced"
         };
+        #[cfg(target_os = "linux")]
+        if try_diff && epoch.is_some() {
+            crate::profile::suspend_cut(machine, "before_pause");
+        }
         let started = Instant::now();
         let paused = c.pause().await;
         stage(operation, "pause", machine, vm.pid, started, paused.is_ok());
@@ -1132,6 +1136,7 @@ impl Firecracker {
         let snapshot = async {
             #[cfg(target_os = "linux")]
             if let Some((epoch, base)) = epoch.filter(|_| try_diff) {
+                crate::profile::suspend_cut(machine, "paused");
                 let diff = epoch.capture(vm, &base, &c).await;
                 stage(operation, "diff", machine, vm.pid, started, diff.is_ok());
                 match diff {
