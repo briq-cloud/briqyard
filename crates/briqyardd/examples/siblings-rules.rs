@@ -17,6 +17,9 @@ fn main() {
             bandwidth_mbit: 10,
         },
     };
+    let none = Policy::None {
+        ip: "10.64.1.4".into(),
+    };
     let opted = via("10.64.1.3", true);
     let strict = via("10.64.1.3", false);
     let rules = Ruleset {
@@ -56,6 +59,8 @@ fn main() {
         "limited_remove": attachment("delete", "btdatabase", "10.64.1.4", Some(&limited)),
         "database_remove": attachment("delete", "btdatabase", "10.64.1.4", None),
             "database_add": attachment("add", "btdatabase", "10.64.1.4", None),
+            "database_none": attachment("delete", "btdatabase", "10.64.1.4", None)
+                + &attachment("add", "btdatabase", "10.64.1.4", Some(&none)),
             "gateway_replace": attachment("delete", "btgateway", "10.64.1.2", None) + &attachment("add", "btreplaced", "10.64.1.2", None),
         })
     );

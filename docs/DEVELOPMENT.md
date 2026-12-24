@@ -530,7 +530,7 @@ Every test and suite ends what it starts, however it ends (ADR 0049):
   into another namespace and a fork into one (ADR 0056: a rename with the address, the
   uptime marker and the disk kept; into a namespace that exists a new address, a boot and the
   neighbour reached by name; a `moved` event in each namespace; the fork on a network of its own
-  with its source's disk), runtime classes (ADR 0088: the status lists them, an unknown class is refused by name, the default class shown; where the daemon serves `nested`, 8 more: `/dev/kvm` and `vmx|svm` in the guest, its modules mounted read-only, a memory snapshot refused, a suspend a plain stop, a cold wake, a fork in the class). 315 checks when the first crash control detects loss (with `psql`, an active mirror, a directory store and a key file, without the `nested` class or the seals), up to 4 additional timed trials; 311 without host ports, 312 without `psql`; 5 fewer with a store that is not a directory (the raw-backups section
+  with its source's disk), runtime classes (ADR 0088: the status lists them, an unknown class is refused by name, the default class shown; where the daemon serves `nested`, 8 more: `/dev/kvm` and `vmx|svm` in the guest, its modules mounted read-only, a memory snapshot refused, a suspend a plain stop, a cold wake, a fork in the class). 316 checks when the first crash control detects loss (with `psql`, an active mirror, a directory store and a key file, without the `nested` class or the seals), up to 4 additional timed trials; 312 without host ports, 313 without `psql`; 5 fewer with a store that is not a directory (the raw-backups section
   reads the store's files), 3 fewer on a host keyed by the fleet (`storage.key: fleet`: the
   key file's checks).
   Against a real host: `BRIQYARD_URL`, `BRIQYARD_TOKEN`, `BRIQYARD_TLS_FINGERPRINT` (its curl
@@ -791,7 +791,8 @@ docs/adr                 every technical decision; docs/research the numbers beh
 After building `cargo build -p briqyardd --example siblings-rules` on Linux, run
 `sudo python3 hack/network-siblings.py target/debug/examples/siblings-rules`. It uses disposable
 network namespaces and local endpoints; it needs iproute2, nftables and Python 3, changes no
-host nft table and removes its own namespaces/processes on every exit. Hold `hack/vm-lock.sh`
+host nft table and removes its own namespaces/processes on every exit. It also checks that a
+machine switched to `none` receives nothing on a routed flow it opened earlier. Hold `hack/vm-lock.sh`
 when running it in the shared development VM. The microVM suite also sources
 `hack/e2e-siblings.sh` (14 checks, plus adoption when the daemon's unit is available). Run both
 before pushing a network change. The normal workspace, fleet and stress gates still apply.

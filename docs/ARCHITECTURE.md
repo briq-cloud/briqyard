@@ -203,6 +203,9 @@ revokes them. A namespace changes no rule.
 The daemon answers DNS on every gateway: `<alias>.internal` follows the machine's alias (what a sibling's
 env holds), `<id>.vm.internal` is that exact machine; everything else is forwarded upstream.
 Packets are decoded and encoded by `hickory-proto` (ADR 0033); one that does not parse is dropped.
+Forwards in flight are bounded: 128 a machine, 256 a gateway, 1024 a host. A query above a bound
+is dropped and counted (`briqyard_dns_forwards_dropped_total`); the guest's resolver asks again
+(ADR 0197).
 The guest configures its interface from the config drive (`briqyard-init`), so the guest kernel
 needs no `ip=` support.
 
@@ -213,7 +216,8 @@ through the fleet, into a namespace pinned to another host, it is refused (not s
 A fork may name another namespace of its source's host.
 
 Each machine has an egress policy (`egress` on create and PATCH, ADR 0015): `open` (the
-default), `none` (its namespace, no internet: `egress_none` in the inet forward chain) or
+default), `none` (its namespace, no internet: `egress_none` in the inet forward chain, which drops
+both what it sends out and what flows it opened earlier would bring back) or
 `via: <machine>` (only that sibling, any port, and the gateway's DNS: `via_sources` and
 `via_allowed` in the bridge chain, IP and ARP, after source pins). `egress.siblings: true`, valid
 only with `via`, also admits current pinned members of that exact namespace (ADR 0064). False or
