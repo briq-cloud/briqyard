@@ -381,11 +381,13 @@ mod tests {
         f.calls();
         let zfs = f.zfs.clone();
         let wait = tokio::spawn(async move { zfs.device("m/x/root").await });
-        let mut calls = vec![];
-        while !calls.iter().any(|c| c == SETTLE) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            calls.extend(f.calls());
-        }
+        tokio::time::timeout(LINK_WAIT, async {
+            while !f.seen().iter().any(|c| c == SETTLE) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("udevadm settle runs");
         std::os::unix::fs::symlink(&made, &link).unwrap();
         let t0 = Instant::now();
         assert_eq!(wait.await.unwrap().unwrap(), made);
