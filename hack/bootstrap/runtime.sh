@@ -519,7 +519,7 @@ try:
     probe(sys.argv[1], "assigned-run-lifecycle-capabilities", b"assigned-run-lifecycle-v1\n")
     probe(sys.argv[1], "assigned-update-capabilities", b"assigned-update-v3\n")
     probe(sys.argv[1], "scoped-execution-capabilities", b"scoped-execution-v2\n")
-    # ADR 0192: a journal with a live log outlives the runtime that wrote it, so nothing that
+    # ADR 0193: a journal with a live log outlives the runtime that wrote it, so nothing that
     # cannot read one is installed, whatever is installed now. A writer says a second line.
     # The authority opens its journal with the fleet binary put beside this daemon.
     fleet = os.path.join(os.path.dirname(sys.argv[1]), "briqyard-fleet")

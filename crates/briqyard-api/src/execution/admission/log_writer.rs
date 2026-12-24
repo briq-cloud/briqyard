@@ -1,7 +1,7 @@
 //! The writer of the journal log (ADR 0175): a frame appended per commit, a snapshot when the
 //! log would pass its bound, and the fold back to v1 when a service stops.
 //!
-//! A service writes one when `LogMode` is on (ADR 0192); a guarded authority never does.
+//! A service writes one when `LogMode` is on (ADR 0193); a guarded authority never does.
 use super::log::{self, Delta, Layout, Payload, LOG_SNAPSHOT_BYTES};
 use super::storage::write_atomic;
 use super::*;

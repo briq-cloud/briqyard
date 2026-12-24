@@ -619,7 +619,7 @@ fn journal_commit_path() {
 }
 
 /// `BRIQYARD_JOURNAL_LOG`, read once before the journal opens: `off` (the default) or `on`,
-/// a journal that appends to `journal.log` (ADR 0192).
+/// a journal that appends to `journal.log` (ADR 0193).
 fn journal_log_mode() {
     use briqyard_api::execution::admission::LogMode;
     if let Err(value) = LogMode::from_env() {

@@ -1632,7 +1632,7 @@ runs, and none of it is guessed: **read the refusal first** (`journalctl -u briq
 
 By default every commit rewrites `journal.json`. With the log on, a commit appends to
 `journal.log` and syncs it, so its cost no longer grows with the file
-([ADR 0192](adr/0192-switching-the-journal-log-on.md)). Set it per process; a restart applies it:
+([ADR 0193](adr/0193-switching-the-journal-log-on.md)). Set it per process; a restart applies it:
 
 | Journal | Unit | Where |
 | --- | --- | --- |

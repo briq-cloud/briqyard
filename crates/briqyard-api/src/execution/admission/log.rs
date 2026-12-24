@@ -20,7 +20,7 @@ pub(super) const WRAPPER_SLACK: u64 = 64;
 /// `FRAME_FORMAT` and `WRAPPER_FORMAT` (ADR 0175).
 pub const JOURNAL_LOG_CAPABILITY: &str = "execution-journal-log-v1";
 
-/// The second line it answers: this runtime can write that log (ADR 0192). What installs a
+/// The second line it answers: this runtime can write that log (ADR 0193). What installs a
 /// runtime asks for it before it puts a writer beside scripts that read `journal.json` alone.
 pub const JOURNAL_LOG_WRITER_CAPABILITY: &str = "execution-journal-log-writer-v1";
 

@@ -1,4 +1,4 @@
-//! Whether the services of a host write the journal log (ADR 0175, ADR 0192).
+//! Whether the services of a host write the journal log (ADR 0175, ADR 0193).
 
 /// The switch of one process: `Off` writes the whole of `journal.json` at every commit, and
 /// folds a log it finds; `On` appends a frame to `journal.log`.
