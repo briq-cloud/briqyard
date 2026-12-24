@@ -1,0 +1,45 @@
+name: bench-journal
+on:
+  push:
+    branches: ['bench/journal-*']
+permissions:
+  contents: read
+concurrency:
+  group: bench-journal
+  cancel-in-progress: true
+jobs:
+  journal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: native
+          save-if: false
+      - name: Build
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools pkg-config libssl-dev bc jq openssl postgresql-client openssh-server python3-yaml
+          cargo build --release --locked --workspace --exclude briqyard-init
+          cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
+          cargo build --release --locked -p briqyard-testing --features scoped-native --bin scoped-execution-native
+      - name: Install the host
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/fc.tar.gz" https://github.com/briq-cloud/briqyard/releases/download/v0.2.34/firecracker-checked-linux-x86_64.tar.gz
+          NATIVE_FIRECRACKER_BUNDLE="$RUNNER_TEMP/fc.tar.gz" bash hack/native-ci.sh "$GITHUB_WORKSPACE"
+      - name: Journal log
+        run: |
+          uname -r; nproc; free -g; lscpu | grep 'Model name'
+          sudo env RUNNER_ENVIRONMENT=github-hosted python3 -u hack/bench/journal.py timing upgrade kills
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: bench-journal
+          path: bench-results/
