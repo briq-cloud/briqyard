@@ -23,8 +23,10 @@ applies to a stop on request. The way back to a running seed is a new seal.
 It has no use for the process, and a daemon that died in the middle of a stop on request records
 the seed as stopped by the host. So a seed still running at a host reboot stays stopped after it.
 
-**Sealed means recorded, with its bytes verified.** A seal that failed to record its artifact
-does not count. It does not mean a new clone would be admitted: a seed sealed by an earlier
+**Sealed means recorded, with its bytes verified.** A seal writes its record before the record
+in memory names the artifact, so one that failed to write it leaves none. Once the record is
+renamed into place it is the truth, as for a clone, even if the directory sync then failed: the
+artifact's bytes were synced first. Sealed does not mean a new clone would be admitted: a seed sealed by an earlier
 build (another guest init or boot identity) may admit none while its existing clones read it,
 and that is the one to stop.
 
