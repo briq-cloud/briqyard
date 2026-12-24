@@ -23,6 +23,7 @@ impl Manager {
     /// image, disks and start follow in a task of its own, which leaves it running (or
     /// `created`), or in `error` with the reason. The caller waits with `/wait` or reads it.
     pub async fn create(&self, req: api::CreateMachineRequest) -> Result<api::Machine, MError> {
+        let entire = std::time::Instant::now();
         let scope = self.inner.zfs.io_scope()?;
         scope
             .run(async {
@@ -38,6 +39,7 @@ impl Manager {
                     }
                 };
                 let made = self.view(&e);
+                crate::profile::stage("create", "record", &made.id, 0, entire, true);
                 self.spawn_make_admitted(child_scope, e, how);
                 Ok(made)
             })
@@ -743,6 +745,7 @@ impl Manager {
                 .create_failed_locked(e, reason::CREATE_FAILED, error.to_string())
                 .await);
         }
+        let disks = std::time::Instant::now();
         let made = match &how {
             Make::Restore(b, key) => self.receive_disks(e, b, key.as_deref()).await,
             Make::Fork(src, fork) => self.make_disks(e, Some(src.as_ref()), Some(fork)).await,
@@ -762,6 +765,7 @@ impl Manager {
                 .create_failed_locked(e, reason::CREATE_FAILED, why)
                 .await);
         }
+        crate::profile::stage("create", "disks", &id, 0, disks, true);
         let r = e.snapshot();
         let ev = match &how {
             Make::Restore(b, _) => Ev::normal(
@@ -1161,11 +1165,13 @@ impl Manager {
             {
                 formatter.args(["-U", "random"]);
             }
+            let formatting = crate::profile::span("data_mkfs", &r.id);
             let out = formatter
                 .arg(&dev)
                 .output()
                 .await
                 .context("run mkfs.ext4")?;
+            drop(formatting);
             if !out.status.success() {
                 return Err(anyhow!(
                     "mkfs.ext4 {}: {}",
@@ -1176,6 +1182,7 @@ impl Manager {
             if r.launch_identity.is_some()
                 || r.clone_origin.as_ref().is_some_and(|o| o.sandbox.is_some())
             {
+                let _span = crate::profile::span("data_sync", &r.id);
                 std::fs::File::open(&dev)?.sync_all()?;
                 self.check_sandbox_disk(&r, &dev)?;
             }

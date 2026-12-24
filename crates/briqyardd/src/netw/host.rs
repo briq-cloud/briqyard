@@ -124,13 +124,24 @@ impl Net for HostNet {
         policy: Option<&nft::Policy>,
         egress_tag: Option<u32>,
     ) -> Result<()> {
+        let waiting = crate::profile::span("net_lock_wait", machine);
         let _turn = self.update.lock().await;
+        drop(waiting);
         let name = tap_name(machine);
+        let step = crate::profile::span("net_link_down", machine);
         ip(&["link", "set", &name, "down"]).await?;
+        drop(step);
+        let step = crate::profile::span("net_nft_delete", machine);
         nft::attachment("delete", &name, bridge, address, policy, egress_tag).await?;
+        drop(step);
         let result = async {
+            let step = crate::profile::span("net_master", machine);
             ip(&["link", "set", &name, "master", bridge]).await?;
+            drop(step);
+            let step = crate::profile::span("net_nft_add", machine);
             nft::attachment("add", &name, bridge, address, policy, egress_tag).await?;
+            drop(step);
+            let _step = crate::profile::span("net_link_up", machine);
             ip_link_up(&name).await
         }
         .await;

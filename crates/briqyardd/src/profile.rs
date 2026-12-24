@@ -26,6 +26,34 @@ pub(crate) fn suspend_cut(machine: &str, phase: &str) {
 #[cfg(not(all(target_os = "linux", feature = "suspend-qualification")))]
 pub(crate) fn suspend_cut(_machine: &str, _phase: &str) {}
 
+/// One create stage, emitted when dropped. `subject` names the machine, dataset or link.
+pub(crate) struct Span<'a> {
+    stage: &'static str,
+    subject: &'a str,
+    start: Instant,
+}
+
+pub(crate) fn span<'a>(name: &'static str, subject: &'a str) -> Span<'a> {
+    Span {
+        stage: name,
+        subject,
+        start: Instant::now(),
+    }
+}
+
+impl Drop for Span<'_> {
+    fn drop(&mut self) {
+        stage(
+            "create",
+            self.stage,
+            self.subject,
+            0,
+            self.start,
+            !std::thread::panicking(),
+        );
+    }
+}
+
 pub(crate) fn stage(
     operation: &str,
     stage: &str,

@@ -578,6 +578,7 @@ impl Vmm for Firecracker {
         #[cfg(target_os = "linux")]
         let mut diff_epoch = None;
         let (proc, exit) = 'configured: {
+            let launching = crate::profile::span("process_start", &b.id);
             let mut proc = Process::start(
                 &self.binary,
                 b,
@@ -594,6 +595,7 @@ impl Vmm for Firecracker {
                     return Err(err);
                 }
             };
+            drop(launching);
             let c = proc.client.clone();
             b.disk_io.balloon.reset_observation();
             if let Err(err) = proc.metrics_to(b.disk_io.clone()).await {
@@ -604,6 +606,7 @@ impl Vmm for Firecracker {
             if resume {
                 // Memory and state come back; the disks are where they were; the TAP has the
                 // same name. Nothing boots: the guest carries on where it was paused.
+                let _loading = crate::profile::span("snapshot_load", &b.id);
                 let load = async {
                     // What the snapshot's devices open again: the drives, by the names given at boot.
                     for (name, path, block) in b.snapshot_drives() {

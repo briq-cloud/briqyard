@@ -78,6 +78,7 @@ impl Zfs {
     /// which moves its links. Every zvol's event is replayed, once, when the link is still not
     /// right after that (the volume's own event was lost too) or at the end of the wait.
     pub(super) async fn wait_device(&self, name: &str) -> Result<PathBuf> {
+        let _span = crate::profile::span("device_wait", name);
         let until = Instant::now() + LINK_WAIT;
         self.settle(until).await?;
         let deadline = tokio::time::Instant::now() + LINK_WAIT;
@@ -132,6 +133,7 @@ impl Zfs {
 
     /// The dataset a zvol device is now, as the kernel says; a device being removed has none.
     pub(super) async fn zvol_name(&self, dev: &Path, until: Instant) -> Result<String, String> {
+        let _span = crate::profile::span("zvol_id", dev.to_str().unwrap_or(""));
         let mut cmd = self.tools.zvol_id.command();
         cmd.arg(dev);
         match bounded(cmd, until).await {
@@ -147,6 +149,7 @@ impl Zfs {
     /// Waits for the events udev holds, 5 s at most: the link is polled for after it, so a udevd
     /// slow to settle leaves the rest of the wait to that.
     pub(super) async fn settle(&self, until: Instant) -> Result<()> {
+        let _span = crate::profile::span("udev_settle", "");
         let until = until.min(Instant::now() + SETTLE_WAIT);
         self.udevadm(&["settle", "--timeout=5"], until).await
     }

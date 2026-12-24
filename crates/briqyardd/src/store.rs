@@ -148,6 +148,7 @@ impl Store {
             kind != "meta" || key != "required-assignment-protocol",
             "permanent assignment floor cannot be overwritten"
         );
+        let _span = crate::profile::span("record_write", key);
         let path = self.path(kind, key)?;
         let bytes = serde_json::to_vec_pretty(v)?;
         let mut minimum = crate::assignment_compatibility::record_requirement(
@@ -206,6 +207,7 @@ impl Store {
             anyhow::bail!("injected directory sync failure");
         }
         let dir = self.dir(kind);
+        let _span = crate::profile::span("record_dir_sync", kind);
         std::fs::File::open(&dir)
             .and_then(|d| d.sync_all())
             .with_context(|| format!("sync {}", dir.display()))

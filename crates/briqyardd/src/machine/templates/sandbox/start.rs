@@ -23,6 +23,8 @@ impl Manager {
             .as_ref()
             .and_then(|b| b.bind.clone())
             .context("frozen sandbox destination missing")?;
+        let machine = e.snapshot().id;
+        let binding = crate::profile::span("guest_bind", &machine);
         let response = self
             .inner
             .guest
@@ -35,6 +37,7 @@ impl Manager {
                 },
             )
             .await?;
+        drop(binding);
         check_ack(&origin, &response, &["destination_done"])?;
         let acknowledged = response
             .clone_status
