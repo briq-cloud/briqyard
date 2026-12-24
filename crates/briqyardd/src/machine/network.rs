@@ -509,6 +509,7 @@ impl Manager {
             .await;
         match (result, gateway) {
             (Ok(()), gateway) => {
+                self.entry(&r.id)?.admit_connections();
                 if let Some(gateway) = gateway {
                     self.dns_settle(gateway, &r.ip, how);
                 }
@@ -552,6 +553,9 @@ impl Manager {
             )
             .await;
         if result.is_ok() {
+            if let Ok(entry) = self.entry(&r.id) {
+                entry.admit_connections();
+            }
             self.dns_settle(gateway, &r.ip, how);
             self.inner.policies.lock().unwrap().remove(&r.id);
             if let Some((gateway, policy)) = new {
@@ -569,7 +573,10 @@ impl Manager {
         let rec = entry.snapshot();
         let tag = entry.egress_attachment.lock().unwrap().owned();
         let held = self.inner.policies.lock().unwrap().get(id).cloned();
-        if let Err(error) = self
+        // Signalled first, so that a connection ending as the link goes is one to reset, and
+        // awaited after, whether or not the removal succeeded (ADR 0196).
+        entry.connections.send_replace(false);
+        let detached = self
             .inner
             .net
             .detach(
@@ -579,8 +586,9 @@ impl Manager {
                 held.as_ref().map(|(_, p)| p),
                 tag,
             )
-            .await
-        {
+            .await;
+        entry.connections.closed().await;
+        if let Err(error) = detached {
             tracing::warn!(machine = id, ip, err = %error, "network revocation failed; address retained");
             return Err(error);
         }
@@ -697,5 +705,13 @@ impl Drop for Reservation<'_> {
         if self.release {
             self.held.lock().unwrap().remove(&self.id);
         }
+    }
+}
+
+impl Entry {
+    /// Admits holds again: the machine is on the network.
+    fn admit_connections(&self) {
+        self.connections
+            .send_if_modified(|admitted| !std::mem::replace(admitted, true));
     }
 }
