@@ -347,6 +347,7 @@ async fn drain_protection(dir: &Path) -> Result<()> {
     .context("native protection did not drain")?;
     Ok(())
 }
+#[derive(Clone)]
 struct Channel {
     client: Client,
     installer: String,
@@ -433,6 +434,227 @@ impl Channel {
         Ok(value["evidence"].clone())
     }
 }
+/// Bench only: commands through the authority, as many at once as asked, on stdin's orders.
+struct Load {
+    channel: Channel,
+    central: Ed25519KeyPair,
+    identity: Value,
+    discovery: Value,
+    namespace: String,
+    generation: u64,
+    window: u64,
+    session: Option<Session>,
+}
+#[derive(Clone)]
+struct Session {
+    intent: String,
+    grant: String,
+    digest: String,
+    expiry: u64,
+}
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+impl Load {
+    async fn open(channel: Channel, dir: &Path, args: &[String]) -> Result<Self> {
+        let generation: u64 = args[6].parse()?;
+        let namespace = args[3].clone();
+        channel.wait_ready().await?;
+        let identity = channel.call("installer", "identity", json!({})).await?;
+        let authority = key(&dir.join("authority.pk8"))?;
+        channel.install("register", json!({"id":format!("registration-{generation}"),"record":{
+            "authority":"native","epoch":identity["authority_epoch"],"key_id":"native-authority",
+            "public_key":authority.public_key().as_ref(),"host_instance":identity["host_instance"],"generation":generation
+        }})).await?;
+        let discovery = channel.install("discover", json!({"id":format!("discovery-{generation}"),"registration":format!("registration-{generation}"),"control":{
+            "host_instance":identity["host_instance"],"installation":format!("installation-{generation}"),"generation":generation,
+            "team":namespace,"primary_id":"native-primary","require_renewable":false,"metadata_revision":"native-metadata",
+            "seeds":[{"id":"native-primary","machine":args[4],"namespace":namespace,"team":namespace,"expected_version":null},
+                     {"id":"native-sibling","machine":args[5],"namespace":namespace,"team":namespace,"expected_version":null}]
+        }})).await?;
+        channel.install("ownership", json!({"id":format!("ownership-{generation}"),"discovery":format!("discovery-{generation}")})).await?;
+        Ok(Self {
+            channel,
+            central: key(&dir.join("central.pk8"))?,
+            identity,
+            discovery,
+            namespace,
+            generation,
+            window: 0,
+            session: None,
+        })
+    }
+
+    async fn renew(&mut self) -> Result<Session> {
+        self.window += 1;
+        let (generation, window) = (self.generation, self.window);
+        let clocks: briqyard_api::execution::channel::AuthorizationClock = serde_json::from_value(
+            self.channel
+                .call("installer", "authorization_clock", json!({}))
+                .await?,
+        )?;
+        let now = unix_now();
+        let issued = now
+            .saturating_sub(5)
+            .min(
+                clocks
+                    .authority
+                    .now
+                    .saturating_sub(clocks.authority.uncertainty),
+            )
+            .min(clocks.host.now.saturating_sub(clocks.host.uncertainty));
+        let expiry = issued + 58;
+        let idle_expiry = issued + 60;
+        let admission = format!("idle-{generation}-{window}");
+        let delegation_id = format!("delegation-{generation}");
+        let protection = format!("protection-{generation}-{window}");
+        let intent = format!("signed-{generation}-{window}");
+        self.channel.install("protect", json!({"id":protection,"ownership":format!("ownership-{generation}"),"committed":{"admission":admission,"expires_at_ms":idle_expiry*1000}})).await?;
+        let grant_body = native_grant_body(
+            issued,
+            expiry,
+            idle_expiry,
+            (&delegation_id, &admission),
+            &self.namespace,
+            &self.discovery,
+            false,
+        );
+        let allocations: Vec<String> = ["requests", "exec_calls"].into_iter().map(|bucket| sign(&self.central, ALLOCATION_TYPE,
+            json!({"v":1,"iss":"central","aud":"runtime","iat":issued,"nbf":issued,"exp":expiry,
+                "id":format!("{bucket}-{generation}-{window}"),"epoch":"native-allocation","authority":"native","authority_epoch":self.identity["authority_epoch"],
+                "principal":"key:native","bucket":bucket,"window_start":now-20,"window_end":expiry+30,"units":1_000_000}))).collect();
+        let projection = Projection::new(b"native guest proof".to_vec())?;
+        let grant = sign(&self.central, GRANT_TYPE, grant_body);
+        self.channel
+            .install("delegation", json!({"id":intent,"registration":format!("registration-{generation}"),"control":{
+                "id":delegation_id,"version":window,"principal":"key:native","ownership":format!("ownership-{generation}"),"protection":protection,
+                "source":{"kind":"api_key","id":"native","expires_at":expiry+60},"policy_revision":"native-policy","projection":projection},
+                "signed":{"grant":grant,"allocations":allocations}}))
+            .await?;
+        let session = Session {
+            intent,
+            grant,
+            digest: projection.digest().to_owned(),
+            expiry,
+        };
+        self.session = Some(session.clone());
+        Ok(session)
+    }
+
+    /// `count` commands, `concurrency` at once. Each appends its own id to a file in the guest.
+    async fn exec(&mut self, prefix: &str, count: usize, concurrency: usize) -> Result<()> {
+        let mut next = 0;
+        let mut spent = Duration::ZERO;
+        while next < count {
+            let session = match &self.session {
+                Some(session) if session.expiry > unix_now() + 30 => session.clone(),
+                _ => self.renew().await?,
+            };
+            let stop = session.expiry.saturating_sub(14);
+            let shared = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(next));
+            let channel = std::sync::Arc::new(self.channel.clone());
+            let began = std::time::Instant::now();
+            let mut workers = tokio::task::JoinSet::new();
+            for _ in 0..concurrency {
+                let (shared, channel, session, prefix) = (
+                    shared.clone(),
+                    channel.clone(),
+                    session.clone(),
+                    prefix.to_owned(),
+                );
+                workers.spawn(async move {
+                    let mut failures = 0;
+                    while unix_now() < stop && failures < 3 {
+                        let n = shared.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n >= count {
+                            break;
+                        }
+                        let id = format!("{prefix}-{n}");
+                        let request = json!({"id":id,"delegation_intent":session.intent,"grant":session.grant,"projection_digest":session.digest,
+                            "request":{"cmd":["sh","-c",format!("echo {id} >> /root/ran")],"timeout_ms":10000,"wake":false}});
+                        let started = std::time::Instant::now();
+                        let (status, state) = match channel.request("gateway", "exec", &request).await {
+                            Ok(response) => {
+                                let status = response.status().as_u16();
+                                let body: Value = response.json().await.unwrap_or(Value::Null);
+                                let state = match body["state"].as_str() {
+                                    Some("completed") if body["result"]["exit_code"] == 0 => "completed",
+                                    Some("completed") => "completed_nonzero",
+                                    Some("existing") => "existing",
+                                    _ => "other",
+                                };
+                                (status, state)
+                            }
+                            Err(_) => (0, "transport"),
+                        };
+                        if status == 0 {
+                            failures += 1;
+                        }
+                        println!("{}", json!({"id":id,"status":status,"state":state,"ms":started.elapsed().as_secs_f64()*1000.0}));
+                    }
+                });
+            }
+            while let Some(done) = workers.join_next().await {
+                done?;
+            }
+            spent += began.elapsed();
+            let reached = shared.load(std::sync::atomic::Ordering::SeqCst).min(count);
+            next = reached;
+            // Every worker met a dead channel: the service is gone, stop asking.
+            if self
+                .channel
+                .request("installer", "identity", &json!({}))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        println!(
+            "{}",
+            json!({"done":prefix,"asked":next,"seconds":spent.as_secs_f64()})
+        );
+        Ok(())
+    }
+
+    async fn observe(&mut self, prefix: &str, count: usize) -> Result<()> {
+        for n in 0..count {
+            let id = format!("{prefix}-{n}");
+            let answer = self
+                .channel
+                .call("gateway", "observe", json!({"id":id}))
+                .await
+                .unwrap_or_else(|error| json!({"error":error.to_string()}));
+            println!("{}", json!({"observed":id,"answer":answer}));
+        }
+        println!("{}", json!({"done":prefix}));
+        Ok(())
+    }
+
+    async fn serve(mut self) -> Result<()> {
+        println!("{}", json!({"ready":self.generation}));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if std::io::stdin().read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            let words: Vec<_> = line.split_whitespace().collect();
+            match words.as_slice() {
+                ["exec", prefix, count, concurrency] => {
+                    self.exec(prefix, count.parse()?, concurrency.parse()?)
+                        .await?
+                }
+                ["observe", prefix, count] => self.observe(prefix, count.parse()?).await?,
+                _ => return Ok(()),
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     briqyard_testing::exit_with_parent();
@@ -448,8 +670,9 @@ async fn main() -> Result<()> {
     if args[1] == "provision" {
         return provision(dir);
     }
+    let load = args[1] == "load" && args.len() == 7;
     ensure!(
-        args.len() == 6
+        load || args.len() == 6
             && matches!(
                 args[1].as_str(),
                 "run" | "renewable" | "renewable-refused" | "renewable-revoked"
@@ -491,6 +714,9 @@ async fn main() -> Result<()> {
             .context("host execution credential")?
             .into(),
     };
+    if load {
+        return Load::open(channel, dir, &args).await?.serve().await;
+    }
     channel.wait_ready().await?;
     // Both TLS and role negatives are read-only and precede installation.
     let wrong_pin = Client::builder()
