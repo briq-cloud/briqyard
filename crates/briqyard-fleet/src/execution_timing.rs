@@ -22,6 +22,9 @@ struct Span {
     locks: Cell<u32>,
     holding: Cell<u32>,
     lock_wait: Cell<Duration>,
+    defer_wait: Cell<Duration>,
+    defer_bound: Cell<u32>,
+    grant_depth: Cell<u32>,
     lock_held: Cell<Duration>,
     commits: Cell<CommitStats>,
     rpc_locked: Cell<Duration>,
@@ -36,6 +39,9 @@ impl Span {
             locks: Cell::new(0),
             holding: Cell::new(0),
             lock_wait: Cell::new(Duration::ZERO),
+            defer_wait: Cell::new(Duration::ZERO),
+            defer_bound: Cell::new(0),
+            grant_depth: Cell::new(0),
             lock_held: Cell::new(Duration::ZERO),
             commits: Cell::new(CommitStats::default()),
             rpc_locked: Cell::new(Duration::ZERO),
@@ -50,6 +56,9 @@ impl Span {
             outcome,
             lock_count: self.locks.replace(0),
             lock_wait: self.lock_wait.replace(Duration::ZERO),
+            defer_wait: self.defer_wait.replace(Duration::ZERO),
+            defer_bound: self.defer_bound.replace(0),
+            grant_depth: self.grant_depth.replace(0),
             lock_held: self.lock_held.replace(Duration::ZERO),
             commits: self.commits.replace(CommitStats::default()),
             rpc_locked: self.rpc_locked.replace(Duration::ZERO),
@@ -65,6 +74,9 @@ struct Line {
     outcome: &'static str,
     lock_count: u32,
     lock_wait: Duration,
+    defer_wait: Duration,
+    defer_bound: u32,
+    grant_depth: u32,
     lock_held: Duration,
     commits: CommitStats,
     rpc_locked: Duration,
@@ -85,6 +97,9 @@ impl Line {
             outcome = self.outcome,
             lock_count = self.lock_count,
             lock_wait_ms = ms(self.lock_wait),
+            defer_wait_ms = ms(self.defer_wait),
+            defer_bound_reached = self.defer_bound,
+            grant_queue_depth = self.grant_depth,
             lock_held_ms = ms(self.lock_held),
             commit_count = self.commits.count,
             commit_ms = ms(self.commits.total),
@@ -172,6 +187,21 @@ fn locked(waited: Duration) {
         span.locks.set(span.locks.get() + 1);
         span.holding.set(span.holding.get() + 1);
         span.lock_wait.set(span.lock_wait.get() + waited);
+    });
+}
+
+/// The priority gate held a request back for `deferral.wait` before it queued for the
+/// issuer lock (prototype H0; all zero when the gate is off or the request was not a grant).
+pub(crate) fn deferred(deferral: crate::execution_service::priority::Deferral) {
+    let _ = SPAN.try_with(|span| {
+        span.defer_wait.set(span.defer_wait.get() + deferral.wait);
+        span.defer_bound
+            .set(span.defer_bound.get() + u32::from(deferral.bound_reached));
+        span.grant_depth.set(
+            span.grant_depth
+                .get()
+                .max(u32::try_from(deferral.grant_depth).unwrap_or(u32::MAX)),
+        );
     });
 }
 
@@ -344,7 +374,10 @@ mod tests {
             "commit_ms",
             "commit_rename_ms",
             "commit_write_ms",
+            "defer_bound_reached",
+            "defer_wait_ms",
             "diagnostic",
+            "grant_queue_depth",
             "lock_count",
             "lock_held_ms",
             "lock_wait_ms",
@@ -361,6 +394,9 @@ mod tests {
         assert_eq!(line["outcome"], "ok");
         assert_eq!(line["lock_count"], 1);
         assert_eq!(line["commit_count"], 2);
+        assert_eq!(line["defer_bound_reached"], 0);
+        assert_eq!(line["grant_queue_depth"], 0);
+        near(&line["defer_wait_ms"], 0.0);
         near(&line["lock_wait_ms"], 7.0);
         near(&line["lock_held_ms"], 5.0);
         near(&line["commit_ms"], 9.0);
@@ -371,6 +407,28 @@ mod tests {
         near(&line["rpc_locked_ms"], 3.0);
         near(&line["rpc_unlocked_ms"], 2.0);
         assert!(line["total_ms"].as_f64().unwrap() >= 0.0);
+    }
+
+    #[tokio::test]
+    async fn a_deferral_is_reported_apart_from_the_lock_wait() {
+        let captured = testing::capture();
+        measure("delegation", async {
+            deferred(crate::execution_service::priority::Deferral {
+                wait: Duration::from_millis(40),
+                bound_reached: true,
+                grant_depth: 3,
+            });
+            locked(Duration::from_millis(7));
+            unlocked(Duration::from_millis(5), CommitStats::default());
+            Ok::<_, StatusCode>(())
+        })
+        .await
+        .unwrap();
+        let lines = captured.lines();
+        near(&lines[0]["defer_wait_ms"], 40.0);
+        near(&lines[0]["lock_wait_ms"], 7.0);
+        assert_eq!(lines[0]["defer_bound_reached"], 1);
+        assert_eq!(lines[0]["grant_queue_depth"], 3);
     }
 
     #[tokio::test]
