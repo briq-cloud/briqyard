@@ -377,7 +377,7 @@ def main():
     cfg = yaml.safe_load(Path("/etc/briqyard/config.yaml").read_bytes())
     if cfg.get("listen") != "127.0.0.1:7420" or cfg.get("token"):
         ap.error("requires the native CI loopback fixture")
-    root = Path(cfg["data_dir"])
+    root = Path(cfg.get("jail_dir") or Path(cfg["data_dir"]) / "jail")
     if run("findmnt", "-n", "-o", "FSTYPE", "--target", str(root)).strip() != "zfs":
         ap.error("the experiment must run on ZFS")
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
