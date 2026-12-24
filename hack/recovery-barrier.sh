@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Disposable host only. Kills the daemon and one machine's Firecracker at the same moment, then
-# reports whether the next daemon's startup barrier opened the host.
+# Disposable host only. Kills the daemon, then one machine's Firecracker a little later, so that
+# the VMM is still exiting when the next daemon reaches its startup barrier. Reports whether the
+# barrier opened the host, and in how many rounds it had to wait.
 set -euo pipefail
 [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || { echo 'disposable runner only' >&2; exit 2; }
 ROUNDS=${ROUNDS:-12}
+LARGE_ROUNDS=${LARGE_ROUNDS:-6}
 ALPINE=alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
 daemon_pid() { systemctl show -p MainPID --value briqyardd; }
 fc_pid() {
@@ -20,35 +22,39 @@ next_daemon() {
   echo 'no replacement daemon' >&2
   return 1
 }
-closed=0
-LARGE_ROUNDS=${LARGE_ROUNDS:-3}
-total=0
-# memory_mb:touched_mb. The runner has 16 GiB, so 12 GiB is the largest machine tried.
+closed=0 waited=0 total=0
+# The runner has 16 GiB and the host takes 12 GiB of machines: 10 GiB is the largest tried.
 for round in $(seq 1 "$ROUNDS") $(seq -f 'large%g' 1 "$LARGE_ROUNDS"); do
-  case $round in large*) mem=12288; fill=9000 ;; *) mem=4096; fill=1500 ;; esac
+  case $round in
+    large*) mem=10240; fill=8000; delay=$(( (${round#large} - 1) * 100 )) ;;
+    *) mem=4096; fill=1500; delay=$(( (round - 1) % 16 * 40 )) ;;
+  esac
   total=$((total+1))
   id=$(run "lost-$round" "$mem")
   briqyard machine wait --for running "$id" >/dev/null
   briqyard machine exec "$id" -- sh -c "mount -o remount,size=95% /dev/shm; dd if=/dev/urandom of=/dev/shm/fill bs=1M count=$fill 2>/dev/null; du -m /dev/shm/fill"
-  grep VmRSS "/proc/$(fc_pid "$id")/status"
   vmm=$(fc_pid "$id")
+  grep VmRSS "/proc/$vmm/status"
   old=$(daemon_pid)
   systemctl reset-failed briqyardd
-  kill -9 "$old" "$vmm"
+  kill -9 "$old"
+  sleep "$(printf '0.%03d' "$delay")"
+  kill -9 "$vmm"
   next_daemon "$old"
-  line=$(journalctl --output cat "_PID=$(daemon_pid)" | grep -m1 'recovery barrier unresolved' || true)
+  log=$(journalctl --output cat "_PID=$(daemon_pid)")
+  line=$(grep -m1 'recovery barrier unresolved' <<<"$log" || true)
+  ms=$(grep -E '"phase":"(leaf inventory|inventory recheck)"' <<<"$log" | sed -E 's/.*"phase":"([^"]*)".*"elapsed_ms":([0-9]+).*/\1=\2/' | tr '\n' ' ' || true)
+  grep -qE 'inventory=([4-9][0-9]|[0-9]{3,})|recheck=([4-9][0-9]|[0-9]{3,})' <<<"$ms" && waited=$((waited+1))
   if [ -n "$line" ]; then
     closed=$((closed+1))
-    echo "round $round: CLOSED: ${line:0:400}"
-    if briqyard machine ls --namespace barrier >/dev/null 2>&1; then echo "round $round: machine list answers"; else echo "round $round: machine list refused"; fi
+    echo "round $round (delay ${delay} ms): CLOSED: $ms${line:0:400}"
     old=$(daemon_pid)
     systemctl reset-failed briqyardd
     kill -9 "$old"
     next_daemon "$old"
   else
-    echo "round $round: open"
+    echo "round $round (delay ${delay} ms): open $ms"
   fi
-  journalctl --output cat "_PID=$(daemon_pid)" | grep -E 'leaf inventory|VMM still exiting' | cut -c1-300 || true
   briqyard machine rm "$id" >/dev/null
 done
-echo "barrier closed in $closed of $total rounds"
+echo "barrier closed in $closed of $total rounds; it waited in $waited"
