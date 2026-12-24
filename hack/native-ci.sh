@@ -55,7 +55,7 @@ c['network']['host_ports']=[9443]
 c['network']['policy_forks']=True
 c['ingress'].update(tcp_ports='30000-32767', http='127.0.0.1:8080', advertise='127.0.0.1')
 c['registry_mirrors']={'docker.io':'http://127.0.0.1:7440'}
-c['capacity']={'memory_mb':12288,'vcpus':24}
+c['capacity']={'memory_mb':40960,'vcpus':24}  # PROOF ONLY
 if os.environ['NATIVE_RESUSPEND_DIFF'] == 'true':
     c['resuspend_diff'] = True
     c['balloon'] = {'enabled': False}

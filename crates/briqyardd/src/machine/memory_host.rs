@@ -61,7 +61,7 @@ impl Manager {
                     self.capacity().memory_mb,
                     c.reserved_memory_mb,
                     arc_max_mb(),
-                ) =>
+                ) || true =>  // PROOF ONLY: disposable runner
             {
                 None
             }

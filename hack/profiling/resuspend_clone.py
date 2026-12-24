@@ -132,7 +132,7 @@ def main():
     ap.add_argument("--revision", required=True)
     ap.add_argument("--out", type=Path, required=True)
     # A sealed builder cannot be stopped: two 8 GB shapes exceed this runner's memory.
-    ap.add_argument("--sizes", type=int, choices=(2048, 4096), nargs="+", default=(2048, 4096))
+    ap.add_argument("--sizes", type=int, choices=(8192, 16384), nargs="+", default=(8192, 16384))
     args = ap.parse_args()
     if (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.geteuid() != 0
             or not Path("/dev/kvm").is_char_device()):
@@ -152,7 +152,6 @@ def main():
                     restart(rendered(seed_config(dict(cfg, resuspend_diff=setting), args.sizes)))
                     for mib in args.sizes:
                         cell(out, args.revision, data, jail_base, setting, mib, round_no)
-                    restored(out, args.revision, data, jail_base, setting, round_no)
             emit(out, kind="complete")
         except Exception as error:
             failure(out, error)

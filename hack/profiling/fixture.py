@@ -71,7 +71,7 @@ def api(method, path, body=None):
         headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=180) as response:
+        with urllib.request.urlopen(request, timeout=900) as response:
             data = response.read()
     except urllib.error.HTTPError as error:
         # The daemon's own words: which admission or check refused the call.

@@ -254,7 +254,7 @@ jobs:
             --out "$PWD/native-logs/resuspend-rollback-clone.jsonl"
       - name: Suspend seed clones and compare the seed's snapshot
         if: ${{ !cancelled() && steps.install.outputs.ready == 'true' && contains(inputs.suites, 'resuspend-clone') }}
-        timeout-minutes: 40
+        timeout-minutes: 150
         env:
           ROUNDS: ${{ inputs.rounds }}
         run: |

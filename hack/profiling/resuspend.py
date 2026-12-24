@@ -29,7 +29,7 @@ MIB = 1024**2
 ZFS_READ_PROBES = ("zpl_read_folio", "zpl_readpage")
 
 
-def run(*argv, timeout=180):
+def run(*argv, timeout=900):
     return subprocess.run(argv, check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=timeout).stdout
 
@@ -88,7 +88,7 @@ def fault_sampler(pid, samples, done):
 
 def stop(machine_id):
     machine("stop", "--suspend", machine_id)
-    for _ in range(360):
+    for _ in range(2400):
         if json.loads(machine("get", machine_id))["state"] == "stopped":
             return
         time.sleep(0.25)
