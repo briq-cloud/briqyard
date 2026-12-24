@@ -1082,6 +1082,12 @@ mod tests {
                     Err(MError::MoveUnresolved)
                 ));
             }
+            let mut request = h.request("new_machine");
+            request.namespace = "unrelated".into();
+            assert!(matches!(
+                h.m.create_made(request).await,
+                Err(MError::MoveUnresolved)
+            ));
             let namespaces = h.m.inner.namespaces.lock().unwrap();
             assert!(matches!(
                 h.m.free_namespace_subnet(&namespaces)

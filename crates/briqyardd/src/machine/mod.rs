@@ -213,6 +213,9 @@ impl From<UnresolvedRename> for MError {
 
 impl From<anyhow::Error> for MError {
     fn from(e: anyhow::Error) -> Self {
+        if matches!(e.downcast_ref::<MError>(), Some(MError::MoveUnresolved)) {
+            return MError::MoveUnresolved;
+        }
         let e = match e.downcast::<UnresolvedRename>() {
             Ok(fenced) => return fenced.into(),
             Err(e) => e,
