@@ -68,3 +68,26 @@ async fn a_capacity_refusal_after_a_dispatch_never_carries_the_mark() {
     }
     assert_eq!(ds[0].stub.creates.lock().unwrap().len(), 2);
 }
+
+/// Nested past what serde reads, and not past what another JSON reader does.
+#[tokio::test]
+async fn a_hosts_claim_in_a_body_the_fleet_cannot_read_is_not_relayed_as_a_field() {
+    let (f, ds) = fleet_with_daemons(1).await;
+    let deep = (0..200).fold(serde_json::json!(1), |v, _| serde_json::json!([v]));
+    *ds[0].stub.create_answer.lock().unwrap() = Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({"code": "capacity", "dispatched": false, "deep": deep}),
+    ));
+    let (status, _, body) = call(
+        &f.st,
+        "POST",
+        "/v1/machines",
+        &f.st.cfg.token,
+        Some(create_body("ns", "a", 512)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let body = json(&body);
+    assert_eq!(body.get("dispatched"), None, "{body}");
+    assert_eq!(body.get("code"), None, "{body}");
+}

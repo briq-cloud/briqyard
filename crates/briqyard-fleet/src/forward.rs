@@ -738,11 +738,14 @@ pub(super) fn with_field(body: Bytes, key: &str, value: &str) -> Bytes {
     }
 }
 
-/// Drops a field of a JSON object body; any other body, or one without it, is sent on as it is.
+/// Drops a field of a JSON object body; an object without it is sent on as it is. What does not
+/// read as an object here may still read as one to the caller (JSON nested too deep for serde), so
+/// it is never sent on raw: only its text is, as the `error`.
 pub(super) fn without_field(body: Bytes, key: &str) -> Bytes {
     let Ok(mut fields) = serde_json::from_slice::<serde_json::Map<_, serde_json::Value>>(&body)
     else {
-        return body;
+        let text = String::from_utf8_lossy(&body);
+        return Bytes::from(serde_json::json!({ "error": text }).to_string());
     };
     match fields.remove(key) {
         Some(_) => Bytes::from(serde_json::to_vec(&fields).unwrap_or_default()),

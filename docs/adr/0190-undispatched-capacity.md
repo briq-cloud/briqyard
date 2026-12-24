@@ -21,7 +21,8 @@ machine and no new pin.
 while an earlier one reached a host. The create's idempotency covers that, as before.
 
 **Only the fleet says it.** The field is removed from every refusal of a create it relays, so a
-host cannot claim it. A daemon never sends it.
+host cannot claim it. A daemon never sends it. A body the fleet cannot read as an object is relayed as
+text in `error`, never raw: another JSON reader may read what serde refuses, and find the field.
 
 **Absent means nothing is promised.** Older fleets and lone daemons send no field, and a caller
 treats their refusal as before. No capability flag: a caller loses nothing by not knowing.
