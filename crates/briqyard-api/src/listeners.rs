@@ -127,6 +127,32 @@ impl Listeners {
         self.remove(name)
     }
 
+    /// Withdraws a retired TCP listener and holds its exact address without storing a new FD.
+    /// The caller must already have joined its accept loop and must serialize its reuse.
+    pub fn hold_released_tcp(&self, name: &str, addr: SocketAddr) -> io::Result<TcpListener> {
+        if !crate::valid_id(name) || addr.port() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "listener withdrawal requires an exact name and nonzero port",
+            ));
+        }
+        {
+            let mut inherited = self.inherited.lock().unwrap();
+            for fd in inherited.get(name).into_iter().flatten() {
+                let sock = socket2::SockRef::from(fd);
+                if sock.local_addr()?.as_socket() != Some(addr) || sock.r#type()? != Type::STREAM {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "stored listener does not match the retired TCP address",
+                    ));
+                }
+            }
+            inherited.remove(name);
+        }
+        self.remove(name)?;
+        Ok(bind(addr)?.into())
+    }
+
     /// What the previous process stored and this one did not take (an endpoint removed while
     /// no process ran, a listener turned off) leaves the store and is closed.
     pub fn release_unused(&self) -> io::Result<Vec<String>> {
@@ -504,5 +530,77 @@ mod tests {
         });
         bind_while_released(addr, std::time::Duration::from_secs(5)).unwrap();
         closer.join().unwrap();
+    }
+
+    #[test]
+    fn exact_withdrawal_waits_for_exclusive_reuse_and_does_not_store_the_probe() {
+        let n = Notify::new();
+        let original = bind(any_port()).unwrap();
+        let addr = original.local_addr().unwrap().as_socket().unwrap();
+        let retained = original.try_clone().unwrap();
+        let listeners = Listeners::new(
+            vec![("ep_old".into(), original.into())],
+            Some(n.path.clone()),
+        );
+        assert_eq!(
+            listeners
+                .hold_released_tcp("ep_old", any_port())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(n.messages().is_empty());
+        assert_eq!(
+            listeners
+                .hold_released_tcp("ep_old", addr)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        drop(retained);
+
+        let probe = listeners.hold_released_tcp("ep_old", addr).unwrap();
+        assert_eq!(probe.local_addr().unwrap(), addr);
+        assert_eq!(bind(addr).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        let mut queued = CloseProbe::new(addr);
+        drop(probe);
+        let _next = bind(addr).unwrap();
+        assert!(queued.closed());
+        let messages: Vec<_> = n.messages().into_iter().map(|(m, _)| m).collect();
+        assert_eq!(
+            messages,
+            [
+                "FDSTOREREMOVE=1\nFDNAME=ep_old\n",
+                "FDSTOREREMOVE=1\nFDNAME=ep_old\n"
+            ]
+        );
+    }
+
+    #[test]
+    fn withdrawal_does_not_remove_a_stored_listener_on_a_different_address() {
+        let n = Notify::new();
+        let old = bind(any_port()).unwrap();
+        let old_addr = old.local_addr().unwrap().as_socket().unwrap();
+        let other = bind(any_port()).unwrap();
+        let other_addr = other.local_addr().unwrap().as_socket().unwrap();
+        drop(other);
+        let listeners = Listeners::new(vec![("ep_old".into(), old.into())], Some(n.path.clone()));
+        assert_eq!(
+            listeners
+                .hold_released_tcp("ep_old", other_addr)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(n.messages().is_empty());
+        assert_eq!(bind(old_addr).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(
+            listeners
+                .tcp("ep_old", old_addr)
+                .unwrap()
+                .local_addr()
+                .unwrap(),
+            old_addr
+        );
     }
 }
