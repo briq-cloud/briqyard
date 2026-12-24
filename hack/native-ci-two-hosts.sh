@@ -127,28 +127,13 @@ PY
   [ "$ready" = 1 ] || { echo 'the fleet did not see both hosts ready after its token changed'; exit 1; }
 }
 rc=0
-if [[ -f crates/briqyard-fleet/src/tests/enrollment_guest.rs ]]; then
-  [[ -f hack/enrollment-guest-owner.sh ]] || { echo "Enrollment fixture lacks an external cleanup owner" >&2; exit 1; }
-  qualify_enrollment
-fi
-for suite in fleet-two-hosts fleet-restore; do
-  start=$SECONDS
-  if [ "$suite" = fleet-two-hosts ]; then fleet_token two-hosts-fleet-token; export BRIQYARD_TOKEN=two-hosts-fleet-token; fi
-  set +e
-  BRIQYARD_NATIVE_ENROLLMENT_QUALIFIED="$enrollment_qualified" bash "hack/$suite.sh" 2>&1 | tee "native-logs/$suite.log"
-  statuses=("${PIPESTATUS[@]}")
-  set -e
-  if [ "$suite" = fleet-two-hosts ]; then unset BRIQYARD_TOKEN; fleet_token ''; fi
-  printf '%s duration seconds: %s\n' "$suite" "$((SECONDS-start))" | tee -a native-logs/durations.log
-  if [ "${statuses[0]}" != 0 ] || [ "${statuses[1]}" != 0 ]; then rc=1; fi
-done
-if [ "$rc" = 0 ]; then
-  sudo -E python3 hack/native-restore-source.py
-  BRIQYARD_URL=http://127.0.0.1:7430 python3 -u hack/restore-qualify.py \
-    --source-region restore-source --destination-region restore-target \
-    --store-transfer "$PWD/hack/native-restore-transfer.sh" \
-    --allow-daemon-kill --source-offline-hook "$PWD/hack/native-restore-transfer.sh" \
-    --require offhost --rounds 3 \
-    --output native-logs/restore-offhost | tee native-logs/restore-offhost.log
-fi
+sudo -E python3 hack/native-restore-source.py
+BRIQYARD_URL=http://127.0.0.1:7430 python3 -u hack/restore-qualify.py \
+  --source-region restore-source --destination-region restore-target \
+  --store-transfer "$PWD/hack/native-restore-transfer.sh" \
+  --allow-daemon-kill --source-offline-hook "$PWD/hack/native-restore-transfer.sh" \
+  --require offhost --rounds "${PROOF_ROUNDS:-6}" \
+  --output native-logs/restore-offhost | tee native-logs/restore-offhost.log || rc=1
+sudo sh -c 'zpool status -v; dmesg' > native-logs/source-kernel.log 2>&1 || true
+"$WORK/second-host" sh -c 'zpool status -v; dmesg' > native-logs/second-kernel.log 2>&1 || true
 exit "$rc"

@@ -5,7 +5,9 @@ Filesystem copies promise closed pre-request files and durable pre-request datab
 commits, not application transactions spanning disks or commits after the request.
 """
 import argparse
+import gzip
 import json
+import shutil
 import os
 from pathlib import Path
 import shlex
@@ -22,6 +24,21 @@ POSTGRES = 'postgres:17-bookworm@sha256:839fbb5a4942a7758dd93e18b42ea5649807491a
 PYTHON = 'python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30'
 BASE_CHECKS = {'files', 'synced', 'multidisk', 'unsynced', 'python_startup', 'postgres', 'chain'}
 ROUND_CHECKS = {'postgres', 'chain', 'offhost', 'failure'}
+
+
+# PROOF ONLY: cores on the data disk, a package checksum of the root disk, repeated chown walks.
+ENTRY = ['sh', '-c', 'ulimit -c unlimited; echo /data/core.%e.%p >/proc/sys/kernel/core_pattern; exec docker-entrypoint.sh postgres']
+PROBE = r'''cd /
+cat /var/lib/dpkg/info/*.md5sums | md5sum -c --quiet --ignore-missing - 2>&1 | head -20
+echo md5_listed=$(cat /var/lib/dpkg/info/*.md5sums | wc -l)
+n=0; for i in $(seq 1 100); do find /data/pg ! -user postgres -exec chown postgres '{}' + || n=$((n+1)); done
+echo find_failures=$n
+echo core_pattern=$(cat /proc/sys/kernel/core_pattern)
+grep 'core file' /proc/$(head -1 /data/pg/postmaster.pid)/limits
+ls /data/core.* 2>/dev/null | head
+dmesg 2>/dev/null | grep -iE 'segfault|general protection|BUG:|corrupt|Oops|mce:' | head
+'''
+CRASH = ('double free', 'corruption', 'corrupted', 'Aborted', 'Segmentation fault', 'malloc():', 'free():')
 
 
 class Failure(Exception):
@@ -208,7 +225,7 @@ class Suite:
         self.stop.clear()
         self.acks = []
         self.writer_error = None
-        m = self.create(POSTGRES, env={'POSTGRES_HOST_AUTH_METHOD': 'trust',
+        m = self.create(POSTGRES, entrypoint=ENTRY, env={'POSTGRES_HOST_AUTH_METHOD': 'trust',
                         'PGDATA': '/data/pg'}, volume={'size_gb': 1, 'mount': '/data'})
         mid = m['id']
         self.postgres_ready(mid)
@@ -259,7 +276,8 @@ class Suite:
                                           for h in self.api('GET', '/v1/hosts')),
                               'fleet observes source host down', 120)
                     self.record('source_offline', status='passed', host=m['host'])
-                    self.verify_database(mid, *points[2], offhost=True, source_host=m['host'], chain=chain)
+                    for _ in range(int(os.environ.get('PROOF_BOOTS', '5'))):
+                        self.verify_database(mid, *points[2], offhost=True, source_host=m['host'], chain=chain)
                 finally:
                     subprocess.run([self.a.source_offline_hook, 'recover', mid], check=True, timeout=90)
                     self.wait(lambda: any(h['id'] == m['host'] and h['state'] == 'ready'
@@ -323,9 +341,13 @@ class Suite:
         self.record('pg_amcheck', machine=mid, output=amcheck)
         require(amcheck['exit_code'] == 0 and not amcheck['timed_out'],
                 f'DATA INTEGRITY: pg_amcheck failed on {mid}: {amcheck}')
+        probe = self.execute(mid, ['sh', '-c', PROBE], check=False, timeout_ms=180000)
+        self.record('probe', machine=mid, offhost=offhost, output=probe['stdout'], exit_code=probe['exit_code'])
         logs = self.api('GET', f'/v1/machines/{mid}/logs?limit=1000')
         (self.output / f'{mid}-logs.json').write_text(json.dumps(logs))
         text = json.dumps(logs)
+        require('FAILED' not in probe['stdout'] and 'find_failures=0' in probe['stdout'], f'CRASH OR CORRUPTION: probe {probe}')
+        require(not any(word in text for word in CRASH), f'CRASH OR CORRUPTION: logs of {mid}')
         require('database system is ready to accept connections' in text, 'no automatic postgres startup evidence')
         require('database system was interrupted' in text and ('redo done' in text or 'redo is not required' in text),
                 f'no crash recovery completion evidence: {text}')
@@ -348,6 +370,33 @@ class Suite:
                     source_host=source_host, destination_host=m.get('host'),
                     source_destroyed=offhost, source_offline=bool(offhost and self.a.source_offline_hook))
         self.destroy(mid)
+
+    def preserve(self):
+        second = [os.environ['SECOND_HOST_SH']]
+        for label, host in (('second', second), ('source', ['sudo'])):
+            try:
+                names = subprocess.check_output(host + ['zfs', 'list', '-H', '-o', 'name', '-t', 'volume'],
+                                                text=True, timeout=30).split()
+                for name in names:
+                    if not any('/' + mid + '/' in name for mid in self.machines + self.sources[-1:]):
+                        continue
+                    out = self.output / f'round{self.round}-{label}-{name.replace("/", "_")}.img.gz'
+                    with subprocess.Popen(host + ['dd', 'if=/dev/zvol/' + name, 'bs=1M', 'status=none'],
+                                          stdout=subprocess.PIPE) as dd, gzip.open(out, 'wb', 1) as f:
+                        shutil.copyfileobj(dd.stdout, f, 1 << 20)
+                for source in self.sources[-1:]:
+                    with (self.output / f'round{self.round}-{label}-backups.tar').open('wb') as f:
+                        subprocess.run(host + ['tar', '-C', '/var/lib/briqyard/backups', '-cf', '-', 'backups/' + source],
+                                       stdout=f, timeout=600, check=False)
+            except Exception as err:
+                self.record('preserve_error', host=label, error=str(err))
+        for mid in self.machines:
+            try:
+                logs = self.api('GET', f'/v1/machines/{mid}/logs?limit=1000')
+                (self.output / f'round{self.round}-{mid}-logs.json').write_text(json.dumps(logs))
+                (self.output / f'round{self.round}-{mid}-machine.json').write_text(json.dumps(self.api('GET', f'/v1/machines/{mid}')))
+            except Exception as err:
+                self.record('preserve_error', machine=mid, error=str(err))
 
     def destroy(self, mid):
         self.api('DELETE', f'/v1/machines/{mid}', expected=(200, 204, 404))
@@ -708,10 +757,27 @@ def main():
     try:
         s.record('begin', namespace=s.ns, promise='filesystem, not application transaction consistency')
         s.files()
+        failed = []
         for round_id in range(1, a.rounds+1):
             s.round = round_id
-            s.database()
-        s.assert_required()
+            try:
+                s.database()
+            except Exception as err:
+                failed.append(round_id)
+                s.record('round_failed', error=str(err)[:4000])
+                s.stop.set()
+                if s.writer:
+                    s.writer.join(45)
+                time.sleep(20)  # a restart inside the guest, and its core written
+                s.preserve()
+                for mid in list(s.machines):
+                    try:
+                        s.destroy(mid)
+                    except Exception as err:
+                        s.record('cleanup_error', machine=mid, error=str(err))
+        boots = sum(1 for c, _, status in s.outcomes if c == 'offhost' and status == 'passed')
+        s.record('proof', offhost_boots_passed=boots, rounds=a.rounds, failed_rounds=failed)
+        require(not failed, f'rounds failed: {failed}')
         success = True
     except Exception as err:
         for mid in s.machines:
