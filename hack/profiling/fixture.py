@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
+import urllib.error
 import urllib.request
 
 import yaml
@@ -69,8 +71,12 @@ def api(method, path, body=None):
         API + path, method=method, data=None if body is None else json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=180) as response:
-        data = response.read()
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response:
+            data = response.read()
+    except urllib.error.HTTPError as error:
+        # The daemon's own words: which admission or check refused the call.
+        raise RuntimeError(f"{method} {path.split('/')[1]}: {error.code} {error.read(200).decode(errors='replace')}") from None
     return json.loads(data) if data else None
 
 
@@ -90,8 +96,10 @@ class Seed:
         sealed = api("POST", f"/machines/{self.builder}/snapshots", {"memory": True, "template": True})
         self.snapshot, self.generation = sealed["id"], sealed["clone_generation"]
         # Its clones restore from the published artifact: the builder's memory is free for them.
-        with contextlib.suppress(subprocess.CalledProcessError):
+        try:
             machine("stop", self.builder)
+        except subprocess.CalledProcessError as error:
+            print(f"seed builder kept running: {error.stderr[-200:]}", file=sys.stderr)
 
     def clone(self, name):
         machine_id = api("POST", "/machines", dict(

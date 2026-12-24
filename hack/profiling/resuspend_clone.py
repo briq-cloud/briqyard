@@ -36,8 +36,8 @@ def cell(out, revision, data, jail_base, setting, mib, round_no):
             return made[-1]
 
         try:
-            # A sibling running beside the clone, where two of this size fit the host.
-            sibling = clone("sibling") if mib <= 4096 else None
+            # A sibling running beside the clone, where two of this size and the builder fit.
+            sibling = clone("sibling") if mib <= 2048 else None
             if sibling:
                 guest(sibling, "echo sibling >/dev/shm/mark; echo sibling >/root/mark; sync")
             first = clone("first")
@@ -66,7 +66,7 @@ def cell(out, revision, data, jail_base, setting, mib, round_no):
         if seed.artifacts(jail_base) != before:
             raise RuntimeError("the seed's snapshot changed")
         emit(out, kind="seed_unchanged", memory_sha256=before["mem"][0], state_sha256=before["state"][0],
-             siblings=mib <= 4096, **common)
+             siblings=sibling is not None, **common)
 
 
 def main():
