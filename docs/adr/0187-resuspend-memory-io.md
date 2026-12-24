@@ -129,7 +129,7 @@ a reflink of the file the guest was restored from.
 | cold boot, nested, balloon-enabled, gateway, template builder, warm or assigned slot | no: Full as before |
 
 - Only jailed File restores on Firecracker 1.19.0 with a known no-balloon identity and a
-  no-device readback. Adopted processes and named snapshots stay Full.
+  no-device readback. Adopted processes stay Full, and taking a named snapshot is always Full.
 - The daemon pins the read-only restore inode and never writes it or changes its ownership.
   An intervening snapshot consumes the epoch before even trying to pause.
 - If cloning, writing or publishing fails, remove the partial pair, then take a fresh durable
