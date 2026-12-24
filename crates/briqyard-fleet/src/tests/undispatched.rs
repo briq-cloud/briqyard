@@ -93,7 +93,7 @@ async fn a_hosts_claim_in_a_body_the_fleet_cannot_read_is_not_relayed_as_a_field
 }
 
 /// Refusals counted, over every region and resource.
-fn refused(f: &Fleet) -> u64 {
+pub(super) fn refused(f: &Fleet) -> u64 {
     let reg = f.st.reg.lock().unwrap();
     signals::regions(&reg, &f.st.policy, &f.st.refusals)
         .iter()

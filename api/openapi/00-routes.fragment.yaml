@@ -47,7 +47,7 @@ paths:
     post:
       parameters:
         - { name: x-briqyard-placement-request-id, in: header, schema: { type: string }, description: "fleet: the id of a placement admission (ADR 0128) this create is the `consumer` of; the create must be the admitted requirement and in the admitted region (409 otherwise, nothing forwarded), and goes to the admission's host" }
-        - { name: x-briqyard-will-retry, in: header, schema: { type: string, enum: ["true"] }, description: "fleet: the caller sends this create again if refused `capacity` without any host being asked (`dispatched: false`); such a refusal is logged and not counted in `briqyard_fleet_unschedulable_total` (ADR 0191). Leave it off the last try" }
+        - { name: x-briqyard-will-retry, in: header, schema: { type: string, enum: ["true"] }, description: "fleet: the caller sends this create again if refused `capacity` without any host being asked (`dispatched: false`); such a refusal is not counted in `briqyard_fleet_unschedulable_total` (ADR 0191). Leave it off the last try" }
       summary: "Create a machine (ADR 0048): answers once it is recorded, in `creating`, its name, address and (unless `start` is false) memory taken. Its image is pulled when the host has not seen it, its disks made and it is started in the background; `/wait` waits for that. A failure leaves it in `error` with `error_reason` (`pull_failed`, `create_failed`, `boot_failed`), for a read and a destroy; nothing is tried again"
       requestBody:
         required: true
@@ -541,7 +541,7 @@ paths:
     put:
       summary: "Fleet only (`placement_admission_v1`, ADR 0128). Decide, once and durably, where a namespace's first requirements go, trying `regions` in order. A namespace already placed answers its own host. The decision is saved before it is answered, holds capacity for each requirement (`placement.admission_hold_sec`), and is replayed as it was for the same id and body for 24 h from its last change. Nothing is stored by a refusal"
       parameters:
-        - { name: x-briqyard-will-retry, in: header, schema: { type: string, enum: ["true"] }, description: "the caller asks again if refused `capacity`; such a refusal is logged and not counted in `briqyard_fleet_unschedulable_total` (ADR 0191). Leave it off the last try" }
+        - { name: x-briqyard-will-retry, in: header, schema: { type: string, enum: ["true"] }, description: "the caller asks again if refused `capacity`; such a refusal is not counted in `briqyard_fleet_unschedulable_total` (ADR 0191). Leave it off the last try" }
       requestBody:
         required: true
         content:

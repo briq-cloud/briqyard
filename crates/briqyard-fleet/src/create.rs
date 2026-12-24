@@ -261,7 +261,8 @@ async fn create(
         cpu_millis: req.size.cpu_millis(),
         disk_mb: disk_need(req.volume.as_ref().map(|v| v.size_gb)),
         what: "machine",
-        will_retry: will_retry(&headers),
+        // Not an exact-host create: its caller chose the host and is promised no retry.
+        will_retry: exact.is_none() && will_retry(&headers),
     };
     let admission_id = crate::sandbox_admissions::header_id(&headers)?;
     enum Placement {

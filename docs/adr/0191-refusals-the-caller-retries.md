@@ -12,15 +12,16 @@ fleet cannot tell a retry from another create: a refusal stores nothing.
 ## Decisions
 
 **The caller says it will ask again: `x-briqyard-will-retry: true`.** On `POST /v1/machines` and
-on `PUT` of a placement admission. A `capacity` refusal the fleet makes itself is then logged,
-with `will_retry`, and not counted. The caller leaves the header off its last try, so the counter
-keeps its meaning: creates refused to someone who was told no.
+on `PUT` of a placement admission, nowhere else: not on an exact-host create, whose caller chose
+the host. A `capacity` refusal the fleet makes itself is then not counted. The caller leaves the
+header off its last try, so the counter keeps its meaning: creates refused to someone who was
+told no.
 
-**A host's refusal is always counted.** It carries no `dispatched: false`, so nothing promises the
-caller may send the create again (ADR 0190).
+**The header changes nothing for a host's refusal.** It carries no `dispatched: false`, so nothing
+promises the caller may send the create again (ADR 0190). It is counted as before.
 
-**No new series.** The log line has every retried refusal. The alert and the counter's readers
-change nothing.
+**No new series.** A refusal that would have been counted is still logged `unschedulable`, with
+`will_retry`. The alert and the counter's readers change nothing.
 
 **A header, not a field.** An older fleet ignores it and counts every try, as before. No
 capability flag.
