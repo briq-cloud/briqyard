@@ -306,13 +306,12 @@ mod tests {
                     "phase": phase,
                 })
             };
-        let mut reg = Registry::default();
-        reg.fenced_moves = serde_json::from_value(json!({
+        let fenced_moves = serde_json::from_value(json!({
             "m_1": move_entry("m_1", "ns_1", "h_lost", "h_live", "published"),
             "m_2": move_entry("m_2", "ns_2", "h_live", "h_lost", "aborted"),
         }))
         .unwrap();
-        reg.peer_losses = serde_json::from_value(json!({
+        let peer_losses = serde_json::from_value(json!({
             "h_lost": {
                 "claim": {
                     "acknowledge_permanent_loss": true,
@@ -347,6 +346,11 @@ mod tests {
             }
         }))
         .unwrap();
+        let mut reg = Registry {
+            fenced_moves,
+            peer_losses,
+            ..Registry::default()
+        };
 
         assert!(matches!(reg.fence_namespace("ns_1"), Fence::Unavailable(_)));
         assert!(matches!(reg.fence_machine("m_1"), Fence::Unavailable(_)));

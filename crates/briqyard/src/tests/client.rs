@@ -221,7 +221,11 @@ async fn permanent_loss_sends_the_exact_claim_and_reads_a_valid_receipt() {
         std::process::id()
     ));
     let _file = TempOperationFile(path.clone());
-    std::fs::write(&path, serde_json::to_vec(&[operation.clone()]).unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_vec(std::slice::from_ref(&operation)).unwrap(),
+    )
+    .unwrap();
     let body = receipt.to_string();
     let pin = "a".repeat(64);
     let (url, stub) = stub(vec![

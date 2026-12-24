@@ -252,11 +252,15 @@ impl HostPhase {
     }
 
     pub fn holds_namespace(self) -> bool {
-        self.protects_backing() || matches!(self, Self::SourceRetired | Self::TargetAbandoned)
+        self.protects_backing()
+            || matches!(
+                self,
+                Self::SourceRetired | Self::TargetAborted | Self::TargetAbandoned
+            )
     }
 
     pub fn holds_retirement_custody(self) -> bool {
-        self.holds_namespace() || self == Self::TargetAborted
+        self.holds_namespace()
     }
 }
 

@@ -446,6 +446,10 @@ mod tests {
             h.m.inner.started.lock().unwrap().at = Utc::now();
             assert!(h.pool.zfs.exists(&root).await.unwrap());
             assert_eq!(h.m.stopped_move_custody_report(), Some(true), "{phase:?}");
+            assert!(matches!(
+                h.m.check_move_namespace(&journal.identity.namespace),
+                Err(MError::MoveUnresolved)
+            ));
         }
     }
 
