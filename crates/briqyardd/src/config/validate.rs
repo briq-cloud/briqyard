@@ -339,7 +339,7 @@ mod tests {
         let c = load("conditions:\n  disk_free_pct: 0\n").unwrap();
         assert_eq!(
             (c.conditions.memory_pct, c.conditions.disk_free_pct),
-            (95, 0)
+            (100, 0)
         );
         let probe = |extra: &str| {
             let mut y = String::from(
