@@ -109,6 +109,13 @@ does not prove that untracked Diff preserves the dirty page after eviction. Jail
 VMMs use `memory.swap.max=0`; the eviction experiment is a negative control, not a
 proposed host setting.
 
+[Isolated control 51481041905](https://github.com/briq-cloud/briqyard/actions/runs/51481041905)
+confirmed the counterexample at 2 GiB. The modified marker had a swapped PTE
+and zero swap cache immediately before both Diff calls. With tracking the
+reflink matched Full and woke with both markers in 0.116 s. Without tracking
+the merged file omitted the marker and the guest did not wake successfully.
+Both independent Full controls woke with both markers.
+
 ## Prototype
 
 Use tracked Diff only for ordinary suspend after a regular, jailed File restore

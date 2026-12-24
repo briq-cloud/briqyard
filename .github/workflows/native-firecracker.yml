@@ -20,7 +20,7 @@ on:
         required: false
         type: string
       suites:
-        description: Space-separated, any of e2e, fleet, flood, resuspend, snapshot-diff
+        description: Space-separated, any of e2e, fleet, flood, resuspend, snapshot-diff, resuspend-daemon
         required: false
         default: 'e2e fleet flood'
         type: string
@@ -77,7 +77,7 @@ jobs:
           [[ "$BUNDLE_RUN" =~ ^[1-9][0-9]*$ ]] || { echo 'bundle_run must be a run ID' >&2; exit 1; }
           [[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo 'rounds must be a positive integer' >&2; exit 1; }
           [ -n "${SUITES//[[:space:]]/}" ] || { echo 'suites is empty' >&2; exit 1; }
-          for s in $SUITES; do case "$s" in e2e|fleet|flood|resuspend|snapshot-diff) ;; *) echo "unknown suite $s" >&2; exit 1 ;; esac; done
+          for s in $SUITES; do case "$s" in e2e|fleet|flood|resuspend|snapshot-diff|resuspend-daemon) ;; *) echo "unknown suite $s" >&2; exit 1 ;; esac; done
           for q in $QUEUES; do [[ "$q" = off || "$q" =~ ^[1-9][0-9]*$ ]] || { echo "queues: $q is not off or a number" >&2; exit 1; }; done
           if [[ " $SUITES " == *" flood "* ]]; then [ -n "${QUEUES// /}" ] || { echo 'queues is empty' >&2; exit 1; }; fi
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUNDLE_RUN" > "$RUNNER_TEMP/bundle-run.json"
@@ -133,6 +133,7 @@ jobs:
         env:
           NATIVE_FIRECRACKER_BUNDLE: ${{ github.workspace }}/bundle/firecracker-checked-linux-x86_64.tar.gz
           RESUSPEND: ${{ contains(inputs.suites, 'resuspend') }}
+          NATIVE_RESUSPEND_DIFF: ${{ contains(inputs.suites, 'resuspend-daemon') }}
         run: |
           test -s "$NATIVE_FIRECRACKER_BUNDLE"
           if [ "$RESUSPEND" = true ]; then
@@ -198,6 +199,16 @@ jobs:
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" python3 \
             .native-harness/hack/profiling/diff_snapshot.py --rounds "$ROUNDS" \
             --oracle "$RUNNER_TEMP/diff-guest" --out "$PWD/native-logs/diff-snapshot.jsonl" "${control[@]}"
+      - name: Measure ordinary daemon resuspend with Diff enabled
+        if: ${{ steps.install.outputs.ready == 'true' && contains(inputs.suites, 'resuspend-daemon') }}
+        timeout-minutes: 20
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          mkdir -p native-logs
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" python3 \
+            .native-harness/hack/profiling/resuspend.py --rounds "$ROUNDS" --require-diff \
+            --revision "$(git rev-parse HEAD)" --out "$PWD/native-logs/resuspend-daemon.jsonl"
       - name: Result
         if: always()
         run: |
@@ -219,6 +230,10 @@ jobs:
           if [ -f native-logs/diff-snapshot.jsonl ]; then
             jq -r 'select(.kind == "sample") | [.mib, .round, .tracked, .method, .through_durable_diff_ms, .reference_full_ms, .merged_usable_ms, .byte_equal, .swapped] | @tsv' \
               native-logs/diff-snapshot.jsonl >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f native-logs/resuspend-daemon.jsonl ]; then
+            jq -r 'select(.kind == "sample") | [.mib, .round, .mode, .stop_ms, .wake_ms, .diff_us, .create_us, .park_us] | @tsv' \
+              native-logs/resuspend-daemon.jsonl >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

@@ -230,12 +230,18 @@ def sample_stop(out, revision, machine_id, data_dir, jail, mib, round_no, mode, 
     }
     emit(out, kind="profile", mib=mib, round=round_no, mode=mode, stop_ms=stop_ms,
          stages=profile["stages"], **syscalls)
+    diff_us = stages.get(("snapshot_durable", "diff"))
+    if mode == "cold" and diff_us is not None:
+        raise RuntimeError("cold stop unexpectedly used Diff")
+    if mode == "tracked_diff" and diff_us is None:
+        raise RuntimeError("restored stop did not complete a durable Diff")
     mem = (jail / "snap.mem").stat()
     if mem.st_size != mib * MIB:
         raise RuntimeError("snapshot did not capture configured memory size")
     emit(out, kind="sample", mib=mib, round=round_no, mode=mode, stop_ms=stop_ms, wake_ms=wake_ms,
          traced=round_no == 0,
          pause_us=stages["snapshot_durable", "pause"], create_us=stages["snapshot_durable", "create"],
+         diff_us=diff_us,
          record_us=stages["suspend", "record_suspended"], park_us=stages["suspend", "kill_to_notify"],
          major_fault_delta=samples[-1]["major"] - first["major"],
          minor_fault_delta=samples[-1]["minor"] - first["minor"],
@@ -293,7 +299,7 @@ def cell(out, revision, data_dir, jail_base, mib, round_no, mode):
                 prefetch(source.fileno(), mode, out, mib, round_no)
             new = sample_stop(out, revision, machine_id, data_dir, jail, mib, round_no, mode, wake_ms)
             if new.st_ino == old.st_ino:
-                raise RuntimeError("second Full snapshot did not use a new inode")
+                raise RuntimeError("second snapshot did not use a new inode")
         start = time.monotonic()
         machine("start", machine_id)
         machine("wait", "--for", "running", machine_id)
@@ -335,6 +341,8 @@ def main():
     ap.add_argument("--sizes", type=int, choices=(2048, 4096, 8192, 16384), nargs="+",
                     default=(2048, 4096, 8192))
     ap.add_argument("--trace-only", action="store_true")
+    ap.add_argument("--require-diff", action="store_true",
+                    help="measure only untraced cold and tracked-Diff daemon stops")
     args = ap.parse_args()
     if (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.geteuid() != 0
             or not Path("/dev/kvm").is_char_device() or not CONFIG.exists() or not PROFILE.exists()):
@@ -344,6 +352,9 @@ def main():
     cfg = yaml.safe_load(CONFIG.read_bytes())
     if cfg.get("listen") != "127.0.0.1:7420" or cfg.get("token"):
         ap.error("requires the isolated, loopback native CI configuration")
+    if args.require_diff and (args.trace_only or cfg.get("resuspend_diff") is not True
+                              or cfg.get("balloon", {}).get("enabled") is not False):
+        ap.error("requires the tracked Diff setting and a no-balloon fixture without tracing")
     data_dir = Path(cfg.get("data_dir", "/var/lib/briqyard"))
     jail_base = Path(cfg.get("jail_dir") or data_dir / "jail")
     with args.out.open("x") as out:
@@ -353,6 +364,7 @@ def main():
         with Path("/usr/local/bin/briqyardd").open("rb") as binary:
             daemon_digest = hashlib.file_digest(binary, "sha256").hexdigest()
         emit(out, kind="host", revision=args.revision, firecracker=run(fc, "--version").splitlines()[0],
+             resuspend_diff=cfg.get("resuspend_diff") is True,
              firecracker_sha256=digest, daemon_sha256=daemon_digest,
              kernel=os.uname().release, cpus=os.cpu_count(),
              mem_total=Path("/proc/meminfo").read_text().splitlines()[0],
@@ -368,11 +380,16 @@ def main():
                 measured.append(mib)
                 if not args.trace_only:
                     for round_no in range(1, args.rounds + 1):
-                        modes = MODES[round_no % len(MODES):] + MODES[:round_no % len(MODES)]
+                        modes = (["tracked_diff"] if args.require_diff else
+                                 MODES[round_no % len(MODES):] + MODES[:round_no % len(MODES)])
                         for mode in modes:
                             sample_cell(out, args.revision, data_dir, jail_base, mib, round_no, mode)
-            for mib in measured:
-                sample_cell(out, args.revision, data_dir, jail_base, mib, 0, "baseline")
+            if args.require_diff:
+                if tuple(measured) != tuple(args.sizes):
+                    raise RuntimeError("required candidate sizes did not fit fixture admission")
+            else:
+                for mib in measured:
+                    sample_cell(out, args.revision, data_dir, jail_base, mib, 0, "baseline")
             emit(out, kind="complete")
         except Exception as error:
             failure(out, error)
