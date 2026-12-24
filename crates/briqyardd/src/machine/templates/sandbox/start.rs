@@ -23,7 +23,7 @@ impl Manager {
             .as_ref()
             .and_then(|b| b.bind.clone())
             .context("frozen sandbox destination missing")?;
-        let machine = e.snapshot().id;
+        let machine = e.rec.lock().unwrap().id.clone();
         let binding = crate::profile::span("guest_bind", &machine);
         let response = self
             .inner

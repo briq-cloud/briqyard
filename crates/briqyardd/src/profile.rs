@@ -26,31 +26,33 @@ pub(crate) fn suspend_cut(machine: &str, phase: &str) {
 #[cfg(not(all(target_os = "linux", feature = "suspend-qualification")))]
 pub(crate) fn suspend_cut(_machine: &str, _phase: &str) {}
 
-/// One create stage, emitted when dropped. `subject` names the machine, dataset or link.
-pub(crate) struct Span<'a> {
-    stage: &'static str,
-    subject: &'a str,
-    start: Instant,
+/// One create stage of one machine, emitted when dropped, however its step ended. Nothing
+/// when profiling is off, or when `name` holds no machine id: a record key, a dataset or a
+/// path is never logged.
+pub(crate) struct Span<'a>(Option<(&'static str, &'a str, Instant)>);
+
+pub(crate) fn span<'a>(stage: &'static str, name: &'a str) -> Span<'a> {
+    let on = tracing::enabled!(target: "briqyardd::profile", tracing::Level::DEBUG);
+    Span(
+        on.then(|| machine_in(name))
+            .flatten()
+            .map(|machine| (stage, machine, Instant::now())),
+    )
 }
 
-pub(crate) fn span<'a>(name: &'static str, subject: &'a str) -> Span<'a> {
-    Span {
-        stage: name,
-        subject,
-        start: Instant::now(),
-    }
+/// The machine id (`m_` and 12 hex digits) that is one part of a key or dataset name.
+fn machine_in(name: &str) -> Option<&str> {
+    name.split(['/', '@']).find(|part| {
+        part.strip_prefix("m_")
+            .is_some_and(|hex| hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
 }
 
 impl Drop for Span<'_> {
     fn drop(&mut self) {
-        stage(
-            "create",
-            self.stage,
-            self.subject,
-            0,
-            self.start,
-            !std::thread::panicking(),
-        );
+        if let Some((name, machine, start)) = self.0 {
+            stage("create", name, machine, 0, start, !std::thread::panicking());
+        }
     }
 }
 
@@ -78,4 +80,28 @@ pub(crate) fn stage(
         completed,
         "lifecycle stage"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_span_names_a_machine_and_nothing_else() {
+        assert_eq!(machine_in("m_0123456789ab"), Some("m_0123456789ab"));
+        assert_eq!(
+            machine_in("byard/m/m_0123456789ab/root@s_1"),
+            Some("m_0123456789ab")
+        );
+        for other in [
+            "byard",
+            "byard/images/abc",
+            "admission-token",
+            "m_short",
+            "/dev/zd16",
+            "",
+        ] {
+            assert_eq!(machine_in(other), None, "{other}");
+        }
+    }
 }

@@ -9,12 +9,11 @@ volume in `templates.sandbox_recipes`. Run it on the daemon's host, as a user th
 
 Each create is timed from the request to its first command's answer. The table gives, for each
 stage, the time it took inside one create (summed when it ran several times), and where it
-started. Stages nest (`device_wait` holds `udev_settle` and `zvol_id`), so rows do not add up.
+started. Stages nest (`device_wait` holds `udev_settle`), so rows do not add up. Everything it
+makes is in a namespace of its own, destroyed at the end.
 """
-import argparse, concurrent.futures, datetime, json, os, re, subprocess, sys, threading, time
+import argparse, concurrent.futures, datetime, json, os, signal, subprocess, sys, threading, time
 import urllib.request, uuid
-
-MACHINE = re.compile(r"m_[0-9a-f]+")
 
 
 class Daemon:
@@ -37,7 +36,7 @@ def percentile(values, p):
 
 
 def events(lines):
-    """(finished, stage, subject, seconds) of every profile line."""
+    """(finished, stage, machine, seconds) of every profile line."""
     for line in lines:
         try:
             event = json.loads(line)
@@ -51,15 +50,10 @@ def events(lines):
 
 
 def attribute(ops, found):
-    """Each event to the create it names; one that names none, to the only create running."""
+    """Each event to the create of the machine it names, up to that create's end."""
     by_machine = {op["machine"]: op for op in ops}
-    for finished, stage, subject, seconds in found:
-        name = MACHINE.search(subject)
-        if name:
-            op = by_machine.get(name.group(0))
-        else:
-            running = [o for o in ops if o["start"] <= finished <= o["end"]]
-            op = running[0] if len(running) == 1 else None
+    for finished, stage, machine, seconds in found:
+        op = by_machine.get(machine)
         if op is None or finished > op["end"] + 0.001:
             continue
         total = op["stages"].setdefault(stage, [0.0, 0, finished - seconds - op["start"]])
@@ -85,6 +79,17 @@ def table(ops):
     return "\n".join(out)
 
 
+def destroy_namespace(d, namespace):
+    """Every machine listed in the run's own namespace, the seed last, then the namespace."""
+    try:
+        listed = d.call("GET", f"/v1/machines?namespace={namespace}")
+        for m in sorted(listed, key=lambda m: m["name"] == "seed"):
+            d.call("DELETE", f"/v1/machines/{m['id']}")
+        d.call("DELETE", f"/v1/namespaces/{namespace}")
+    except OSError as error:
+        print(f"left namespace {namespace}: {error}", file=sys.stderr)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--url", default="http://127.0.0.1:7420")
@@ -107,10 +112,10 @@ def main():
     def wait(machine):
         d.call("POST", f"/v1/machines/{machine}/wait?for=running&timeout=180")
 
-    builder = d.call("POST", "/v1/machines", dict(shape, namespace=namespace, name="seed",
-                                                    template_build="sandbox-ready-v1", start=True))["id"]
-    made = [builder]
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("terminated"))
     try:
+        builder = d.call("POST", "/v1/machines", dict(shape, namespace=namespace, name="seed",
+                                                        template_build="sandbox-ready-v1", start=True))["id"]
         wait(builder)
         seed = d.call("POST", f"/v1/machines/{builder}/snapshots",
                       {"name": "profile", "memory": True, "template": True})
@@ -122,12 +127,11 @@ def main():
             gate.wait()
             start = time.time()
             machine = d.call("POST", "/v1/machines", body)["id"]
-            made.append(machine)
             wait(machine)
             result = d.call("POST", f"/v1/machines/{machine}/exec", {"cmd": ["true"]})
             end = time.time()
             if result.get("exit_code") != 0:
-                raise RuntimeError(f"first command of {machine}: {result}")
+                raise RuntimeError(f"first command of {machine}: exit {result.get('exit_code')}")
             return {"machine": machine, "start": start, "end": end, "stages": {}}
 
         ops, rounds = [], []
@@ -143,16 +147,11 @@ def main():
                 attribute(batch, events(journal.splitlines()))
                 for op in batch:
                     d.call("DELETE", f"/v1/machines/{op['machine']}")
-                    made.remove(op["machine"])
                 if r >= a.warmup:
                     ops += batch
                     rounds.append((max(o["end"] for o in batch) - min(o["start"] for o in batch)) * 1000)
     finally:
-        for machine in reversed(made):
-            try:
-                d.call("DELETE", f"/v1/machines/{machine}")
-            except OSError as error:
-                print(f"left {machine}: {error}", file=sys.stderr)
+        destroy_namespace(d, namespace)
     if a.raw:
         with open(a.raw, "a") as f:
             for op in ops:

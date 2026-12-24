@@ -207,7 +207,6 @@ impl Store {
             anyhow::bail!("injected directory sync failure");
         }
         let dir = self.dir(kind);
-        let _span = crate::profile::span("record_dir_sync", kind);
         std::fs::File::open(&dir)
             .and_then(|d| d.sync_all())
             .with_context(|| format!("sync {}", dir.display()))
