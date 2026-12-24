@@ -5,6 +5,14 @@ mod loss;
 
 pub(super) const RECORDS: &str = "stopped-moves";
 
+fn terminal_private_role(phase: HostPhase) -> Option<&'static str> {
+    match phase {
+        HostPhase::SourceRetired => Some("source"),
+        HostPhase::TargetAborted => Some("target"),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MoveReaders {
     records: BTreeMap<String, HostMove>,
@@ -115,20 +123,6 @@ impl MoveReaders {
     pub(super) fn keep_ids(&self) -> impl Iterator<Item = &String> {
         self.records.keys().filter(|id| self.hides_machine(id))
     }
-
-    fn terminal_backing(&self) -> impl Iterator<Item = (String, u64)> + '_ {
-        self.records.values().filter_map(|r| {
-            let role = match r.phase {
-                HostPhase::SourceRetired => "source",
-                HostPhase::TargetAborted | HostPhase::TargetAbandoned => "target",
-                _ => return None,
-            };
-            Some((
-                format!("moves/{role}/{}", r.identity.operation),
-                r.cleanup_parent_guid?.get(),
-            ))
-        })
-    }
 }
 
 impl Manager {
@@ -207,21 +201,48 @@ impl Manager {
     }
 
     pub(super) async fn reap_terminal_move_backing(&self) {
-        let parents: Vec<_> = self
+        let _transition = self.inner.namespace_lifecycle.write().await;
+        let records: Vec<_> = self
             .inner
             .stopped_moves
             .lock()
             .unwrap()
-            .terminal_backing()
+            .records
+            .values()
+            .filter(|r| terminal_private_role(r.phase).is_some())
+            .cloned()
             .collect();
-        for (parent, expected) in parents {
-            if !matches!(self.inner.zfs.guid(&parent).await, Ok(actual) if actual == expected) {
-                continue;
-            }
-            if let Err(error) = self.inner.zfs.destroy(&parent).await {
-                tracing::warn!(%error, "stopped move cleanup deferred");
+        for record in records {
+            if let Err(error) = self.prove_private_move_parent_absent(&record).await {
+                tracing::warn!(%error, operation = %record.identity.operation, "stopped move backing cleanup deferred");
             }
         }
+    }
+
+    async fn prove_private_move_parent_absent(&self, record: &HostMove) -> Result<()> {
+        let role =
+            terminal_private_role(record.phase).context("move is not a terminal nonowner")?;
+        anyhow::ensure!(
+            record.daemon == self.inner.host_id && record.identity.valid(),
+            "move backing does not belong to this daemon and operation"
+        );
+        let parent = format!("moves/{role}/{}", record.identity.operation);
+        let zfs = &self.inner.zfs;
+        if zfs.exists(&parent).await? {
+            let expected = record
+                .cleanup_parent_guid
+                .context("existing move parent has no recorded GUID")?;
+            anyhow::ensure!(
+                zfs.guid(&parent).await? == expected.get(),
+                "move parent GUID does not match the custody record"
+            );
+            zfs.destroy(&parent).await?;
+            anyhow::ensure!(
+                !zfs.exists(&parent).await?,
+                "move parent remains after destruction"
+            );
+        }
+        Ok(())
     }
 
     pub(super) async fn check_stopped_move_candidate(
@@ -426,6 +447,98 @@ mod tests {
             assert!(h.pool.zfs.exists(&root).await.unwrap());
             assert_eq!(h.m.stopped_move_custody_report(), Some(true), "{phase:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn exact_private_cleanup_is_retryable_but_does_not_release_custody() {
+        let h = harness("10.64.0.0/22", 4096).await;
+        let mut journal = custody(HostPhase::SourceRetired, &record());
+        let parent = "moves/source/mv_1";
+        let root = format!("{parent}/root");
+        let zfs = &h.pool.zfs;
+        let transition = h.m.inner.namespace_lifecycle.write().await;
+        let mut unreadable = journal.clone();
+        unreadable.identity.operation = "mv_boom".into();
+        h.pool.calls();
+        assert!(h
+            .m
+            .prove_private_move_parent_absent(&unreadable)
+            .await
+            .is_err());
+        assert_eq!(
+            h.pool.calls(),
+            ["list -H -o name byard/moves/source/mv_boom"]
+        );
+        h.m.prove_private_move_parent_absent(&journal)
+            .await
+            .unwrap();
+        zfs.create(&root, 1 << 20).await.unwrap();
+        assert!(h
+            .m
+            .prove_private_move_parent_absent(&journal)
+            .await
+            .is_err());
+        assert!(zfs.exists(&root).await.unwrap());
+
+        journal.cleanup_parent_guid = std::num::NonZeroU64::new(zfs.guid(parent).await.unwrap());
+        persist(&h.m.inner.store, &journal);
+        std::fs::write(
+            h.pool.dev().join("fail-once-destroy"),
+            format!("byard/{parent}"),
+        )
+        .unwrap();
+        assert!(h
+            .m
+            .prove_private_move_parent_absent(&journal)
+            .await
+            .is_err());
+        assert!(zfs.exists(&root).await.unwrap());
+        drop(transition);
+
+        h.m.load_backing_at_start().await.unwrap();
+        h.pool.calls();
+        h.m.reap_terminal_move_backing().await;
+        let calls = h.pool.calls();
+        assert_eq!(
+            calls.last().map(String::as_str),
+            Some("list -H -o name byard/moves/source/mv_1")
+        );
+        assert!(!zfs.exists(parent).await.unwrap());
+        h.pool.calls();
+        h.m.reap_terminal_move_backing().await;
+        assert_eq!(h.pool.calls(), ["list -H -o name byard/moves/source/mv_1"]);
+        assert_eq!(
+            MoveReaders::load(&h.m.inner.store, &h.m.inner.host_id)
+                .unwrap()
+                .records
+                .get(&journal.identity.machine),
+            Some(&journal)
+        );
+        assert_eq!(h.m.stopped_move_custody_report(), Some(true));
+        assert!(matches!(
+            h.m.check_move_endpoint("ep_held"),
+            Err(MError::MoveUnresolved)
+        ));
+    }
+
+    #[tokio::test]
+    async fn abandoned_target_is_not_a_terminal_private_cleanup_claim() {
+        let h = harness("10.64.0.0/22", 4096).await;
+        let mut stage = custody(HostPhase::TargetAbandoned, &record());
+        let zfs = &h.pool.zfs;
+        let live = format!("m/{}/root", stage.identity.machine);
+        let parent = "moves/target/mv_1";
+        zfs.create(&format!("{parent}/root"), 1 << 20)
+            .await
+            .unwrap();
+        zfs.create(&live, 1 << 20).await.unwrap();
+        stage.cleanup_parent_guid = std::num::NonZeroU64::new(zfs.guid(parent).await.unwrap());
+        persist(&h.m.inner.store, &stage);
+        h.m.load_backing_at_start().await.unwrap();
+        h.m.recover_and_sweep_at_start().await.unwrap();
+        assert!(zfs.exists(parent).await.unwrap());
+        assert!(zfs.exists(&live).await.unwrap());
+        assert_eq!(h.m.stopped_move_custody_report(), Some(true));
     }
 
     #[tokio::test]
