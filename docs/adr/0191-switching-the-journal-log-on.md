@@ -37,7 +37,8 @@ read `journal.json` alone.
 v1 and any runtime takes it.
 
 **Installer.** The host installer requires the reader line of every daemon it installs or
-restores, whatever is installed and whatever the setting. A live log outlives the runtime that
+restores, and of the `briqyard-fleet` put beside it (the authority opens its journal with that
+one), whatever is installed and whatever the setting. A live log outlives the runtime that
 wrote it: the authority is not restarted by an install, and one that is stopped folds nothing. So
 what is installed now does not say what is on disk. The floor of this installer is v0.2.28.
 

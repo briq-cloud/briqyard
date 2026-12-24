@@ -32,5 +32,7 @@ FULL_DAEMON = "#!/bin/sh\ncase $1 in\n" + "".join(
     command + ") printf '" + answer + "\\n';;\n" for command, answer in CAPABILITIES.items()
 ) + "*) exit 2;;\nesac\n"
 
+FLEET = "#!/bin/sh\necho execution-journal-log-v1\n"
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()

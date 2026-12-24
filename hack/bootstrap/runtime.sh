@@ -521,8 +521,11 @@ try:
     probe(sys.argv[1], "scoped-execution-capabilities", b"scoped-execution-v2\n")
     # ADR 0191: a journal with a live log outlives the runtime that wrote it, so nothing that
     # cannot read one is installed, whatever is installed now. A writer says a second line.
-    probe(sys.argv[1], "execution-journal-capabilities", b"execution-journal-log-v1\n",
-          b"execution-journal-log-v1\nexecution-journal-log-writer-v1\n")
+    # The authority opens its journal with the fleet binary put beside this daemon.
+    fleet = os.path.join(os.path.dirname(sys.argv[1]), "briqyard-fleet")
+    for binary in [sys.argv[1]] + ([fleet] if os.path.lexists(fleet) else []):
+        probe(binary, "execution-journal-capabilities", b"execution-journal-log-v1\n",
+              b"execution-journal-log-v1\nexecution-journal-log-writer-v1\n")
 except Exception:
     print("assignment compatibility inspection/probe refused replacement", file=sys.stderr)
     sys.exit(1)

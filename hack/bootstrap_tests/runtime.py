@@ -12,7 +12,7 @@ import unittest
 
 import yaml
 
-from .support import CAPABILITIES, FULL_DAEMON, HELPERS, INSTALL, fixture, sha
+from .support import CAPABILITIES, FLEET, FULL_DAEMON, HELPERS, INSTALL, fixture, sha
 
 
 class BootstrapRelease(unittest.TestCase):
@@ -25,7 +25,8 @@ class BootstrapRelease(unittest.TestCase):
         self.release.mkdir()
         shutil.copyfile(bundle, self.release / bundle.name)
         for name in ("briqyard", "briqyard-fleet", "briqyard-init"):
-            (self.release / (name + "-linux-x86_64")).write_text(name + " new\n")
+            (self.release / (name + "-linux-x86_64")).write_text(
+                FLEET + "# new\n" if name == "briqyard-fleet" else name + " new\n")
         daemon = self.release / "briqyardd-linux-x86_64"
         # At validation, the live config must still reference the old inputs. Every
         # candidate path must already exist. A rejection must precede activation.
@@ -56,7 +57,8 @@ if os.environ.get("REJECT_CONFIG") == "1":
         for name in ("briqyardd", "briqyard", "briqyard-fleet"):
             old = self.root / "usr/local/bin" / name
             old.parent.mkdir(parents=True, exist_ok=True)
-            self.old_binaries[name] = FULL_DAEMON if name == "briqyardd" else name + " old running binary\n"
+            self.old_binaries[name] = {"briqyardd": FULL_DAEMON, "briqyard-fleet": FLEET}.get(
+                name, name + " old running binary\n")
             old.write_text(self.old_binaries[name])
             old.chmod(0o755)
         self.config = self.root / "etc/briqyard/config.yaml"
@@ -774,6 +776,12 @@ class AssignmentCompatibility(unittest.TestCase):
                                 ("printf 'execution-journal-log-v1\\nexecution-journal-log-writer-v1\\n'", True)):
             self.binary.write_text(answers(lines))
             self.assertEqual(self.check().returncode == 0, accepted, lines)
+        fleet = self.binary.parent / "briqyard-fleet"
+        for script, accepted in (("#!/bin/sh\nexit 2\n", False),
+                                 ("#!/bin/sh\nprintf 'execution-journal-log-v1\\n'\n", True)):
+            fleet.write_text(script)
+            fleet.chmod(0o755)
+            self.assertEqual(self.check().returncode == 0, accepted, script)
 
     def test_installed_custom_root_cannot_be_hidden_by_empty_candidate_root(self):
         self.evidence("meta/required-assignment-protocol.json",
