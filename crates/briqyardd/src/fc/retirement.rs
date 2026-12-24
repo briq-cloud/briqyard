@@ -314,6 +314,28 @@ impl Leaf {
     }
 
     pub(super) fn inventory(&self, id: &str) -> io::Result<Vec<u32>> {
+        let (members, populated) = self.membership(id)?;
+        if populated == members.is_empty() {
+            return Err(invalid());
+        }
+        Ok(members)
+    }
+
+    /// A VMM on its way out: the leaf is still populated while its process no longer shows
+    /// as a member, or its one member has begun to exit.
+    pub(super) fn exiting(&self, id: &str) -> bool {
+        match self.membership(id) {
+            Ok((members, populated)) => match members.as_slice() {
+                [] => populated,
+                [pid] => exiting_process(*pid),
+                _ => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// Members and `populated`, read one after the other, of a sound and unfrozen leaf.
+    fn membership(&self, id: &str) -> io::Result<(Vec<u32>, bool)> {
         self.check_shape(id)?;
         let members = super::recovery::fs::pids(&self.read(c"cgroup.procs")?)?;
         let events = self.read(c"cgroup.events")?;
@@ -328,11 +350,10 @@ impl Leaf {
             }
             values[0].1.trim().parse::<u32>().ok()
         };
-        if value("frozen") != Some(0) || value("populated") != Some(u32::from(!members.is_empty()))
-        {
-            return Err(invalid());
+        match (value("frozen"), value("populated")) {
+            (Some(0), Some(populated @ (0 | 1))) => Ok((members, populated == 1)),
+            _ => Err(invalid()),
         }
-        Ok(members)
     }
 
     pub(super) fn check(&self, id: &str) -> io::Result<()> {
@@ -414,6 +435,43 @@ impl Leaf {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+/// The kernel's `PF_EXITING` in `/proc/PID/stat`, or no such process.
+fn exiting_process(pid: u32) -> bool {
+    const PF_EXITING: u64 = 0x4;
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(6))
+            .and_then(|flags| flags.parse::<u64>().ok())
+            .is_some_and(|flags| flags & PF_EXITING != 0),
+        Err(err) => {
+            err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
+        }
+    }
+}
+
+/// Looks again while `exiting` says a process is on its way out: its cgroup does not add up
+/// until it is gone. `None` when it is still exiting at `deadline`.
+pub(super) async fn look_until_gone<T, E>(
+    deadline: tokio::time::Instant,
+    mut look: impl FnMut() -> Result<T, E>,
+    mut exiting: impl FnMut() -> bool,
+) -> Result<Option<T>, E> {
+    loop {
+        if let Ok(seen) = look() {
+            return Ok(Some(seen));
+        }
+        if !exiting() {
+            // It may have finished exiting between the two looks.
+            return look().map(Some);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
 

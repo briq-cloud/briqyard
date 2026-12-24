@@ -205,35 +205,29 @@ impl Barrier {
         // leaves left by machines that are gone, and a held leaf costs a dozen descriptors.
         let inventory = std::time::Instant::now();
         let mut observed = Vec::new();
+        // One wait for the whole inventory, however many processes are on their way out.
+        let exits_by = tokio::time::Instant::now() + EXIT_WAIT;
         for id in ids {
-            let leaf = super::super::retirement::Leaf::capture(&id)
-                .with_context(|| format!("opening the VMM cgroup of {id}"))?;
-            let members = leaf
-                .as_ref()
-                .map(|leaf| leaf.inventory(&id))
-                .transpose()
-                .with_context(|| format!("VMM cgroup of {id} is not a settled leaf (shape, membership, populated or frozen)"))?
-                .unwrap_or_default();
-            // The supported jailer leaves one VMM process. A launcher/foreign member or
-            // multiple potential creators remains unresolved; never infer it died.
-            if members.len() > 1 {
-                return Err(anyhow!("unsettled VMM cgroup candidates in {id}"));
-            }
-            let live = if let Some(pid) = members.first() {
-                Some(Arc::new(
-                    super::super::memory::ProcessIdentity::open(&id, *pid)
-                        .context("unresolved VMM cgroup member")?,
-                ))
-            } else {
-                None
-            };
-            if let (Some(live), Some(pid)) = (&live, members.first()) {
-                live.confirm_group(&id, *pid)?;
-            }
-            let held = match leaf {
-                Some(leaf) if members.is_empty() => Held::Idle(leaf.identity()?),
-                Some(leaf) => Held::Leaf(leaf),
-                None => Held::Absent,
+            let seen = super::super::retirement::look_until_gone(
+                exits_by,
+                || observe(&id),
+                || {
+                    super::super::retirement::Leaf::capture(&id)
+                        .is_ok_and(|leaf| leaf.is_some_and(|leaf| leaf.exiting(&id)))
+                },
+            )
+            .await?;
+            let (held, members, live) = match seen {
+                Some(seen) => seen,
+                None => {
+                    tracing::error!(
+                        machine = id,
+                        "VMM still exiting: its machine stays closed, the host opens"
+                    );
+                    let leaf = super::super::retirement::Leaf::capture(&id)?
+                        .ok_or_else(|| anyhow!("VMM cgroup of {id} vanished during recovery"))?;
+                    (Held::Exiting(leaf.identity()?), Vec::new(), None)
+                }
             };
             observed.push((id, held, members, live));
         }
@@ -318,7 +312,15 @@ impl Barrier {
         }
         let mut entries = Vec::new();
         for (id, held, members, live) in observed {
+            let exiting = matches!(held, Held::Exiting(_));
             match held {
+                Held::Exiting(identity) => {
+                    let leaf = super::super::retirement::Leaf::capture(&id)?
+                        .ok_or_else(|| anyhow!("VMM cgroup of {id} vanished during recovery"))?;
+                    if leaf.identity()? != identity {
+                        return Err(anyhow!("VMM cgroup of {id} was replaced during recovery"));
+                    }
+                }
                 Held::Leaf(leaf) => {
                     if leaf.inventory(&id)? != members {
                         return Err(anyhow!("VMM membership changed during recovery"));
@@ -356,6 +358,7 @@ impl Barrier {
                 id,
                 pid: members.first().copied(),
                 live,
+                exiting,
             });
         }
         tracing::info!(
@@ -377,8 +380,56 @@ impl Barrier {
 /// truncated.
 const PARENT_ENTRIES: usize = MAX_LEAVES + 1024;
 
+/// How long the barrier waits for VMMs that are exiting as the daemon starts.
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+type Observed = (
+    Held,
+    Vec<u32>,
+    Option<Arc<super::super::memory::ProcessIdentity>>,
+);
+
+fn observe(id: &str) -> Result<Observed> {
+    let leaf = super::super::retirement::Leaf::capture(id)
+        .with_context(|| format!("opening the VMM cgroup of {id}"))?;
+    let members = leaf
+        .as_ref()
+        .map(|leaf| leaf.inventory(id))
+        .transpose()
+        .with_context(|| {
+            format!(
+                "VMM cgroup of {id} is not a settled leaf (shape, membership, populated or frozen)"
+            )
+        })?
+        .unwrap_or_default();
+    // The supported jailer leaves one VMM process. A launcher/foreign member or
+    // multiple potential creators remains unresolved; never infer it died.
+    if members.len() > 1 {
+        return Err(anyhow!("unsettled VMM cgroup candidates in {id}"));
+    }
+    let live = if let Some(pid) = members.first() {
+        Some(Arc::new(
+            super::super::memory::ProcessIdentity::open(id, *pid)
+                .context("unresolved VMM cgroup member")?,
+        ))
+    } else {
+        None
+    };
+    if let (Some(live), Some(pid)) = (&live, members.first()) {
+        live.confirm_group(id, *pid)?;
+    }
+    let held = match leaf {
+        Some(leaf) if members.is_empty() => Held::Idle(leaf.identity()?),
+        Some(leaf) => Held::Leaf(leaf),
+        None => Held::Absent,
+    };
+    Ok((held, members, live))
+}
+
 /// What the barrier keeps of a machine's cgroup between its first look and its last.
 enum Held {
+    /// A VMM still exiting at the deadline: the leaf's inode. Nothing is proven of it.
+    Exiting((u64, u64)),
     /// A leaf with a VMM process in it: held open, with its memberships.
     Leaf(super::super::retirement::Leaf),
     /// A leaf with no process: its inode, looked at again at the end.

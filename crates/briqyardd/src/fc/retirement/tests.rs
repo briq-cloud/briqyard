@@ -204,3 +204,62 @@ fn identity_follows_the_directory_not_its_name() {
     assert_ne!(first, f.held().identity().unwrap());
     assert_eq!(first, held.identity().unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_leaf_is_exiting_only_while_its_process_is_on_the_way_out() {
+    let f = Fixture::new();
+    let set = |procs: &str, events: &str| {
+        control(&f.path, "cgroup.procs", procs);
+        control(&f.path, "cgroup.events", events);
+    };
+    assert!(!f.held().exiting("m_owned"), "an empty, settled leaf");
+    set("", "populated 1\nfrozen 0\n");
+    assert!(f.held().exiting("m_owned"), "populated with no member left");
+    set("", "populated 1\nfrozen 1\n");
+    assert!(!f.held().exiting("m_owned"), "a frozen leaf");
+    set(
+        &format!("{}\n", std::process::id()),
+        "populated 1\nfrozen 0\n",
+    );
+    assert!(!f.held().exiting("m_owned"), "a running member");
+    // Not reaped, so its `stat` stays with the exiting flag on.
+    let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+    let stat = || std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !stat().contains(") Z ") && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    set(&format!("{}\n", child.id()), "populated 1\nfrozen 0\n");
+    let exiting = f.held().exiting("m_owned");
+    child.wait().unwrap();
+    assert!(exiting, "a member that has exited");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_an_exit_ends_when_the_leaf_adds_up_or_at_the_deadline() {
+    let began = tokio::time::Instant::now();
+    let deadline = began + std::time::Duration::from_secs(10);
+    let mut looks = 0;
+    let look = || {
+        looks += 1;
+        if looks < 3 {
+            Err("populated")
+        } else {
+            Ok("empty")
+        }
+    };
+    assert_eq!(
+        look_until_gone(deadline, look, || true).await,
+        Ok(Some("empty"))
+    );
+    assert_eq!(
+        look_until_gone(deadline, || Err::<(), _>("foreign"), || false).await,
+        Err("foreign")
+    );
+    assert_eq!(
+        look_until_gone(deadline, || Err::<(), _>("populated"), || true).await,
+        Ok(None)
+    );
+    assert!(tokio::time::Instant::now() >= deadline);
+}

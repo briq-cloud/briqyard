@@ -539,7 +539,9 @@ impl Manager {
                 .as_ref()
                 .is_some_and(|o| o.stage != templates::CloneStage::Active)
             {
-                self.inner.vmm.recover_stopped(&rec.id).await?;
+                if !self.settle_recovered_process(&rec.id).await {
+                    continue;
+                }
             }
             // Its create's task went with the previous daemon. One from an image is taken up
             // again, its partial disks gone first: the record holds what it needs. What a fork
@@ -571,7 +573,9 @@ impl Manager {
                 continue;
             }
             if rec.warm_slot.is_some() {
-                self.inner.vmm.recover_stopped(&rec.id).await?;
+                if !self.settle_recovered_process(&rec.id).await {
+                    continue;
+                }
                 self.recover_incomplete_clone(&e).await;
                 stopped += 1;
                 continue;
@@ -580,6 +584,9 @@ impl Manager {
             // exited while no daemon ran.
             let alive =
                 rec.pid > 0 && self.inner.vmm.machine_of(rec.pid).as_deref() == Some(&rec.id);
+            if !self.settle_recovered_process(&rec.id).await {
+                continue;
+            }
             let why = match alive {
                 true => {
                     stopped += 1;
@@ -590,7 +597,6 @@ impl Manager {
                     "its process ended while no daemon ran: stopped"
                 }
             };
-            self.inner.vmm.recover_stopped(&rec.id).await?;
             let _ = self.unplug(&rec.id, &rec.ip).await;
             e.set_state(state::STOPPED, |r| {
                 r.stopped_reason = stop::HOST.into();
@@ -873,6 +879,18 @@ impl Manager {
             "adopted a machine left running by a previous daemon"
         );
         Ok(true)
+    }
+
+    /// One machine whose process cannot be proven gone is left as recorded, unable to launch,
+    /// for the next start: it does not close the host (ADR 0189).
+    async fn settle_recovered_process(&self, id: &str) -> bool {
+        match self.inner.vmm.recover_stopped(id).await {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::error!(machine = id, err = %format!("{err:#}"), "VMM not proven gone: machine left as recorded");
+                false
+            }
+        }
     }
 
     /// Settles the machine's state once its process is gone.

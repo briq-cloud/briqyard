@@ -428,7 +428,10 @@ impl Vmm for Firecracker {
             .into_iter()
             .filter(|id| !known.contains(id))
         {
-            self.recover_stopped(&id).await?;
+            if let Err(err) = self.recover_stopped(&id).await {
+                tracing::error!(machine = id, err = %format!("{err:#}"), "orphan VMM not proven gone: leaf kept");
+                continue;
+            }
             // Death proof is safety; orphan counters have no surviving usage identity.
             // Read them in the collector, before removal, rather than before listening.
             self.orphans.lock().unwrap().insert(id);

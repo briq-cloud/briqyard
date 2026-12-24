@@ -139,4 +139,6 @@ pub(super) struct RecoveredEntry {
     #[cfg(target_os = "linux")]
     pub(super) live: Option<Arc<super::memory::ProcessIdentity>>,
     pub(super) pid: Option<u32>,
+    /// Still exiting when the barrier gave up waiting: not proven dead.
+    pub(super) exiting: bool,
 }
