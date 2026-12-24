@@ -12,7 +12,7 @@ git diff --quiet -- Cargo.toml Cargo.lock || { echo "Cargo.toml or Cargo.lock ha
 trap 'git checkout -q -- Cargo.toml Cargo.lock' EXIT
 
 sha() { # <commit> -> the digest of the init built as that commit
-  BRIQYARD_COMMIT=$1 cargo build --release --locked -p briqyard-init --target "$target" >&2
+  BRIQYARD_COMMIT=$1 CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --release --locked -p briqyard-init --target "$target" >&2
   shasum -a 256 "target/$target/release/briqyard-init" | cut -d' ' -f1
 }
 

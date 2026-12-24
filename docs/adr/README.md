@@ -200,4 +200,5 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0191: A refusal the caller retries is not counted](0191-refusals-the-caller-retries.md)
 - [0192: A sealed sandbox seed stops on request](0192-a-sealed-seed-stops-on-request.md)
 - [0193: A host switches the execution journal log on](0193-switching-the-journal-log-on.md)
+- [0194: The host binaries are built at opt-level 3](0194-host-binaries-at-opt-level-3.md)
 - [0196: Close endpoint connections when their machine goes](0196-close-endpoint-connections-on-machine-exit.md)

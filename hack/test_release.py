@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import unittest
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -104,6 +105,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             self.assertEqual(git("tag").strip(), f"v{version}")
             subprocess.run(["python3", "hack/release.py", "notes", f"v{new}"], cwd=root, env=env,
                            check=True, stdout=subprocess.DEVNULL)
+
+
+class InitProfile(unittest.TestCase):
+    def test_every_release_build_of_the_init_asks_for_the_size_profile(self):
+        root = Path(__file__).resolve().parent.parent
+        files = [root / "Makefile", *(root / ".github").rglob("*.y*ml"), *(root / ".github").rglob("*.sh"),
+                 *(root / "hack").rglob("*.sh")]
+        builds = [(path.name, command) for path in files for line in path.read_text().splitlines()
+                  for command in re.split(r"&&|[|;]", line)
+                  if "build --release" in command and "-p briqyard-init" in command]
+        self.assertGreater(len(builds), 10, builds)
+        self.assertEqual([b for b in builds if "CARGO_PROFILE_RELEASE_OPT_LEVEL=s " not in b[1]], [])
 
 
 if __name__ == "__main__":
