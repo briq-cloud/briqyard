@@ -43,3 +43,6 @@ backup:
 capacity:
   memory_mb: 12288
   vcpus: 24
+# qualify.sh fills the host and expects memory_pressure, which the default (100) never raises.
+conditions:
+  memory_pct: 95

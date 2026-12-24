@@ -1734,7 +1734,7 @@
     {
       "type": "bargauge",
       "title": "Memory committed, per region",
-      "description": "Committed over capacity. Placement stops at a host's fill ceiling (0.85 by default); memory_pressure at 95 %.",
+      "description": "Committed over capacity. Placement stops at a host's fill ceiling (0.85 by default); memory_pressure only where conditions.memory_pct is under 100.",
       "datasource": {
         "type": "prometheus",
         "uid": "briqyard-prometheus"

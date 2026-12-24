@@ -110,6 +110,7 @@ c['registry_mirrors']={'docker.io':'http://10.0.2.2:7440'}
 c['api_tls']=False; c['listen']='0.0.0.0:7420'
 c['ingress']['bind']='0.0.0.0'; c['ingress']['http']='0.0.0.0:8080'
 c['capacity']={'memory_mb':3840,'reserved_memory_mb':512,'vcpus':8}
+c.setdefault('conditions',{})['memory_pct']=95
 p.write_text(yaml.safe_dump(c,sort_keys=False))
 PY
 systemctl restart briqyardd

@@ -607,7 +607,7 @@
     {
       "type": "state-timeline",
       "title": "Conditions",
-      "description": "The host's conditions over time, red while true: memory_pressure (committed memory over 95 % of capacity), disk_pressure (the pool under 10 % free) and any other it reports.",
+      "description": "The host's conditions over time, red while true: memory_pressure (committed memory over conditions.memory_pct of capacity, 100 by default), disk_pressure (the pool under 10 % free) and any other it reports.",
       "datasource": {
         "type": "prometheus",
         "uid": "briqyard-prometheus"
@@ -1385,7 +1385,7 @@
     {
       "type": "gauge",
       "title": "Committed",
-      "description": "Memory committed over capacity. memory_pressure at 95 %.",
+      "description": "Memory committed over capacity. memory_pressure only where conditions.memory_pct is under 100.",
       "datasource": {
         "type": "prometheus",
         "uid": "briqyard-prometheus"

@@ -56,6 +56,8 @@ c['network']['policy_forks']=True
 c['ingress'].update(tcp_ports='30000-32767', http='127.0.0.1:8080', advertise='127.0.0.1')
 c['registry_mirrors']={'docker.io':'http://127.0.0.1:7440'}
 c['capacity']={'memory_mb':12288,'vcpus':24}
+# The suites fill the host and expect memory_pressure, which the default (100) never raises.
+c.setdefault('conditions',{})['memory_pct']=95
 if os.environ['NATIVE_RESUSPEND_DIFF'] == 'true':
     c['resuspend_diff'] = True
     c['balloon'] = {'enabled': False}
