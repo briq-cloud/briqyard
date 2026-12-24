@@ -121,7 +121,7 @@ impl Ingress {
                             tracing::error!(endpoint = ep.id, err = %e, "endpoint listener");
                         }
                     }
-                    Ok((ep, false)) => me.remove(&ep),
+                    Ok((ep, false)) => me.remove(&ep).await,
                     // Events were missed: the listeners are made to match the endpoints again,
                     // or a removed endpoint's would stay open, holding its port, for good.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -186,7 +186,7 @@ impl Ingress {
     /// manager's lock is let go, so a delete's can arrive before its create's: an endpoint
     /// already gone is not opened.
     pub(crate) async fn add(&self, ep: EndpointRec) -> Result<()> {
-        if self.mgr.endpoint(&ep.id).is_none() {
+        if self.mgr.endpoint(&ep.id).as_ref() != Some(&ep) {
             return Ok(());
         }
         match ep.protocol.as_str() {
@@ -255,17 +255,12 @@ impl Ingress {
             .cloned()
             .collect();
         for name in gone {
-            if let Some(h) = self.accepting.lock().unwrap().remove(&name) {
-                h.abort();
-                if let Err(e) = self.store.release(&name) {
-                    tracing::warn!(endpoint = name, err = %e, "endpoint listener left in the store");
-                }
-            }
+            self.remove_tcp_listener(&name).await;
         }
         self.hosts
             .lock()
             .unwrap()
-            .retain(|_, ep| now.contains_key(&ep.id));
+            .retain(|_, ep| now.get(&ep.id) == Some(&*ep));
         for ep in now.into_values() {
             if let Err(e) = self.add(ep.clone()).await {
                 tracing::error!(endpoint = ep.id, err = %e, "endpoint listener");
@@ -273,15 +268,23 @@ impl Ingress {
         }
     }
 
-    fn remove(&self, ep: &EndpointRec) {
-        let name = ep.id.clone();
-        if let Some(h) = self.accepting.lock().unwrap().remove(&name) {
+    async fn remove_tcp_listener(&self, name: &str) {
+        let listener = self.accepting.lock().unwrap().remove(name);
+        if let Some(h) = listener {
             h.abort();
-            if let Err(e) = self.store.release(&name) {
-                tracing::warn!(endpoint = ep.id, err = %e, "endpoint listener left in the store");
+            let _ = h.await;
+            if let Err(e) = self.store.release(name) {
+                tracing::warn!(endpoint = name, err = %e, "endpoint listener left in the store");
             }
         }
-        self.hosts.lock().unwrap().remove(&ep.host.to_lowercase());
+    }
+
+    async fn remove(&self, ep: &EndpointRec) {
+        match ep.protocol.as_str() {
+            "tcp" => self.remove_tcp_listener(&ep.id).await,
+            "http" => remove_http_route(&mut self.hosts.lock().unwrap(), ep),
+            _ => {}
+        }
     }
 
     /// Connects to the machine's port, waking it, waiting for it to be ready (ADR 0022) and
@@ -446,6 +449,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.conn).poll_shutdown(cx)
+    }
+}
+
+fn remove_http_route(hosts: &mut HashMap<String, EndpointRec>, ep: &EndpointRec) {
+    let route = ep.host.to_lowercase();
+    if hosts.get(&route) == Some(ep) {
+        hosts.remove(&route);
     }
 }
 
@@ -705,6 +715,31 @@ mod tests {
         }
         many.extend_from_slice(b"\r\n");
         assert_eq!(parse_head(&many), Head::Refused(TOO_LARGE));
+    }
+
+    #[test]
+    fn retiring_an_http_endpoint_cannot_withdraw_a_reused_label() {
+        let old = EndpointRec {
+            id: "ep_old".into(),
+            machine_id: "m_old".into(),
+            namespace: "old".into(),
+            port: 80,
+            protocol: "http".into(),
+            host_port: None,
+            host: "service.example".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let replacement = EndpointRec {
+            id: "ep_new".into(),
+            machine_id: "m_new".into(),
+            namespace: "new".into(),
+            ..old.clone()
+        };
+        let mut hosts = HashMap::from([(replacement.host.clone(), replacement.clone())]);
+        remove_http_route(&mut hosts, &old);
+        assert_eq!(hosts.get(&replacement.host), Some(&replacement));
+        remove_http_route(&mut hosts, &replacement);
+        assert!(hosts.is_empty());
     }
 
     /// A client that sends its head one byte at a time, `every` apart.

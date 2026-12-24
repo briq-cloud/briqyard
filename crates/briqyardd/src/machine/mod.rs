@@ -684,7 +684,7 @@ impl Namespace {
 /// The gateway's name in its namespace: `gateway.internal`.
 const GATEWAY_NAME: &str = "gateway";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EndpointRec {
     pub id: String,
     pub machine_id: String,
