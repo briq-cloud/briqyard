@@ -58,6 +58,7 @@ enum Fact {
 #[serde(rename_all = "snake_case")]
 pub(super) enum LossFact {
     Claim,
+    Survivors,
     Decision,
     Finalized,
 }
@@ -66,6 +67,7 @@ impl LossFact {
     fn key(self) -> &'static str {
         match self {
             Self::Claim => "claim",
+            Self::Survivors => "survivors",
             Self::Decision => "decision",
             Self::Finalized => "finalized",
         }
@@ -74,12 +76,23 @@ impl LossFact {
     fn digest(self, loss: &LossIntent) -> Result<String> {
         match self {
             Self::Claim => digest(&(&loss.retirement_id, &loss.claim)),
+            Self::Survivors => {
+                let survivors = loss
+                    .survivors
+                    .as_ref()
+                    .context("missing survivor bindings")?;
+                digest(&(&loss.retirement_id, &loss.claim, survivors))
+            }
             Self::Decision | Self::Finalized => {
                 anyhow::ensure!(
                     !loss.outcomes.is_empty() && (self != Self::Finalized || loss.finalized),
                     "stopped-move loss decision must be staged"
                 );
-                digest(&(&loss.retirement_id, &loss.claim, &loss.outcomes))
+                if let Some(survivors) = &loss.survivors {
+                    digest(&(&loss.retirement_id, &loss.claim, survivors, &loss.outcomes))
+                } else {
+                    digest(&(&loss.retirement_id, &loss.claim, &loss.outcomes))
+                }
             }
         }
     }
@@ -318,6 +331,18 @@ async fn verify_epoch(epoch: &str, store: &ObjectStore, registry: &Registry) -> 
     for (host, claim) in &registry.peer_losses {
         let recorded = losses.get(host.as_str());
         claim.validate_loaded(registry, host)?;
+        if claim.survivors.is_some() && !claim.outcomes.is_empty() {
+            anyhow::ensure!(
+                recorded.is_some_and(|facts| facts.contains(&LossFact::Survivors)),
+                "trusted stopped-move survivor bindings are missing"
+            );
+        }
+        if recorded.is_some_and(|facts| facts.contains(&LossFact::Survivors)) {
+            anyhow::ensure!(
+                recorded.is_some_and(|facts| facts.contains(&LossFact::Claim)),
+                "trusted stopped-move loss claim is missing for survivor bindings"
+            );
+        }
         if claim.finalized || recorded.is_some_and(|facts| facts.contains(&LossFact::Decision)) {
             anyhow::ensure!(
                 recorded

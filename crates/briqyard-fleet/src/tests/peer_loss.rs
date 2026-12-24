@@ -124,7 +124,7 @@ async fn permanent_loss_refuses_a_host_that_accepts_a_fresh_connection() {
 
 #[tokio::test]
 async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_replays() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let f = fixture();
     let id = operation();
@@ -142,11 +142,22 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
     drop(lost);
     let attempts = Arc::new(AtomicUsize::new(0));
     let counter = attempts.clone();
+    let replacement = Arc::new(AtomicBool::new(false));
+    let report_replacement = replacement.clone();
     let expected = id.clone();
     let survivor = Router::new()
         .route(
             "/v1/status",
-            get(|| async { Json(json!({"host_id": "daemon_live"})) }),
+            get(move || {
+                let is_replacement = report_replacement.load(Ordering::SeqCst);
+                async move {
+                    Json(json!({"host_id": if is_replacement {
+                        "daemon_replacement"
+                    } else {
+                        "daemon_live"
+                    }}))
+                }
+            }),
         )
         .route(
             api::move_reader::SETTLE_PEER_LOSS_PATH,
@@ -154,16 +165,20 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
                 let counter = counter.clone();
                 let expected = expected.clone();
                 async move {
-                    assert_eq!(claim.daemon, "daemon_live");
                     assert_eq!(claim.lost_host, "h_lost");
                     assert_eq!(claim.identity, expected);
                     assert_eq!(claim.fleet_phase, api::move_reader::FleetPhase::Routed);
+                    assert!(matches!(
+                        claim.daemon.as_str(),
+                        "daemon_live" | "daemon_replacement"
+                    ));
                     if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                        assert_eq!(claim.daemon, "daemon_live");
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
                     Json(json!({
                         "format": "v1", "identity": expected,
-                        "daemon": "daemon_live", "phase": "target_abandoned"
+                        "daemon": claim.daemon, "phase": "target_abandoned"
                     }))
                     .into_response()
                 }
@@ -210,6 +225,17 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
     assert!(move_floor::verify(Some("epoch_1"), Some(store), &pending)
         .await
         .is_ok());
+    let mut unbound = pending.clone();
+    assert!(unbound
+        .peer_losses
+        .get_mut("h_lost")
+        .unwrap()
+        .survivors
+        .take()
+        .is_some());
+    assert!(move_floor::verify(Some("epoch_1"), Some(store), &unbound)
+        .await
+        .is_err());
     let (status, _, body) = call(
         &f.st,
         "POST",
@@ -220,9 +246,48 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(json(&body)["code"], "loss_pending");
+    f.st.reg.lock().unwrap().peer_losses = pending.peer_losses.clone();
+    let original_pin = {
+        let mut reg = f.st.reg.lock().unwrap();
+        std::mem::replace(
+            &mut reg.hosts.get_mut("h_live").unwrap().tls_fingerprint,
+            api::tls::fingerprint(b"replacement fixture"),
+        )
+    };
+    let (status, _, body) = call(&f.st, "POST", LOST, "api", Some(input.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(json(&body)["code"], "survivor_changed");
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    f.st.reg
+        .lock()
+        .unwrap()
+        .hosts
+        .get_mut("h_live")
+        .unwrap()
+        .tls_fingerprint = original_pin;
+
+    replacement.store(true, Ordering::SeqCst);
+    let (status, _, body) = call(&f.st, "POST", LOST, "api", Some(input.clone())).await;
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "a changed survivor received a settlement POST"
+    );
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(json(&body)["code"], "survivor_changed");
+    {
+        let reg = f.st.reg.lock().unwrap();
+        assert!(reg.peer_loss_pending("h_lost"));
+        assert!(!reg.retirements.contains_key("h_lost"));
+    }
+    replacement.store(false, Ordering::SeqCst);
     let (status, _, body) = call(&f.st, "POST", LOST, "api", Some(input.clone())).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(json(&body)["outcomes"][0]["fleet"]["phase"], "lost");
+    assert_eq!(
+        json(&body)["outcomes"][0]["survivor"]["daemon"],
+        "daemon_live"
+    );
     let terminal = Registry::load(&f.st.state_path).unwrap();
     assert!(matches!(
         terminal.fence_machine("m_1"),

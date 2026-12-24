@@ -6,7 +6,10 @@ use api::move_reader::{
     HostLossOutcome as LossOutcome, HostLossReceipt as Receipt, HostMove, HostPhase, MoveIdentity,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::Acquire;
+
+mod survivors;
 
 fn guard_unrelated_work(
     reg: &Registry,
@@ -63,6 +66,8 @@ fn guard_unrelated_work(
 pub(super) struct LossIntent {
     pub(super) claim: Claim,
     pub(super) retirement_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) survivors: Option<BTreeMap<String, survivors::Binding>>,
     #[serde(default)]
     pub(super) outcomes: Vec<LossOutcome>,
     #[serde(default)]
@@ -81,6 +86,21 @@ impl LossIntent {
             api::valid_host_operation_id(&self.retirement_id) && self.claim.valid_for(id),
             "invalid stopped-move loss claim"
         );
+        if let Some(survivors) = &self.survivors {
+            anyhow::ensure!(
+                survivors
+                    .keys()
+                    .map(String::as_str)
+                    .eq(survivors::ids(&self.claim, id))
+                    && survivors.values().all(survivors::Binding::valid)
+                    && self.outcomes.iter().all(|outcome| {
+                        survivors
+                            .get(survivors::surviving_host(&outcome.fleet.identity, id))
+                            .is_some_and(|binding| binding.daemon == outcome.survivor.daemon)
+                    }),
+                "stopped-move loss claim does not match its survivor bindings"
+            );
+        }
         let mut actual: Vec<_> = reg
             .fenced_moves
             .iter()
@@ -148,42 +168,6 @@ fn compatible(previous: &FleetMove, lost_host: &str, outcome: FleetPhase) -> boo
     previous
         .phase
         .allows_loss(&previous.identity, lost_host, outcome)
-}
-
-struct SurvivorEvidence {
-    id: String,
-    state: String,
-    url: String,
-    token: String,
-    tls_fingerprint: String,
-    enrollment_id: Option<String>,
-}
-
-impl SurvivorEvidence {
-    fn from_host(host: &HostRec) -> Self {
-        Self {
-            id: host.id.clone(),
-            state: host.state.clone(),
-            url: host.url.clone(),
-            token: host.token.clone(),
-            tls_fingerprint: host.tls_fingerprint.clone(),
-            enrollment_id: host
-                .enrollment
-                .as_ref()
-                .map(enrollment::Enrollment::id)
-                .map(str::to_owned),
-        }
-    }
-
-    fn matches(&self, host: &HostRec) -> bool {
-        self.id == host.id
-            && self.state == host.state
-            && self.url == host.url
-            && self.token == host.token
-            && self.tls_fingerprint == host.tls_fingerprint
-            && self.enrollment_id.as_deref()
-                == host.enrollment.as_ref().map(enrollment::Enrollment::id)
-    }
 }
 
 async fn anchor(
@@ -284,6 +268,9 @@ pub(super) async fn receipt(State(st): S, Path(id): Path<String>) -> Result<Resp
         }
         loss.clone()
     };
+    if loss.survivors.is_some() {
+        anchor(&st, &id, move_floor::LossFact::Survivors, false).await?;
+    }
     anchor(&st, &id, move_floor::LossFact::Finalized, false).await?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
@@ -316,7 +303,7 @@ pub(super) async fn declare(
     }
     let _turn = st.peer_loss_turn.lock().await;
 
-    let (host, complete, new_claim) = {
+    let (host, complete, expected_survivors) = {
         let reg = st.reg.lock().unwrap();
         if let Some(loss) = reg.peer_losses.get(&id) {
             if loss.claim != claim {
@@ -327,7 +314,7 @@ pub(super) async fn declare(
                 ));
             }
             if loss.finalized {
-                (None, true, false)
+                (None, true, None)
             } else {
                 let host = reg.hosts.get(&id).ok_or_else(|| {
                     refusal(
@@ -336,7 +323,14 @@ pub(super) async fn declare(
                         "lost host membership disappeared before finalization",
                     )
                 })?;
-                (Some(host.clone()), false, false)
+                let survivors = loss.survivors.clone().ok_or_else(|| {
+                    refusal(
+                        StatusCode::CONFLICT,
+                        "loss_survivors_unbound",
+                        "an older pending loss claim has no durable survivor bindings",
+                    )
+                })?;
+                (Some(host.clone()), false, Some(survivors))
             }
         } else {
             let host = reg
@@ -388,7 +382,7 @@ pub(super) async fn declare(
                 ));
             }
             guard_unrelated_work(&reg, &id, &claim.operations)?;
-            (Some(host.clone()), false, true)
+            (Some(host.clone()), false, None)
         }
     };
     if complete {
@@ -425,9 +419,11 @@ pub(super) async fn declare(
             format!("cannot prove the host unreachable: {reason}"),
         ));
     }
+    let observed = survivors::observe(&st, &id, &claim, expected_survivors.as_ref()).await?;
 
     {
         let mut reg = st.reg.lock().unwrap();
+        survivors::recheck(&reg, &observed)?;
         let current = reg.hosts.get(&id).ok_or_else(|| {
             refusal(
                 StatusCode::CONFLICT,
@@ -482,12 +478,18 @@ pub(super) async fn declare(
                 "another pending permanent-loss claim overlaps this operation set",
             ));
         }
-        if new_claim {
+        if expected_survivors.is_none() {
             reg.peer_losses.insert(
                 id.clone(),
                 LossIntent {
                     claim: claim.clone(),
                     retirement_id: format!("{:032x}", rand::random::<u128>()),
+                    survivors: Some(
+                        observed
+                            .iter()
+                            .map(|(id, member)| (id.clone(), member.binding.clone()))
+                            .collect(),
+                    ),
                     outcomes: Vec::new(),
                     finalized: false,
                     revision: 0,
@@ -496,7 +498,7 @@ pub(super) async fn declare(
         } else if reg
             .peer_losses
             .get(&id)
-            .is_none_or(|loss| loss.claim != claim)
+            .is_none_or(|loss| loss.claim != claim || loss.survivors != expected_survivors)
         {
             return Err(refusal(
                 StatusCode::CONFLICT,
@@ -507,11 +509,12 @@ pub(super) async fn declare(
     }
     st.save().await.map_err(registry_error)?;
     anchor(&st, &id, move_floor::LossFact::Claim, true).await?;
+    anchor(&st, &id, move_floor::LossFact::Survivors, true).await?;
     check_unreachable(&host, "the host became reachable before settling its moves").await?;
 
     // The durable intent precedes every mutating survivor call. A failure remains unresolved
     // and can only be resumed by replaying this exact claim.
-    let (outcomes, survivor_evidence) = settle_survivors(&st, &id, &claim).await?;
+    let outcomes = survivors::settle(&st, &id, &claim, &observed).await?;
     check_unreachable(&host, "the host became reachable after settling its moves").await?;
     {
         let mut reg = st.reg.lock().unwrap();
@@ -565,17 +568,7 @@ pub(super) async fn declare(
                 "the operation set changed before finalization",
             ));
         }
-        if survivor_evidence.iter().any(|evidence| {
-            reg.hosts
-                .get(&evidence.id)
-                .is_none_or(|current| !evidence.matches(current))
-        }) {
-            return Err(refusal(
-                StatusCode::CONFLICT,
-                "survivor_changed",
-                "a survivor identity changed after its durable move receipt",
-            ));
-        }
+        survivors::recheck(&reg, &observed)?;
         guard_unrelated_work(&reg, &id, &claim.operations)?;
         for outcome in &outcomes {
             if let Some(previous) = reg
@@ -620,14 +613,8 @@ pub(super) async fn declare(
             .map_err(registry_error)?;
         loss.validate_loaded(&reg, &id).map_err(registry_error)?;
         let current = reg.hosts.get(&id).expect("pending recorded host validated");
-        if current.last_seen != host.last_seen
-            || !SurvivorEvidence::from_host(&host).matches(current)
-            || survivor_evidence.iter().any(|proof| {
-                reg.hosts
-                    .get(&proof.id)
-                    .is_none_or(|current| !proof.matches(current))
-            })
-        {
+        survivors::recheck(&reg, &observed)?;
+        if current.last_seen != host.last_seen || !survivors::same_member(&host, current) {
             return Err(refusal(
                 StatusCode::CONFLICT,
                 "host_changed",
@@ -673,138 +660,6 @@ async fn check_unreachable(host: &HostRec, context: &str) -> Result<(), Refusal>
                 format!("{context} or its reachability is indeterminate: {reason}"),
             )
         })
-}
-
-async fn settle_survivors(
-    st: &Arc<AppState>,
-    lost_host: &str,
-    claim: &Claim,
-) -> Result<(Vec<LossOutcome>, Vec<SurvivorEvidence>), Refusal> {
-    let mut outcomes = Vec::new();
-    let mut survivors = Vec::new();
-    for identity in &claim.operations {
-        let survivor_id = if identity.source == lost_host {
-            &identity.target
-        } else {
-            &identity.source
-        };
-        let (host, fleet_phase) = {
-            let reg = st.reg.lock().unwrap();
-            let host = reg.hosts.get(survivor_id).cloned().ok_or_else(|| {
-                refusal(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "survivor_unknown",
-                    "survivor is not registered",
-                )
-            })?;
-            let entry = reg
-                .fenced_moves
-                .iter()
-                .find(|m| m.identity == *identity)
-                .ok_or_else(|| {
-                    refusal(
-                        StatusCode::CONFLICT,
-                        "operation_set_changed",
-                        "the exact move is no longer registered",
-                    )
-                })?;
-            (host, entry.phase)
-        };
-        survivors.push(SurvivorEvidence::from_host(&host));
-        if host.state == "down"
-            || host.withdrawn()
-            || host.tls_fingerprint.is_empty()
-            || !host.url.starts_with("https://")
-        {
-            return Err(refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "survivor_unknown",
-                "an available, TLS-pinned survivor is required",
-            ));
-        }
-        let path = "/v1/status";
-        let status = pinned_request(st, &host, Method::GET, path)?
-            .send()
-            .await
-            .map_err(|e| {
-                refusal(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "survivor_unknown",
-                    e.to_string(),
-                )
-            })?;
-        if !status.status().is_success() {
-            return Err(refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "survivor_unknown",
-                "survivor status failed",
-            ));
-        }
-        let status: serde_json::Value = status.json().await.map_err(|e| {
-            refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "survivor_unknown",
-                e.to_string(),
-            )
-        })?;
-        let daemon = status["host_id"].as_str().ok_or_else(|| {
-            refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "survivor_unknown",
-                "survivor status lacks daemon identity",
-            )
-        })?;
-        let req = api::move_reader::SettlePeerLoss {
-            identity: identity.clone(),
-            daemon: daemon.to_owned(),
-            lost_host: lost_host.to_owned(),
-            fleet_phase,
-        };
-        let path = api::move_reader::SETTLE_PEER_LOSS_PATH;
-        let response = pinned_request(st, &host, Method::POST, path)?
-            .json(&req)
-            .send()
-            .await
-            .map_err(|e| {
-                refusal(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "survivor_unknown",
-                    e.to_string(),
-                )
-            })?;
-        if !response.status().is_success() {
-            return Err(refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "survivor_unknown",
-                "survivor settlement is not confirmed",
-            ));
-        }
-        let proof: HostMove = response.json().await.map_err(|e| {
-            refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "survivor_unknown",
-                e.to_string(),
-            )
-        })?;
-        let phase = validate_proof(&proof, identity, daemon, lost_host)?;
-        if !req.allows_receipt(proof.phase) {
-            return Err(refusal(
-                StatusCode::CONFLICT,
-                "settled_phase_conflict",
-                "survivor receipt conflicts with the fleet predecessor phase",
-            ));
-        }
-        let format = proof.format;
-        outcomes.push(LossOutcome {
-            survivor: proof,
-            fleet: FleetMove {
-                format,
-                identity: identity.clone(),
-                phase,
-            },
-        });
-    }
-    Ok((outcomes, survivors))
 }
 
 fn validate_proof(
@@ -906,6 +761,7 @@ mod tests {
         let intent = LossIntent {
             claim: claim.clone(),
             retirement_id: "0123456789abcdef0123456789abcdef".into(),
+            survivors: None,
             outcomes: vec![LossOutcome {
                 survivor: HostMove {
                     format: api::move_reader::Format::V1,

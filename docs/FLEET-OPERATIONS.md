@@ -539,8 +539,9 @@ briqyard host declare-lost h_old --expected-tls-fingerprint "$EXPECTED_PIN" \
 briqyard host loss-receipt h_old
 ```
 
-A pending receipt means routing remains fenced. Once the survivor is reachable, replay the
-same declaration; do not use `host rm` or `host retire` as a fallback. A sealed receipt preserves
+A pending receipt means routing remains fenced. Replay the same declaration once every original
+survivor is reachable at its recorded identity. A different pin, enrollment or daemon does not
+inherit an in-flight declaration. Do not use `host rm` or `host retire` as a fallback. A sealed receipt preserves
 the proven source or published target, or records `lost` with no owner. It never starts a machine.
 Do not restore an older archive to clear a pending declaration or reuse a lost host or machine ID.
 
