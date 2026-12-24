@@ -129,6 +129,7 @@ c['network']['host_ports'] = [9443]
 c['ingress'].update(tcp_ports='30000-32767', http='127.0.0.1:8080', advertise='127.0.0.1')
 c['registry_mirrors'] = {'docker.io': 'http://127.0.0.1:7440'}
 c['capacity'] = {'memory_mb': 12288, 'vcpus': 24}
+c.setdefault('conditions', {})['memory_pct'] = 95
 init = os.environ['OLD_INIT']
 c['templates'] = {'enabled': True, 'init_ready_init_sha256': init, 'sandbox_recipes': [
     {'image': 'docker.io/library/alpine@sha256:85f2b723e106c34644cd5851d7e81ee87da98ac54672b29947c052a45d31dc2f',

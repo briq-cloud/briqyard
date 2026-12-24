@@ -247,6 +247,8 @@ how sleep works: a connection to a sleeping machine's endpoint starts it, waits 
 then proxies. Two kinds of endpoints: a TCP port on the host (Postgres, Redis), and an HTTP host
 name on the shared HTTP port (`<endpoint>.<domain>`), both allocated by the API. The HTTP
 port reads the first request head with `httparse` and routes by its one `Host` (ADR 0033).
+A machine that leaves the network (a stop, a sleep, a move to another address, a destroy)
+has its endpoint connections closed before that answers (ADR 0196).
 
 ### Inside the microVM
 
