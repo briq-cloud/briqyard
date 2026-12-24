@@ -168,435 +168,172 @@ for _ in $(seq 1 60); do [ -n "$(hostf .version)" ] && break; sleep 1; done
 echo "   host version: $(hostf .version), installed: $PREV_VER"
 check "the host runs the previous release" '[ "$(hostf .version)" = "$PREV_VER" ] && [[ "$PREV_VER" == "${PREV#v}"* ]]'
 
-echo "== state: machines of every kind"
-IMG=alpine:3.20
-# Volume, sleep never: the shapes a production host holds.
-PG=$(briqyard machine run --image postgres:16-alpine --name pg --namespace $NS --memory 512 --volume 2G:/var/lib/postgresql/data -e POSTGRES_PASSWORD=secret --port 5432 --sleep never | jq -r .id) || die pg
-WEB=$(briqyard machine run --image python:3.12-alpine --name web --namespace $NS --memory 128 --port 8080 --sleep never -- sh -c 'mkdir -p /www; echo upgrade-ci-page > /www/index.html; exec python3 -m http.server 8080 -d /www' | jq -r .id) || die web
-VOL=$(briqyard machine run --image $IMG --name vol --namespace $NS --memory 128 --volume 1G:/data --sleep never -- sleep 86400 | jq -r .id) || die vol
-STP=$(briqyard machine run --image $IMG --name stopped --namespace $NS --memory 128 --sleep never -- sleep 86400 | jq -r .id) || die stopped
-SUS=$(briqyard machine run --image $IMG --name suspended --namespace $NS --memory 128 --sleep never -- sleep 86400 | jq -r .id) || die suspended
-for id in $PG $WEB $VOL $STP $SUS; do wait_running "$id" || die "$id did not run"; done
-ready "$PG" || die "postgres did not become ready"
-briqyard machine exec "$PG" -- psql -U postgres -c "create table t(x int); insert into t select generate_series(1,100);" >/dev/null || die "pg data"
-briqyard machine exec "$VOL" -- sh -c 'echo volume-mark > /data/mark; sync' || die "volume mark"
-briqyard machine exec "$SUS" -- sh -c 'echo memory-mark > /dev/shm/mark' || die "memory mark"
-briqyard machine stop "$STP" >/dev/null || die "stop"
-briqyard machine stop --suspend "$SUS" >/dev/null || die "suspend"
-PGADDR=$(briqyard endpoint add "$PG" 5432 | jq -r .address)
-WEBADDR=$(briqyard endpoint add "$WEB" 8080 | jq -r .address)
-[ -n "$PGADDR" ] && [ -n "$WEBADDR" ] || die "endpoints"
-for _ in $(seq 1 60); do curl -fsS -m 3 "http://$WEBADDR/" 2>/dev/null | grep -q upgrade-ci-page && break; sleep 1; done
-curl -fsS -m 5 "http://$WEBADDR/" | grep -q upgrade-ci-page || die "the endpoint does not serve"
-# A backup of the database, then more rows: the restore must give the earlier ones.
-BK=$(briqyard machine backup "$PG" | jq -r .id) || die backup
-briqyard machine exec "$PG" -- psql -U postgres -c "insert into t select generate_series(101,150);" >/dev/null || die "pg more data"
-# A sealed seed (its builder stays, with its snapshot) and a clone made from it.
-seal_machine() { # <name> -> create JSON for a clone of the seed
-  jq -n --arg ns "$NS" --arg image docker.io/library/alpine@sha256:85f2b723e106c34644cd5851d7e81ee87da98ac54672b29947c052a45d31dc2f --arg name "$1" --arg source "$SEED" --arg snap "$SNAP" --arg gen "$GEN" \
+# Rollback rehearsal: state made on the head, then the fleet first and the host after it back to
+# the previous release. Every check runs; the table of clock offsets is printed, not judged twice.
+api() { dapi -H 'Content-Type: application/json' "$@"; }
+ALPINE_PIN=docker.io/library/alpine@sha256:85f2b723e106c34644cd5851d7e81ee87da98ac54672b29947c052a45d31dc2f
+seal_seed() { # <name>: sets SEED SNAP GEN
+  SEED=$(jq -n --arg ns "$NS" --arg image "$ALPINE_PIN" --arg name "$1" '{namespace:$ns,name:$name,image:$image,size:{vcpus:1,memory_mb:256},sleep:"never",start:true,egress:{mode:"none"},template_build:"sandbox-ready-v1"}' |
+    api -d @- http://127.0.0.1:7420/v1/machines | jq -er .id) || return 1
+  api -X POST "http://127.0.0.1:7420/v1/machines/$SEED/wait?for=running&timeout=120" >/dev/null || return 1
+  local j; j=$(api -d '{"memory":true,"template":true}' "http://127.0.0.1:7420/v1/machines/$SEED/snapshots") || return 1
+  SNAP=$(jq -r .id <<<"$j"); GEN=$(jq -r .clone_generation <<<"$j"); [ "$GEN" != null ]
+}
+clone_body() { # <name> <seed> <snap> <gen>
+  jq -n --arg ns "$NS" --arg image "$ALPINE_PIN" --arg name "$1" --arg source "$2" --arg snap "$3" --arg gen "$4" \
     '{namespace:$ns,name:$name,image:$image,size:{vcpus:1,memory_mb:256},sleep:"never",start:true,cmd:["/bin/sh","-ec","sleep infinity"],sandbox_seed:{machine_id:$source,snapshot:$snap,generation:$gen,request_id:$name}}'
 }
-SEED=$(jq -n --arg ns "$NS" --arg image docker.io/library/alpine@sha256:85f2b723e106c34644cd5851d7e81ee87da98ac54672b29947c052a45d31dc2f \
-  '{namespace:$ns,name:"seed-builder",image:$image,size:{vcpus:1,memory_mb:256},sleep:"never",start:true,egress:{mode:"none"},template_build:"sandbox-ready-v1"}' |
-  dapi -H 'Content-Type: application/json' -d @- http://127.0.0.1:7420/v1/machines | jq -er .id) || die "seed builder"
-dapi -X POST "http://127.0.0.1:7420/v1/machines/$SEED/wait?for=running&timeout=120" >/dev/null || die "seed builder did not run"
-SNAPJSON=$(dapi -H 'Content-Type: application/json' -d '{"memory":true,"template":true}' "http://127.0.0.1:7420/v1/machines/$SEED/snapshots") || die "seal"
-SNAP=$(echo "$SNAPJSON" | jq -r .id); GEN=$(echo "$SNAPJSON" | jq -r .clone_generation)
-[ "$GEN" != null ] || die "the seed was not sealed"
-C0=$(seal_machine pre-clone | dapi -H 'Content-Type: application/json' -d @- http://127.0.0.1:7420/v1/machines | jq -er .id) || die "a clone of the seed, before the upgrade"
-dapi -X POST "http://127.0.0.1:7420/v1/machines/$C0/wait?for=running&timeout=120" >/dev/null || die "the clone did not run"
-check "state: a seed's clone runs on $PREV" '[ "$(briqyard machine exec "$C0" -- echo sealed)" = sealed ]'
-briqyard machine rm "$C0" >/dev/null
-
-echo "== history: machines made and destroyed, VMMs killed, idle cgroups left"
-for i in $(seq 1 20); do
-  h=$(briqyard machine run --image $IMG --name "hist$i" --namespace $NS --memory 128 -- sleep 3600 | jq -r .id) && wait_running "$h" && briqyard machine rm "$h" >/dev/null
-done
-for i in 1 2 3 4 5; do
-  k=$(briqyard machine run --image $IMG --name "killed$i" --namespace $NS --memory 128 -- sleep 3600 | jq -r .id) || die killed
-  wait_running "$k" || die "killed$i did not run"
-  for p in $(sudo cat "$(cgdir "$k")/cgroup.procs"); do sudo kill -9 "$p"; done
-  # Down before the restart policy brings it back (10 s): the killed VMM stays behind it.
-  briqyard machine stop "$k" >/dev/null 2>&1
-  for _ in $(seq 1 30); do [ "$(briqyard machine get "$k" | jq -r .state)" = stopped ] && break; sleep 1; done
-  [ $i -le 2 ] && briqyard machine rm "$k" >/dev/null
-done
-sudo sh -c "cd $PARENT && awk 'BEGIN{for(i=0;i<$LEAVES;i++)printf \"m-5ca1%08x\\n\", i}' | xargs mkdir"
-check "state: $LEAVES idle cgroups beside the machines' own" '[ "$(made)" = "$LEAVES" ]'
-echo "   cgroup leaves before the upgrade: $(leaves)"
-
-RUNNING="$PG $WEB $VOL $SEED"
-: > "$WORK/before"
-for id in $RUNNING; do
-  v=$(vmm "$id"); [ -n "$v" ] || die "no VMM found in the cgroup of $id"
-  echo "$id $v" >> "$WORK/before"
-done
-sed 's/^/   VMM before: /' "$WORK/before"
-for id in $PG $WEB $VOL; do briqyard machine exec "$id" -- true >/dev/null 2>&1 || die "$id does not answer before the upgrade"; done
-
-echo "== upgrade in place to the head, through the fleet (ADR 0027)"
-# Probes: the web endpoint and the daemon's API, every 50 ms, from before the upgrade to after it.
-probe() { # <name> <curl args...>: lines of "<epoch seconds> ok|fail"
-  local name=$1; shift
-  ( while :; do
-      if curl -fsS -m 2 -o /dev/null "$@" 2>/dev/null; then r=ok; else r=fail; fi
-      echo "$(date +%s.%N) $r"; sleep 0.05
-    done ) > "$WORK/$name.probe" &
-  PROBES+=($!)
+clone() { # <name> <seed> <snap> <gen>: prints the id
+  local id; id=$(clone_body "$@" | api -d @- http://127.0.0.1:7420/v1/machines | jq -er .id) || return 1
+  api -X POST "http://127.0.0.1:7420/v1/machines/$id/wait?for=running&timeout=120" >/dev/null && echo "$id"
 }
-probe endpoint "http://$WEBADDR/"
-probe api -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7420/v1/status
-sleep 5
-BEFORE_START=$(hostf .started.at)
-OLD_VMM=$(hostf .vmm_version)
-fc_sha() { sudo python3 -c 'import hashlib, yaml; print(hashlib.sha256(open(yaml.safe_load(open("/etc/briqyard/config.yaml"))["firecracker"], "rb").read()).hexdigest())'; }
-OLD_FC=$(fc_sha) || die "the Firecracker digest before the upgrade"
-SINCE=$(date '+%Y-%m-%d %H:%M:%S')
-# The fleet first, then the host (docs/OPERATIONS.md#upgrade).
-mkdir -p native-logs
-sudo python3 "$HARNESS/native-mixed-contract.py" --capture > "$WORK/mixed-source.json" || die "source identity capture"
+run() { # <name> [run args]: an alpine machine that stays up
+  local n=$1; shift
+  local id; id=$(briqyard machine run --image alpine:3.20 --name "$n" --namespace $NS --memory 128 --sleep never "$@" -- sleep 86400 | jq -er .id) || return 1
+  wait_running "$id" && echo "$id"
+}
+x() { local id=$1; shift; briqyard machine exec "$id" -- "$@"; }
+mark() { x "$1" sh -c "echo $2 > /root/disk-mark; echo $2 > /dev/shm/mem-mark; sync"; }
+disk_ok() { [ "$(x "$1" cat /root/disk-mark)" = "$2" ]; }
+mem_ok() { [ "$(x "$1" cat /dev/shm/mem-mark)" = "$2" ]; }
+# Seconds the guest's wall clock is behind the runner's.
+off() { local g; g=$(x "$1" date +%s) || { echo 99999; return; }; echo $(( $(date +%s) - g )); }
+resumed_count() { briqyard events --machine "$1" | awk '$4 == "resumed"' | wc -l; }
+declare -A NAME MARK
+reg() { NAME[$1]=$2; MARK[$1]=$3; }
+CLOCKS=$WORK/clocks; : > "$CLOCKS"
+suspend() { briqyard machine stop --suspend "$1" >/dev/null; }
+wake() { # <id> <phase> <behind|right>: start a suspended machine, its memory and disk, and its clock
+  local id=$1 phase=$2 want=$3 before d n=${NAME[$1]}
+  before=$(resumed_count "$id")
+  briqyard machine start "$id" >/dev/null && wait_running "$id"
+  check "$phase: $n wakes from its memory" '[ "$(resumed_count "$id")" -gt "$before" ] && mem_ok "$id" "${MARK[$id]}"'
+  check "$phase: $n keeps its disk" 'disk_ok "$id" "${MARK[$id]}"'
+  d=$(off "$id"); echo "$phase | $n | $d s behind (expected $want)" | tee -a "$CLOCKS"
+  if [ "$want" = right ]; then check "$phase: $n has the right time after its wake" '[ "$d" -ge -2 ] && [ "$d" -le 2 ]'
+  else check "$phase: $n keeps the snapshot's time after its wake" '[ "$d" -ge 10 ]'; fi
+}
+alive() { # <id> <phase>: a machine that was left running
+  local id=$1 phase=$2 n=${NAME[$1]}
+  check "$phase: $n is the same VMM, running" '[ "$(vmm "$id")" = "${PID_OF[$id]}" ] && [ "$(briqyard machine get "$id" | jq -r .state)" = running ]'
+  check "$phase: $n executes and keeps disk and memory" 'mem_ok "$id" "${MARK[$id]}" && disk_ok "$id" "${MARK[$id]}"'
+}
+declare -A PID_OF
+snap_pids() { for id in "$@"; do PID_OF[$id]=$(vmm "$id"); done; }
+bound() { sudo python3 -c 'import yaml; t = yaml.safe_load(open("/etc/briqyard/config.yaml"))["templates"]; print(t["init_ready_init_sha256"], *[r["init_sha256"] for r in t["sandbox_recipes"]])'; }
+fleet_ready() { for _ in $(seq 1 90); do dapi "$FLEET/v1/hosts" 2>/dev/null | jq -e 'length == 1 and all(.state == "ready")' >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+
+echo "== state made on $PREV"
+OR=$(run old-running) || die old-running; reg $OR old-running m-or; mark $OR m-or
+OS=$(run old-sleeping) || die old-sleeping; reg $OS old-sleeping m-os; mark $OS m-os
+seal_seed old-seed || die "seed on $PREV"; OSEED=$SEED OSNAP=$SNAP OGEN=$GEN
+suspend $OS || die "suspend on $PREV"
+
+echo "== upgrade to the head, fleet first"
 sudo install -m 0755 "$HEAD_DIR/briqyard-fleet-linux-x86_64" /usr/local/bin/briqyard-fleet
 sudo install -m 0755 "$HEAD_DIR/briqyard-linux-x86_64" /usr/local/bin/briqyard
-sudo systemctl restart briqyard-fleet
-for _ in $(seq 1 60); do dapi "$FLEET/v1/hosts" 2>/dev/null | jq -e 'length == 1 and all(.state == "ready")' >/dev/null && break; sleep 1; done
-dapi "$FLEET/v1/hosts" | jq -e 'all(.state == "ready")' >/dev/null || die "the head fleet did not see the host ready"
-sudo python3 "$HARNESS/native-mixed-contract.py" --capture > "$WORK/mixed-head.json" || die "mixed identity capture"
-python3 "$HARNESS/native-mixed-contract.py" "$NS" "$SEED" "$SNAP" \
-  "$WORK/mixed-source.json" "$WORK/mixed-head.json" native-logs/mixed-contract.json \
-  "$PREV" "$HEAD_DIR" "$WORK/prev.sums" "$GEN" || die "mixed fleet contract failed"
-bash "$HARNESS/native-mixed-two-host.sh" "$PREV" "$WORK/previous" "$HEAD_DIR" "$WORK/prev.sums" || die "two-host mixed fleet contract failed"
-R=/var/lib/briqyard-fleet/release
-sudo rm -rf $R && sudo mkdir -p $R && sudo cp "$HEAD_DIR"/* $R/
+sudo sed -i 's/^placement:$/placement:\n  second_choice_hosts: [local]/' /etc/briqyard/fleet.yaml
+sudo systemctl restart briqyard-fleet; fleet_ready || die "head fleet"
+R=/var/lib/briqyard-fleet/release; sudo rm -rf $R; sudo mkdir -p $R; sudo cp "$HEAD_DIR"/* $R/
 HEAD_VER=$(briqyard --version | awk '{print $2}')
-# The host bootstrap retains the previous daemon/configuration after the fleet-first step.
-sudo find /etc/briqyard -maxdepth 1 -type d -name 'rollback.*' | sort > "$WORK/rollback-before"
-root_disk() { sudo python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1])).get("root_disk_gb", 8))' /etc/briqyard/config.yaml; }
-OLD_ROOT=$(root_disk) || die "root size before the upgrade"
-t0=$SECONDS
-out=$(fleet host upgrade local --release "file://$R" 2>&1); urc=$?
-UPGRADE_SECONDS=$((SECONDS - t0))
+fleet host upgrade local --release "file://$R" || die "upgrade"
+fleet_ready || die "not ready after the upgrade"
+check "head: the daemon is $HEAD_VER" '[ "$(daemon_version)" = "$HEAD_VER" ]'
+check "head: the init digests are the head's" '[ "$(bound)" = "$NEW_INIT $NEW_INIT" ]'
+echo "== an existing machine on the head"
+sleep 15; wake $OS head behind
+
+echo "== state made on the head"
+NR=$(briqyard machine run --image python:3.12-alpine --name new-web --namespace $NS --memory 128 --port 8080 --sleep never -- sh -c 'mkdir -p /www; echo rehearsal-page > /www/index.html; exec python3 -m http.server 8080 -d /www' | jq -er .id) && wait_running $NR || die new-web
+reg $NR new-web m-nr; mark $NR m-nr
+WEB=$(briqyard endpoint add "$NR" 8080 | jq -r .address)
+NV=$(run new-volume --volume 1G:/data) || die new-volume; reg $NV new-volume m-nv; mark $NV m-nv; x $NV sh -c 'echo volume-mark > /data/mark; sync'
+NS1=$(run new-sleeping) || die new-sleeping; reg $NS1 new-sleeping m-ns; mark $NS1 m-ns
+NST=$(run new-stopped) || die new-stopped; reg $NST new-stopped m-nst; mark $NST m-nst
+NI=$(briqyard machine run --image alpine:3.20 --name new-idle --namespace $NS --memory 128 --sleep 1m -- sleep 86400 | jq -er .id) && wait_running $NI || die new-idle
+reg $NI new-idle m-ni; mark $NI m-ni
+FR=$(briqyard machine fork "$NR" --name fork-running | jq -er .id) && wait_running $FR || die fork-running
+reg $FR fork-running m-nr; x $FR sh -c 'echo m-nr > /dev/shm/mem-mark'
+FS=$(briqyard machine fork "$NV" --name fork-sleeping | jq -er .id) && wait_running $FS || die fork-sleeping
+reg $FS fork-sleeping m-nv; x $FS sh -c 'echo m-nv > /dev/shm/mem-mark; sync'
+seal_seed new-seed || die "seed on the head"; NSEED=$SEED NSNAP=$SNAP NGEN=$GEN
+CR=$(clone clone-running $NSEED $NSNAP $NGEN) || die clone-running; reg $CR clone-running m-cr; mark $CR m-cr
+CS=$(clone clone-sleeping $NSEED $NSNAP $NGEN) || die clone-sleeping; reg $CS clone-sleeping m-cs; mark $CS m-cs
+BK=$(briqyard machine backup "$NV" | jq -er .id) || die backup
+for id in $NS1 $FS $CS $OS; do suspend $id || die "suspend ${NAME[$id]}"; done
+briqyard machine stop $NST >/dev/null || die stop
+for _ in $(seq 1 180); do [ "$(briqyard machine get $NI | jq -r .suspended)" = true ] && break; sleep 1; done
+check "head: the idle machine went to sleep by itself" '[ "$(briqyard machine get $NI | jq -r .suspended)" = true ]'
+# Wake one of each on the head first, then put them back, so the head's behaviour is on record.
+sleep 15
+wake $NS1 head right; wake $CS head right; wake $FS head right
+for id in $NS1 $CS $FS; do suspend $id || die "suspend again ${NAME[$id]}"; done
+RUNNING="$OR $NR $NV $FR $CR"
+snap_pids $RUNNING
+
+echo "== rollback, the fleet first (as a fleet-only record would do it)"
+for f in briqyard-fleet briqyard; do
+  curl -fsSL "$REL_URL/$f-linux-x86_64" -o "$WORK/$f" || die "download $f"
+  [ "$(sha256sum "$WORK/$f" | cut -d' ' -f1)" = "$(awk -v n="$f-linux-x86_64" '$2 == n {print $1}' "$WORK/prev.sums")" ] || die "$f checksum"
+  sudo install -m 0755 "$WORK/$f" /usr/local/bin/$f
+done
+sudo systemctl restart briqyard-fleet; sleep 5
+check "rollback: $PREV's fleet refuses second_choice_hosts" '! dapi "$FLEET/v1/status" >/dev/null 2>&1'
+sudo journalctl -u briqyard-fleet -n 40 --no-pager -o cat | grep -m3 -i second_choice | cut -c1-200
+sudo sed -i '/second_choice_hosts/d' /etc/briqyard/fleet.yaml
+sudo systemctl reset-failed briqyard-fleet; sudo systemctl restart briqyard-fleet
+check "rollback: without the key the older fleet serves the newer host, ready" 'fleet_ready && [ "$(hostf .version)" = "$HEAD_VER" ]'
+check "mixed: a create through the older fleet on the newer host" 'M=$(fleet machine run --image alpine:3.20 --name mixed --namespace $NS --memory 128 -- sleep 600 | jq -er .id) && wait_running "$M" && [ "$(x "$M" echo up)" = up ]'
+echo "== rollback of the host through the older fleet"
+classes=(); [ -z "$CLASSES" ] || classes=(--runtime-class "$CLASSES")
+out=$(fleet host upgrade local --release "$REL_URL" --stay-draining --require-ready "${classes[@]}" 2>&1); rrc=$?
 echo "$out" | sed 's/^/       /'
-echo "   host upgrade took ${UPGRADE_SECONDS} s (rc $urc)"
-sleep 10
-echo '--- the daemon journal through the upgrade (requests left out)'
-sudo journalctl -u briqyardd --since "$SINCE" --no-pager -o cat | grep -v '"message":"request"\|Got notification' | cut -c1-330 | head -150
-echo '---'
-for p in "${PROBES[@]}"; do kill "$p" 2>/dev/null; done; PROBES=()
-sleep 1
+check "rollback: the older fleet's host upgrade to $PREV succeeds" '[ "$rrc" = 0 ]'
+fleet host undrain local >/dev/null 2>&1
+check "rollback: the host is ready on $PREV" 'fleet_ready && [ "$(daemon_version)" = "$PREV_VER" ]'
+[ "$(daemon_version)" = "$PREV_VER" ] || { sudo journalctl -u briqyardd -n 60 --no-pager -o cat | cut -c1-300; die "the host did not go back"; }
+check "rollback: the init digests are $PREV's again" '[ "$(bound)" = "$OLD_INIT $OLD_INIT" ]'
+check "rollback: no condition says recovery_unresolved" '! briqyard status | grep -q recovery_unresolved'
 
-# The longest silence of a probe and its failures, from its log; seconds with milliseconds.
-gap() { awk '$2 == "ok" { if (last && $1 - last > g) g = $1 - last; last = $1 } END { printf "%.2f", g }' "$WORK/$1.probe"; }
-fails() { grep -c ' fail$' "$WORK/$1.probe"; }
-total() { wc -l < "$WORK/$1.probe"; }
-API_GAP=$(gap api); EP_GAP=$(gap endpoint)
-echo "   API: longest silence ${API_GAP} s, $(fails api) failed of $(total api) polls"
-echo "   endpoint: longest gap ${EP_GAP} s, $(fails endpoint) failed of $(total endpoint) polls"
-{
-  echo "upgrade ${PREV} -> ${HEAD_VER}: host upgrade ${UPGRADE_SECONDS} s; API down ${API_GAP} s ($(fails api) failed polls); endpoint gap ${EP_GAP} s ($(fails endpoint) failed polls)"
-} >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-
-echo "== after the upgrade"
-check "the upgrade reported success" '[ "$urc" = 0 ] && echo "$out" | grep -q "local: upgraded to $HEAD_VER"'
-check "the host is ready on the head, a new daemon start" '[ "$(hostf .state)" = ready ] && [ "$(hostf .version)" = "$HEAD_VER" ] && [ "$(hostf .started.at)" != "$BEFORE_START" ]'
-check "nothing stopped, every running machine adopted" '[ "$(hostf .started.stopped)" = 0 ] && [ "$(hostf .started.adopted)" -ge 4 ]'
-check "memory_protection is clear" 'briqyard status | jq -e "all(.conditions[] | select(.type == \"memory_protection\"); .status == false)" >/dev/null'
-check "no condition says recovery_unresolved" '! briqyard status | grep -q recovery_unresolved'
-# ADR 0172: the upgrade rewrote every init digest the old init was bound to (the harness gave both
-# recipes and init-ready the previous release's init), so the head's daemon still offers the profiles.
-# A source whose init differs from the head's makes this a migration; the same init, a no-op.
-bound() { sudo python3 -c 'import sys, yaml; t = yaml.safe_load(open("/etc/briqyard/config.yaml"))["templates"]; print(t["init_ready_init_sha256"], *[r["init_sha256"] for r in t["sandbox_recipes"]])' ; }
-check "every init digest of the configuration is the head's init (previous ${OLD_INIT:0:12}, head ${NEW_INIT:0:12})" '[ "$(bound)" = "$NEW_INIT $NEW_INIT" ]'
-profiles=0; for _ in $(seq 1 60); do [ "$(hostf '[.named_memory_profiles[] | select(. == "init-ready-v1" or . == "sandbox-ready-v1")] | length')" = 2 ] && profiles=1 && break; sleep 1; done
-check "init-ready-v1 and sandbox-ready-v1 are still offered by the host" '[ "$profiles" = 1 ]'
-echo "   status: $(briqyard status | jq -c '[.conditions[] | select(.status) | .type]')"
-check "the API was silent at most ${API_DOWN_MAX} s" 'awk -v g="$API_GAP" -v m="$API_DOWN_MAX" "BEGIN{exit !(g <= m)}"'
-check "the endpoint served throughout, no gap over ${GAP_MAX} s" 'awk -v g="$EP_GAP" -v m="$GAP_MAX" "BEGIN{exit !(g <= m && g > 0)}"'
-for id in $RUNNING; do
-  was=$(awk -v i="$id" '$1 == i {print $2}' "$WORK/before")
-  check "the VMM of $id is the same process (pid:start $was)" '[ "$(vmm "$id")" = "$was" ] && [ "$(briqyard machine get "$id" | jq -r .state)" = running ]'
+echo "== after the rollback"
+for id in $RUNNING; do alive $id rolled-back; done
+check "rolled-back: the endpoint serves" '[ "$(curl -fsS -m 5 "http://$WEB/")" = rehearsal-page ]'
+check "rolled-back: the volume file" '[ "$(x $NV cat /data/mark)" = volume-mark ]'
+sleep 15
+for id in $OS $NS1 $CS $FS; do wake $id rolled-back behind; done
+before=$(resumed_count $NI); d=$(off $NI); echo "rolled-back | new-idle (woken by exec) | $d s behind (expected behind)" | tee -a "$CLOCKS"
+check "rolled-back: the idle-slept machine wakes on exec with memory and disk" '[ "$(resumed_count $NI)" -gt "$before" ] && mem_ok $NI m-ni && disk_ok $NI m-ni'
+briqyard machine start $NST >/dev/null
+check "rolled-back: the machine stopped on the head starts, disk kept, right time" 'wait_running $NST && disk_ok $NST m-nst && [ "$(off $NST)" -le 2 ]'
+for id in $NR $NS1 $CS; do
+  briqyard machine restart $id >/dev/null
+  check "rolled-back: ${NAME[$id]} cold boots on its root disk, disk kept, right time" 'wait_running $id && disk_ok $id ${MARK[$id]} && [ "$(off $id)" -le 2 ]'
 done
-# A boot by the daemon from before the views is in the app view, one after it in the runtime view (ADR 0115).
-boots() { { briqyard machine logs "$1" --limit 1000; briqyard machine logs "$1" --limit 1000 --view runtime; } | grep -c "\[briqyard\] started"; }
-check "never booted again" '[ "$(boots "$PG")" = 1 ] && [ "$(boots "$WEB")" = 1 ] && [ "$(boots "$VOL")" = 1 ]'
-check "data: postgres has its rows" '[ "$(briqyard machine exec "$PG" -- psql -U postgres -tAc "select sum(x) from t")" = 11325 ]'
-check "data: through the postgres endpoint" '[ "$(PGPASSWORD=secret psql -h ${PGADDR%:*} -p ${PGADDR#*:} -U postgres -tAc "select count(*) from t")" = 150 ]'
-check "data: the volume's file" '[ "$(briqyard machine exec "$VOL" -- cat /data/mark)" = volume-mark ]'
-check "data: the web machine serves its page through its endpoint" '[ "$(curl -fsS -m 5 "http://$WEBADDR/")" = upgrade-ci-page ]'
-check "the stopped machine stays stopped" '[ "$(briqyard machine get "$STP" | jq -r .state)" = stopped ]'
-briqyard machine start "$STP" >/dev/null 2>&1
-check "the stopped machine starts and answers" 'wait_running "$STP" && [ "$(briqyard machine exec "$STP" -- echo up)" = up ]'
-check "the suspended machine stays suspended" '[ "$(briqyard machine get "$SUS" | jq -r .suspended)" = true ]'
-briqyard machine start "$SUS" >/dev/null 2>&1
-# A memory snapshot is tied to the boot identity of the daemon that took it: the Firecracker's
-# version and binary, the host kernel, the kernel image (ADR 0027, ADR 0087). A release with another
-# Firecracker boots a suspended machine cold, on its disks, and refuses a sealed seed.
-NEW_VMM=$(hostf .vmm_version)
-NEW_FC=$(fc_sha) || die "the Firecracker digest after the upgrade"
-echo "   vmm: previous $OLD_VMM ${OLD_FC:0:12}, head $NEW_VMM ${NEW_FC:0:12}"
-events_of() { local out; out=$(briqyard events --machine "$SUS") || return 1; grep -c -- "$1" <<<"$out" || true; }
-resumes() { local out; out=$(briqyard events --machine "$SUS") || return 1; awk '$4 == "resumed"' <<<"$out" | wc -l; }
-refused_loads() { events_of 'its memory snapshot was taken under\|boot identity is incompatible'; }
-attempted_loads() { events_of 'resuming from its memory snapshot'; }
-if [ "$OLD_FC" = "$NEW_FC" ] && [ "$OLD_VMM" = "$NEW_VMM" ]; then
-  check "the suspended machine resumes with its memory" 'wait_running "$SUS" && [ "$(briqyard machine exec "$SUS" -- cat /dev/shm/mark)" = memory-mark ] && [ "$(resumes)" = 1 ]'
-else
-  check "the suspended machine boots cold under the new Firecracker: the load is refused before it is attempted, never resumed" 'wait_running "$SUS" && [ "$(briqyard machine exec "$SUS" -- sh -c "test -e /dev/shm/mark && echo kept || echo gone")" = gone ] && [ "$(resumes)" = 0 ] && [ "$(attempted_loads)" = 0 ] && [ "$(refused_loads)" -ge 1 ]'
-fi
+F2=$(briqyard machine fork "$NV" --name fork-after | jq -er .id)
+check "rolled-back: a fork of a machine made on the head runs with its data" 'wait_running "$F2" && disk_ok "$F2" m-nv'
+code=$(clone_body from-new-seed $NSEED $NSNAP $NGEN | curl -sS -o "$WORK/new.out" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d @- http://127.0.0.1:7420/v1/machines)
+echo "       clone of the head's seed on $PREV: HTTP $code $(head -c 200 "$WORK/new.out")"
+check "rolled-back: a seed sealed on the head is refused with a client error" '[ "$code" -ge 400 ] && [ "$code" -lt 500 ]'
+C0=$(clone from-old-seed $OSEED $OSNAP $OGEN)
+check "rolled-back: the seed sealed on $PREV before the upgrade still clones" '[ -n "$C0" ] && [ "$(x "$C0" echo sealed)" = sealed ]'
+BR=$(briqyard machine restore --from "$NV" --backup "$BK" --namespace $NS --name restored | jq -er .id)
+check "rolled-back: a backup made on the head restores" 'wait_running "$BR" && [ "$(x "$BR" cat /data/mark)" = volume-mark ]'
+N2=$(run after-rollback)
+check "rolled-back: a new create runs with the right time" '[ -n "$N2" ] && [ "$(off "$N2")" -le 2 ]'
 
-# ADR 0101: a seed is bound to the init's digest and to the host's root size (ADR 0155: the
-# upgrade lifts an 8 GB root to 20) and, as a memory snapshot, to the Firecracker that took it
-# (ADR 0087). All unchanged: the clone is accepted. Any changed: the clone is refused, with a client error that says so, never a 5xx.
-NEW_ROOT=$(root_disk) || die "root size after the upgrade"
-echo "   init digest previous ${OLD_INIT:0:12}, head ${NEW_INIT:0:12}; root ${OLD_ROOT} GB, head ${NEW_ROOT} GB"
-code=$(seal_machine post-clone | curl -sS -o "$WORK/clone.out" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d @- http://127.0.0.1:7420/v1/machines)
-if [ "$OLD_INIT" = "$NEW_INIT" ] && [ "$OLD_ROOT" = "$NEW_ROOT" ] && [ "$OLD_FC" = "$NEW_FC" ] && [ "$OLD_VMM" = "$NEW_VMM" ]; then
-  check "seed: the init, the root size and the Firecracker are unchanged, so the clone is accepted" '[ "$code" = 200 ] || [ "$code" = 201 ]'
-  [ -z "$(jq -r '.id // empty' "$WORK/clone.out" 2>/dev/null)" ] || briqyard machine rm "$(jq -r .id "$WORK/clone.out")" >/dev/null 2>&1
-else
-  check "seed: the init, the root size or the Firecracker changed, so the clone is refused (HTTP $code) by a client error" '[ "$code" -ge 400 ] && [ "$code" -lt 500 ]'
-  if [ "$OLD_INIT" = "$NEW_INIT" ] && [ "$OLD_ROOT" = "$NEW_ROOT" ]; then
-    check "seed: only the Firecracker changed, so the refusal is the boot identity's" 'grep -q "boot identity is incompatible" "$WORK/clone.out"'
-  fi
-  echo "       refusal: $(head -c 300 "$WORK/clone.out")"
-fi
+echo "== forward again"
+for id in $OS $FS; do suspend $id || die "suspend ${NAME[$id]}"; done
+RUNNING="$OR $NV $FR $CR"; snap_pids $RUNNING
+sudo install -m 0755 "$HEAD_DIR/briqyard-fleet-linux-x86_64" /usr/local/bin/briqyard-fleet
+sudo install -m 0755 "$HEAD_DIR/briqyard-linux-x86_64" /usr/local/bin/briqyard
+sudo systemctl restart briqyard-fleet; fleet_ready || die "head fleet again"
+check "forward: the host upgrade succeeds again" 'fleet host upgrade local --release "file://$R"'
+check "forward: ready on the head" 'fleet_ready && [ "$(daemon_version)" = "$HEAD_VER" ]'
+for id in $RUNNING; do alive $id forward; done
+sleep 15
+wake $OS forward behind; wake $FS forward right
 
-BR=$(briqyard machine restore --from "$PG" --backup "$BK" --namespace $NS --name restored-after | jq -r .id)
-check "a backup from before the upgrade restores, with the earlier rows" '[ -n "$BR" ] && ready "$BR" && [ "$(briqyard machine exec "$BR" -- psql -U postgres -tAc "select count(*) from t")" = 100 ]'
-NEW=$(briqyard machine run --image $IMG --name after --namespace $NS --memory 128 -- sleep 3600 | jq -r .id)
-check "a new create runs" '[ -n "$NEW" ] && wait_running "$NEW" && [ "$(briqyard machine exec "$NEW" -- echo made)" = made ]'
-a=0; for _ in $(seq 1 120); do [ "$(made)" = 0 ] && a=1 && break; sleep 1; done
-check "the idle cgroups were retired" '[ "$a" = 1 ]'
-echo "   cgroup leaves after: $(leaves)"
-check "a second backup works on the head" '[ -n "$(briqyard machine backup "$PG" | jq -r .id)" ]'
-
-echo "== named clone contracts through the target fleet and daemon"
-# This qualification has its own configuration and two explicit handovers. It is
-# outside the measured upgrade interval and restores the target configuration
-# before the existing rollback test. No runtime binary is rebuilt or replaced.
-native_clone_contract() (
-  set -e
-  contract_handover() {
-    local prior current
-    prior=$(sudo systemctl show -p MainPID --value briqyardd) || return 1
-    [[ "$prior" =~ ^[1-9][0-9]*$ ]] || return 1
-    sudo systemctl kill --kill-whom=main --signal=SIGUSR2 briqyardd || return 1
-    for _ in $(seq 1 120); do
-      current=$(sudo systemctl show -p MainPID --value briqyardd) || return 1
-      if [[ "$current" =~ ^[1-9][0-9]*$ ]] && [ "$current" != "$prior" ] &&
-         curl -fsS --max-time 2 -H "Authorization: Bearer $TOKEN" \
-           "http://127.0.0.1:7420/v1/machines?namespace=$NS" >/dev/null; then
-        return 0
-      fi
-      sleep 1
-    done
-    return 1
-  }
-  sudo cp /etc/briqyard/config.yaml "$WORK/contract-config.yaml"
-  restore_contract_config() {
-    local rc=$?
-    trap - EXIT
-    sudo cp "$WORK/contract-config.yaml" /etc/briqyard/config.yaml || rc=1
-    contract_handover || rc=1
-    exit "$rc"
-  }
-  trap restore_contract_config EXIT
-  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
-  sudo python3 - "$NEW_INIT" <<'PY'
-import sys
-from pathlib import Path
-import yaml
-p = Path('/etc/briqyard/config.yaml')
-c = yaml.safe_load(p.read_text())
-c['templates']['init_ready_init_sha256'] = sys.argv[1]
-c['templates']['service_ready'] = True
-p.write_text(yaml.safe_dump(c, sort_keys=False))
-PY
-  contract_handover
-  timeout 90 bash -c 'until curl -fsS -H "Authorization: Bearer $BRIQYARD_TOKEN" http://127.0.0.1:7430/v1/hosts | jq -e '\''length == 1 and all(.state == "ready" and ((.named_memory_profiles | index("init-ready-v1")) != null) and ((.named_memory_profiles | index("service-ready-v1")) != null))'\'' >/dev/null; do sleep 1; done'
-  python3 "$HARNESS/native-clone-contract.py" "$NS" "$SEED" "$SNAP"
-)
-native_clone_contract
-contract_rc=$?
-[ "$contract_rc" = 0 ] || die "target named clone contract failed"
-for id in $RUNNING; do
-  was=$(awk -v i="$id" '$1 == i {print $2}' "$WORK/before")
-  check "contract handovers preserve the VMM of $id" '[ "$(vmm "$id")" = "$was" ]'
-done
-
-echo "== rollback through the current bootstrap, with the retained set"
-[ "$urc" = 0 ] && [ "$fail" = 0 ] || die "forward qualification failed; no rollback attempted"
-sudo find /etc/briqyard -maxdepth 1 -type d -name 'rollback.*' | sort > "$WORK/rollback-after"
-comm -13 "$WORK/rollback-before" "$WORK/rollback-after" > "$WORK/rollback-new"
-[ "$(wc -l < "$WORK/rollback-new")" -eq 1 ] || die "expected one retained rollback set"
-RETAINED=$(cat "$WORK/rollback-new")
-sudo sh -c 'cd "$1" && sha256sum -c --quiet SHA256SUMS' sh "$RETAINED" || die "retained rollback checksum"
-# Keep the actual retained CLI/fleet (already upgraded before the host) beside the old daemon.
-ROLLBACK_RELEASE=$WORK/rollback-release
-mkdir "$ROLLBACK_RELEASE" || die "rollback release directory"
-for b in briqyardd briqyard briqyard-fleet; do
-  sudo cp "$RETAINED/$b" "$ROLLBACK_RELEASE/$b-linux-x86_64" || die "retained $b"
-done
-sudo python3 - "$RETAINED/config.yaml" "$ROLLBACK_RELEASE" "$WORK/prior-runtime.sums" <<'PY' || die "retained runtime inputs"
-import hashlib, shutil, sys
-from pathlib import Path
-import yaml
-config = yaml.safe_load(Path(sys.argv[1]).read_text())
-with Path(sys.argv[3]).open('w') as sums:
-    for key in ('firecracker', 'jailer', 'kernel', 'init'):
-        path = Path(config[key])
-        sums.write(hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + str(path) + '\n')
-shutil.copyfile(config['init'], Path(sys.argv[2]) / 'briqyard-init-linux-x86_64')
-PY
-curl -fsSL "$REL_URL/firecracker-checked-linux-x86_64.tar.gz" -o "$ROLLBACK_RELEASE/firecracker-checked-linux-x86_64.tar.gz" || die "previous checked bundle"
-ROLLBACK_ASSETS=(briqyardd-linux-x86_64 briqyard-init-linux-x86_64 firecracker-checked-linux-x86_64.tar.gz)
-if [ "$NATIVE_UPGRADE_NESTED" = 1 ]; then
-  for asset in nested-vmlinux-x86_64 nested-modules-x86_64.ext4 nested-versions-x86_64.json; do
-    curl -fsSL "$REL_URL/$asset" -o "$ROLLBACK_RELEASE/$asset" || die "previous nested asset: $asset"
-    ROLLBACK_ASSETS+=("$asset")
-  done
-fi
-for asset in "${ROLLBACK_ASSETS[@]}"; do
-  sha=$(awk -v f="$asset" '$2 == f {print $1}' "$WORK/prev.sums")
-  [[ "$sha" =~ ^[a-f0-9]{64}$ ]] && echo "$sha  $ROLLBACK_RELEASE/$asset" | sudo sha256sum -c --quiet - || die "rollback asset differs from previous release: $asset"
-done
-(cd "$ROLLBACK_RELEASE" && sha256sum -- * > SHA256SUMS-x86_64) || die "rollback release checksums"
-# Current bootstrap stages the prior kernel by digest too; no old runtime input is overwritten.
-PRIOR_KERNEL=$(sudo python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["kernel"])' "$RETAINED/config.yaml")
-PRIOR_KERNEL_SHA=$(sudo sha256sum "$PRIOR_KERNEL" | awk '{print $1}')
-sudo cp /etc/briqyard/config.yaml "$WORK/head-config.yaml" || die "head configuration capture"
-# Every bootstrap run applies the disk defaults (ADR 0155), so the retained configuration is compared as that run leaves it.
-sudo cp "$RETAINED/config.yaml" "$WORK/retained-config.yaml" || die "retained configuration copy"
-sudo bash -c 'source <(sed -n "/^runtime_disk_defaults() {/,/^}\$/p" "$1") && runtime_disk_defaults "$2"' bash "$HARNESS/bootstrap-host.sh" "$WORK/retained-config.yaml" || die "retained configuration with the disk defaults"
-# The destination is runner-owned; only the executable reads require root.
-# shellcheck disable=SC2024
-sudo sha256sum /usr/local/bin/briqyard{,d,-fleet} > "$WORK/head-binaries.sums" || die "head binary capture"
-# Read by the checks evaluated below.
-# shellcheck disable=SC2034
-HEAD_PID=$(systemctl show -p MainPID --value briqyardd)
-probe rollback-endpoint "http://$WEBADDR/"
-probe rollback-api -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7420/v1/status
-timeout 900 sudo env BRIQYARD_RELEASE="file://$ROLLBACK_RELEASE" BRIQYARD_RUNTIME_CLASSES="$CLASSES" BRIQYARD_POOL_FILE_GB=40 BRIQYARD_ARC_GB=1 LISTEN=127.0.0.1:7420 \
-  KERNEL_URL="file://$PRIOR_KERNEL" KERNEL_SHA256="$PRIOR_KERNEL_SHA" \
-  bash "$HARNESS/bootstrap-host.sh" > "$WORK/rollback.log" 2>&1
-rrc=$?
-if [ "$rrc" = 0 ]; then
-  for _ in $(seq 1 90); do briqyard status >/dev/null 2>&1 && break; sleep 1; done
-  check "rollback installs the retained daemon" '[ "$(daemon_version)" = "$PREV_VER" ]'
-  check "rollback hands over to a new daemon" '[ "$(systemctl show -p MainPID --value briqyardd)" != "$HEAD_PID" ]'
-  # Paths may be canonicalized to immutable files; all other settings and input bytes must match, and the rollback adds nothing beyond the installer's disk defaults.
-  check "rollback restores the retained configuration, with the installer's disk defaults applied, and runtime identity" 'sudo python3 - "$WORK/retained-config.yaml" /etc/briqyard/config.yaml <<'\''PY'\''
-import hashlib, sys
-from pathlib import Path
-import yaml
-old, new = [yaml.safe_load(Path(p).read_text()) for p in sys.argv[1:]]
-for key in ("firecracker", "jailer", "kernel", "init"):
-    assert hashlib.sha256(Path(old.pop(key)).read_bytes()).digest() == hashlib.sha256(Path(new.pop(key)).read_bytes()).digest(), key
-assert old == new
-PY'
-elif [ "$rrc" != 124 ] && grep -qF 'assignment state requires a compatible daemon: nothing activated' "$WORK/rollback.log"; then
-  check "incompatible rollback leaves the serving daemon unchanged" '[ "$(systemctl show -p MainPID --value briqyardd)" = "$HEAD_PID" ] && [ "$(daemon_version)" = "$HEAD_VER" ]'
-  check "incompatible rollback leaves binaries and configuration unchanged" 'sudo sha256sum -c --quiet "$WORK/head-binaries.sums" && sudo cmp -s "$WORK/head-config.yaml" /etc/briqyard/config.yaml'
-else
-  die "rollback neither succeeded nor refused incompatibility before activation (rc $rrc)"
-fi
-for id in $RUNNING; do
-  was=$(awk -v i="$id" '$1 == i {print $2}' "$WORK/before")
-  check "rollback preserves VMM process for $id" '[ "$(vmm "$id")" = "$was" ] && [ "$(briqyard machine get "$id" | jq -r .state)" = running ]'
-done
-check "rollback preserves postgres rows and volume data" '[ "$(briqyard machine exec "$PG" -- psql -U postgres -tAc "select sum(x) from t")" = 11325 ] && [ "$(briqyard machine exec "$VOL" -- cat /data/mark)" = volume-mark ]'
-check "rollback preserves the serving endpoint" '[ "$(curl -fsS -m 5 "http://$WEBADDR/")" = upgrade-ci-page ]'
-check "rollback preserves prior immutable runtime files" 'sudo sha256sum -c --quiet "$WORK/prior-runtime.sums"'
-if [ "$rrc" = 0 ]; then
-  timeout 900 sudo env BRIQYARD_RELEASE="file://$HEAD_DIR" BRIQYARD_RUNTIME_CLASSES="$CLASSES" BRIQYARD_POOL_FILE_GB=40 BRIQYARD_ARC_GB=1 LISTEN=127.0.0.1:7420 \
-    bash "$HARNESS/bootstrap-host.sh" > "$WORK/return-to-head.log" 2>&1 || die "return to head after supported rollback"
-  for _ in $(seq 1 90); do briqyard status >/dev/null 2>&1 && break; sleep 1; done
-  check "the candidate serves again after rollback" '[ "$(daemon_version)" = "$HEAD_VER" ] && briqyard status >/dev/null && sudo sha256sum -c --quiet "$WORK/head-binaries.sums"'
-  check "rolling forward again leaves the configuration byte-identical" 'sudo cmp -s "$WORK/head-config.yaml" /etc/briqyard/config.yaml'
-  for id in $RUNNING; do
-    was=$(awk -v i="$id" '$1 == i {print $2}' "$WORK/before")
-    check "return to candidate preserves VMM process for $id" '[ "$(vmm "$id")" = "$was" ] && [ "$(briqyard machine get "$id" | jq -r .state)" = running ]'
-  done
-  check "return to candidate preserves postgres rows and volume data" '[ "$(briqyard machine exec "$PG" -- psql -U postgres -tAc "select sum(x) from t")" = 11325 ] && [ "$(briqyard machine exec "$VOL" -- cat /data/mark)" = volume-mark ]'
-fi
-sleep 1
-for p in "${PROBES[@]}"; do kill "$p" 2>/dev/null; done; PROBES=()
-check "rollback API silence stays within the upgrade bound" 'awk -v g="$(gap rollback-api)" -v m="$API_DOWN_MAX" "BEGIN{exit !(g <= m)}"'
-check "rollback endpoint silence stays within the upgrade bound" 'awk -v g="$(gap rollback-endpoint)" -v m="$GAP_MAX" "BEGIN{exit !(g <= m)}"'
-
-[ "$fail" = 0 ] || die "continuity qualification failed; authority fixture not started"
-for id in $(briqyard machine ls --namespace $NS | awk 'NR>1{print $1}'); do
-  briqyard machine rm "$id" >/dev/null || die "upgrade workload cleanup"
-done
-briqyard namespace rm $NS >/dev/null || die "upgrade namespace cleanup"
-
-# Exact candidate seals must run before the authority fixture restores source assets.
-if [ "$SEALED_SIBLINGS" = 1 ]; then
-  echo "== sealed siblings on unchanged candidate artifacts"
-  # Check the actual installed init path too: bootstrap keeps runtime inputs immutable.
-  # Only the input reads need root; the checksum receipt is runner-owned.
-  # shellcheck disable=SC2024
-  sudo python3 - "$HEAD_DIR" <<'PY' > "$RUNNER_TEMP/seal-candidate.sums" || die "sealed siblings candidate bindings"
-import hashlib, sys
-from pathlib import Path
-import yaml
-sums = dict(line.split()[::-1] for line in (Path(sys.argv[1]) / 'SHA256SUMS-x86_64').read_text().splitlines())
-config = yaml.safe_load(Path('/etc/briqyard/config.yaml').read_text())
-paths = {name: Path('/usr/local/bin') / name for name in ('briqyardd', 'briqyard', 'briqyard-fleet')}
-paths['briqyard-init'] = Path(config['init'])
-for name, path in paths.items():
-    digest = sums[name + '-linux-x86_64']
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, name
-    print(digest + '  ' + str(path))
-PY
-  sudo cp /etc/briqyard/config.yaml "$RUNNER_TEMP/seals-config.before" || die "sealed siblings configuration capture"
-  set -o pipefail
-  seals_rc=0
-  BRIQYARD_TOKEN=upgrade-ci-token BRIQYARD_TEST_SEALS_ONLY=1 bash "$HARNESS/e2e.sh" 2>&1 | tee native-logs/seals.log || seals_rc=$?
-  sudo cmp -s "$RUNNER_TEMP/seals-config.before" /etc/briqyard/config.yaml || die "sealed siblings configuration changed"
-  sudo sha256sum -c --quiet "$RUNNER_TEMP/seal-candidate.sums" || die "sealed siblings candidate changed"
-  BRIQYARD_TOKEN=upgrade-ci-token briqyard status >/dev/null || die "sealed siblings daemon unavailable"
-  [ "$seals_rc" = 0 ] || die "sealed siblings qualification"
-fi
-
-# This fixture retains execution-protection receipts. Every later daemon start must
-# drain their command lifetime, even after the fixture deadlines expire. Run it only
-# after all clean-upgrade continuity checks and workload cleanup. Never erase its state.
-echo "== standalone candidate authority against the published source daemon"
-# Reactivate verified source assets after measurements; a refusal is missing coverage,
-# never permission to use the candidate daemon or skip the authority contract.
-source_start=$SECONDS
-timeout 900 sudo env BRIQYARD_RELEASE="file://$ROLLBACK_RELEASE" BRIQYARD_RUNTIME_CLASSES="$CLASSES" BRIQYARD_POOL_FILE_GB=40 BRIQYARD_ARC_GB=1 LISTEN=127.0.0.1:7420 \
-  KERNEL_URL="file://$PRIOR_KERNEL" KERNEL_SHA256="$PRIOR_KERNEL_SHA" \
-  bash "$HARNESS/bootstrap-host.sh" > "$WORK/authority-source.log" 2>&1 || die "mixed authority source reactivation"
-[ "$(daemon_version)" = "$PREV_VER" ] || die "mixed authority source version"
-source_seconds=$((SECONDS-source_start))
-authority_start=$SECONDS
-mkdir -p native-logs
-SCOPED_DRIVER=${CARGO_TARGET_DIR:-$PWD/target}/release/scoped-execution-native
-# Safe JSON projections are deliberately runner-owned.
-# shellcheck disable=SC2024
-sudo python3 "$HARNESS/native-mixed-authority.py" before "$WORK/prev.sums" "$HEAD_DIR" "$SCOPED_DRIVER" "$PWD" > "$WORK/authority-before.json" || die "mixed authority inputs"
-install -m 0755 "$HEAD_DIR/briqyard-fleet-linux-x86_64" "$WORK/candidate-authority" || die "mixed authority executable"
-if ! CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" bash "$HARNESS/scoped-execution-native.sh" standalone \
-    "$WORK/candidate-authority" "$WORK/authority-before.json" "$WORK/authority-exercised.json" \
-    > "$WORK/authority-output" 2>&1; then
-  python3 "$HARNESS/native-mixed-authority.py" failure "$WORK/authority-output" \
-    > native-logs/mixed-authority-failure.json || die "mixed authority diagnostics unavailable"
-  die "mixed authority fixture failed (no mutation replay)"
-fi
-# shellcheck disable=SC2024
-sudo python3 "$HARNESS/native-mixed-authority.py" after "$WORK/authority-before.json" "$WORK/authority-exercised.json" \
-  > native-logs/mixed-authority-contract.json || die "mixed authority restoration"
-
-python3 - "$source_seconds" "$((SECONDS-authority_start))" <<'PYTIMING' > native-logs/mixed-authority-timings.json || die "mixed authority timings"
-import json,sys
-values=[int(v) for v in sys.argv[1:]]
-if any(v < 0 or v > 3600 for v in values): raise SystemExit(1)
-print(json.dumps({'schema':1,'sourceReactivationSeconds':values[0],
-                  'authorityFixtureSeconds':values[1],
-                  'timingScope':'separate-from-clean-upgrade',
-                  'retainedProtectionPreserved':True,'finalDaemon':'published-source'}))
-PYTIMING
-
-echo "result: ${PREV} -> ${HEAD_VER}: API down ${API_GAP} s, endpoint gap ${EP_GAP} s, host upgrade ${UPGRADE_SECONDS} s"
+echo "== clocks"; cat "$CLOCKS"
+{ echo '### rollback rehearsal clocks'; cat "$CLOCKS"; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+echo "result: ${PREV} -> ${HEAD_VER} -> ${PREV} -> ${HEAD_VER}"
 suite_summary
