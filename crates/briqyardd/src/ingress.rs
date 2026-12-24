@@ -242,7 +242,7 @@ impl Ingress {
                 self.hosts
                     .lock()
                     .unwrap()
-                    .insert(ep.host.to_lowercase(), ep);
+                    .insert(http_route_key(&ep.host), ep);
                 Ok(())
             }
             "tcp" => {
@@ -549,8 +549,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
     }
 }
 
+pub(crate) fn http_route_key(host: &str) -> String {
+    host.to_lowercase()
+}
+
 fn remove_http_route(hosts: &mut HashMap<String, EndpointRec>, ep: &EndpointRec) {
-    let route = ep.host.to_lowercase();
+    let route = http_route_key(&ep.host);
     if hosts.get(&route) == Some(ep) {
         hosts.remove(&route);
     }

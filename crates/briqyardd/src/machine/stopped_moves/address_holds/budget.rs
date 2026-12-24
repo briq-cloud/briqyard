@@ -35,7 +35,7 @@ impl MoveReaders {
                         tcp.insert(row.host_port?);
                     }
                     "http" if row.host_port.is_none() => {
-                        let label = row.host.to_ascii_lowercase();
+                        let label = crate::ingress::http_route_key(&row.host);
                         if label.len() > 253 || !label.split('.').all(api::valid_name) {
                             return None;
                         }

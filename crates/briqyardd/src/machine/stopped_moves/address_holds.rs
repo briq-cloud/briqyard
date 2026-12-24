@@ -287,7 +287,7 @@ impl AddressHolds {
     }
 
     pub(super) fn has_http_label(&self, host: &str) -> bool {
-        self.http.contains(&host.to_ascii_lowercase())
+        self.http.contains(&crate::ingress::http_route_key(host))
     }
 
     pub(super) fn subnet_indices(&self) -> impl Iterator<Item = u32> + '_ {

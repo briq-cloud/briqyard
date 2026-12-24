@@ -2,10 +2,14 @@ use super::*;
 use crate::machine::tests::{harness_config, Harness};
 use briqyard_api::move_reader::Format;
 
-async fn source_with_raw_http_hold(phase: HostPhase) -> (Harness, EndpointRec) {
+async fn source_with_raw_http_hold(
+    phase: HostPhase,
+    domain: &str,
+    old_host: &str,
+) -> (Harness, EndpointRec) {
     let h = harness_config(|cfg| {
         cfg.ingress.http = "127.0.0.1:8080".into();
-        cfg.ingress.domain = "example.test".into();
+        cfg.ingress.domain = domain.into();
     })
     .await;
     h.ready().await;
@@ -16,7 +20,7 @@ async fn source_with_raw_http_hold(phase: HostPhase) -> (Harness, EndpointRec) {
         port: 80,
         protocol: "http".into(),
         host_port: None,
-        host: "web.Example.TEST".into(),
+        host: old_host.into(),
         created_at: Utc::now(),
     };
     let source = HostMove {
@@ -46,7 +50,7 @@ async fn source_with_raw_http_hold(phase: HostPhase) -> (Harness, EndpointRec) {
 #[tokio::test]
 async fn raw_source_hostname_cannot_be_allocated_in_a_different_case() {
     for phase in [HostPhase::SourceFenced, HostPhase::SourceRetired] {
-        let (h, old) = source_with_raw_http_hold(phase).await;
+        let (h, old) = source_with_raw_http_hold(phase, "example.test", "web.Example.TEST").await;
         let observer = h.m.create_made(h.request("observer")).await.unwrap();
         assert!(h.m.endpoint(&old.id).is_none());
         let endpoint = |label: &str| api::CreateEndpointRequest {
@@ -71,7 +75,9 @@ async fn raw_source_hostname_cannot_be_allocated_in_a_different_case() {
 
 #[tokio::test]
 async fn reader_refuses_an_existing_ordinary_hostname_alias_of_a_raw_source_hold() {
-    let (h, old) = source_with_raw_http_hold(HostPhase::SourceRetired).await;
+    let (h, old) =
+        source_with_raw_http_hold(HostPhase::SourceRetired, "example.test", "web.Example.TEST")
+            .await;
     let replacement = EndpointRec {
         id: "ep_replacement".into(),
         machine_id: "m_replacement".into(),
@@ -84,4 +90,56 @@ async fn reader_refuses_an_existing_ordinary_hostname_alias_of_a_raw_source_hold
         .put_durable("endpoints", &replacement.id, &replacement)
         .unwrap();
     assert!(h.m.load_records(true).is_err());
+}
+
+#[tokio::test]
+async fn unicode_domain_alias_cannot_claim_a_raw_or_manifest_route() {
+    for manifest in [false, true] {
+        let (h, old) =
+            source_with_raw_http_hold(HostPhase::SourceRetired, "K.test", "web.k.test").await;
+        let store = &h.m.inner.store;
+        if manifest {
+            let source = store
+                .get::<HostMove>(RECORDS, &old.machine_id)
+                .unwrap()
+                .unwrap();
+            store.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, &old.machine_id, &serde_json::json!({
+                "format": "v1",
+                "identity": source.identity,
+                "daemon": source.daemon,
+                "disposition": "published",
+                "subnet": {"index": 0, "cidr": h.m.inner.range.subnet(0).unwrap().cidr(), "created_at": old.created_at},
+                "endpoints": [{"id": old.id, "created_at": old.created_at, "guest_port": old.port, "delivery": {"http": old.host}}]
+            })).unwrap();
+            store.delete_durable("endpoints", &old.id).unwrap();
+            h.m.load_records(true).unwrap();
+        }
+        let observer = h.m.create_made(h.request("observer")).await.unwrap();
+        let reuse = h.m.create_endpoint(
+            &observer.id,
+            api::CreateEndpointRequest {
+                port: 80,
+                protocol: "http".into(),
+                host: "web".into(),
+            },
+        );
+        assert!(
+            matches!(
+                &reuse,
+                Err(MError::Invalid(reason)) if reason == "host web.K.test is taken"
+            ),
+            "manifest={manifest}: {reuse:?}"
+        );
+        let stale_ordinary = EndpointRec {
+            id: "ep_aliased".into(),
+            machine_id: observer.id,
+            namespace: observer.namespace,
+            host: "web.K.test".into(),
+            ..old
+        };
+        store
+            .put_durable("endpoints", &stale_ordinary.id, &stale_ordinary)
+            .unwrap();
+        assert!(h.m.load_records(true).is_err(), "manifest={manifest}");
+    }
 }

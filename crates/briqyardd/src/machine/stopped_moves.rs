@@ -138,7 +138,7 @@ impl MoveReaders {
                         .get(&e.machine_id)
                         .is_some_and(|record| self.source_without_address_manifest(record))
             })
-            .map(|e| e.host.to_ascii_lowercase())
+            .map(|e| crate::ingress::http_route_key(&e.host))
             .collect();
         for e in endpoints {
             self.address_holds.check_endpoint(e)?;
@@ -155,7 +155,7 @@ impl MoveReaders {
                 anyhow::ensure!(
                     e.protocol != "http"
                         || raw_source_http.is_empty()
-                        || !raw_source_http.contains(&e.host.to_ascii_lowercase()),
+                        || !raw_source_http.contains(&crate::ingress::http_route_key(&e.host)),
                     "endpoint shares a raw stopped-move HTTP reservation"
                 );
                 anyhow::ensure!(
