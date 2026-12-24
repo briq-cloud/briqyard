@@ -1,4 +1,4 @@
-# ADR 0187: Bound memory I/O when suspending a restored guest
+# ADR 0188: Bound memory I/O when suspending a restored guest
 
 Date: 2026-12-24 · Status: draft; prototype off by default
 
