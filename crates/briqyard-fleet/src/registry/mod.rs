@@ -603,7 +603,11 @@ pub struct Registry {
     /// them; none starts here.
     #[serde(default, skip_serializing_if = "FencedMoves::is_empty")]
     pub fenced_moves: FencedMoves,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::move_floor::deserialize_decisions"
+    )]
     pub stopped_move_decisions: BTreeMap<String, crate::move_floor::NormalDecision>,
     /// Fields this fleet does not know, written back as they were.
     #[serde(flatten)]

@@ -15,11 +15,12 @@ fn staged(abort: bool, terminal: bool) -> Registry {
     let mut identity = r.fenced_moves.iter().next().unwrap().identity.clone();
     identity.endpoints.push("ep_move".into());
     r.fenced_moves.get_mut("m_1").unwrap().identity = identity.clone();
-    for id in ["h_a", "h_b"] {
+    for (id, daemon) in [("h_a", "d_a"), ("h_b", "d_b")] {
         r.hosts.insert(
             id.into(),
             HostRec {
                 id: id.into(),
+                tls_fingerprint: pin(daemon),
                 ..Default::default()
             },
         );
@@ -27,7 +28,7 @@ fn staged(abort: bool, terminal: bool) -> Registry {
     r.machines.insert("m_control".into(), "h_a".into());
     let make = |daemon: &str, phase: &str| {
         json!({
-            "predecessor": {"tls_fingerprint": briqyard_api::tls::fingerprint(daemon.as_bytes())},
+            "predecessor": {"tls_fingerprint": pin(daemon)},
             "host": {"format": "v1", "identity": identity, "daemon": daemon, "phase": phase}
         })
     };
@@ -37,6 +38,10 @@ fn staged(abort: bool, terminal: bool) -> Registry {
     .unwrap();
     r.stopped_move_decisions.insert("m_1".into(), decision);
     r
+}
+
+fn pin(peer: &str) -> String {
+    briqyard_api::tls::fingerprint(peer.as_bytes())
 }
 
 async fn install_decision(store: &ObjectStore, reg: &Registry) -> Vec<u8> {
@@ -190,6 +195,158 @@ async fn normal_decision_refuses_an_archive_with_changed_predecessor_evidence() 
 }
 
 #[tokio::test]
+async fn normal_decision_refuses_initial_settlement_for_a_replacement_member() {
+    for (abort, owner) in [(false, "h_b"), (true, "h_a")] {
+        let (_root, store) = fixture();
+        let mut r = staged(abort, true);
+        seed_intent(&store, &r).await;
+        r.hosts.get_mut(owner).unwrap().tls_fingerprint =
+            briqyard_api::tls::fingerprint(b"changed registration");
+        let writes = std::cell::Cell::new(0);
+        assert!(verify_startup(Some(EPOCH), Some(&store), &mut r, |_| {
+            writes.set(writes.get() + 1);
+            Ok(())
+        })
+        .await
+        .is_err());
+        assert_eq!(writes.get(), 0);
+        assert_pending(&r);
+        assert!(store
+            .get_bytes_if_present(DECISION)
+            .await
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_member_and_stage_cannot_change_an_anchored_intent() {
+    let (_root, store) = fixture();
+    let original = staged(false, true);
+    seed_intent(&store, &original).await;
+    let mut bytes = serde_json::to_value(original).unwrap();
+    let new_pin = pin("replacement");
+    bytes["hosts"]["h_b"]["tls_fingerprint"] = json!(new_pin);
+    let target = &mut bytes["stopped_move_decisions"]["m_1"]["target"];
+    target["predecessor"]["tls_fingerprint"] = json!(new_pin);
+    target["host"]["daemon"] = json!("replacement");
+    let mut replaced = serde_json::from_value(bytes).unwrap();
+    assert!(
+        verify_startup(Some(EPOCH), Some(&store), &mut replaced, |_| {
+            panic!("never persist a stage that differs from the intent")
+        })
+        .await
+        .is_err()
+    );
+    assert_pending(&replaced);
+    assert!(store
+        .get_bytes_if_present(DECISION)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn raw_registry_rejects_duplicate_stages_before_creating_a_decision() {
+    let (root, store) = fixture();
+    let original = staged(false, true);
+    seed_intent(&store, &original).await;
+    let mut raw = serde_json::to_value(original).unwrap();
+    let stage = raw
+        .as_object_mut()
+        .unwrap()
+        .remove("stopped_move_decisions")
+        .unwrap()["m_1"]
+        .clone();
+    let mut conflict = stage.clone();
+    conflict["target"]["host"]["daemon"] = json!("d_conflict");
+    let raw = serde_json::to_string(raw.as_object().unwrap()).unwrap();
+    let duplicate = format!(
+        "{},\"stopped_move_decisions\":{{\"m_1\":{stage},\"m_1\":{conflict}}}}}",
+        raw.strip_suffix('}').unwrap()
+    );
+    let path = root.path().join("registry.json");
+    std::fs::write(&path, duplicate).unwrap();
+    let loaded = Registry::load(&path);
+    assert!(loaded.is_err());
+    assert!(store
+        .get_bytes_if_present(DECISION)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn anchored_normal_decision_never_routes_to_a_replacement_owner() {
+    for terminal in [false, true] {
+        let (_root, store) = fixture();
+        let mut r = staged(false, terminal);
+        seed_intent(&store, &r).await;
+        let anchor = install_decision(&store, &r).await;
+        r.hosts.get_mut("h_b").unwrap().tls_fingerprint = pin("replacement");
+        let result = verify_startup(Some(EPOCH), Some(&store), &mut r, |_| {
+            panic!("a changed participant cannot trigger normalization")
+        })
+        .await;
+        assert_eq!(result.is_ok(), terminal);
+        assert_pending(&r);
+        assert_eq!(
+            store.get_small_bytes(DECISION, BYTES).await.unwrap(),
+            anchor
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_exact_loss_anchor_cannot_substitute_a_normal_decisions_predecessor() {
+    for (lost_pin, survivor_pin, survivor_daemon) in [
+        (pin("unrelated registration"), pin("d_b"), "d_b"),
+        (pin("d_a"), pin("unrelated registration"), "d_b"),
+        (pin("d_a"), pin("d_b"), "d_other"),
+    ] {
+        let (_root, store) = fixture();
+        let mut r = staged(false, true);
+        seed_intent(&store, &r).await;
+        let normal = install_decision(&store, &r).await;
+        let identity = r.fenced_moves.iter().next().unwrap().identity.clone();
+        r.hosts.get_mut("h_a").unwrap().tls_fingerprint = lost_pin.clone();
+        let loss: LossIntent = serde_json::from_value(json!({
+            "claim": {
+                "acknowledge_permanent_loss": true,
+                "expected_predecessor": {"tls_fingerprint": lost_pin},
+                "operations": [identity]
+            },
+            "survivors": {
+                "h_b": {
+                    "url": "https://survivor.invalid",
+                    "daemon": survivor_daemon,
+                    "predecessor": {"tls_fingerprint": survivor_pin}
+                }
+            },
+            "retirement_id": "1234567890abcdef1234567890abcdef"
+        }))
+        .unwrap();
+        for fact in [LossFact::Claim, LossFact::Survivors] {
+            anchor_loss(EPOCH, &store, "h_a", fact, &loss, true)
+                .await
+                .unwrap();
+        }
+        r.peer_losses.insert("h_a".into(), loss);
+        let refused = verify_startup(Some(EPOCH), Some(&store), &mut r, |_| {
+            panic!("never rewrite a normal decision across a conflicting loss")
+        })
+        .await
+        .unwrap_err();
+        assert!(refused.to_string().contains("participant registrations"));
+        assert_pending(&r);
+        assert_eq!(
+            store.get_small_bytes(DECISION, BYTES).await.unwrap(),
+            normal
+        );
+    }
+}
+
+#[tokio::test]
 async fn missing_decision_write_failure_leaves_both_terminal_routes_fenced() {
     for abort in [false, true] {
         let (root, store) = fixture();
@@ -211,31 +368,51 @@ async fn missing_decision_write_failure_leaves_both_terminal_routes_fenced() {
 
 #[tokio::test]
 async fn normal_decision_keeps_a_later_participant_loss_fenced_until_sealed() {
-    for (lost, survivor, survivor_phase, derived) in [
-        ("h_a", "d_b", "target_published", FleetPhase::Published),
-        ("h_b", "d_a", "source_fenced", FleetPhase::Lost),
+    for (lost, lost_daemon, survivor, survivor_daemon, survivor_phase, derived) in [
+        (
+            "h_a",
+            "d_a",
+            "h_b",
+            "d_b",
+            "target_published",
+            FleetPhase::Published,
+        ),
+        (
+            "h_b",
+            "d_b",
+            "h_a",
+            "d_a",
+            "source_fenced",
+            FleetPhase::Lost,
+        ),
     ] {
         let (_root, store) = fixture();
         let mut r = staged(false, true);
         let identity = r.fenced_moves.iter().next().unwrap().identity.clone();
-        let pin = briqyard_api::tls::fingerprint(lost.as_bytes());
-        r.hosts.get_mut(lost).unwrap().tls_fingerprint = pin.clone();
+        let lost_pin = pin(lost_daemon);
         seed_intent(&store, &r).await;
         let bytes = install_decision(&store, &r).await;
         let retirement = "1234567890abcdef1234567890abcdef";
         let mut loss: LossIntent = serde_json::from_value(json!({
             "claim": {
                 "acknowledge_permanent_loss": true,
-                "expected_predecessor": {"tls_fingerprint": pin},
+                "expected_predecessor": {"tls_fingerprint": lost_pin},
                 "operations": [identity],
             },
             "retirement_id": retirement,
+            "survivors": {
+                (survivor): {
+                    "url": "https://survivor.invalid",
+                    "daemon": survivor_daemon,
+                    "predecessor": {"tls_fingerprint": pin(survivor_daemon)}
+                }
+            },
             "outcomes": [{
-                "survivor": {"format": "v1", "identity": identity, "daemon": survivor, "phase": survivor_phase},
+                "survivor": {"format": "v1", "identity": identity, "daemon": survivor_daemon, "phase": survivor_phase},
                 "fleet": {"format": "v1", "identity": identity, "phase": derived},
             }],
         })).unwrap();
-        for fact in [LossFact::Claim, LossFact::Decision] {
+        for fact in [LossFact::Claim, LossFact::Survivors, LossFact::Decision] {
             anchor_loss(EPOCH, &store, lost, fact, &loss, true)
                 .await
                 .unwrap();
@@ -248,7 +425,7 @@ async fn normal_decision_keeps_a_later_participant_loss_fenced_until_sealed() {
         r.hosts.remove(lost);
         r.retirements.insert(
             lost.into(),
-            crate::retirement::tombstone(Some(pin), None, 1, retirement.into()),
+            crate::retirement::tombstone(Some(lost_pin), None, 1, retirement.into()),
         );
         r.fenced_moves.get_mut("m_1").unwrap().phase = derived;
         loss.finalized = true;

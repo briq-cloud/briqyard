@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::Acquire;
 
-mod survivors;
+pub(crate) mod survivors;
 
 fn guard_unrelated_work(
     reg: &Registry,
@@ -495,6 +495,22 @@ pub(super) async fn declare(
             ));
         }
         guard_unrelated_work(&reg, &id, &claim.operations)?;
+        if claim.operations.iter().any(|operation| {
+            reg.stopped_move_decisions
+                .get(&operation.machine)
+                .is_some_and(|normal| {
+                    let survivor = survivors::surviving_host(operation, &id);
+                    observed.get(survivor).is_none_or(|peer| {
+                        !normal.matches_loss(&id, &claim.expected_predecessor, &peer.binding)
+                    })
+                })
+        }) {
+            return Err(refusal(
+                StatusCode::CONFLICT,
+                "move_predecessor_changed",
+                "loss participants differ from the normal stopped-move decision",
+            ));
+        }
         if reg.peer_losses.iter().any(|(other_host, other)| {
             other_host != &id
                 && other.claim.operations.iter().any(|op| {

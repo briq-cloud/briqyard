@@ -159,19 +159,27 @@ impl Registry {
         let mut owner: Option<(&'a str, &'a FleetMove)> = None;
         let mut unresolved = None;
         for m in moves {
+            let normal = self.stopped_move_decisions.get(&m.identity.machine);
             if self.peer_loss_pending(&m.identity.source)
                 || self.peer_loss_pending(&m.identity.target)
-                || self
-                    .stopped_move_decisions
-                    .get(&m.identity.machine)
-                    .is_some_and(|decision| !decision.verified())
+                || normal.is_some_and(|decision| !decision.verified())
             {
                 return Fence::Unavailable(m);
             }
             if m.phase == FleetPhase::Lost {
                 return Fence::Lost(m);
             }
-            match (m.phase.owner(&m.identity), owner) {
+            let current = m.phase.owner(&m.identity);
+            if let (Some(host), Some(decision)) = (current, normal) {
+                if self
+                    .hosts
+                    .get(host)
+                    .is_none_or(|member| member.id != host || !decision.matches_member(member))
+                {
+                    return Fence::Unavailable(m);
+                }
+            }
+            match (current, owner) {
                 (Some(host), Some((previous, _))) if previous == host => {}
                 (Some(host), None) => owner = Some((host, m)),
                 _ => {

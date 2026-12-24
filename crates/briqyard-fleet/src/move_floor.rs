@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::Path;
 
 mod normal;
-pub(crate) use normal::NormalDecision;
+pub(crate) use normal::{deserialize_decisions, NormalDecision};
 
 const BYTES: usize = 4096;
 const LOCAL_FLOOR: &str = "required-stopped-move-epoch";
@@ -128,6 +128,8 @@ struct Anchor {
     operation: String,
     identity_digest: String,
     fact: Fact,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision_digest: Option<String>,
 }
@@ -423,8 +425,12 @@ async fn verify_epoch(
         let outcome = Fact::outcome(entry.phase);
         let normal = registry.stopped_move_decisions.get(&entry.identity.machine);
         let matches = match (anchor.fact, normal) {
+            (Fact::Intent, Some(normal)) => {
+                anchor.decision_digest.is_none()
+                    && anchor.registration_digest.as_ref() == Some(&normal.registration_digest()?)
+            }
             (Fact::Published | Fact::Aborted, Some(normal)) => {
-                let matches = normal.matches(&anchor)?;
+                let matches = anchor.registration_digest.is_none() && normal.matches(&anchor)?;
                 if matches {
                     evidence.normal.insert(entry.identity.machine.clone());
                 }
@@ -432,6 +438,7 @@ async fn verify_epoch(
             }
             (fact, _) => {
                 anchor.decision_digest.is_none()
+                    && (fact == Fact::Intent || anchor.registration_digest.is_none())
                     && (fact == Fact::Intent
                         || outcome == Some(fact)
                         || (outcome == Some(Fact::Lost)
@@ -454,6 +461,21 @@ async fn verify_epoch(
     for (host, claim) in &registry.peer_losses {
         let recorded = losses.get(host.as_str());
         claim.validate_loaded(registry, host)?;
+        for identity in &claim.claim.operations {
+            if let Some(normal) = registry.stopped_move_decisions.get(&identity.machine) {
+                let survivor = if identity.source == *host {
+                    &identity.target
+                } else {
+                    &identity.source
+                };
+                anyhow::ensure!(
+                    claim.survivors.as_ref().and_then(|peers| peers.get(survivor)).is_some_and(
+                        |peer| normal.matches_loss(host, &claim.claim.expected_predecessor, peer)
+                    ),
+                    "stopped-move loss does not match the normal decision's participant registrations"
+                );
+            }
+        }
         if claim.survivors.is_some() && !claim.outcomes.is_empty() {
             anyhow::ensure!(
                 recorded.is_some_and(|facts| facts.contains(&LossFact::Survivors)),
@@ -509,6 +531,22 @@ async fn verify_epoch(
             );
         }
         if let Some(normal) = registry.stopped_move_decisions.get(&entry.identity.machine) {
+            if pending_normal
+                || !matches!(
+                    entry.phase,
+                    FleetPhase::Published | FleetPhase::Aborted | FleetPhase::Lost
+                )
+            {
+                anyhow::ensure!(
+                    [&entry.identity.source, &entry.identity.target]
+                        .iter()
+                        .all(|id| registry
+                            .hosts
+                            .get(*id)
+                            .is_some_and(|host| &host.id == *id && normal.matches_member(host))),
+                    "normal stopped-move decision has a changed participant registration"
+                );
+            }
             let any_loss = registry.peer_losses.contains_key(&entry.identity.source)
                 || registry.peer_losses.contains_key(&entry.identity.target);
             anyhow::ensure!(
@@ -573,6 +611,11 @@ pub(super) mod tests {
             operation: m.identity.operation.clone(),
             identity_digest: identity_digest(&m.identity).unwrap(),
             fact,
+            registration_digest: reg
+                .stopped_move_decisions
+                .get(&m.identity.machine)
+                .filter(|_| fact == Fact::Intent)
+                .map(|decision| decision.registration_digest().unwrap()),
             decision_digest: None,
         };
         store

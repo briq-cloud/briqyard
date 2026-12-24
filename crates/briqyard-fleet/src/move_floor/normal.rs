@@ -1,5 +1,8 @@
 use super::*;
+use crate::{enrollment::Enrollment, peer_loss::survivors::Binding, registry::HostRec};
 use briqyard_api::move_reader::{FleetMove, HostLossPredecessor, HostMove, HostPhase};
+use serde::de::{self, MapAccess, Visitor};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +34,39 @@ pub(crate) struct NormalDecision {
 impl NormalDecision {
     pub(crate) fn verified(&self) -> bool {
         self.verified
+    }
+
+    pub(crate) fn matches_member(&self, member: &HostRec) -> bool {
+        self.peers(&member.id).is_some_and(|(receipt, _)| {
+            briqyard_api::tls::parse_fingerprint(&member.tls_fingerprint).is_ok_and(|pin| {
+                receipt
+                    .predecessor
+                    .matches(&pin, member.enrollment.as_ref().map(Enrollment::id))
+            })
+        })
+    }
+
+    pub(crate) fn matches_loss(
+        &self,
+        lost: &str,
+        predecessor: &HostLossPredecessor,
+        survivor: &Binding,
+    ) -> bool {
+        self.peers(lost).is_some_and(|(receipt, other)| {
+            receipt.predecessor == *predecessor
+                && survivor.matches_receipt(&other.predecessor, &other.host.daemon)
+        })
+    }
+
+    fn peers(&self, participant: &str) -> Option<(&Receipt, &Receipt)> {
+        let identity = &self.source.host.identity;
+        if participant == identity.source {
+            Some((&self.source, &self.target))
+        } else if participant == identity.target {
+            Some((&self.target, &self.source))
+        } else {
+            None
+        }
     }
 
     fn phases(&self) -> Result<(FleetPhase, FleetPhase)> {
@@ -70,6 +106,13 @@ impl NormalDecision {
                 == Some(digest(&(&self.source, &self.target))?.as_str()))
     }
 
+    pub(super) fn registration_digest(&self) -> Result<String> {
+        digest(&(
+            (&self.source.predecessor, &self.source.host.daemon),
+            (&self.target.predecessor, &self.target.host.daemon),
+        ))
+    }
+
     pub(super) fn anchor(&self, epoch: &str, identity: &MoveIdentity) -> Result<Anchor> {
         let (_, phase) = self.phases()?;
         Ok(Anchor {
@@ -78,6 +121,7 @@ impl NormalDecision {
             operation: identity.operation.clone(),
             identity_digest: identity_digest(identity)?,
             fact: Fact::outcome(phase).expect("normal decision is terminal"),
+            registration_digest: None,
             decision_digest: Some(digest(&(&self.source, &self.target))?),
         })
     }
@@ -91,4 +135,31 @@ impl NormalDecision {
         entry.phase = phase;
         Ok(true)
     }
+}
+
+pub(crate) fn deserialize_decisions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, NormalDecision>, D::Error> {
+    struct Decisions;
+    impl<'de> Visitor<'de> for Decisions {
+        type Value = BTreeMap<String, NormalDecision>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("exactly one stopped-move decision per machine")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut decisions = BTreeMap::new();
+            while let Some((machine, decision)) = map.next_entry::<String, NormalDecision>()? {
+                if decisions.insert(machine, decision).is_some() {
+                    return Err(de::Error::custom("duplicate stopped-move decision"));
+                }
+            }
+            Ok(decisions)
+        }
+    }
+    deserializer.deserialize_map(Decisions)
 }

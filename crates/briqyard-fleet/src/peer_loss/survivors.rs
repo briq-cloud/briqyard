@@ -11,6 +11,10 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
+    pub(crate) fn matches_receipt(&self, predecessor: &HostLossPredecessor, daemon: &str) -> bool {
+        self.predecessor == *predecessor && self.daemon == daemon
+    }
+
     pub(super) fn valid(&self) -> bool {
         safe_url(&self.url)
             && !self.predecessor.tls_fingerprint.is_empty()
