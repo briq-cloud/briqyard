@@ -407,6 +407,7 @@ fn decide(
     request: &Request,
     seeds: &[Checked],
     now: DateTime<Utc>,
+    will_retry: bool,
 ) -> Result<Plan, Refusal> {
     if crate::enrollment_dispatch::unresolved_namespace(reg, namespace, None) {
         return Err(conflict("namespace has an unresolved enrollment create"));
@@ -420,6 +421,7 @@ fn decide(
         cpu_millis: n.cpu_millis,
         disk_mb: n.disk_mb,
         what: "placement",
+        will_retry,
     };
     // The seeds still where the check found them.
     let seeds: Vec<&Checked> = seeds
@@ -802,9 +804,11 @@ async fn read_fresh(st: &AppState, busy: Vec<HostRec>, landing: Option<HostRec>)
 pub(crate) async fn admit(
     State(st): S,
     Path((namespace, id)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(request): Json<Request>,
 ) -> Result<Json<Decision>, Refusal> {
     authenticated(&st)?;
+    let will_retry = crate::create::will_retry(&headers);
     check_ids(&namespace, &id)?;
     validate(&request)?;
     // Struct serialization gives stable field order, independent of caller JSON key order.
@@ -869,7 +873,15 @@ pub(crate) async fn admit(
         match replay(&reg, &namespace, &id, &fingerprint)? {
             Some(_) => (Vec::new(), None),
             None => {
-                let plan = decide(&st, &reg, &namespace, &request, &seeds, Utc::now())?;
+                let plan = decide(
+                    &st,
+                    &reg,
+                    &namespace,
+                    &request,
+                    &seeds,
+                    Utc::now(),
+                    will_retry,
+                )?;
                 let landing = reg
                     .hosts
                     .get(&plan.host)
@@ -887,7 +899,7 @@ pub(crate) async fn admit(
             decision
         } else {
             let now = Utc::now();
-            let plan = decide(&st, &reg, &namespace, &request, &seeds, now)?;
+            let plan = decide(&st, &reg, &namespace, &request, &seeds, now, will_retry)?;
             if let Some(first) = plan.regions.iter().find(|o| o.outcome == Class::Busy) {
                 st.spills.count(&first.region, &plan.region);
             }

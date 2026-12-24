@@ -91,3 +91,73 @@ async fn a_hosts_claim_in_a_body_the_fleet_cannot_read_is_not_relayed_as_a_field
     assert_eq!(body.get("dispatched"), None, "{body}");
     assert_eq!(body.get("code"), None, "{body}");
 }
+
+/// Refusals counted, over every region and resource.
+pub(super) fn refused(f: &Fleet) -> u64 {
+    let reg = f.st.reg.lock().unwrap();
+    signals::regions(&reg, &f.st.policy, &f.st.refusals)
+        .iter()
+        .map(|r| {
+            let u = &r.unschedulable;
+            u.memory + u.cpu + u.disk + u.pressure
+        })
+        .sum()
+}
+
+async fn send(
+    f: &Fleet,
+    will_retry: bool,
+    method: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let extra: &[(&str, &str)] = match will_retry {
+        true => &[("x-briqyard-will-retry", "true")],
+        false => &[],
+    };
+    let peer = std::net::IpAddr::from([127, 0, 0, 1]);
+    let token = &f.st.cfg.token;
+    let (status, _, text) = call_with(&f.st, peer, extra, method, path, token, Some(body)).await;
+    (status, json(&text))
+}
+
+#[tokio::test]
+async fn a_create_the_caller_will_retry_is_not_counted() {
+    let (f, _ds) = fleet_with_daemons(1).await;
+    let request = create_body("ns", "a", daemon::DAEMON_MEMORY_MB * 2);
+    for (will_retry, counted) in [(true, 0), (true, 0), (false, 1)] {
+        let (status, body) = send(&f, will_retry, "POST", "/v1/machines", request.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["dispatched"], false, "{body}");
+        assert_eq!(refused(&f), counted);
+    }
+}
+
+#[tokio::test]
+async fn an_admission_the_caller_will_retry_is_not_counted() {
+    use placement_admission::{both, cfg, fill, path, put_host};
+    let f = fleet(cfg());
+    for (id, region) in [("h1", "bhs"), ("h2", "gra")] {
+        put_host(&f, id, region, 10_000, 1_000);
+        fill(&f, id);
+    }
+    for (will_retry, counted) in [(true, 0), (false, 2)] {
+        let request = both(&["bhs", "gra"]);
+        let (status, body) = send(&f, will_retry, "PUT", &path("ns", "req_one"), request).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(refused(&f), counted);
+    }
+}
+
+/// The host was asked, so the caller is promised nothing and may not ask again.
+#[tokio::test]
+async fn a_hosts_refusal_is_counted_whatever_the_caller_says() {
+    let (f, ds) = fleet_with_daemons(1).await;
+    ds[0].stub.add("t0", "big", 50_000);
+    poll_static_hosts_once(&f.st).await;
+    let request = create_body("t0", "more", 20_000);
+    let (status, body) = send(&f, true, "POST", "/v1/machines", request).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body.get("dispatched"), None, "{body}");
+    assert_eq!(refused(&f), 1);
+}

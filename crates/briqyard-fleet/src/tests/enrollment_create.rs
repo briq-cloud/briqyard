@@ -121,6 +121,34 @@ async fn exact(st: &Arc<AppState>, id: &str, body: serde_json::Value) -> StatusC
     .0
 }
 
+/// A caller that chose the host is promised no retry.
+#[tokio::test]
+async fn an_exact_targets_refusal_is_counted_whatever_the_caller_says() {
+    let (f, _d1, _peer) = enrollment_fleet().await;
+    f.st.reg
+        .lock()
+        .unwrap()
+        .hosts
+        .get_mut("d1")
+        .unwrap()
+        .conditions = vec![pressure(api::condition::MEMORY_PRESSURE, true)];
+    let (status, _, body) = call_with(
+        &f.st,
+        [127, 0, 0, 1].into(),
+        &[
+            (crate::sandbox_admissions::HEADER, "op"),
+            ("x-briqyard-will-retry", "true"),
+        ],
+        "POST",
+        EXACT,
+        "api",
+        Some(create_body("proof", "one", 256)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(undispatched::refused(&f), 1);
+}
+
 #[tokio::test]
 async fn exact_create_requires_a_request_identity() {
     let (mut f, daemons) = fleet_with_daemons(1).await;
