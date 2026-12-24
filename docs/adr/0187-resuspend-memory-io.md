@@ -144,36 +144,41 @@ a reflink of the file the guest was restored from.
 ## Daemon results
 
 Disposable KVM runner, setting on, no balloon.
-[Run 51490067417](https://github.com/briq-cloud/briqyard/actions/runs/51490067417), medians of five.
+[Run 51504160395](https://github.com/briq-cloud/briqyard/actions/runs/51504160395), medians of five.
 
 | Guest RAM | Stop after a cold boot | Stop after a wake | Wake from the merged file | Stop after a wake, published 0.2.33 |
 |---:|---:|---:|---:|---:|
-| 2 GiB | 0.88 s | 0.31 s | 0.32 s | 8.68 s |
-| 4 GiB | 1.67 s | 0.48 s | 0.31 s | 17.06 s |
-| 8 GiB | 3.14 s | 0.82 s | 0.33 s | 34.02 s |
+| 2 GiB | 0.81 s | 0.30 s | 0.26 s | 8.68 s |
+| 4 GiB | 1.32 s | 0.46 s | 0.24 s | 17.06 s |
+| 8 GiB | 2.48 s | 0.76 s | 0.24 s | 34.02 s |
 
 The last column is the earlier run above, not a paired measurement.
 
 Seed clones, setting off and on,
-[run 51495140803](https://github.com/briq-cloud/briqyard/actions/runs/51495140803), medians of three.
+[run 51504156997](https://github.com/briq-cloud/briqyard/actions/runs/51504156997), medians of three.
 
 | Guest RAM | Stop | Off | On |
 |---:|---|---:|---:|
-| 2 GiB | first | 7.73 s | 0.22 s |
-| 2 GiB | later | 7.89 s | 0.22 s |
-| 2 GiB | first, after another clone stopped twice | 0.86 s | 0.25 s |
-| 4 GiB | first | 15.57 s | 0.30 s |
-| 4 GiB | later | 15.86 s | 0.31 s |
+| 2 GiB | first | 10.46 s | 0.33 s |
+| 2 GiB | later | 10.89 s | 0.35 s |
+| 2 GiB | first, after another clone stopped twice | 0.89 s | 0.39 s |
+| 4 GiB | first | 20.79 s | 0.54 s |
+| 4 GiB | later | 21.58 s | 0.55 s |
+| 2 GiB | after a restore to a named memory snapshot (image machine) | 10.56 s | 0.35 s |
 
-The third row suggests that the baseline is much lower when the host already caches the seed's
-memory, here from the other clone's stops. All 12 cells left the seed's memory and state files with the same digest and inode, and
-a later clone saw none of an earlier clone's writes. 8 GiB clones are not measured: the builder
-and one clone do not fit the runner.
+Runners differ: an [earlier run](https://github.com/briq-cloud/briqyard/actions/runs/51495140803)
+measured 7.73 s off and 0.22 s on for the first row. The third row suggests that the baseline is
+much lower when the host already caches the seed's memory, here from the other clone's stops.
+All 12 cells left the seed's memory and state files with the same digest and inode, and a later
+clone saw none of an earlier clone's writes. In 6 more cells a named snapshot's memory kept its
+digest and inode, and restored to the same content again. 8 GiB clones are not measured: the
+builder and one clone do not fit the runner.
 
 ## Cost of tracking
 
 [Run 51490076272](https://github.com/briq-cloud/briqyard/actions/runs/51490076272), three rounds,
 repeated by [run 51494891735](https://github.com/briq-cloud/briqyard/actions/runs/51494891735).
+Both ran before the reflink moved off the async workers and before the resume bound.
 The guest rewrites a quarter of its RAM.
 
 | Median, off / on | 2 GiB | 4 GiB | 8 GiB |
@@ -191,14 +196,14 @@ Data read from disk into guest memory by the block device was intact after the n
 ## Rollback
 
 The published 0.2.33 daemon woke the merged file of an image machine and of a seed clone, RAM
-and disk intact, without a cold boot (run 51490067417). Settle every suspend intent and remove
+and disk intact, without a cold boot (run 51504160395). Settle every suspend intent and remove
 the config field first. A changed Firecracker digest is already a cold-boot fence.
 
 ## Interruption
 
 The daemon is killed at each phase, for an image machine and for a seed clone's first suspend,
 and the save of the suspended record is made to fail once.
-[Run 51499710542](https://github.com/briq-cloud/briqyard/actions/runs/51499710542) passed all 23
+[Run 51504153519](https://github.com/briq-cloud/briqyard/actions/runs/51504153519) passed all 23
 cases on both.
 
 | Cut | Cases | Result |
@@ -208,10 +213,13 @@ cases on both.
 | VMM killed or hung too, before commit | 4 | guest ended without a suspend; disk intact, RAM lost |
 | VMM killed or hung too, after commit | 3 | new pair kept |
 
-The first run of the VMM-lost cases showed something separate. A daemon that starts while a killed
-VMM is still exiting can find its cgroup unsettled and refuse all new machines until its next
-start (run 51497104799). This ADR does not change that recovery check. The harness records it
-and starts the daemon once more; the passing run did not hit it.
+The VMM-lost cases show something separate. A daemon that starts while a killed VMM is still
+exiting can find its cgroup unsettled and refuse all new machines until its next start (2 of
+the image machine's cases in this run). This ADR does not change that recovery check. The harness
+records it and starts the daemon once more before checking the machine.
+
+A VMM that stops answering between adoption and the resume is bounded by the 30 s above, shown
+by a unit test, not by this harness.
 
 ## Before enabling
 
