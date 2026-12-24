@@ -9,6 +9,7 @@ on:
         type: string
 permissions:
   contents: read
+  actions: read
 jobs:
   restore-crash:
     runs-on: ubuntu-24.04
@@ -35,8 +36,16 @@ jobs:
           sudo apt-get install -y musl-tools pkg-config libssl-dev bc jq openssl postgresql-client openssh-server python3-yaml
           cargo build --release --locked --workspace --exclude briqyard-init
           cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
+      # The bundle CI built for this source's pin, in #372's last native run.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: checked-firecracker-package-x86_64
+          path: bundle
+          run-id: 51516781099
+          github-token: ${{ github.token }}
       - name: Off-host Postgres restores
         env:
+          NATIVE_FIRECRACKER_BUNDLE: ${{ github.workspace }}/bundle/firecracker-checked-linux-x86_64.tar.gz
           PROOF_ROUNDS: 6
           PROOF_BOOTS: 5
         run: |
