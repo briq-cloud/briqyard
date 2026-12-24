@@ -588,6 +588,7 @@ if BRIQYARD_NATIVE_STOPPED_MOVE_READER=native-ci-upgrade bash "$HARNESS/native-s
   echo "::notice title=Stopped move native reader::Startup fence, backing and ordinary workload verified"
   echo "::notice title=Stopped move private receipts::Private abort, restart and reuse verified"
   echo "::notice title=Stopped move held listener::Exact PID 1 socket retained and non-serving; stale socket released"
+  echo "::notice title=Stopped move compatible fallback::Compatible upgrade and automatic fallback retained TCP, HTTP and subnet reservations; ordinary workload served"
 else
   echo "::error title=Stopped move native reader::Disposable reader fixture failed"
   die "stopped-move startup reader qualification"

@@ -57,33 +57,47 @@ compatible_live_artifact() {
     && [ "$(sudo sha256sum "/proc/$pid/exe" | cut -d ' ' -f1)" = "$expected" ]
 }
 
+compatible_probe_allocations() {
+  local old_port=$1 old_subnet=$2 expected=$3 ep ep_id port subnet
+  ep=$(direct_briqyard endpoint add "$ORDINARY" 8094)
+  ep_id=$(jq -er '.id | select(test("^ep_[a-z0-9_-]{1,61}$"))' <<<"$ep")
+  port=$(jq -er '.host_port | numbers' <<<"$ep")
+  direct_briqyard endpoint rm "$ep_id"
+  direct_briqyard namespace quota "$COMPAT_PROBE_NS" --machines 1 >/dev/null
+  subnet=$(direct_briqyard namespace get "$COMPAT_PROBE_NS" | jq -er '.subnet | strings')
+  direct_briqyard namespace rm "$COMPAT_PROBE_NS"
+  case "$expected" in
+    free) [ "$port" = "$old_port" ] && [ "$subnet" = "$old_subnet" ] ;;
+    held) [ "$port" != "$old_port" ] && [ "$subnet" != "$old_subnet" ] ;;
+    *) return 1 ;;
+  esac
+}
+
 compatible_address_controls() {
-  local machine=$1 held_port=$2 label=$3 held_host=$4 held_subnet=$5 ep ep_id code observed
+  local machine=$1 held_port=$2 label=$3 held_host=$4 held_subnet=$5 backed_version=$6 code
   BRIQYARD_URL=http://127.0.0.1:7420 timeout 60 briqyard machine wait --for ready "$ORDINARY" >/dev/null
   [ "$(command curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$HELD_PORT/")" = stopped-move-reader ]
   start_is_fenced "http://127.0.0.1:7420/v1/machines/$machine/start"
+  start_is_fenced "http://127.0.0.1:7420/v1/machines/$M/start"
+  sudo jq -e --argjson version "$backed_version" \
+    '.state == "stopped" and .pid == 0 and .stopped_reason == "host" and .version == $version' \
+    "$MACHINE_DIR/$M.json" >/dev/null
+  [ "$(sudo zfs get -H -o value guid "$POOL/m/$M/root" "$POOL/m/$M/data")" = "$source_guids" ]
   curl -fsS http://127.0.0.1:7420/v1/status | jq -e '
-    .stopped_move_address_holds | .tcp_ports.held == 1 and .http_labels.held == 1 and .subnets.held == 1
+    .stopped_move_address_holds | .tcp_ports.held == 1 and .http_labels.held == 1 and .subnets.held == 2
   ' >/dev/null
-  ep=$(direct_briqyard endpoint add "$ORDINARY" 8094)
-  ep_id=$(jq -er '.id | select(test("^ep_[a-z0-9_-]{1,61}$"))' <<<"$ep")
-  jq -e --argjson old "$held_port" '.host_port | numbers | . != $old' <<<"$ep" >/dev/null
-  direct_briqyard endpoint rm "$ep_id"
+  compatible_probe_allocations "$held_port" "$held_subnet" held
   code=$(jq -nc --arg host "$label" '{port:8094,protocol:"http",host:$host}' \
     | curl -sS -o "$WORK/response.json" -w '%{http_code}' -H 'Content-Type: application/json' -d @- \
       "http://127.0.0.1:7420/v1/machines/$ORDINARY/endpoints")
   [ "$code" = 400 ]
   jq -e --arg reason "invalid request: host $held_host is taken" \
     '.code == "invalid" and .error == $reason' "$WORK/response.json" >/dev/null
-  direct_briqyard namespace quota "$COMPAT_PROBE_NS" --machines 1 >/dev/null
-  observed=$(direct_briqyard namespace get "$COMPAT_PROBE_NS" | jq -er '.subnet | strings')
-  [ "$observed" != "$held_subnet" ]
-  direct_briqyard namespace rm "$COMPAT_PROBE_NS"
 }
 
 compatible_reader_cycle() {
   local head=$1 alt="$WORK/compatible-release" fixture="$WORK/fail-activate.sh" tcp http id version
-  local tcp_id http_id port label host subnet before active restored head_sha alt_sha raw rc=0
+  local tcp_id http_id port label host subnet before active restored head_sha alt_sha raw backed_version rc=0
   COMPAT_CLASSES=$2
   phase=compatible-release
   compatible_release "$head" "$alt"
@@ -137,24 +151,34 @@ compatible_reader_cycle() {
   for raw in "machines/$id" "endpoints/$tcp_id" "endpoints/$http_id" "namespaces/$COMPAT_NS"; do
     sudo test ! -e "$STORE/$raw.json"
   done
+  compatible_probe_allocations "$port" "$subnet" free
+  direct_briqyard machine stop "$M" >/dev/null
+  BRIQYARD_URL=http://127.0.0.1:7420 wait_stopped "$M"
+  backed_version=$(direct_briqyard machine get "$M" | jq -er '.version | numbers')
+  sudo cp "$MACHINE_DIR/$M.json" "$WORK/compat-backed-original.json"
+  SOURCE_RECORD="$WORK/compat-backed-original.json"
   FLEET_TOUCHED=1
   DAEMON_TOUCHED=1
   sudo systemctl stop briqyard-fleet
   sudo systemctl stop briqyardd
+  sudo jq '.stopped_reason = "host"' "$SOURCE_RECORD" > "$WORK/compat-backed-host.json"
+  sudo install -m 0600 "$WORK/compat-backed-host.json" "$MACHINE_DIR/$M.json"
+  write_record "$M" "$T-compat-backed" "$M_NS" "$backed_version" local reader_remote source_fenced
   write_record "$id" "$T-compat" "$COMPAT_NS" "$version" local reader_remote source_retired "" "$tcp_id" "$http_id"
   jq --slurpfile move "$WORK/$id.json" \
     '. + ($move[0] | {format,identity,daemon}) + {disposition:"published"}' \
     "$WORK/compatible-addresses.json" > "$WORK/compatible-hold.json"
   HOLD_IDS="$HOLD_IDS $id"
   sudo install -m 0600 "$WORK/compatible-hold.json" "$STORE/stopped-move-address-holds/$id.json"
-  sudo sync "$STORE/stopped-moves" "$STORE/stopped-move-address-holds/$id.json" "$STORE/stopped-move-address-holds"
+  sudo sync "$MACHINE_DIR/$M.json" "$STORE/stopped-moves" \
+    "$STORE/stopped-move-address-holds/$id.json" "$STORE/stopped-move-address-holds"
   sudo systemctl start briqyardd
   wait_daemon
   direct_briqyard machine start "$ORDINARY" >/dev/null
   phase=compatible-first-reader
   active=$(sudo systemctl show -p MainPID --value briqyardd)
   compatible_live_artifact "$active" "$alt_sha"
-  compatible_address_controls "$id" "$port" "$label" "$host" "$subnet"
+  compatible_address_controls "$id" "$port" "$label" "$host" "$subnet" "$backed_version"
 
   phase=compatible-upgrade
   before=$active
@@ -163,7 +187,7 @@ compatible_reader_cycle() {
   active=$(sudo systemctl show -p MainPID --value briqyardd)
   [ "$active" != "$before" ]
   compatible_live_artifact "$active" "$head_sha"
-  compatible_address_controls "$id" "$port" "$label" "$host" "$subnet"
+  compatible_address_controls "$id" "$port" "$label" "$host" "$subnet" "$backed_version"
 
   phase=compatible-automatic-fallback
   sudo sha256sum /usr/local/bin/briqyard{,d,-fleet} /etc/briqyard/config.yaml > "$WORK/compatible-installed.sums"
@@ -173,7 +197,7 @@ compatible_reader_cycle() {
   grep -q '^   activation failed; previous executables and configuration restored (' "$WORK/compatible-fallback.log"
   sudo sha256sum -c --quiet "$WORK/compatible-installed.sums"
   [ "$(sudo systemctl show -p MainPID --value briqyardd)" = "$active" ]
-  compatible_address_controls "$id" "$port" "$label" "$host" "$subnet"
+  compatible_address_controls "$id" "$port" "$label" "$host" "$subnet" "$backed_version"
 
   phase=compatible-restored-process
   sudo systemctl restart briqyardd
@@ -182,10 +206,9 @@ compatible_reader_cycle() {
   restored=$(sudo systemctl show -p MainPID --value briqyardd)
   [ "$restored" != "$active" ]
   compatible_live_artifact "$restored" "$head_sha"
-  compatible_address_controls "$id" "$port" "$label" "$host" "$subnet"
+  compatible_address_controls "$id" "$port" "$label" "$host" "$subnet" "$backed_version"
   sudo cmp -s "$WORK/compatible-hold.json" "$STORE/stopped-move-address-holds/$id.json"
 
   COMPAT_RESTORE=
   ok "compatible upgrade and actual automatic fallback preserve exact address holds and ordinary traffic"
-  echo "::notice title=Stopped move compatible fallback::Compatible upgrade and automatic fallback retained TCP, HTTP and subnet reservations; ordinary workload served"
 }

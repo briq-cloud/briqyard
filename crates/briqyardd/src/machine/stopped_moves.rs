@@ -4,6 +4,8 @@ use briqyard_api::move_reader::{
 };
 
 mod address_holds;
+#[cfg(test)]
+mod http_holds_tests;
 mod loss;
 
 pub(super) const RECORDS: &str = "stopped-moves";
@@ -127,6 +129,17 @@ impl MoveReaders {
                 anyhow::bail!("stopped move custody requires a singleton namespace");
             }
         }
+        let raw_source_http: std::collections::HashSet<_> = endpoints
+            .iter()
+            .filter(|e| {
+                e.protocol == "http"
+                    && self
+                        .records
+                        .get(&e.machine_id)
+                        .is_some_and(|record| self.source_without_address_manifest(record))
+            })
+            .map(|e| e.host.to_ascii_lowercase())
+            .collect();
         for e in endpoints {
             self.address_holds.check_endpoint(e)?;
             if let Some(m) = self
@@ -139,6 +152,12 @@ impl MoveReaders {
                     "stopped move custody does not match endpoint record"
                 );
             } else {
+                anyhow::ensure!(
+                    e.protocol != "http"
+                        || raw_source_http.is_empty()
+                        || !raw_source_http.contains(&e.host.to_ascii_lowercase()),
+                    "endpoint shares a raw stopped-move HTTP reservation"
+                );
                 anyhow::ensure!(
                     !self.endpoints.contains(&e.id),
                     "stopped move endpoint id belongs to another machine"
@@ -161,15 +180,19 @@ impl MoveReaders {
     }
 
     fn sources_without_address_manifests(&self) -> impl Iterator<Item = &HostMove> {
-        self.records.values().filter(|record| {
-            matches!(
-                record.phase,
-                HostPhase::SourceFenced | HostPhase::SourceRetired
-            ) && !self
-                .address_holds
-                .records
-                .contains_key(&record.identity.machine)
-        })
+        self.records
+            .values()
+            .filter(|record| self.source_without_address_manifest(record))
+    }
+
+    fn source_without_address_manifest(&self, record: &HostMove) -> bool {
+        matches!(
+            record.phase,
+            HostPhase::SourceFenced | HostPhase::SourceRetired
+        ) && !self
+            .address_holds
+            .records
+            .contains_key(&record.identity.machine)
     }
 }
 

@@ -133,7 +133,9 @@ impl Manager {
                 return Err(invalid("host must be a DNS label"));
             }
             ep.host = format!("{label}.{}", self.inner.cfg.ingress.domain);
-            if endpoints.values().any(|x| x.host == ep.host)
+            if endpoints
+                .values()
+                .any(|x| x.host.eq_ignore_ascii_case(&ep.host))
                 || self.stopped_move_http_label_held(&ep.host)
             {
                 return Err(invalid(format!("host {} is taken", ep.host)));
