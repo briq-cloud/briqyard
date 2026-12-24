@@ -116,6 +116,25 @@ reflink matched Full and woke with both markers in 0.116 s. Without tracking
 the merged file omitted the marker and the guest did not wake successfully.
 Both independent Full controls woke with both markers.
 
+## Daemon timing
+
+[Run 51485810195](https://github.com/briq-cloud/briqyard/actions/runs/51485810195):
+ordinary suspend through the daemon on the disposable KVM fixture, with the
+setting on and no balloon. All 15 restored cells had a successful Diff stage
+and checked both RAM and disk markers across both wakes. The 15 cold stops
+stayed Full. These five-round medians precede the interrupted-suspend recovery change.
+
+| RAM | Cold Full stop | Restored tracked stop | Wake from the merged pair |
+|---:|---:|---:|---:|
+| 2 GiB | 0.833 s | 0.306 s | 0.199 s |
+| 4 GiB | 1.351 s | 0.462 s | 0.180 s |
+| 8 GiB | 2.503 s | 0.766 s | 0.186 s |
+
+At 8 GiB the repeat stop ranged from 0.755 to 0.793 s. The median durable
+Diff publication stage took 0.401 s and exit through notification took
+0.343 s. The earlier Full baseline on this runner class was 34.02 s;
+these were separate runs, not paired measurements.
+
 ## Prototype
 
 Use tracked Diff only for ordinary suspend after a regular, jailed File restore
@@ -128,21 +147,27 @@ before even trying to pause. Named snapshots and assignment checkpoints stay Ful
 
 If cloning, writing, or publishing fails, remove any partial pair before taking
 a fresh durable Full. Never let Full open a partial, same-length clone. Check the
-merged inode and its length before publishing. Durable Diff writes into the clone;
-both files and the directory rename are synced before
-the usual suspended record is attempted. The final artifacts are still `snap.state`
-and `snap.mem`, not a sparse Diff to be applied at wake.
+merged inode and its length before publishing. Durable Diff writes into the clone.
+Sync the files and directory renames before committing the suspended record.
+The final artifacts are still `snap.state` and `snap.mem`, not a sparse Diff
+to be applied at wake.
+
+Record a transient intent before pausing. Before commit the original VMM owns
+guest state, even if both files exist. Sync the record directory before killing
+the VMM; on uncertain sync keep both the original process and the pair. Restart
+resumes the exact original process before commit, or settles that process
+and keeps the pair after commit. The intent is absent from the settled record.
+Host or VMM loss before a durable pair exists cannot preserve volatile RAM.
 
 ## Safety and compatibility gates
 
-Do not enable the setting on shared hosts. Verify reboot recovery and physical
-disk state against the unchanged path, including an interruption at every changed
-phase. The current ordinary path attempts to save the suspended record but proceeds
-to kill if that save fails; this is not proof of a durable record-before-kill
-boundary. Exercise that failure before calling the prototype safe. Verify actual
-device writes and measure the cost of tracking during useful guest work.
+Do not enable the setting on shared hosts. Verify daemon-loss recovery at
+each changed phase and physical disk state against the unchanged path. A
+failed save before record rename must preserve the running guest. A failed
+directory sync after rename must not resume or kill it until a sync succeeds.
+Verify actual device writes and measure tracking overhead during useful guest work.
 
-For rollback, remove the experimental config field before starting the published
-0.2.33 daemon and verify that it wakes a pair produced by the prototype with the
+For rollback, settle all suspend intents and remove the experimental config field
+before starting the published 0.2.33 daemon. Verify that it wakes a pair produced by the prototype with the
 same checked Firecracker binary. A changed Firecracker digest is already a
 cold-boot fence. The raw Firecracker test is not a daemon rollback test.

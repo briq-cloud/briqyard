@@ -121,6 +121,7 @@ pub(in crate::machine) fn record() -> Record {
         console_offset: 0,
         suspended: false,
         suspend_synced: false,
+        resuspend_intent: None,
         fork: None,
         policy_fork: None,
         backup_bytes: 0,

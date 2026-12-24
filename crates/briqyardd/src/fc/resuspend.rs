@@ -36,6 +36,10 @@ impl DiffEpoch {
         self.base.lock().unwrap().take()
     }
 
+    pub(super) fn available(&self) -> bool {
+        self.base.lock().unwrap().is_some()
+    }
+
     pub(super) fn still_names_base(&self, path: &Path) -> bool {
         let base = self.base.lock().unwrap();
         let Some(pinned) = base.as_ref().and_then(|fd| fd.metadata().ok()) else {
@@ -70,7 +74,7 @@ impl DiffEpoch {
         rustix::fs::fchown(&out, Some(uid), Some(gid))?;
         rustix::fs::fchown(&scratch, Some(uid), Some(gid))?;
         suspend_cut(machine, "cloned");
-        c.snapshot_create_diff(&vm.inside(STATE), &vm.inside(MEMORY))
+        c.snapshot_create_diff(&vm.inside(STATE), &vm.inside(MEMORY), machine)
             .await
             .context("write durable Diff")?;
         suspend_cut(machine, "diff_synced");

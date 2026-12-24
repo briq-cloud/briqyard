@@ -6,6 +6,8 @@ use super::*;
 #[derive(Clone)]
 pub struct Client {
     socket: PathBuf,
+    #[cfg(all(target_os = "linux", feature = "suspend-qualification"))]
+    diff_cut: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -19,6 +21,8 @@ impl Client {
     pub fn new(socket: &Path) -> Self {
         Self {
             socket: socket.to_path_buf(),
+            #[cfg(all(target_os = "linux", feature = "suspend-qualification"))]
+            diff_cut: None,
         }
     }
 
@@ -37,6 +41,10 @@ impl Client {
             body.len()
         );
         s.write_all(req.as_bytes()).await?;
+        #[cfg(all(target_os = "linux", feature = "suspend-qualification"))]
+        if let Some(machine) = &self.diff_cut {
+            crate::profile::suspend_cut(machine, "diff_submitted");
+        }
         let mut r = BufReader::new(s);
         let mut line = String::new();
         r.read_line(&mut line).await?;
@@ -193,8 +201,23 @@ impl Client {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) async fn snapshot_create_diff(&self, state: &Path, mem: &Path) -> Result<()> {
-        self.snapshot_create_kind(state, mem, true, "Diff").await
+    pub(super) async fn snapshot_create_diff(
+        &self,
+        state: &Path,
+        mem: &Path,
+        machine: &str,
+    ) -> Result<()> {
+        #[cfg(feature = "suspend-qualification")]
+        {
+            let mut client = self.clone();
+            client.diff_cut = Some(machine.to_string());
+            client.snapshot_create_kind(state, mem, true, "Diff").await
+        }
+        #[cfg(not(feature = "suspend-qualification"))]
+        {
+            let _ = machine;
+            self.snapshot_create_kind(state, mem, true, "Diff").await
+        }
     }
 
     async fn snapshot_create_kind(

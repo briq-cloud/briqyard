@@ -54,6 +54,10 @@ impl Manager {
         let started = Instant::now();
         let _guard = e.lock.lock().await;
         stage("settle", "lock", &machine, pid, started, true);
+        if let Err(err) = self.confirm_suspend_record(e) {
+            tracing::error!(machine, %err, "suspend record durability unresolved");
+            return;
+        }
         let (mut exit, vmm_oom) = {
             let live = e.live.lock().unwrap();
             match live.as_ref() {
@@ -150,6 +154,10 @@ impl Manager {
     /// A stop asked for `why` is done, its process gone: `stopped` with that reason, or
     /// `suspended` when it kept a memory snapshot.
     pub(super) fn settle_stopped(&self, e: &Entry, why: &str) {
+        let _ = self.settle_stopped_record(e, why);
+    }
+
+    pub(super) fn settle_stopped_record(&self, e: &Entry, why: &str) -> Result<()> {
         if e.snapshot().clone_origin.is_some()
             && e.live
                 .lock()
@@ -161,18 +169,19 @@ impl Manager {
                 machine = e.snapshot().id,
                 "clone stop exit unconfirmed; reservation retained"
             );
-            return;
+            bail!("clone stop exit unconfirmed");
         }
         let started = Instant::now();
-        let (machine, pid) = {
+        let (machine, pid, resuspend) = {
             let rec = e.rec.lock().unwrap();
-            (rec.id.clone(), rec.pid)
+            (rec.id.clone(), rec.pid, rec.resuspend_intent.is_some())
         };
         *e.stop_deadline.lock().unwrap() = None;
         e.set_state(state::STOPPED, |r| {
             r.pid = 0;
             r.stopped_at = Some(Utc::now());
             r.stopped_reason = why.into();
+            r.resuspend_intent = None;
             tracing::info!(machine = r.id, reason = why, "machine stopped");
             let ev = match r.suspended {
                 true => Ev::normal(
@@ -183,7 +192,11 @@ impl Manager {
             };
             Some(ev.data(json!({ "reason": why })))
         });
-        let saved = self.save(e);
+        let saved = if resuspend {
+            self.save_execution_publication(e)
+        } else {
+            self.save(e)
+        };
         stage(
             "settle",
             "record_stopped",
@@ -193,6 +206,7 @@ impl Manager {
             saved.is_ok(),
         );
         suspend_cut(&machine, "stopped_record");
+        saved
     }
 
     /// A process that ended on its own, or that a probe ended (`failed` whatever its code):
@@ -508,6 +522,31 @@ impl Manager {
                     self.ordinary_operation(&r)?;
                 }
                 state::STOPPING => {
+                    if r.resuspend_intent.is_some() {
+                        let live = e
+                            .live
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .context("suspend VMM missing")?;
+                        if r.suspended {
+                            self.confirm_suspend_record(e)?;
+                            self.inner.vmm.kill_checked(&live)?;
+                            if *live.exited.borrow() {
+                                drop(_guard);
+                                self.settle_exact_exit(e, live.pid, None).await;
+                                if e.snapshot().state != state::STOPPED {
+                                    return Err(anyhow!("committed suspend has not settled").into());
+                                }
+                                return Ok(());
+                            }
+                        } else {
+                            self.abort_resuspend(e, &live).await?;
+                            return Err(MError::Conflict(
+                                "prior suspend aborted; guest resumed".into(),
+                            ));
+                        }
+                    }
                     // Another stop is in flight: wait for the watcher to settle it. The wait
                     // is registered before the lock goes, or a settle in between is missed.
                     let settled = e.changed.notified();
@@ -524,6 +563,10 @@ impl Manager {
                 Some(l) => l,
                 None => return Err(MError::NotRunning("no process".into())),
             };
+            let resuspend = suspend && self.can_resuspend(&r, &live);
+            if resuspend {
+                suspend_cut(&machine, "before_intent");
+            }
             let started = Instant::now();
             let text = match &refused {
                 Some(class) => format!("stopping ({why}); suspend: refused ({class})"),
@@ -535,10 +578,15 @@ impl Manager {
                 tokio::time::Instant::now() + timeout + Duration::from_secs(20),
                 Ev::normal(reason::STOPPING, text)
                     .data(json!({ "reason": why, "suspend": suspend })),
+                resuspend,
             ) {
                 return Ok(());
             }
-            let saved = self.save(e);
+            let saved = if resuspend {
+                self.save_execution_publication(e)
+            } else {
+                self.save(e)
+            };
             stage(
                 operation,
                 "record_stopping",
@@ -547,6 +595,13 @@ impl Manager {
                 started,
                 saved.is_ok(),
             );
+            if resuspend {
+                if let Err(error) = saved {
+                    self.abort_resuspend(e, &live).await?;
+                    return Err(error.context("persist suspend intent").into());
+                }
+                suspend_cut(&machine, "intent_synced");
+            }
             // A suspend keeps a memory snapshot: the next start resumes in well under a
             // second. Refused, the machine is stopped the plain way.
             let synced = if suspend {
@@ -566,8 +621,16 @@ impl Manager {
             };
             let started = Instant::now();
             let suspended = suspend
-                && match self.inner.vmm.suspend_snapshot(&live).await {
+                && match if resuspend {
+                    self.inner.vmm.suspend_snapshot(&live).await
+                } else {
+                    self.inner.vmm.snapshot(&live, true).await
+                } {
                     Ok(()) => true,
+                    Err(err) if resuspend => {
+                        self.abort_resuspend(e, &live).await?;
+                        return Err(err.context("capture suspend; guest resumed").into());
+                    }
                     Err(err) => {
                         tracing::warn!(machine = r.id, err = %err, "suspend refused, stopping");
                         false
@@ -579,10 +642,6 @@ impl Manager {
                 );
             }
             if suspended {
-                self.inner
-                    .stats
-                    .suspends
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // The guest is paused and saved: end the process; the watcher settles the
                 // state with the reason set above. The watcher takes the entry's lock to do
                 // it, so the lock is released before waiting, or the wait only ends when it
@@ -590,13 +649,17 @@ impl Manager {
                 let started = Instant::now();
                 let identity = self.memory_identity(e, &e.snapshot());
                 suspend_cut(&machine, "before_record");
-                {
-                    let mut rec = e.rec.lock().unwrap();
-                    rec.suspended = true;
-                    rec.suspend_synced = synced;
-                    rec.boot_identity = identity;
-                }
-                let saved = self.save(e);
+                let saved = if resuspend {
+                    self.commit_resuspend(e, synced, identity)
+                } else {
+                    {
+                        let mut rec = e.rec.lock().unwrap();
+                        rec.suspended = true;
+                        rec.suspend_synced = synced;
+                        rec.boot_identity = identity;
+                    }
+                    self.save(e)
+                };
                 suspend_cut(
                     &machine,
                     if saved.is_ok() {
@@ -613,12 +676,25 @@ impl Manager {
                     started,
                     saved.is_ok(),
                 );
+                if resuspend {
+                    if let Err(error) = saved {
+                        if !e.snapshot().suspended {
+                            self.abort_resuspend(e, &live).await?;
+                        }
+                        return Err(error.context("commit suspend record").into());
+                    }
+                }
+                self.inner.stats.suspends.fetch_add(1, Relaxed);
                 let settled = e.changed.notified();
                 tokio::pin!(settled);
                 settled.as_mut().enable();
                 let started = Instant::now();
                 stage(operation, "kill_begin", &machine, live.pid, started, true);
-                self.inner.vmm.kill(live.pid);
+                if resuspend {
+                    self.inner.vmm.kill_checked(&live)?;
+                } else {
+                    self.inner.vmm.kill(live.pid);
+                }
                 drop(_guard);
                 let settled = tokio::time::timeout(Duration::from_secs(15), settled).await;
                 stage(
@@ -637,6 +713,9 @@ impl Manager {
                     total,
                     settled.is_ok(),
                 );
+                if resuspend && (settled.is_err() || e.snapshot().state != state::STOPPED) {
+                    return Err(anyhow!("committed suspend has not settled").into());
+                }
                 return Ok(());
             }
             live
@@ -743,6 +822,11 @@ impl Manager {
         let e = e.clone();
         self.check_version(&e, at)?;
         self.check_gateway_isolation(&e)?;
+        if e.snapshot().resuspend_intent.is_some() {
+            return Err(MError::Conflict(
+                "interrupted suspend must settle before destruction".into(),
+            ));
+        }
         if e.snapshot().launch_identity.is_some() && self.destination_assignment_pending(id)? {
             return Err(MError::Conflict(
                 "destination assignment must settle before destruction".into(),

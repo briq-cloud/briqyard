@@ -100,6 +100,16 @@ impl VmmOom {
 }
 
 impl Vm {
+    pub(crate) fn has_diff_epoch(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self
+            .diff_epoch
+            .as_ref()
+            .is_some_and(|epoch| epoch.available());
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
     pub(super) fn inside(&self, name: &str) -> PathBuf {
         inside_path(self.chroot.as_deref(), &self.dir, name)
     }
@@ -280,6 +290,17 @@ pub trait Vmm: Send + Sync {
 
     async fn suspend_snapshot(&self, vm: &Vm) -> Result<()> {
         self.snapshot(vm, true).await
+    }
+
+    async fn adopt_suspending(
+        &self,
+        _id: &str,
+        _dir: &Path,
+        _jail: &Jail,
+        _saved: &Incarnation,
+        _disk_io: Arc<DiskIo>,
+    ) -> Result<Vm> {
+        Err(anyhow!("interrupted suspend adoption unsupported"))
     }
 
     /// Lets a machine `snapshot` paused run on.
@@ -763,7 +784,7 @@ impl Vmm for Firecracker {
         pid: u32,
         disk_io: Arc<DiskIo>,
     ) -> Option<Vm> {
-        self.adopt_state(id, dir, jail, pid, disk_io, "Running")
+        self.adopt_state(id, dir, jail, pid, disk_io, Some("Running"))
             .await
     }
 
@@ -775,8 +796,31 @@ impl Vmm for Firecracker {
         pid: u32,
         disk_io: Arc<DiskIo>,
     ) -> Option<Vm> {
-        self.adopt_state(id, dir, jail, pid, disk_io, "Paused")
+        self.adopt_state(id, dir, jail, pid, disk_io, Some("Paused"))
             .await
+    }
+
+    async fn adopt_suspending(
+        &self,
+        id: &str,
+        dir: &Path,
+        jail: &Jail,
+        saved: &Incarnation,
+        disk_io: Arc<DiskIo>,
+    ) -> Result<Vm> {
+        anyhow::ensure!(
+            self.verify_process(id, saved, jail.uid, jail.gid),
+            "interrupted suspend process identity is unconfirmed"
+        );
+        let vm = self
+            .adopt_state(id, dir, Some(jail), saved.pid, disk_io, None)
+            .await
+            .context("take ownership of interrupted suspend process")?;
+        anyhow::ensure!(
+            vm.incarnation.as_ref() == Some(saved),
+            "interrupted suspend incarnation changed"
+        );
+        Ok(vm)
     }
 
     async fn pause(&self, vm: &Vm) -> Result<()> {
@@ -1224,7 +1268,7 @@ impl Firecracker {
         jail: Option<&Jail>,
         pid: u32,
         disk_io: Arc<DiskIo>,
-        expected: &str,
+        expected: Option<&str>,
     ) -> Option<Vm> {
         if !cfg!(target_os = "linux") || self.machine_of(pid).as_deref() != Some(id) {
             return None;
@@ -1233,9 +1277,13 @@ impl Firecracker {
         #[cfg(target_os = "linux")]
         let identity = self.launches.recovered_identity(id, pid).ok()?;
         let client = Client::new(&api);
-        let running = match tokio::time::timeout(Duration::from_secs(3), client.info()).await {
-            Ok(Ok(info)) if expected == "Running" => api_running(&info),
-            Ok(Ok(info)) => info["state"] == expected,
+        let wait = if expected.is_none() { 120 } else { 3 };
+        let running = match tokio::time::timeout(Duration::from_secs(wait), client.info()).await {
+            Ok(Ok(info)) => match expected {
+                Some("Running") => api_running(&info),
+                Some(state) => info["state"] == state,
+                None => matches!(info["state"].as_str(), Some("Running" | "Paused")),
+            },
             _ => false,
         };
         if !running {
@@ -1319,7 +1367,7 @@ impl Firecracker {
             vsock,
             dir: dir.to_path_buf(),
             chroot,
-            resumed: expected == "Paused",
+            resumed: expected == Some("Paused"),
             boot_identity,
             incarnation: Incarnation::read(pid),
             exited,

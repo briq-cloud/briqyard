@@ -18,11 +18,12 @@ from resuspend import CONFIG, IMAGE, emit, failure, guest, interrupt, machine, r
 
 CUT_SOCKET = Path("/run/briqyard-resuspend-test.sock")
 PHASES = (
-    "before_pause", "paused", "cloned", "diff_synced", "state_renamed",
-    "memory_renamed", "pair_synced", "before_record", "record_accepted",
+    "before_intent", "intent_synced", "before_pause", "paused", "cloned",
+    "diff_submitted", "diff_synced", "state_renamed", "memory_renamed",
+    "pair_synced", "before_record", "record_renamed", "record_accepted",
     "vmm_exited", "stopped_record", "failed_record_save",
 )
-BEFORE_COMMIT = set(PHASES[:8]) | {"failed_record_save"}
+BEFORE_COMMIT = set(PHASES[:11]) | {"failed_record_save"}
 
 
 def daemon_pid():
@@ -30,7 +31,7 @@ def daemon_pid():
 
 
 def service_ready(old_pid):
-    deadline = time.monotonic() + 65
+    deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
         try:
             if daemon_pid() not in (0, old_pid):
