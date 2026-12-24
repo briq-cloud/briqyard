@@ -16,7 +16,8 @@ pub use capacity::{project as project_capacity, CapacityProjection, CollectionPr
 pub use commit_path::CommitPath;
 pub use commit_stats::CommitStats;
 use compaction::{
-    capacity_at, compact_authority, near_capacity, over_capacity, over_records, serialise,
+    capacity_at, compact_authority, near_capacity, over_capacity, over_records,
+    over_records_once_reopened, serialise,
 };
 pub use log::{LogRefusal, JOURNAL_LOG_CAPABILITY, JOURNAL_LOG_WRITER_CAPABILITY};
 pub use log_mode::LogMode;

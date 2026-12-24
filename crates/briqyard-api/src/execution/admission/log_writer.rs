@@ -188,7 +188,7 @@ impl Journal {
         fail: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), Error> {
         self.ownership()?;
-        if over_records(&next) || size > MAX_BYTES {
+        if over_records(&next) || over_records_once_reopened(&next) || size > MAX_BYTES {
             return Err(Error::Full);
         }
         let started = Instant::now();

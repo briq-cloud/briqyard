@@ -32,7 +32,7 @@ class BootstrapRelease(unittest.TestCase):
         daemon.write_text('''#!/usr/bin/env python3
 from pathlib import Path
 import os, sys, yaml
-protocols = {"assignment-capabilities": "destination-assignment-v1", "assigned-run-capabilities": "assigned-run-v1", "assigned-run-lifecycle-capabilities": "assigned-run-lifecycle-v1", "assigned-update-capabilities": "assigned-update-v3", "scoped-execution-capabilities": "scoped-execution-v2"}
+protocols = {"assignment-capabilities": "destination-assignment-v1", "assigned-run-capabilities": "assigned-run-v1", "assigned-run-lifecycle-capabilities": "assigned-run-lifecycle-v1", "assigned-update-capabilities": "assigned-update-v3", "scoped-execution-capabilities": "scoped-execution-v2", "execution-journal-capabilities": "execution-journal-log-v1"}
 if sys.argv[1] in protocols:
     print(protocols[sys.argv[1]])
     sys.exit(0)
@@ -766,27 +766,14 @@ class AssignmentCompatibility(unittest.TestCase):
         self.binary.write_text(FULL_DAEMON)
         self.assertEqual(self.check().returncode, 0)
 
-    def test_a_journal_log_writer_is_replaced_only_by_a_reader(self):
-        installed = self.root / "installed"
-        reader, writer = "execution-journal-log-v1", "execution-journal-log-writer-v1"
-
-        def answers(path, *lines):
-            path.write_text("#!/bin/sh\n" + ("".join("echo %s\n" % l for l in lines) or "exit 2\n"))
-            path.chmod(0o700)
-
-        def check():
-            return subprocess.run(["bash", "-c", HELPERS + '\nruntime_journal_compatible "$@"', "check",
-                                   str(self.binary), str(installed)], capture_output=True).returncode
-
-        answers(self.binary)
-        self.assertEqual(check(), 0, "a fresh host installs what it is given")
-        for lines in ((), (reader,)):
-            answers(installed, *lines)
-            self.assertEqual(check(), 0, "nothing installed writes a log")
-        answers(installed, reader, writer)
-        for lines, accepted in (((), False), ((writer,), False), ((reader,), True), ((reader, writer), True)):
-            answers(self.binary, *lines)
-            self.assertEqual(check() == 0, accepted, lines)
+    def test_a_runtime_that_cannot_read_a_journal_log_is_not_installed(self):
+        answers = lambda lines: FULL_DAEMON.replace("execution-journal-capabilities)", "unused)").replace(
+            "*) exit 2;;", "execution-journal-capabilities) " + lines + ";;\n*) exit 2;;")
+        for lines, accepted in (("exit 2", False), ("printf 'execution-journal-log-writer-v1\\n'", False),
+                                ("printf 'execution-journal-log-v1\\n'", True),
+                                ("printf 'execution-journal-log-v1\\nexecution-journal-log-writer-v1\\n'", True)):
+            self.binary.write_text(answers(lines))
+            self.assertEqual(self.check().returncode == 0, accepted, lines)
 
     def test_installed_custom_root_cannot_be_hidden_by_empty_candidate_root(self):
         self.evidence("meta/required-assignment-protocol.json",
@@ -831,7 +818,7 @@ class AssignmentCompatibility(unittest.TestCase):
                 for answer, accepted in (("printf 'assigned-run-lifecycle-v1\\n'", True),
                                          ("printf 'assigned-run-lifecycle-v1\\nextra'", False),
                                          ("printf 'assigned-run-lifecycle-v1\\n'; exit 1", False)):
-                    self.binary.write_text(old.replace("*) exit 2;;", "assigned-run-lifecycle-capabilities) " + answer + ";;\nassigned-update-capabilities) printf 'assigned-update-v3\\n';;\nscoped-execution-capabilities) printf 'scoped-execution-v2\\n';;\n*) exit 2;;"))
+                    self.binary.write_text(old.replace("*) exit 2;;", "assigned-run-lifecycle-capabilities) " + answer + ";;\nassigned-update-capabilities) printf 'assigned-update-v3\\n';;\nscoped-execution-capabilities) printf 'scoped-execution-v2\\n';;\nexecution-journal-capabilities) printf 'execution-journal-log-v1\\n';;\n*) exit 2;;"))
                     self.assertEqual(self.check().returncode == 0, accepted)
                 if not collection.startswith("meta/"):
                     self.assertFalse((self.data / "state/meta").exists())
