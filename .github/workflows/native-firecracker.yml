@@ -20,7 +20,7 @@ on:
         required: false
         type: string
       suites:
-        description: Space-separated, any of e2e, fleet, flood, resuspend
+        description: Space-separated, any of e2e, fleet, flood, resuspend, snapshot-diff
         required: false
         default: 'e2e fleet flood'
         type: string
@@ -30,7 +30,7 @@ on:
         default: 'off'
         type: string
       rounds:
-        description: Rounds of the flood or resuspend measurements
+        description: Rounds of the selected measurements
         required: false
         default: '3'
         type: string
@@ -73,7 +73,7 @@ jobs:
           [[ "$BUNDLE_RUN" =~ ^[1-9][0-9]*$ ]] || { echo 'bundle_run must be a run ID' >&2; exit 1; }
           [[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo 'rounds must be a positive integer' >&2; exit 1; }
           [ -n "${SUITES//[[:space:]]/}" ] || { echo 'suites is empty' >&2; exit 1; }
-          for s in $SUITES; do case "$s" in e2e|fleet|flood|resuspend) ;; *) echo "unknown suite $s" >&2; exit 1 ;; esac; done
+          for s in $SUITES; do case "$s" in e2e|fleet|flood|resuspend|snapshot-diff) ;; *) echo "unknown suite $s" >&2; exit 1 ;; esac; done
           for q in $QUEUES; do [[ "$q" = off || "$q" =~ ^[1-9][0-9]*$ ]] || { echo "queues: $q is not off or a number" >&2; exit 1; }; done
           if [[ " $SUITES " == *" flood "* ]]; then [ -n "${QUEUES// /}" ] || { echo 'queues is empty' >&2; exit 1; }; fi
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUNDLE_RUN" > "$RUNNER_TEMP/bundle-run.json"
@@ -102,14 +102,14 @@ jobs:
           shared-key: native
           save-if: false
       - name: Build the head
-        if: ${{ !(inputs.suites == 'resuspend' && inputs.ref == 'v0.2.33') }}
+        if: ${{ !((inputs.suites == 'resuspend' || inputs.suites == 'snapshot-diff') && inputs.ref == 'v0.2.33') }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y musl-tools pkg-config libssl-dev bc jq openssl postgresql-client openssh-server python3-yaml
           cargo build --release --locked --workspace --exclude briqyard-init
           cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
       - name: Install release baseline without rebuilding
-        if: ${{ inputs.suites == 'resuspend' && inputs.ref == 'v0.2.33' }}
+        if: ${{ (inputs.suites == 'resuspend' || inputs.suites == 'snapshot-diff') && inputs.ref == 'v0.2.33' }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y jq openssh-server python3-yaml strace
@@ -179,6 +179,18 @@ jobs:
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" python3 \
             .native-harness/hack/profiling/resuspend.py --rounds "$ROUNDS" \
             --revision "$(git rev-parse HEAD)" --out "$PWD/native-logs/resuspend.jsonl" "${trace[@]}"
+      - name: Compare merged Diff snapshots against Full
+        if: ${{ steps.install.outputs.ready == 'true' && contains(inputs.suites, 'snapshot-diff') }}
+        timeout-minutes: 42
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          mkdir -p native-logs
+          cc -static -std=c11 -O2 -Wall -Wextra -Werror \
+            .native-harness/hack/profiling/diff-guest.c -o "$RUNNER_TEMP/diff-guest"
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" python3 \
+            .native-harness/hack/profiling/diff_snapshot.py --rounds "$ROUNDS" \
+            --oracle "$RUNNER_TEMP/diff-guest" --out "$PWD/native-logs/diff-snapshot.jsonl"
       - name: Result
         if: always()
         run: |
@@ -196,6 +208,10 @@ jobs:
           if [ -f native-logs/resuspend.jsonl ]; then
             jq -r 'select(.kind == "sample" and (.traced | not)) | [.mib, .round, .mode, .stop_ms, .wake_ms, .pause_us, .create_us, .park_us, .major_fault_delta] | @tsv' \
               native-logs/resuspend.jsonl >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f native-logs/diff-snapshot.jsonl ]; then
+            jq -r 'select(.kind == "sample") | [.mib, .round, .tracked, .method, .through_durable_diff_ms, .reference_full_ms, .merged_usable_ms, .byte_equal, .swapped] | @tsv' \
+              native-logs/diff-snapshot.jsonl >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
