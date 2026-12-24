@@ -466,7 +466,7 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
     assert_unsealed(&f.st).await;
     store.delete(seal).await.unwrap();
     assert!(
-        move_floor::verify_startup(Some("epoch_1"), Some(store), &mut unsealed)
+        move_floor::verify_startup(Some("epoch_1"), Some(store), &mut unsealed, |_| Ok(()))
             .await
             .is_ok()
     );
@@ -484,7 +484,7 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
         terminal.fence_machine("m_1"),
         registry::Fence::Unavailable(_)
     ));
-    move_floor::verify_startup(Some("epoch_1"), Some(store), &mut terminal)
+    move_floor::verify_startup(Some("epoch_1"), Some(store), &mut terminal, |_| Ok(()))
         .await
         .unwrap();
     assert!(matches!(

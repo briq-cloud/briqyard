@@ -33,7 +33,11 @@ impl MoveReaders {
     }
 
     pub(super) fn load(store: &Store, daemon: &str) -> Result<Self> {
-        let moves = Self::inspect(store, daemon)?;
+        let moves = Self::from_records(
+            store.read_journal(RECORDS)?,
+            store.read_journal(STOPPED_MOVE_ADDRESS_HOLDS)?,
+            daemon,
+        )?;
         if moves.address_holds.has_private_release_receipts() {
             store.sync_dir(STOPPED_MOVE_ADDRESS_HOLDS)?;
         }
@@ -458,6 +462,8 @@ mod tests {
     use briqyard_api::move_reader::{
         ConfirmUnreservedAbort, FleetMove, FleetPhase, Format, MoveIdentity,
     };
+
+    mod recovery_matrix;
 
     fn custody(phase: HostPhase, record: &Record) -> HostMove {
         HostMove {

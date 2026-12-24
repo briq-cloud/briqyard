@@ -9,6 +9,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
+mod normal;
+pub(crate) use normal::NormalDecision;
+
 const BYTES: usize = 4096;
 const LOCAL_FLOOR: &str = "required-stopped-move-epoch";
 
@@ -125,6 +128,8 @@ struct Anchor {
     operation: String,
     identity_digest: String,
     fact: Fact,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_digest: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -209,22 +214,29 @@ pub(super) async fn anchor_loss(
     .context("stopped-move loss anchor write timed out")?
 }
 
+#[derive(Default)]
+pub(super) struct EpochEvidence {
+    sealed_losses: HashSet<String>,
+    normal: HashSet<String>,
+}
+
 pub(super) async fn verify(
     epoch: Option<&str>,
     store: Option<&ObjectStore>,
     registry: &Registry,
-) -> Result<HashSet<String>> {
+) -> Result<EpochEvidence> {
     let Some(epoch) = epoch else {
         anyhow::ensure!(
             registry.fenced_moves.is_empty()
                 && registry.peer_losses.is_empty()
+                && registry.stopped_move_decisions.is_empty()
                 && !registry
                     .hosts
                     .values()
                     .any(|h| h.stopped_move_custody == Some(true)),
             "registry has stopped-move custody without a trusted move floor"
         );
-        return Ok(HashSet::new());
+        return Ok(EpochEvidence::default());
     };
     anyhow::ensure!(
         briqyard_api::valid_id(epoch),
@@ -243,11 +255,68 @@ pub(super) async fn verify_startup(
     epoch: Option<&str>,
     store: Option<&ObjectStore>,
     registry: &mut Registry,
+    persist: impl Fn(&Registry) -> Result<()>,
 ) -> Result<()> {
-    let sealed = verify(epoch, store, registry).await?;
+    let evidence = verify(epoch, store, registry).await?;
     for (host, loss) in &mut registry.peer_losses {
-        loss.seal_verified = sealed.contains(host);
+        loss.seal_verified = evidence.sealed_losses.contains(host);
     }
+    if registry.stopped_move_decisions.is_empty() {
+        return Ok(());
+    }
+    let (epoch, store) = epoch
+        .zip(store)
+        .context("trusted stopped-move floor not configured")?;
+    let missing = evidence.normal.len() < registry.stopped_move_decisions.len();
+    let can_repair = if missing {
+        match persist(registry) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "stopped-move decisions remain fenced without a durable registry");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let mut next = registry.clone();
+    let mut changed = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    for (machine, decision) in &mut next.stopped_move_decisions {
+        let entry = next
+            .fenced_moves
+            .get_mut(machine)
+            .context("normal stopped-move decision has no exact registry entry")?;
+        if !evidence.normal.contains(machine) {
+            if !can_repair {
+                continue;
+            }
+            let anchor = decision.anchor(epoch, &entry.identity)?;
+            let bytes = serde_json::to_vec(&anchor)?;
+            let path = key(&prefix(epoch), &anchor.operation, anchor.fact);
+            let result =
+                tokio::time::timeout_at(deadline, store.create_verified_bytes(&path, &bytes))
+                    .await
+                    .context("normal stopped-move decision recovery timed out")
+                    .and_then(|result| result);
+            if result.is_err() {
+                tracing::warn!(
+                    operation = %anchor.operation,
+                    "normal stopped-move decision remains fenced without an exact anchor"
+                );
+                continue;
+            }
+        }
+        changed |= decision.apply(entry)?;
+    }
+    if changed {
+        next.settle_fences();
+        if let Err(error) = persist(&next) {
+            tracing::warn!(%error, "recovered stopped-move decisions remain fenced until saved");
+            return Ok(());
+        }
+    }
+    *registry = next;
     Ok(())
 }
 
@@ -255,7 +324,7 @@ async fn verify_epoch(
     epoch: &str,
     store: &ObjectStore,
     registry: &Registry,
-) -> Result<HashSet<String>> {
+) -> Result<EpochEvidence> {
     let prefix = prefix(epoch);
     let sentinel = format!("{prefix}/epoch");
     let facts = store
@@ -272,6 +341,18 @@ async fn verify_epoch(
         .iter()
         .map(|m| (m.identity.operation.as_str(), m))
         .collect();
+    let mut staged = 0;
+    for entry in moves.values() {
+        if let Some(decision) = registry.stopped_move_decisions.get(&entry.identity.machine) {
+            decision.verify_entry(entry)?;
+            staged += 1;
+        }
+    }
+    anyhow::ensure!(
+        staged == registry.stopped_move_decisions.len(),
+        "normal stopped-move decision has no exact registry entry"
+    );
+    let mut evidence = EpochEvidence::default();
     let mut seen = HashMap::<&str, HashSet<Fact>>::new();
     let mut losses = HashMap::<&str, HashSet<LossFact>>::new();
     let mut decided = HashSet::<(&str, Fact)>::new();
@@ -307,6 +388,19 @@ async fn verify_epoch(
             );
             if anchor.fact == LossFact::Decision {
                 for outcome in &loss.outcomes {
+                    if let Some(normal) = registry
+                        .stopped_move_decisions
+                        .get(&outcome.fleet.identity.machine)
+                    {
+                        anyhow::ensure!(
+                            normal.outcome()?.allows_loss(
+                                &outcome.fleet.identity,
+                                host,
+                                outcome.fleet.phase
+                            ),
+                            "stopped-move loss contradicts an earlier normal decision"
+                        );
+                    }
                     let fact = Fact::outcome(outcome.fleet.phase)
                         .context("anchored stopped-move loss decision is not terminal")?;
                     decided.insert((&outcome.fleet.identity.operation, fact));
@@ -327,12 +421,25 @@ async fn verify_epoch(
             )
         })?;
         let outcome = Fact::outcome(entry.phase);
+        let normal = registry.stopped_move_decisions.get(&entry.identity.machine);
+        let matches = match (anchor.fact, normal) {
+            (Fact::Published | Fact::Aborted, Some(normal)) => {
+                let matches = normal.matches(&anchor)?;
+                if matches {
+                    evidence.normal.insert(entry.identity.machine.clone());
+                }
+                matches
+            }
+            (fact, _) => {
+                anchor.decision_digest.is_none()
+                    && (fact == Fact::Intent
+                        || outcome == Some(fact)
+                        || (outcome == Some(Fact::Lost)
+                            && matches!(fact, Fact::Published | Fact::Aborted)))
+            }
+        };
         anyhow::ensure!(
-            anchor.identity_digest == identity_digest(&entry.identity)?
-                && (anchor.fact == Fact::Intent
-                    || outcome == Some(anchor.fact)
-                    || (outcome == Some(Fact::Lost)
-                        && matches!(anchor.fact, Fact::Published | Fact::Aborted))),
+            anchor.identity_digest == identity_digest(&entry.identity)? && matches,
             "registry disagrees with the trusted stopped-move floor for {}",
             anchor.operation
         );
@@ -344,7 +451,6 @@ async fn verify_epoch(
         );
     }
     anyhow::ensure!(found_epoch, "trusted stopped-move floor epoch is missing");
-    let mut sealed = HashSet::new();
     for (host, claim) in &registry.peer_losses {
         let recorded = losses.get(host.as_str());
         claim.validate_loaded(registry, host)?;
@@ -373,32 +479,61 @@ async fn verify_epoch(
                 claim.finalized,
                 "registry is missing the finalized stopped-move host loss"
             );
-            sealed.insert(host.clone());
+            evidence.sealed_losses.insert(host.clone());
         }
     }
     for (operation, entry) in moves {
         let recorded = seen.get(operation);
-        if entry.phase != FleetPhase::Preparing {
+        let staged = registry
+            .stopped_move_decisions
+            .contains_key(&entry.identity.machine);
+        if entry.phase != FleetPhase::Preparing || staged {
             anyhow::ensure!(
                 recorded.is_some_and(|s| s.contains(&Fact::Intent)),
                 "trusted stopped-move intent is missing for {operation}"
             );
         }
+        let pending_normal = staged && !evidence.normal.contains(&entry.identity.machine);
+        if pending_normal {
+            anyhow::ensure!(
+                entry.phase != FleetPhase::Lost
+                    && !registry.peer_losses.contains_key(&entry.identity.source)
+                    && !registry.peer_losses.contains_key(&entry.identity.target),
+                "normal stopped-move decision is missing its anchor before participant loss"
+            );
+        }
+        if staged && entry.phase == FleetPhase::Lost {
+            anyhow::ensure!(
+                decided.contains(&(operation, Fact::Lost)),
+                "normal stopped-move decision cannot be superseded without exact participant loss"
+            );
+        }
+        if let Some(normal) = registry.stopped_move_decisions.get(&entry.identity.machine) {
+            let any_loss = registry.peer_losses.contains_key(&entry.identity.source)
+                || registry.peer_losses.contains_key(&entry.identity.target);
+            anyhow::ensure!(
+                !any_loss || entry.phase == FleetPhase::Lost || entry.phase == normal.outcome()?,
+                "stopped-move loss overlaps a normal decision that has not been applied"
+            );
+        }
         if let Some(outcome) = Fact::outcome(entry.phase) {
             anyhow::ensure!(
                 recorded.is_some_and(|s| s.contains(&outcome))
-                    || decided.contains(&(operation, outcome)),
+                    || decided.contains(&(operation, outcome))
+                    || (pending_normal && matches!(outcome, Fact::Published | Fact::Aborted)),
                 "trusted stopped-move outcome is missing for {operation}"
             );
         }
     }
-    Ok(sealed)
+    Ok(evidence)
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
     use serde_json::json;
+
+    mod normal_recovery;
 
     fn registry(phase: &str) -> Registry {
         let mut state = serde_json::to_value(Registry::default()).unwrap();
@@ -438,6 +573,7 @@ pub(super) mod tests {
             operation: m.identity.operation.clone(),
             identity_digest: identity_digest(&m.identity).unwrap(),
             fact,
+            decision_digest: None,
         };
         store
             .create_verified_bytes(
@@ -700,7 +836,7 @@ pub(super) mod tests {
         }
         let bytes = serde_json::to_vec(&reg).unwrap();
         let mut restored = serde_json::from_slice::<Registry>(&bytes).unwrap();
-        verify_startup(Some("epoch_1"), Some(&store), &mut restored)
+        verify_startup(Some("epoch_1"), Some(&store), &mut restored, |_| Ok(()))
             .await
             .unwrap();
         assert!(matches!(
@@ -710,7 +846,7 @@ pub(super) mod tests {
         anchor_loss("epoch_1", &store, "h_a", LossFact::Finalized, &loss, true)
             .await
             .unwrap();
-        verify_startup(Some("epoch_1"), Some(&store), &mut restored)
+        verify_startup(Some("epoch_1"), Some(&store), &mut restored, |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(restored.fence_machine("m_1"), Fence::Owner("h_b"));

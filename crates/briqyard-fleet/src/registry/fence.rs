@@ -24,6 +24,10 @@ impl FencedMoves {
         self.0.values()
     }
 
+    pub(crate) fn get_mut(&mut self, machine: &str) -> Option<&mut FleetMove> {
+        self.0.get_mut(machine)
+    }
+
     pub fn insert(&mut self, machine: String, entry: FleetMove) -> anyhow::Result<()> {
         anyhow::ensure!(
             entry.identity.valid() && entry.identity.machine == machine,
@@ -157,6 +161,10 @@ impl Registry {
         for m in moves {
             if self.peer_loss_pending(&m.identity.source)
                 || self.peer_loss_pending(&m.identity.target)
+                || self
+                    .stopped_move_decisions
+                    .get(&m.identity.machine)
+                    .is_some_and(|decision| !decision.verified())
             {
                 return Fence::Unavailable(m);
             }

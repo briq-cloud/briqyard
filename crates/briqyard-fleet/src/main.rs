@@ -567,10 +567,16 @@ async fn run(args: Args) -> Result<()> {
     move_floor::verify_local(&cfg.state_dir, epoch)?;
     let mut raw = Registry::load(&state_path)?;
     let published = backup::Backup::open(&cfg.backup)?;
+    retirement::verify_floor(&cfg, &raw)?;
+    enrollment::verify_config(&cfg, &raw)?;
     move_floor::verify_startup(
         epoch,
         published.as_ref().map(backup::Backup::floor_store),
         &mut raw,
+        |registry| {
+            write_registry(&state_path, &backup::encode(registry))
+                .context("save stopped-move decisions")
+        },
     )
     .await?;
     let reg = initialize_registry(&cfg, raw)?;

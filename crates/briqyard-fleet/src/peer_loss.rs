@@ -327,6 +327,17 @@ pub(super) async fn declare(
 
     let (host, complete, expected_survivors) = {
         let reg = st.reg.lock().unwrap();
+        if claim.operations.iter().any(|operation| {
+            reg.stopped_move_decisions
+                .get(&operation.machine)
+                .is_some_and(|decision| !decision.verified())
+        }) {
+            return Err(refusal(
+                StatusCode::CONFLICT,
+                "move_decision_pending",
+                "a normal stopped-move decision remains unverified",
+            ));
+        }
         if let Some(loss) = reg.peer_losses.get(&id) {
             if loss.claim != claim {
                 return Err(refusal(

@@ -321,4 +321,41 @@ mod tests {
         m.recovery_failed("fixture", anyhow!("unresolved recovery"));
         assert_eq!(held(report(m)), (None, None, None));
     }
+
+    #[tokio::test]
+    async fn recovery_reads_lifetime_records_beyond_the_inventory_entry_limit() {
+        let h = harness_config(|cfg| cfg.ingress.tcp_ports = "20000-20019".into()).await;
+        let m = &h.m;
+        let held_source = source(0, HostPhase::SourceFenced, &["ep_held"]);
+        let at = Utc::now();
+        tcp(m, &held_source, "ep_held", 20000, at);
+        namespace(m, &held_source, 0, at);
+        m.inner
+            .store
+            .put_durable(RECORDS, &held_source.identity.machine, &held_source)
+            .unwrap();
+        for id in 1..=4096 {
+            let recorded = source(id, HostPhase::SourceAborted, &[]);
+            m.inner
+                .store
+                .put(RECORDS, &recorded.identity.machine, &recorded)
+                .unwrap();
+        }
+        m.load_records(false).unwrap();
+        m.inner.started.lock().unwrap().at = Utc::now();
+        assert!(m.stopped_move_inventory().await.is_err());
+        assert!(matches!(
+            m.check_move_machine(&held_source.identity.machine),
+            Err(MError::MoveUnresolved)
+        ));
+        assert_eq!(held(report(m)), (Some(1), Some(0), Some(1)));
+        h.ready().await;
+        let unrelated = m.create_made(h.request("unrelated")).await.unwrap();
+        assert_ne!(unrelated.id, held_source.identity.machine);
+        m.inner
+            .store
+            .put(RECORDS, "m_invalid", &"not a move record")
+            .unwrap();
+        assert!(m.load_records(false).is_err());
+    }
 }
