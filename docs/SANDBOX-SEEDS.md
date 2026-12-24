@@ -25,7 +25,8 @@ destination assignment; metadata does not establish tenant authorization.
 
 A sealed seed may be stopped (`briqyard machine stop`, ADR 0192): it then reserves no memory or
 CPU, and clones of it keep running and new ones start from it. A suspend, a start and a restart
-are refused, so running it again means sealing a new one. It is destroyed as before, once no
+are refused, so running it again means sealing a new one. A daemon's start does not boot a sealed
+seed either: one running at a host reboot stays stopped, and serves its clones all the same. It is destroyed as before, once no
 clone reads it.
 
 A request ID is durable within its destination namespace. Preserve it on retries and

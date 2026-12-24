@@ -16,9 +16,15 @@ but that it is not being destroyed. A service template already stops its source 
 no suspend, and no other operation is added. Its reservation is released like any stopped
 machine's. Its disks, sealed files and readers are untouched, and new clones start from it.
 
-**Nothing starts it again.** `start`, `restart` and `wake` stay refused. It is stopped on request,
-so the daemon's start does not boot it as it boots what the host stopped, and no restart policy
-applies. The way back to a running seed is a new seal.
+**Nothing starts it again.** `start`, `restart` and `wake` stay refused, and no restart policy
+applies to a stop on request. The way back to a running seed is a new seal.
+
+**The daemon's start never boots a sealed seed**, although it boots again what the host stopped.
+It has no use for the process, and a daemon that died in the middle of a stop on request records
+the seed as stopped by the host. So a seed still running at a host reboot stays stopped after it.
+
+**Sealed means a clone would be admitted.** The stop is allowed once the artifact has passed
+verification, as a clone read requires: a seal that failed to record it does not count.
 
 **It is deleted as before:** `destroy` is refused while a clone reads it.
 
