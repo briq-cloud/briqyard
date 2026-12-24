@@ -680,8 +680,8 @@ async fn settle_survivors(
     lost_host: &str,
     claim: &Claim,
 ) -> Result<(Vec<LossOutcome>, Vec<SurvivorEvidence>), Refusal> {
-    let mut outcomes = Vec::with_capacity(claim.operations.len());
-    let mut survivors = Vec::with_capacity(claim.operations.len());
+    let mut outcomes = Vec::new();
+    let mut survivors = Vec::new();
     for identity in &claim.operations {
         let survivor_id = if identity.source == lost_host {
             &identity.target
