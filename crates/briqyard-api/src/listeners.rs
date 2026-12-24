@@ -130,6 +130,16 @@ impl Listeners {
     /// Withdraws a retired TCP listener and holds its exact address without storing a new FD.
     /// The caller must already have joined its accept loop and must serialize its reuse.
     pub fn hold_released_tcp(&self, name: &str, addr: SocketAddr) -> io::Result<TcpListener> {
+        self.release_matching_tcp(name, addr)?;
+        Ok(bind(addr)?.into())
+    }
+
+    pub fn wait_released_tcp(&self, name: &str, addr: SocketAddr) -> io::Result<TcpListener> {
+        self.release_matching_tcp(name, addr)?;
+        Ok(bind_while_released(addr, STORE_RELEASE_WAIT)?.into())
+    }
+
+    fn release_matching_tcp(&self, name: &str, addr: SocketAddr) -> io::Result<()> {
         if !crate::valid_id(name) || addr.port() == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -149,8 +159,7 @@ impl Listeners {
             }
             inherited.remove(name);
         }
-        self.remove(name)?;
-        Ok(bind(addr)?.into())
+        self.remove(name)
     }
 
     /// What the previous process stored and this one did not take (an endpoint removed while

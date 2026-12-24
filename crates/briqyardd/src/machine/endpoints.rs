@@ -33,6 +33,18 @@ impl Manager {
             .cloned()
     }
 
+    pub(crate) fn tcp_endpoint_on_port(&self, port: u16) -> Option<EndpointRec> {
+        self.inner
+            .endpoints
+            .lock()
+            .unwrap()
+            .values()
+            .find(|e| {
+                e.host_port == Some(port) && e.protocol == "tcp" && self.move_endpoint_visible(e)
+            })
+            .cloned()
+    }
+
     pub fn endpoints_of(&self, machine_id: &str) -> Vec<api::Endpoint> {
         let mut out: Vec<api::Endpoint> = self
             .inner

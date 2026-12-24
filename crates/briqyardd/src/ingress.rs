@@ -200,6 +200,14 @@ impl Ingress {
     /// already gone is not opened.
     pub(crate) async fn add(&self, ep: EndpointRec) -> Result<()> {
         let _transition = self.listener_changes.lock().await;
+        self.install_endpoint(ep)
+    }
+
+    fn tcp_addr(&self, port: u16) -> Result<SocketAddr> {
+        Ok(format!("{}:{port}", self.bind).parse()?)
+    }
+
+    fn install_endpoint(&self, ep: EndpointRec) -> Result<()> {
         if self.mgr.endpoint(&ep.id).as_ref() != Some(&ep) {
             return Ok(());
         }
@@ -218,8 +226,8 @@ impl Ingress {
                 if self.stopped.load(SeqCst) || self.accepting.lock().unwrap().contains_key(&name) {
                     return Ok(());
                 }
-                let addr: SocketAddr =
-                    format!("{}:{}", self.bind, ep.host_port.unwrap_or(0)).parse()?;
+                let port = ep.host_port.context("TCP endpoint has no host port")?;
+                let addr = self.tcp_addr(port)?;
                 let ln = self.listen(&name, addr)?;
                 tracing::info!(endpoint = ep.id, machine = ep.machine_id, %addr, port = ep.port, "tcp endpoint listening");
                 let me = self.clone();
@@ -300,15 +308,33 @@ impl Ingress {
             }
             accepting.remove(name)
         };
-        if let Some(h) = listener {
-            h.task.abort();
-            let _ = h.task.await;
-            if self.mgr.check_move_endpoint(name).is_ok() {
-                if let Err(e) = self.store.release(name) {
-                    tracing::warn!(endpoint = name, err = %e, "endpoint listener left in the store");
-                }
-            }
+        let Some(h) = listener else {
+            return;
+        };
+        h.task.abort();
+        let _ = h.task.await;
+        if self.mgr.check_move_endpoint(name).is_err() {
+            return;
         }
+        if let Err(e) = self.finish_tcp_withdrawal(ep).await {
+            tracing::warn!(endpoint = name, err = %e, "endpoint listener withdrawal failed");
+        }
+    }
+
+    async fn finish_tcp_withdrawal(&self, ep: &EndpointRec) -> Result<()> {
+        let port = ep
+            .host_port
+            .context("retired TCP endpoint has no host port")?;
+        let addr = self.tcp_addr(port)?;
+        let store = self.store.clone();
+        let name = ep.id.clone();
+        let probe =
+            tokio::task::spawn_blocking(move || store.wait_released_tcp(&name, addr)).await??;
+        drop(probe);
+        if let Some(replacement) = self.mgr.tcp_endpoint_on_port(port) {
+            self.install_endpoint(replacement)?;
+        }
+        Ok(())
     }
 
     async fn remove(&self, ep: &EndpointRec) {
