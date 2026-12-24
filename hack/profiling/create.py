@@ -111,7 +111,7 @@ def main():
     shape = {"image": a.image, "size": {"vcpus": a.vcpus, "memory_mb": a.memory}}
     if a.volume:
         shape["volume"] = {"size_gb": a.volume, "mount": "/work"}
-    # 128 random bits: what is in it is this run's, so all of it is destroyed.
+    # A random UUID: what is in it is this run's, so all of it is destroyed.
     namespace = "profile-" + uuid.uuid4().hex
 
     def wait(machine):
