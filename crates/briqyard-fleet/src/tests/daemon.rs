@@ -261,6 +261,7 @@ pub(super) async fn start_daemon_on(
             prepared_upgrade_v1: false,
             stopped_move_reader_v1: false,
             stopped_move_custody: *d.stopped_move_custody.lock().unwrap(),
+            stopped_move_address_holds: None,
             observation: None,
             memory_policy: None,
             egress_siblings_v1: d.egress_siblings.load(Ordering::SeqCst),

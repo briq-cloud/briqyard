@@ -1,5 +1,7 @@
 use super::*;
-use briqyard_api::move_reader::{HostMove, HostPhase, MoveInventory, MoveInventoryEntry};
+use briqyard_api::move_reader::{
+    HostMove, HostPhase, MoveIdentity, MoveInventory, MoveInventoryEntry,
+};
 
 mod address_holds;
 mod loss;
@@ -171,6 +173,22 @@ impl MoveReaders {
     }
 }
 
+fn raw_held_endpoint<'a>(
+    identity: &MoveIdentity,
+    id: &str,
+    endpoints: &'a HashMap<String, EndpointRec>,
+) -> Option<&'a EndpointRec> {
+    endpoints.get(id).filter(|row| {
+        row.machine_id == identity.machine
+            && row.namespace == identity.namespace
+            && match row.protocol.as_str() {
+                "tcp" => row.host_port.is_some_and(|port| port != 0),
+                "http" => !row.host.is_empty(),
+                _ => false,
+            }
+    })
+}
+
 impl Manager {
     pub fn stopped_move_listener_holds(&self) -> std::collections::HashSet<String> {
         self.inner.stopped_moves.lock().unwrap().endpoints.clone()
@@ -213,18 +231,11 @@ impl Manager {
     ) -> Result<(), MError> {
         let moves = self.inner.stopped_moves.lock().unwrap();
         if moves.sources_without_address_manifests().any(|record| {
-            let id = &record.identity;
-            id.endpoints.iter().any(|endpoint| {
-                !endpoints.get(endpoint).is_some_and(|row| {
-                    row.machine_id == id.machine
-                        && row.namespace == id.namespace
-                        && match row.protocol.as_str() {
-                            "tcp" => row.host_port.is_some_and(|port| port != 0),
-                            "http" => !row.host.is_empty(),
-                            _ => false,
-                        }
-                })
-            })
+            record
+                .identity
+                .endpoints
+                .iter()
+                .any(|id| raw_held_endpoint(&record.identity, id, endpoints).is_none())
         }) {
             return Err(MError::MoveUnresolved);
         }

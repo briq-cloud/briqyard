@@ -416,6 +416,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hold_budget_excludes_only_settled_private_reservations() {
+        let f = Fixture::with_selection(3).await;
+        let m = &f.h.m;
+        let s = &m.inner.store;
+        let key = &f.host.identity.machine;
+        let mut hold = s
+            .get::<AddressHold>(STOPPED_MOVE_ADDRESS_HOLDS, key)
+            .unwrap()
+            .unwrap();
+        let claim = ConfirmPrivateSubnetAbort {
+            fleet: f.claim.fleet.clone(),
+            daemon: f.claim.daemon.clone(),
+            reservations_sha256: f.claim.reservations_sha256.clone(),
+        };
+        hold.private_subnet_abort = Some(claim.clone());
+        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &hold)
+            .unwrap();
+        m.load_records(true).unwrap();
+        let counts = || {
+            let report = m.stopped_move_address_holds_report().unwrap();
+            (report.tcp_ports.held, report.subnets.held)
+        };
+        assert_eq!(counts(), (Some(3), Some(1)));
+        f.settle(&f.ingress(Arc::new(Listeners::none())))
+            .await
+            .unwrap();
+        assert_eq!(counts(), (Some(0), Some(1)));
+        m.confirm_private_subnet_abort(claim).await.unwrap();
+        m.load_records(true).unwrap();
+        assert_eq!(counts(), (Some(0), Some(0)));
+        assert_eq!(m.stopped_move_custody_report(), Some(true));
+    }
+
+    #[tokio::test]
     async fn subnet_abort_waits_for_every_tcp_reservation_and_leaves_reused_ports_alone() {
         let f = Fixture::with_selection(3).await;
         let m = &f.h.m;

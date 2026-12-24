@@ -278,6 +278,19 @@
               region: { type: string }
               outcome: { type: string, enum: [placed, unconfirmed, full, ineligible, busy] }
               depth: { type: integer, minimum: 0, description: "with `busy`: the waves of queued boots seen in the region (ADR 0130); a client that does not know `busy` reads it as `full`" }
+    StoppedMoveHoldBudget:
+      type: object
+      required: [held, limit]
+      properties:
+        held: { type: [integer, "null"], minimum: 0, description: "distinct held addresses; null if the daemon cannot account for all reservations of this kind" }
+        limit: { type: integer, minimum: 0, maximum: 64, description: "limit for new source admission; existing holds can exceed it" }
+    StoppedMoveAddressHolds:
+      type: object
+      required: [tcp_ports, http_labels, subnets]
+      properties:
+        tcp_ports: { $ref: "#/components/schemas/StoppedMoveHoldBudget" }
+        http_labels: { $ref: "#/components/schemas/StoppedMoveHoldBudget" }
+        subnets: { $ref: "#/components/schemas/StoppedMoveHoldBudget" }
     Status:
       type: object
       properties:
@@ -289,6 +302,9 @@
         policy_fork_v1: { type: boolean, default: false, description: "admits disk forks of policy-bound machines on `fork.policy_proof`, and through a fleet places their gateway with `source_machine` (ADR 0176); off by configuration (`network.policy_forks`, the fleet's `placement.policy_forks`) until rollout. Absent means unsupported; a caller MUST require true before sending either" }
         stopped_move_reader_v1: { type: boolean, default: false, description: "reads stopped-move custody (ADR 0187), without advertising an enabled writer. Absent means unsupported" }
         stopped_move_custody: { type: boolean, description: "daemon: unresolved stopped-move custody, distinct from the serving inventory. A true report blocks retirement. False or absent is not a release receipt" }
+        stopped_move_address_holds:
+          allOf: [{ $ref: "#/components/schemas/StoppedMoveAddressHolds" }]
+          description: "daemon-local stopped-move reservations and limits (ADR 0187); absent on older daemons and on the fleet. Not admission or retirement authority"
         gateway_generation_v1: { type: boolean, default: false, description: "serves `PUT /v1/namespaces/{id}/gateway/at/{generation}` and returns the generation in `GatewayView` (ADR 0180); absent means unsupported, never inferred from version. The fleet refuses an ordered put to a host that does not say it, 409 `capability_unsupported`, without forwarding the write" }
         quota_version_v1: { type: boolean, default: false, description: "the host serves `PUT /v1/namespaces/{id}/quota/at/{version}` and returns a `version` with the quota (ADR 0161); absent means unsupported, never inferred from version. The fleet refuses a conditional write to a host that does not say it, 409 `capability_unsupported`, without forwarding the write" }
         prepared_upgrade_v1: { type: boolean, default: false, description: "fleet with embedded bootstrap only: upgrade prepares with unchanged admission, withdraws only at activation, honors stay_draining on success and checks require_ready at ownership (ADR 0136). Callers MUST require true before sending stay_draining; older fleets ignore unknown request fields" }
