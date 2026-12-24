@@ -45,8 +45,8 @@ pub struct ScopedExecutionContext<'a> {
 
 /// The authenticated handler transfers its exact initial admission fence. It is
 /// released only after guest acceptance, durable active ACK and registry publication.
-pub struct RenewableDispatch<'a> {
-    pub guard: tokio::sync::RwLockReadGuard<'a, ()>,
+pub struct RenewableDispatch {
+    pub guard: crate::api::execution::fence::ExecHold,
     pub registry: Arc<crate::guestc::active_operations::ActiveOperations>,
     pub policy: access::admission::HostOperationPolicy,
 }
@@ -425,6 +425,33 @@ impl Manager {
             journal,
             clock_uncertainty_seconds,
             None,
+            None,
+        )
+        .await
+    }
+
+    /// The legacy dispatch with its fence (SYL-761 H1b): the admission part is given
+    /// back once the first guest frame is written, the in-flight part at the end.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scoped_exec_held(
+        &self,
+        request: api::ExecRequest,
+        credentials: ScopedCredentials<'_>,
+        trust: &Trust<'_>,
+        installed: ScopedExecutionContext<'_>,
+        journal: &tokio::sync::Mutex<Journal>,
+        clock_uncertainty_seconds: u64,
+        hold: crate::api::execution::fence::ExecHold,
+    ) -> Result<api::ExecResult, MError> {
+        self.scoped_exec_inner(
+            request,
+            credentials,
+            trust,
+            installed,
+            journal,
+            clock_uncertainty_seconds,
+            None,
+            Some(hold),
         )
         .await
     }
@@ -438,7 +465,7 @@ impl Manager {
         installed: ScopedExecutionContext<'_>,
         journal: &tokio::sync::Mutex<Journal>,
         clock_uncertainty_seconds: u64,
-        renewable: RenewableDispatch<'_>,
+        renewable: RenewableDispatch,
     ) -> Result<api::ExecResult, MError> {
         self.scoped_exec_inner(
             request,
@@ -448,6 +475,7 @@ impl Manager {
             journal,
             clock_uncertainty_seconds,
             Some(renewable),
+            None,
         )
         .await
     }
@@ -461,7 +489,8 @@ impl Manager {
         installed: ScopedExecutionContext<'_>,
         journal: &tokio::sync::Mutex<Journal>,
         clock_uncertainty_seconds: u64,
-        renewable: Option<RenewableDispatch<'_>>,
+        renewable: Option<RenewableDispatch>,
+        mut legacy_hold: Option<crate::api::execution::fence::ExecHold>,
     ) -> Result<api::ExecResult, MError> {
         let ScopedExecutionContext {
             binding: context,
@@ -740,10 +769,15 @@ impl Manager {
         .await
         .map_err(|_| MError::NotRunning("scoped command dispatch unresolved".into()))?
         .map_err(not_running_if_unreachable)?;
+        // The request frame is written: the admission fence has covered every check,
+        // the consume fsync and the first guest write (ADR 0124).
+        if let Some(hold) = legacy_hold.as_mut() {
+            hold.first_ack();
+        }
         let mut active_owner = None;
         let mut active_lease = None;
         let mut terminal_deadline = deadline.instant;
-        if let Some(control) = renewable {
+        if let Some(mut control) = renewable {
             let evidence = ledger
                 .acknowledge_active_operation(
                     &bundle.permit().admission,
@@ -774,7 +808,7 @@ impl Manager {
             active_lease = Some(lease);
             // Every initial-generation check, first guest ACK, durable ACK and live
             // publication preceded this release. Control changes may now progress.
-            drop(control.guard);
+            control.guard.first_ack();
         }
         // The allocation and lifecycle fences covered the initial guest frame.
         drop(ledger);

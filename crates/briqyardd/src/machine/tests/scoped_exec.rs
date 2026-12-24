@@ -163,7 +163,7 @@ fn sign(body: &impl Serialize, typ: &str, seed: u8, kid: &str) -> String {
     ignore = "requires Linux kernel process identity"
 )]
 async fn scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay() {
-    scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_inner(false).await;
+    scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_inner(false, false).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -172,11 +172,24 @@ async fn scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay() 
     ignore = "requires Linux kernel process identity"
 )]
 async fn scoped_command_finishes_after_collection_despite_expired_contended_final_lock() {
-    scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_inner(true).await;
+    scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_inner(true, false).await;
+}
+
+/// SYL-761 H1b: the admission fence is back after the first guest write, the
+/// installation's revoke still waits for the command, and a revoke or invalidate
+/// during the command does not stop `finish` from recording it.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux kernel process identity"
+)]
+async fn legacy_command_gives_back_admission_at_first_write_and_finishes_after_revoke() {
+    scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_inner(true, true).await;
 }
 
 async fn scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_inner(
     contend_after_collection: bool,
+    fenced: bool,
 ) {
     let h = harness("10.64.0.0/22", 4096).await;
     let gateway = h.with_gateway().await;
@@ -551,7 +564,6 @@ async fn scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_in
         request_digest: &renewable_permit.request_digest,
         ..context
     };
-    let admission = tokio::sync::RwLock::new(());
     let host_instance = journal.lock().await.instance().to_owned();
     let dispatch_error =
         h.m.renewable_scoped_exec(
@@ -569,7 +581,7 @@ async fn scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_in
             &journal,
             0,
             RenewableDispatch {
-                guard: admission.read().await,
+                guard: crate::api::execution::fence::ExecHold::detached(),
                 registry: std::sync::Arc::default(),
                 policy: access::admission::HostOperationPolicy {
                     host_instance,
@@ -609,9 +621,17 @@ async fn scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_in
             reached: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
         });
-        let execute = COLLECTED_FRAME_BARRIER.scope(
-            barrier.clone(),
-            h.m.scoped_exec(
+        use crate::api::execution::fence::{ExecHold, Fences, Mode};
+        let fences = Fences::new(Mode::InstallationAck);
+        let exec: std::pin::Pin<Box<dyn std::future::Future<Output = _> + '_>> = if fenced {
+            let hold = ExecHold::new(
+                fences.read("a").await,
+                fences.try_inflight("a"),
+                true,
+                "legacy",
+                "a".into(),
+            );
+            Box::pin(h.m.scoped_exec_held(
                 request.clone(),
                 call(),
                 &trust,
@@ -621,8 +641,22 @@ async fn scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_in
                 },
                 &journal,
                 0,
-            ),
-        );
+                hold,
+            ))
+        } else {
+            Box::pin(h.m.scoped_exec(
+                request.clone(),
+                call(),
+                &trust,
+                ScopedExecutionContext {
+                    binding: &context,
+                    scope,
+                },
+                &journal,
+                0,
+            ))
+        };
+        let execute = COLLECTED_FRAME_BARRIER.scope(barrier.clone(), exec);
         tokio::pin!(execute);
         let mut reached = false;
         let out = loop {
@@ -630,7 +664,18 @@ async fn scoped_command_consumes_once_and_old_journal_snapshots_cannot_replay_in
                 out = &mut execute => break out,
                 _ = barrier.reached.notified(), if !reached => {
                     reached = true;
-                    let held = journal.lock().await;
+                    let mut held = journal.lock().await;
+                    if fenced {
+                        // The command has written its frame and is running.
+                        assert!(futures::poll!(Box::pin(fences.write("a"))).is_ready());
+                        assert!(futures::poll!(Box::pin(fences.read("a"))).is_ready());
+                        assert!(futures::poll!(Box::pin(fences.write("b"))).is_ready());
+                        assert!(futures::poll!(Box::pin(fences.drain("a"))).is_pending());
+                        assert!(fences.try_inflight("a").is_some());
+                        let clock = Clock { now, uncertainty: 0 };
+                        held.revoke_delegation("late-revoke", 1, clock).unwrap();
+                        held.invalidate_ownership("a", 1, clock).unwrap();
+                    }
                     barrier.resume.notify_one();
                     std::future::poll_fn(|cx| {
                         match execute.as_mut().poll(cx) {

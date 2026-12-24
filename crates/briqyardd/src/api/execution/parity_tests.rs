@@ -226,3 +226,91 @@ async fn ordinary_constructor_does_not_recheck_journal_ownership() {
     )
     .unwrap();
 }
+
+#[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux qualified execution clock"
+)]
+async fn a_running_legacy_exec_delays_only_its_own_installations_control_requests() {
+    use axum::{
+        body::Body,
+        http::{header, Method, Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let manager = channel_manager().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let fixture = test_fixtures::active_operation(&path);
+    let channel = Arc::new(ordinary_channel(
+        manager,
+        fixture.journal,
+        &fixture.registration,
+    ));
+    // Briq "a" has a legacy exec in flight: its first write is done, so the
+    // admission fence is back, but its in-flight fence is held until it ends.
+    let mut long = fence::ExecHold::new(
+        channel.fences.read("a").await,
+        channel.fences.try_inflight("a"),
+        true,
+        "legacy",
+        "a".into(),
+    );
+    long.first_ack();
+    let post = |uri: &'static str, body: Vec<u8>| {
+        let router = router(channel.clone());
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer installer-secret")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let invalidate = |installation: &str| {
+        serde_json::to_vec(&Invalidate {
+            installation: installation.into(),
+            generation: 1,
+        })
+        .unwrap()
+    };
+    // Another briq's invalidate is not delayed by the long exec.
+    let other = tokio::time::timeout(
+        Duration::from_secs(2),
+        post("/internal/execution/v1/invalidate", invalidate("b")),
+    )
+    .await
+    .expect("another installation must not wait for a running exec");
+    assert_eq!(other, StatusCode::OK);
+    // The same briq's invalidate still waits for its running command.
+    let own = post("/internal/execution/v1/invalidate", invalidate("a"));
+    tokio::pin!(own);
+    assert!(futures::poll!(&mut own).is_pending());
+    drop(long);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), own)
+            .await
+            .unwrap(),
+        StatusCode::OK
+    );
+    // An unknown delegation takes the host lock and is counted.
+    assert_eq!(channel.fences.fallbacks(), 0);
+    post(
+        "/internal/execution/v1/revoke",
+        serde_json::to_vec(&Revoke {
+            id: "never-installed".into(),
+            version: 1,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(channel.fences.fallbacks(), 1);
+}

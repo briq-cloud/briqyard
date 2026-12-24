@@ -41,12 +41,16 @@ pub(super) async fn policy(
     Json(record): Json<HostOperationPolicy>,
 ) -> Answer<HostOperationPolicy> {
     st.authorize(&headers, true)?;
-    let _write = st.admission.write().await;
-    st.journal
-        .lock()
-        .await
-        .install_operation_policy(record.clone(), st.clock()?)
+    let mut trace = fence::Trace::new("policy", st.fences.mode());
+    let write = st.fences.write(&record.ownership).await;
+    trace.fence(&write);
+    let mut journal = trace.journal(&st.journal).await;
+    let clock = st.clock()?;
+    trace
+        .commit(|| journal.install_operation_policy(record.clone(), clock))
         .map_err(|_| delegation_conflict(DelegationRefusal::PolicyInstall))?;
+    drop(journal);
+    drop(write);
     Ok(Json(record))
 }
 
@@ -56,8 +60,18 @@ pub(super) async fn continue_operation(
     Json(req): Json<ContinueOperation>,
 ) -> Answer<ActiveStatus> {
     st.authorize(&headers, true)?;
-    let _write = st.admission.write().await;
-    let mut journal = st.journal.lock().await;
+    let mut trace = fence::Trace::new("continue", st.fences.mode());
+    let write = st
+        .fences
+        .resolve(&st.journal, "continue_unknown_admission", false, |j| {
+            j.active_operation(&req.admission)
+                .ok()
+                .flatten()
+                .map(|o| o.binding.ownership.clone())
+        })
+        .await;
+    trace.fence(&write);
+    let mut journal = trace.journal(&st.journal).await;
     let saved = journal
         .active_operation(&req.admission)
         .map_err(|_| StatusCode::CONFLICT)?
@@ -114,8 +128,18 @@ pub(super) async fn active(
     st.authorize(&headers, false)?;
     // Initial consumption and active publication hold the read turn through the
     // guest ACK and fsync. Status must not reconcile their intermediate record.
-    let _write = st.admission.write().await;
-    let mut journal = st.journal.lock().await;
+    let mut trace = fence::Trace::new("active", st.fences.mode());
+    let write = st
+        .fences
+        .resolve(&st.journal, "active_unknown_admission", false, |j| {
+            j.active_operation(&req.admission)
+                .ok()
+                .flatten()
+                .map(|o| o.binding.ownership.clone())
+        })
+        .await;
+    trace.fence(&write);
+    let mut journal = trace.journal(&st.journal).await;
     let fresh = sample()?;
     let mut evidence = journal
         .active_operation(&req.admission)
