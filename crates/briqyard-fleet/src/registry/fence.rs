@@ -1,4 +1,4 @@
-//! Moves of a stopped machine between hosts, as the fleet reads them (ADR 0184): the typed
+//! Moves of a stopped machine between hosts, as the fleet reads them (ADR 0187): the typed
 //! entry the registry keeps for each machine, and the one place that says where an affected
 //! machine, endpoint or namespace may be routed. This version reads, fences and never starts a
 //! move.

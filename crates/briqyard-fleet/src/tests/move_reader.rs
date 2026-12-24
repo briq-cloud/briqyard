@@ -1,4 +1,4 @@
-//! The fleet's reader of a stopped machine's move between hosts (ADR 0184): the registry entry,
+//! The fleet's reader of a stopped machine's move between hosts (ADR 0187): the registry entry,
 //! and the fence every route, listing and heartbeat answers to.
 
 use super::*;

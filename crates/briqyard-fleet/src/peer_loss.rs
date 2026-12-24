@@ -1,4 +1,4 @@
-//! Permanent settlement of stopped moves after a participant is lost (ADR 0184).
+//! Permanent settlement of stopped moves after a participant is lost (ADR 0187).
 
 use super::*;
 use api::move_reader::{

@@ -597,7 +597,7 @@ pub struct Registry {
     /// namespace → the host it was vacated from and may not be placed on again (ADR 0173).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub vacated: HashMap<String, Vacated>,
-    /// The moves of a stopped machine between hosts, by machine (ADR 0184). This version reads
+    /// The moves of a stopped machine between hosts, by machine (ADR 0187). This version reads
     /// them; none starts here.
     #[serde(default, skip_serializing_if = "FencedMoves::is_empty")]
     pub fenced_moves: FencedMoves,

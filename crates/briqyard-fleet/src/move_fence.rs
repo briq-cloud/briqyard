@@ -1,4 +1,4 @@
-//! The fence of a stopped machine's move between hosts (ADR 0184) at the API: one check for
+//! The fence of a stopped machine's move between hosts (ADR 0187) at the API: one check for
 //! every route and listing. A machine, endpoint or namespace of an unresolved move has no host,
 //! so it answers 503 and is never a 404 or an empty listing; a settled move has one owner.
 
