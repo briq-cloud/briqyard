@@ -689,3 +689,36 @@ async fn recovery_timeout_loads_endpoints_read_only_and_keeps_running_traffic() 
     assert!(h.m.ready_addr("m_serving", Duration::ZERO).await.is_err());
     assert!(h.host_calls().is_empty());
 }
+
+#[tokio::test]
+async fn one_machine_whose_process_is_not_proven_gone_does_not_close_the_host() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let stuck = h.add("m_stuck", state::RUNNING, 256);
+    stuck.rec.lock().unwrap().pid = 999_999;
+    let other = h.add("m_other", state::RUNNING, 256);
+    let pid = h
+        .host
+        .left_running("m_other", &h.m.inner.cfg.run_dir().join("m_other"));
+    other.rec.lock().unwrap().pid = pid;
+    h.host
+        .stuck_processes
+        .lock()
+        .unwrap()
+        .insert("m_stuck".into());
+    let known = [("m_stuck", 999_999), ("m_other", pid)]
+        .map(|(id, pid)| fc::RecoveryMachine { id: id.into(), pid });
+    {
+        use crate::fc::Vmm;
+        h.host.initialize_recovery(&known).await.unwrap();
+    }
+
+    let (adopted, stopped, gone, _) = h.m.recover_and_sweep_at_start().await.unwrap();
+
+    assert_eq!((adopted, stopped, gone), (1, 0, 0));
+    assert_eq!(h.m.recovery_fault(), None);
+    assert!(h.host.spawning_open.load(Relaxed));
+    assert_eq!(other.snapshot().state, state::RUNNING);
+    assert_eq!(stuck.snapshot().state, state::RUNNING, "left as recorded");
+    assert_eq!(stuck.snapshot().pid, 999_999);
+}
