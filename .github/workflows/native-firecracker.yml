@@ -20,7 +20,7 @@ on:
         required: false
         type: string
       suites:
-        description: Space-separated, any of e2e, fleet, flood
+        description: Space-separated, any of e2e, fleet, flood, resuspend
         required: false
         default: 'e2e fleet flood'
         type: string
@@ -69,7 +69,7 @@ jobs:
           [[ "$BUNDLE_RUN" =~ ^[1-9][0-9]*$ ]] || { echo 'bundle_run must be a run ID' >&2; exit 1; }
           [[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo 'rounds must be a positive integer' >&2; exit 1; }
           [ -n "${SUITES//[[:space:]]/}" ] || { echo 'suites is empty' >&2; exit 1; }
-          for s in $SUITES; do case "$s" in e2e|fleet|flood) ;; *) echo "unknown suite $s" >&2; exit 1 ;; esac; done
+          for s in $SUITES; do case "$s" in e2e|fleet|flood|resuspend) ;; *) echo "unknown suite $s" >&2; exit 1 ;; esac; done
           for q in $QUEUES; do [[ "$q" = off || "$q" =~ ^[1-9][0-9]*$ ]] || { echo "queues: $q is not off or a number" >&2; exit 1; }; done
           if [[ " $SUITES " == *" flood "* ]]; then [ -n "${QUEUES// /}" ] || { echo 'queues is empty' >&2; exit 1; }; fi
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUNDLE_RUN" > "$RUNNER_TEMP/bundle-run.json"
@@ -98,11 +98,28 @@ jobs:
           shared-key: native
           save-if: false
       - name: Build the head
+        if: ${{ !(inputs.suites == 'resuspend' && inputs.ref == 'v0.2.33') }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y musl-tools pkg-config libssl-dev bc jq openssl postgresql-client openssh-server python3-yaml
           cargo build --release --locked --workspace --exclude briqyard-init
           cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
+      - name: Install release baseline without rebuilding
+        if: ${{ inputs.suites == 'resuspend' && inputs.ref == 'v0.2.33' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y jq openssh-server python3-yaml strace
+          dir=$(mktemp -d)
+          gh release download v0.2.33 -R "$GITHUB_REPOSITORY" \
+            -p 'briqyard*-linux-x86_64' -p SHA256SUMS-x86_64 -D "$dir"
+          (cd "$dir" && grep -E '  briqyard(-fleet|-init|d)?-linux-x86_64$' SHA256SUMS-x86_64 | sha256sum -c -)
+          install -D "$dir/briqyard-init-linux-x86_64" target/x86_64-unknown-linux-musl/release/briqyard-init
+          for b in briqyard briqyardd briqyard-fleet; do
+            install -D "$dir/$b-linux-x86_64" "target/release/$b"
+          done
+          rm -r "$dir"
+        env:
+          GH_TOKEN: ${{ github.token }}
       - name: Install isolated native host and fleet with the bundle under test
         id: install
         env:
@@ -138,6 +155,17 @@ jobs:
           mkdir -p native-logs
           set -o pipefail
           bash .native-harness/hack/native-ci-flood.sh 2>&1 | tee native-logs/flood.log
+      - name: Measure cold and restored suspend
+        if: ${{ steps.install.outputs.ready == 'true' && contains(inputs.suites, 'resuspend') }}
+        timeout-minutes: 42
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          mkdir -p native-logs
+          sudo apt-get install -y strace
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" python3 \
+            .native-harness/hack/profiling/resuspend.py --rounds "$ROUNDS" \
+            --revision "$(git rev-parse HEAD)" --out "$PWD/native-logs/resuspend.jsonl"
       - name: Result
         if: always()
         run: |
@@ -151,6 +179,10 @@ jobs:
           done
           if [ -f native-logs/flood.tsv ]; then
             { echo '### flood cells (queues, round, queues seen, execs ok, failed, p50 s, p95 s, max s, 4k IOPS, seq MiB/s, valid)'; echo '```'; cat native-logs/flood.tsv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f native-logs/resuspend.jsonl ]; then
+            jq -r 'select(.kind == "sample") | [.mib, .round, .mode, .stop_ms, .wake_ms, .pause_us, .create_us, .park_us, .major_fault_delta] | @tsv' \
+              native-logs/resuspend.jsonl >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
