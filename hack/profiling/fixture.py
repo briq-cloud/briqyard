@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
@@ -58,9 +57,11 @@ def size(mib):
 
 def seed_config(base, sizes):
     """Seeds need an authenticated API and one reviewed recipe per shape."""
+    # A sealed builder cannot be stopped: its idle reservation stays beside its clone's.
+    memory_mb = max(base["capacity"]["memory_mb"], 2 * max(sizes) + 2048)
     init = hashlib.sha256(Path(base["init"]).read_bytes()).hexdigest()
     os.environ["BRIQYARD_TOKEN"] = TOKEN
-    return dict(base, token=TOKEN, templates={
+    return dict(base, token=TOKEN, capacity=dict(base["capacity"], memory_mb=memory_mb), templates={
         "enabled": True, "init_ready_init_sha256": init, "sandbox_recipes": [
             {"image": SEED_IMAGE, "image_config_digest": SEED_CONFIG, "init_sha256": init,
              "size": size(mib), "volume_gb": 0} for mib in sizes]})
@@ -95,11 +96,6 @@ class Seed:
         running(self.builder)
         sealed = api("POST", f"/machines/{self.builder}/snapshots", {"memory": True, "template": True})
         self.snapshot, self.generation = sealed["id"], sealed["clone_generation"]
-        # Its clones restore from the published artifact: the builder's memory is free for them.
-        try:
-            machine("stop", self.builder)
-        except subprocess.CalledProcessError as error:
-            print(f"seed builder kept running: {error.stderr[-200:]}", file=sys.stderr)
 
     def clone(self, name):
         machine_id = api("POST", "/machines", dict(
