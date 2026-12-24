@@ -1122,6 +1122,7 @@ impl host::Net for Mock {
         policy: Option<&nft::Policy>,
         egress_tag: Option<u32>,
     ) -> Result<()> {
+        self.wait_network("detach", ip).await;
         self.delete_tap(machine, ip).await?;
         anyhow::ensure!(
             !self.refuse_detach.load(Relaxed),

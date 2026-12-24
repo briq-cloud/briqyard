@@ -673,7 +673,7 @@ async fn recovery_timeout_loads_endpoints_read_only_and_keeps_running_traffic() 
         conn.write_all(b"still serving").await.unwrap();
     };
     let connect = async {
-        let mut conn = ingress.dial(&h.m.all_endpoints()[0]).await.unwrap();
+        let (mut conn, _held) = ingress.dial(&h.m.all_endpoints()[0]).await.unwrap();
         let mut bytes = Vec::new();
         conn.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, b"still serving");

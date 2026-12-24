@@ -737,6 +737,10 @@ struct Entry {
     meter: Mutex<Meter>,
     /// Bytes through its endpoints, added by the ingress as they pass.
     traffic: Arc<Traffic>,
+    /// Whether a connection to its address may be held, false from the revocation of its
+    /// network membership until it is plugged in again. Each held connection subscribes, and
+    /// the revocation waits for them (ADR 0196).
+    connections: tokio::sync::watch::Sender<bool>,
     /// What its disks did, added from Firecracker's metrics (ADR 0030).
     disk_io: Arc<fc::DiskIo>,
     /// The host's event log: what an event about it goes to.
@@ -783,6 +787,7 @@ impl Entry {
             in_flight: AtomicUsize::new(0),
             meter: Mutex::new(Meter::new(Utc::now())),
             traffic: Arc::default(),
+            connections: tokio::sync::watch::Sender::new(true),
             disk_io: Arc::default(),
             events,
             egress_attachment: Mutex::default(),
