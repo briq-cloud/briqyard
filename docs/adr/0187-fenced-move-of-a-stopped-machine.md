@@ -79,6 +79,8 @@ Use the existing rollout machinery (see [0175](0175-append-only-execution-journa
 
 The daemon and fleet distinguish `stopped-move-rollback-v1` from the initial journal reader. A daemon handover, stopped installation or automatic installer fallback checks the current state root; installation also checks the candidate root. A move journal, including completed entries, or a durable pre-writer reader requirement suffices to refuse an older binary.
 
+When stopped-move evidence is present, the installer checks that reader separately from the unconditional execution-journal compatibility probe ([ADR 0193](0193-switching-the-journal-log-on.md)). The disposable upgrade exercises the stopped-move refusal even if an independent compatibility check already refused the ordinary rollback.
+
 The native reader fixture waits for the fleet to observe its one local host with room for the first workload: 384 MB physical for a 128 MB guest and 3,072 MB disk for root and data. A configured static host can say `ready` before its first capacity report. The workload must still create through the fleet; the room check is not an admission result.
 
 The disposable upgrade test uses checksum-distinct artifacts with the same reader code. After normal activation of the exact candidate with retained reservations, fail a second installer at the pre-handover boundary, where it must restore that candidate's executables and configuration. Start a fresh process on the restored bytes and recheck the exact TCP port, HTTP label, subnet, source fence, protected root and data, and an unrelated live endpoint. The injected failure exists only in the disposable installer copy.

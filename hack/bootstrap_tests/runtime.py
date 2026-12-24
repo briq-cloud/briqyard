@@ -946,6 +946,23 @@ class AssignmentCompatibility(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("stopped move reader probe refused replacement", result.stderr)
 
+    def test_stopped_move_and_execution_journal_probes_are_both_required(self):
+        self.evidence("meta/required-stopped-move-reader", {}).write_text("stopped-move-rollback-v1\n")
+        for move_reader, journal_reader in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(move_reader=move_reader, journal_reader=journal_reader):
+                daemon = FULL_DAEMON
+                if move_reader:
+                    daemon = daemon.replace(
+                        "case $1 in\n",
+                        "case $1 in\nstopped-move-rollback-capability) printf 'stopped-move-rollback-v1\\n';;\n",
+                    )
+                if not journal_reader:
+                    daemon = daemon.replace("execution-journal-capabilities)", "unknown-journal-capability)")
+                self.binary.write_text(daemon)
+                result = self.check()
+                self.assertEqual(result.returncode == 0, move_reader and journal_reader)
+                self.assertEqual("stopped move reader probe refused replacement" in result.stderr, not move_reader)
+
     def test_rollback_refuses_old_binary_after_assignment_appears(self):
         rollback = self.root / "rollback"
         rollback.mkdir()
