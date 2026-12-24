@@ -148,13 +148,16 @@ def cell(out, base, case, index, seed):
         recovered = json.loads(record.read_bytes())
         if phase in BEFORE_COMMIT and fault:
             # No suspend committed and no guest to resume: the memory is gone, the disk is not.
-            if (recovered["suspended"] or recovered["state"] != "stopped" or recovered["pid"] != 0
-                    or (fault == "hung" and recovered["stopped_reason"] != "host")):
-                raise RuntimeError("lost guest was not settled as a plain stop: "
-                                   f"state={recovered['state']} suspended={recovered['suspended']} "
-                                   f"reason={recovered.get('stopped_reason')} "
-                                   f"same_pid={recovered['pid'] == prior['pid']}")
-            machine("start", machine_id)
+            if recovered["suspended"] or recovered["pid"] == prior["pid"]:
+                raise RuntimeError("lost guest was not ended without a suspend")
+            if fault == "hung":
+                # Ended by the daemon, so stopped by the host: a sleep-never machine boots again.
+                if recovered["stopped_reason"] != "host":
+                    raise RuntimeError(f"unresumable guest recorded as {recovered['stopped_reason']}")
+            else:
+                if recovered["state"] != "stopped":
+                    raise RuntimeError(f"lost guest left {recovered['state']}")
+                machine("start", machine_id)
             machine("wait", "--for", "running", machine_id)
             if guest(machine_id, f"test ! -e /dev/shm/mark; cat {disk}") != "old\nnew":
                 raise RuntimeError("interruption lost the disk or loaded an uncommitted memory image")
