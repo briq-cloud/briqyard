@@ -506,7 +506,13 @@ token and pin. The retired pool key remains available only through the existing 
 restore path. Registry backup includes the tombstone on its usual schedule; a receipt
 confirms the local save, not publication of a new backup.
 
-#### Declare a stopped-move participant permanently lost (ADR 0184)
+#### Stopped-move upgrades (ADR 0187)
+
+Do not jump from a pre-reader release to a writer release with moves enabled. Install the
+complete rollback reader first. Before enabling moves, the fleet and every managed host must
+prove both their running artifact and retained fallback can read stopped-move state.
+
+#### Declare a stopped-move participant permanently lost (ADR 0187)
 
 Use this only when the host will never serve again, not during an outage or a partition. The
 command cannot power off the host or revoke direct access. It refuses an answering host,
