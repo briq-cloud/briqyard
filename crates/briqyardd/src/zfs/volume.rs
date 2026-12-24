@@ -135,9 +135,10 @@ impl Zfs {
                 Link::Wrong(..) => return settle.await.map(|()| None),
                 Link::Missing => {}
             }
+            // Real time, as in `bounded`: a sleep on tokio's clock would move a paused one.
             tokio::select! {
                 settled = &mut settle => return settled.map(|()| None),
-                () = tokio::time::sleep(LINK_POLL) => {}
+                _ = tokio::task::spawn_blocking(|| std::thread::sleep(LINK_POLL)) => {}
             }
         }
     }
