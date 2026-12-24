@@ -69,7 +69,7 @@ async fn the_ingress_opens_no_listener_for_an_endpoint_gone() {
 
 #[tokio::test]
 async fn stale_tcp_withdrawal_keeps_the_matching_current_listener() {
-    let h = harness_config(|c| c.ingress.tcp_ports = "39300-39399".into()).await;
+    let h = harness_config(|c| c.ingress.tcp_ports = "24900-24949".into()).await;
     h.namespace("t1");
     h.add("m_abc123", state::RUNNING, 256);
     let ing = crate::ingress::Ingress::new(
@@ -101,7 +101,7 @@ async fn stale_tcp_withdrawal_keeps_the_matching_current_listener() {
 
 #[tokio::test]
 async fn a_late_tcp_withdrawal_does_not_strand_the_replacement_port() {
-    let h = harness_config(|c| c.ingress.tcp_ports = "39400-39499".into()).await;
+    let h = harness_config(|c| c.ingress.tcp_ports = "24950-24999".into()).await;
     h.namespace("t1");
     h.add("m_abc123", state::RUNNING, 256);
     let ing = crate::ingress::Ingress::new(

@@ -6,6 +6,8 @@ Status: proposed · Builds on [0005](0005-sleep-and-suspend.md), [0014](0014-jai
 
 Move one stopped machine and its namespace between two reachable hosts in the same fleet region. Keep the machine id, namespace, name, root disk, optional data disk and endpoint ids. The target allocates its own guest IP and listener addresses. The caller keeps the public URLs and re-reads delivery addresses; existing connections do not survive.
 
+Ingress checks the authoritative endpoint before waking the guest, before dialing, and before returning a connected socket. It compares delivery identity, not the namespace metadata that an ordinary same-host move or rename can update without changing the endpoint. The connection still holds its guest network until closed (ADR 0196).
+
 Initially require a namespace with exactly one ordinary cold-born machine and no configured quota. Reject a gateway, `via` or policy binding, sibling egress, nested KVM, any assigned or seeded machine, template, clone hook, retained launch identity, fork or restore lineage, shared or `copy: never` volume, named snapshots or pinned clone dependencies, pending spec or backing change, or a live VMM or restart job. Admit one move over the lifetime of a machine in this version; do not let it move back. Enforce these under the daemon's namespace and machine turns, not only at the caller. Keep automatic recovery from a missing host and memory transfer out of this version. Same-region cold boot does not promise that an arbitrary CPU-specific guest binary works on a different CPU; qualify the cold boot profile before enabling host pairs.
 
 ## Alternatives

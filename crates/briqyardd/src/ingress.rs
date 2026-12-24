@@ -233,8 +233,14 @@ impl Ingress {
         Ok(format!("{}:{port}", self.bind).parse()?)
     }
 
+    fn publishes(&self, ep: &EndpointRec) -> bool {
+        self.mgr
+            .endpoint(&ep.id)
+            .is_some_and(|current| same_delivery(&current, ep))
+    }
+
     fn install_endpoint(&self, ep: EndpointRec) -> Result<()> {
-        if self.mgr.endpoint(&ep.id).as_ref() != Some(&ep) {
+        if !self.publishes(&ep) {
             return Ok(());
         }
         match ep.protocol.as_str() {
@@ -307,16 +313,19 @@ impl Ingress {
             .unwrap()
             .values()
             .filter_map(|listener| listener.endpoint.as_ref())
-            .filter(|ep| now.get(&ep.id) != Some(ep))
+            .filter(|ep| {
+                !now.get(&ep.id)
+                    .is_some_and(|current| same_delivery(current, ep))
+            })
             .cloned()
             .collect();
         for ep in gone {
             self.remove_tcp_listener(&ep).await;
         }
-        self.hosts
-            .lock()
-            .unwrap()
-            .retain(|_, ep| now.get(&ep.id) == Some(&*ep));
+        self.hosts.lock().unwrap().retain(|_, ep| {
+            now.get(&ep.id)
+                .is_some_and(|current| same_delivery(current, ep))
+        });
         for ep in now.into_values() {
             if let Err(e) = self.add(ep.clone()).await {
                 tracing::error!(endpoint = ep.id, err = %e, "endpoint listener");
@@ -329,7 +338,11 @@ impl Ingress {
         let name = &ep.id;
         let listener = {
             let mut accepting = self.accepting.lock().unwrap();
-            if accepting.get(name).and_then(|h| h.endpoint.as_ref()) != Some(ep) {
+            if !accepting
+                .get(name)
+                .and_then(|h| h.endpoint.as_ref())
+                .is_some_and(|installed| same_delivery(installed, ep))
+            {
                 return;
             }
             accepting.remove(name)
@@ -372,10 +385,7 @@ impl Ingress {
     }
 
     fn check_route(&self, ep: &EndpointRec) -> Result<()> {
-        anyhow::ensure!(
-            self.mgr.endpoint(&ep.id).as_ref() == Some(ep),
-            "endpoint is no longer published"
-        );
+        anyhow::ensure!(self.publishes(ep), "endpoint is no longer published");
         Ok(())
     }
 
@@ -553,9 +563,22 @@ pub(crate) fn http_route_key(host: &str) -> String {
     host.to_lowercase()
 }
 
+fn same_delivery(a: &EndpointRec, b: &EndpointRec) -> bool {
+    a.id == b.id
+        && a.machine_id == b.machine_id
+        && a.port == b.port
+        && a.protocol == b.protocol
+        && a.host_port == b.host_port
+        && a.host == b.host
+        && a.created_at == b.created_at
+}
+
 fn remove_http_route(hosts: &mut HashMap<String, EndpointRec>, ep: &EndpointRec) {
     let route = http_route_key(&ep.host);
-    if hosts.get(&route) == Some(ep) {
+    if hosts
+        .get(&route)
+        .is_some_and(|installed| same_delivery(installed, ep))
+    {
         hosts.remove(&route);
     }
 }
