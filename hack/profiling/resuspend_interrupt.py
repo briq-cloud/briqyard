@@ -15,7 +15,7 @@ import time
 import yaml
 
 from fixture import daemon_pid, rendered, restart, seed_config, seeded, service_ready
-from resuspend import CONFIG, IMAGE, emit, failure, guest, interrupt, machine, stop
+from resuspend import CONFIG, IMAGE, emit, failure, guest, interrupt, machine, run, stop
 
 
 CUT_SOCKET = Path("/run/briqyard-resuspend-test.sock")
@@ -174,8 +174,17 @@ def cell(out, base, case, index, seed):
         emit(out, kind="verified", phase=phase, fault=fault,
              kept="live" if phase in BEFORE_COMMIT else "snapshot",
              same_pid=recovered["pid"] == prior["pid"], memory=True, disk=True)
+    except Exception:
+        # Before the cleanup, which may fail for the same reason and hide this one.
+        lines = run("journalctl", "--unit", "briqyardd", "--output", "cat", "--since", "-3min").splitlines()
+        said = [line[:400] for line in lines if '"ERROR"' in line or '"WARN"' in line]
+        emit(out, kind="daemon_said", phase=case, lines=said[-6:])
+        raise
     finally:
-        machine("rm", machine_id)
+        try:
+            machine("rm", machine_id)
+        except subprocess.CalledProcessError as error:
+            emit(out, kind="cleanup_failed", phase=case, stderr=error.stderr[-200:])
 
 
 def main():

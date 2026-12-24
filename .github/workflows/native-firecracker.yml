@@ -224,12 +224,14 @@ jobs:
         timeout-minutes: 45
         run: |
           mkdir -p native-logs
+          failed=0
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" python3 \
             .native-harness/hack/profiling/resuspend_interrupt.py \
-            --out "$PWD/native-logs/resuspend-interrupt.jsonl"
+            --out "$PWD/native-logs/resuspend-interrupt.jsonl" || failed=1
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" python3 \
             .native-harness/hack/profiling/resuspend_interrupt.py --seed \
-            --out "$PWD/native-logs/resuspend-interrupt-clone.jsonl"
+            --out "$PWD/native-logs/resuspend-interrupt-clone.jsonl" || failed=1
+          exit "$failed"
       - name: Wake a suspend of this head with the published daemon
         if: ${{ !cancelled() && steps.install.outputs.ready == 'true' && contains(inputs.suites, 'resuspend-rollback') }}
         timeout-minutes: 10
