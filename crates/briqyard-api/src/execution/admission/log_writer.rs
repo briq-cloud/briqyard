@@ -1,34 +1,11 @@
 //! The writer of the journal log (ADR 0175): a frame appended per commit, a snapshot when the
 //! log would pass its bound, and the fold back to v1 when a service stops.
 //!
-//! Release N carries all of it and writes none of it: `Journal::open` and `open_guarded` leave
-//! `log` empty, and the only constructor that sets it is `Journal::open_logged`, compiled for
-//! this crate's tests alone. There is no switch, no environment variable and no config field.
-//! A later release turns it on by changing that constructor, after every reader reads logs.
-#![cfg_attr(not(test), allow(dead_code))]
+//! A service writes one when `LogMode` is on (ADR 0191); a guarded authority never does.
 use super::log::{self, Delta, Layout, Payload, LOG_SNAPSHOT_BYTES};
 use super::storage::write_atomic;
 use super::*;
 use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, time::Instant};
-
-/// Whether an open makes a journal that writes a log. `On` exists only in this crate's tests:
-/// no production code can name it, so none can ask for a log.
-#[derive(Clone, Copy)]
-pub(super) enum LogMode {
-    Off,
-    #[cfg(test)]
-    On,
-}
-
-impl LogMode {
-    pub(super) fn writes(self) -> bool {
-        match self {
-            Self::Off => false,
-            #[cfg(test)]
-            Self::On => true,
-        }
-    }
-}
 
 /// The open `journal.log` of a journal that writes one.
 pub(super) struct LogWriter {
@@ -100,7 +77,7 @@ pub(super) fn write_fold(
 }
 
 impl Journal {
-    /// Whether this journal appends frames to `journal.log`. No production journal does.
+    /// Whether this journal appends frames to `journal.log`.
     pub fn writes_log(&self) -> bool {
         self.log.is_some()
     }
