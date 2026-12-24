@@ -170,7 +170,7 @@ def zfs_reads(pid, tmp, times):
             times[f"zfs_{label}_calls"] = int(values.get(f"{label}_count", "0"))
 
 
-def sample_stop(out, revision, machine_id, data_dir, jail, mib, round_no, mode, wake_ms):
+def sample_stop(out, revision, machine_id, data_dir, jail, mib, round_no, mode, wake_ms, label=None):
     pid = json.loads((data_dir / "state/machines" / f"{machine_id}.json").read_text())["pid"]
     first = memory_stats(pid)
     samples = [first]
@@ -238,7 +238,7 @@ def sample_stop(out, revision, machine_id, data_dir, jail, mib, round_no, mode, 
     mem = (jail / "snap.mem").stat()
     if mem.st_size != mib * MIB:
         raise RuntimeError("snapshot did not capture configured memory size")
-    emit(out, kind="sample", mib=mib, round=round_no, mode=mode, stop_ms=stop_ms, wake_ms=wake_ms,
+    emit(out, kind="sample", mib=mib, round=round_no, mode=mode, label=label, stop_ms=stop_ms, wake_ms=wake_ms,
          traced=round_no == 0,
          pause_us=stages["snapshot_durable", "pause"], create_us=stages["snapshot_durable", "create"],
          diff_us=diff_us,

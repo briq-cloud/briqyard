@@ -2,25 +2,19 @@
 """Cost of dirty tracking: the same guest work, cold boots and seed clones with resuspend_diff off and on."""
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import signal
 import time
-import urllib.request
 
 import yaml
 
-from resuspend import CONFIG, IMAGE, emit, failure, guest, interrupt, machine, ms, run, sample_stop, stop
-from resuspend_interrupt import daemon_pid, service_ready
+from fixture import rendered, restart, seed_config, seeded
+from resuspend import CONFIG, IMAGE, emit, failure, guest, interrupt, machine, ms, sample_stop, stop
 
 
-TOKEN = "resuspend-ci"
-API = "http://127.0.0.1:7420/v1"
-SEED_IMAGE = "docker.io/library/alpine@sha256:85f2b723e106c34644cd5851d7e81ee87da98ac54672b29947c052a45d31dc2f"
-SEED_CONFIG = "sha256:706db57fb2063f39f69632c5b5c9c439633fda35110e65587c5d85553fd1cc38"
-SEED_SIZE = {"vcpus": 2, "memory_mb": 2048}
+SEED_MIB = 2048
 NAMESPACE = "resuspend-ci"
 PASSES = 8
 # Every pass rewrites the same tmpfs pages: the first allocates them, the rest find them mapped.
@@ -50,30 +44,6 @@ cat /data/blob >/dev/null
 """
 
 
-def api(method, path, body=None):
-    request = urllib.request.Request(
-        API + path, method=method, data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(request, timeout=180) as response:
-        data = response.read()
-    return json.loads(data) if data else None
-
-
-def configure(base, setting):
-    cfg = dict(base)
-    cfg["resuspend_diff"] = setting
-    cfg["token"] = TOKEN
-    init = hashlib.sha256(Path(cfg["init"]).read_bytes()).hexdigest()
-    cfg["templates"] = {"enabled": True, "init_ready_init_sha256": init, "sandbox_recipes": [
-        {"image": SEED_IMAGE, "image_config_digest": SEED_CONFIG, "init_sha256": init,
-         "size": SEED_SIZE, "volume_gb": 0}]}
-    prior = daemon_pid()
-    CONFIG.write_text(yaml.safe_dump(cfg, sort_keys=False).replace("  host_ports:\n  - 9443\n", "  host_ports: [9443]\n"))
-    run("systemctl", "restart", "briqyardd")
-    service_ready(prior)
-
-
 def booted(*args):
     start = time.monotonic()
     machine_id = json.loads(machine(*args))["id"]
@@ -90,6 +60,14 @@ def woken(machine_id):
     return ms(start)
 
 
+def write_passes(out, machine_id, load_mib, **common):
+    times = guest(machine_id, WORKLOAD.format(passes=PASSES, chunks=load_mib // 64)).splitlines()
+    seconds = [round(float(end) - float(start), 2) for start, end in (line.split() for line in times)]
+    if len(seconds) != PASSES:
+        raise RuntimeError("guest did not report every write pass")
+    emit(out, load_mib=load_mib, first_pass_s=seconds[0], later_passes_s=seconds[1:], **common)
+
+
 def cell(out, revision, data, jail_base, setting, mib, round_no):
     common = dict(resuspend_diff=setting, mib=mib, round=round_no)
     machine_id, cold_ms = booted(
@@ -100,11 +78,7 @@ def cell(out, revision, data, jail_base, setting, mib, round_no):
         stop(machine_id)
         emit(out, kind="wake", ms=woken(machine_id), **common)
         load_mib = mib // 4
-        times = guest(machine_id, WORKLOAD.format(passes=PASSES, chunks=load_mib // 64)).splitlines()
-        seconds = [round(float(end) - float(start), 2) for start, end in (line.split() for line in times)]
-        if len(seconds) != PASSES:
-            raise RuntimeError("guest did not report every write pass")
-        emit(out, kind="writes", load_mib=load_mib, first_pass_s=seconds[0], later_passes_s=seconds[1:], **common)
+        write_passes(out, machine_id, load_mib, kind="writes", **common)
         guest(machine_id, DEVICE_WRITES)
         jail = jail_base / "firecracker" / machine_id.replace("_", "-") / "root"
         sample_stop(out, revision, machine_id, data, jail, mib, round_no,
@@ -117,29 +91,18 @@ def cell(out, revision, data, jail_base, setting, mib, round_no):
 
 
 def seed_clones(out, setting, round_no, clones):
-    body = {"namespace": NAMESPACE, "image": SEED_IMAGE, "size": SEED_SIZE, "sleep": "never", "start": True}
-    builder = api("POST", "/machines", dict(body, name="seed-builder", egress={"mode": "none"},
-                                            template_build="sandbox-ready-v1"))["id"]
-    try:
-        api("POST", f"/machines/{builder}/wait?for=running&timeout=120")
-        sealed = api("POST", f"/machines/{builder}/snapshots", {"memory": True, "template": True})
+    common = dict(resuspend_diff=setting, round=round_no, mib=SEED_MIB)
+    with seeded(SEED_MIB) as seed:
         for index in range(clones):
-            name = f"seed-clone-{int(setting)}-{round_no}-{index}"
             start = time.monotonic()
-            clone = api("POST", "/machines", dict(
-                body, name=name, cmd=["/bin/sh", "-ec", "sleep infinity"],
-                sandbox_seed={"machine_id": builder, "snapshot": sealed["id"],
-                              "generation": sealed["clone_generation"], "request_id": name}))["id"]
+            clone = seed.clone(f"overhead-{int(setting)}-{round_no}-{index}")
             try:
-                api("POST", f"/machines/{clone}/wait?for=running&timeout=120")
                 if guest(clone, "echo sealed") != "sealed":
                     raise RuntimeError("seed clone did not answer")
-                emit(out, kind="seed_clone", ms=ms(start), resuspend_diff=setting, round=round_no,
-                     mib=SEED_SIZE["memory_mb"])
+                emit(out, kind="seed_clone", ms=ms(start), **common)
+                write_passes(out, clone, SEED_MIB // 4, kind="seed_writes", **common)
             finally:
                 machine("rm", clone)
-    finally:
-        machine("rm", builder)
 
 
 def main():
@@ -158,14 +121,13 @@ def main():
         ap.error("requires the isolated loopback fixture without a balloon")
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupt)
-    os.environ["BRIQYARD_TOKEN"] = TOKEN
     data = Path(cfg.get("data_dir", "/var/lib/briqyard"))
     jail_base = Path(cfg.get("jail_dir") or data / "jail")
     with args.out.open("x") as out:
         try:
             for round_no in range(1, args.rounds + 1):
                 for setting in ((False, True) if round_no % 2 else (True, False)):
-                    configure(cfg, setting)
+                    restart(rendered(seed_config(dict(cfg, resuspend_diff=setting), (SEED_MIB,))))
                     for mib in args.sizes:
                         cell(out, args.revision, data, jail_base, setting, mib, round_no)
                     seed_clones(out, setting, round_no, clones=3)
@@ -176,10 +138,7 @@ def main():
                  detail=str(error)[:250] if type(error) is RuntimeError else type(error).__name__)
             raise SystemExit("overhead fixture failed; see bounded receipt") from None
         finally:
-            prior = daemon_pid()
-            CONFIG.write_bytes(original)
-            run("systemctl", "restart", "briqyardd")
-            service_ready(prior)
+            restart(original)
 
 
 if __name__ == "__main__":

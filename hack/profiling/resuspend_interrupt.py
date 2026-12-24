@@ -13,7 +13,8 @@ import time
 
 import yaml
 
-from resuspend import CONFIG, IMAGE, emit, failure, guest, interrupt, machine, run, stop
+from fixture import daemon_pid, rendered, restart, seed_config, seeded, service_ready
+from resuspend import CONFIG, IMAGE, emit, failure, guest, interrupt, machine, stop
 
 
 CUT_SOCKET = Path("/run/briqyard-resuspend-test.sock")
@@ -29,23 +30,6 @@ FAULTS = (
     "paused+vmm", "memory_renamed+vmm", "before_record+vmm", "record_renamed+vmm",
     "record_accepted+vmm", "paused+hung", "record_accepted+hung",
 )
-
-
-def daemon_pid():
-    return int(run("systemctl", "show", "-P", "MainPID", "briqyardd").strip())
-
-
-def service_ready(old_pid):
-    deadline = time.monotonic() + 220
-    while time.monotonic() < deadline:
-        try:
-            if daemon_pid() not in (0, old_pid):
-                run("briqyard", "status", timeout=3)
-                return
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            pass
-        time.sleep(0.1)
-    raise RuntimeError("replacement daemon did not become ready")
 
 
 @contextlib.contextmanager
@@ -132,22 +116,28 @@ def cut(out, server, machine_id, phase, fault, record):
                 child.wait(timeout=5)
 
 
-def cell(out, base, case, index):
+def cell(out, base, case, index, seed):
     phase, _, fault = case.partition("+")
-    machine_id = json.loads(machine(
-        "run", "--image", IMAGE, "--name", f"interrupt-{index}", "--namespace", "resuspend-ci",
-        "--memory", "2048", "--vcpus", "2", "--volume", "1G:/data", "--sleep", "never",
-        "--", "sleep", "86400",
-    ))["id"]
+    if seed:
+        # The cut lands on the clone's first suspend, whose base is the seed's shared memory.
+        machine_id, disk = seed.clone(f"interrupt-{index}"), "/root/mark"
+    else:
+        disk = "/data/mark"
+        machine_id = json.loads(machine(
+            "run", "--image", IMAGE, "--name", f"interrupt-{index}", "--namespace", "resuspend-ci",
+            "--memory", "2048", "--vcpus", "2", "--volume", "1G:/data", "--sleep", "never",
+            "--", "sleep", "86400",
+        ))["id"]
     record = base / f"{machine_id}.json"
     try:
         machine("wait", "--for", "running", machine_id)
-        guest(machine_id, "echo old > /dev/shm/mark; echo old > /data/mark; sync")
-        stop(machine_id)
-        machine("start", machine_id)
-        machine("wait", "--for", "running", machine_id)
+        guest(machine_id, f"echo old > /dev/shm/mark; echo old > {disk}; sync")
+        if not seed:
+            stop(machine_id)
+            machine("start", machine_id)
+            machine("wait", "--for", "running", machine_id)
         guest(machine_id, "test \"$(cat /dev/shm/mark)\" = old; echo new >> /dev/shm/mark; "
-              "echo new >> /data/mark; sync")
+              f"echo new >> {disk}; sync")
         prior = json.loads(record.read_bytes())
         emit(out, kind="cell", phase=phase, fault=fault)
         with cut_socket() as server:
@@ -159,7 +149,7 @@ def cell(out, base, case, index):
                 raise RuntimeError("lost guest was not settled as a plain stop")
             machine("start", machine_id)
             machine("wait", "--for", "running", machine_id)
-            if guest(machine_id, "test ! -e /dev/shm/mark; cat /data/mark") != "old\nnew":
+            if guest(machine_id, f"test ! -e /dev/shm/mark; cat {disk}") != "old\nnew":
                 raise RuntimeError("interruption lost the disk or loaded an uncommitted memory image")
             emit(out, kind="verified", phase=phase, fault=fault, kept="disk", same_pid=False,
                  memory=False, disk=True)
@@ -172,7 +162,7 @@ def cell(out, base, case, index):
                 raise RuntimeError("post-commit interruption did not keep the new suspended pair")
             machine("start", machine_id)
             machine("wait", "--for", "running", machine_id)
-        if guest(machine_id, "cat /dev/shm/mark /data/mark") != "old\nnew\nold\nnew":
+        if guest(machine_id, f"cat /dev/shm/mark {disk}") != "old\nnew\nold\nnew":
             raise RuntimeError("interruption lost or rolled back guest memory or disk")
         emit(out, kind="verified", phase=phase, fault=fault,
              kept="live" if phase in BEFORE_COMMIT else "snapshot",
@@ -185,6 +175,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--phase", choices=PHASES + FAULTS, nargs="+", default=PHASES + FAULTS)
+    ap.add_argument("--seed", action="store_true", help="cut a seed clone instead of an image machine")
     args = ap.parse_args()
     if (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.geteuid() != 0
             or not Path("/dev/kvm").is_char_device()):
@@ -194,17 +185,32 @@ def main():
         ap.error("requires the isolated loopback fixture with tracked Diff enabled")
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupt)
-    base = Path(cfg.get("data_dir", "/var/lib/briqyard")) / "state/machines"
+    data = Path(cfg.get("data_dir", "/var/lib/briqyard"))
+    base = data / "state/machines"
+    jail_base = Path(cfg.get("jail_dir") or data / "jail")
+    original = CONFIG.read_bytes()
     with args.out.open("x") as out:
         failed = False
-        for index, phase in enumerate(args.phase):
-            try:
-                cell(out, base, phase, index)
-            except Exception as error:
-                failure(out, error)
-                emit(out, kind="phase_failed", phase=phase,
-                     detail=str(error)[:200] if type(error) is RuntimeError else type(error).__name__)
-                failed = True
+        try:
+            if args.seed:
+                restart(rendered(seed_config(cfg, (2048,))))
+            with seeded(2048) if args.seed else contextlib.nullcontext() as seed:
+                before = seed.artifacts(jail_base) if seed else None
+                for index, phase in enumerate(args.phase):
+                    try:
+                        cell(out, base, phase, index, seed)
+                    except Exception as error:
+                        failure(out, error)
+                        emit(out, kind="phase_failed", phase=phase,
+                             detail=str(error)[:200] if type(error) is RuntimeError else type(error).__name__)
+                        failed = True
+                if seed:
+                    if seed.artifacts(jail_base) != before:
+                        raise RuntimeError("the seed's snapshot changed")
+                    emit(out, kind="seed_unchanged", memory_sha256=before["mem"][0])
+        finally:
+            if args.seed:
+                restart(original)
         if failed:
             raise SystemExit("interruption fixture failed; see bounded receipt")
         emit(out, kind="complete")
