@@ -214,47 +214,41 @@ async fn an_accepted_seed_create_replays_during_the_pass_without_verifying_a_dam
     assert!(matches!(how, Make::Existing));
     assert_eq!(h.m.inner.template_hashes.load(Relaxed), 0);
 }
-/// ADR 0196: the root is cloned while the volume is still being made, and a create whose
-/// clone failed does not answer before the volume's command ended.
+/// ADR 0196: each disk is made while the other still is, and a create that one of them
+/// failed answers only after the other ended, then destroys both.
 #[tokio::test]
-async fn a_volume_seed_create_makes_its_disks_at_once_and_ends_after_both() {
-    let (h, _, seed) = source().await;
-    let (e, how) = h.m.record(destination(seed), None).await.unwrap();
-    for entry in std::fs::read_dir(h.pool.dev().join("byard/m")).unwrap() {
-        for file in std::fs::read_dir(entry.unwrap().path()).unwrap() {
-            let path = file.unwrap().path();
-            if path.to_string_lossy().contains("root@") {
-                std::fs::remove_file(path).unwrap();
+async fn a_volume_seed_create_ends_after_both_disks_when_either_fails() {
+    for (held, failed) in [
+        ("hold.create.data", "fail.clone.root"),
+        ("hold.clone.root", "fail.create.data"),
+    ] {
+        let (h, _, seed) = source().await;
+        let (e, how) = h.m.record(destination(seed), None).await.unwrap();
+        let hold = h.pool.dev().join(held);
+        std::fs::write(&hold, "").unwrap();
+        std::fs::write(h.pool.dev().join(failed), "").unwrap();
+        h.pool.calls();
+        let (m, entry) = (h.m.clone(), e.clone());
+        let scope = h.m.inner.zfs.io_scope().unwrap();
+        let creating = tokio::spawn(async move { m.make_admitted(scope, &entry, how).await });
+        let ran = |verb: &str| h.pool.seen().iter().any(|c| c.starts_with(verb));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !(ran("clone ") && ran("create -s -V ")) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-        }
+        })
+        .await
+        .expect("both disks are made at once");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!creating.is_finished(), "{held}");
+        assert!(!ran("destroy "), "{held}");
+        std::fs::remove_file(&hold).unwrap();
+        assert!(creating.await.unwrap().is_err(), "{failed}");
+        assert_eq!(e.snapshot().state, state::ERROR);
+        let id = e.snapshot().id;
+        assert!(!h.pool.dev().join("byard/m").join(&id).exists(), "{failed}");
+        h.m.destroy(&id, None).await.unwrap();
     }
-    let hold = h.pool.dev().join("hold.create.data");
-    std::fs::write(&hold, "").unwrap();
-    h.pool.calls();
-    let (m, entry) = (h.m.clone(), e.clone());
-    let scope = h.m.inner.zfs.io_scope().unwrap();
-    let creating = tokio::spawn(async move { m.make_admitted(scope, &entry, how).await });
-    let mut calls = vec![];
-    let both = |calls: &[String]| {
-        calls.iter().any(|c| c.starts_with("clone "))
-            && calls.iter().any(|c| c.starts_with("create -s -V "))
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !both(&calls) {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            calls.extend(h.pool.calls());
-        }
-    })
-    .await
-    .expect("the clone runs beside the volume's create");
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert!(!creating.is_finished());
-    std::fs::remove_file(&hold).unwrap();
-    assert!(creating.await.unwrap().is_err());
-    assert_eq!(e.snapshot().state, state::ERROR);
-    let id = e.snapshot().id;
-    h.m.destroy(&id, None).await.unwrap();
-    assert!(!h.pool.dev().join("byard/m").join(&id).exists());
 }
 
 #[tokio::test]
