@@ -1,30 +1,40 @@
 #!/usr/bin/env bash
-# Real daemon startup reader proof. Only the fresh runner in native-ci-two-hosts may run it.
+# Real daemon startup reader proof on the disposable upgrade or two-host runner.
 set -euo pipefail
 [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] \
-  && [ "${BRIQYARD_NATIVE_STOPPED_MOVE_READER:-}" = native-ci-two-hosts ] \
   && [ -n "${RUNNER_TEMP:-}" ] && [ -d "$RUNNER_TEMP" ] \
-  || { echo "stopped-move reader fixture requires the disposable native two-host harness" >&2; exit 2; }
+  || { echo "stopped-move reader fixture requires a disposable hosted runner" >&2; exit 2; }
+headers=()
+case "${BRIQYARD_NATIVE_STOPPED_MOVE_READER:-}" in
+  native-ci-two-hosts) unset BRIQYARD_TOKEN ;;
+  native-ci-upgrade)
+    [ "${BRIQYARD_TOKEN:-}" = upgrade-ci-token ] || exit 2
+    headers=(-H "Authorization: Bearer $BRIQYARD_TOKEN")
+    ;;
+  *) echo "stopped-move reader fixture requires a disposable native harness" >&2; exit 2 ;;
+esac
 export BRIQYARD_URL=http://127.0.0.1:7430
-unset BRIQYARD_TOKEN BRIQYARD_METRICS_TOKEN
+unset BRIQYARD_METRICS_TOKEN
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 . "$HARNESS/suite-end.sh"
 T="native-reader-$$-$RANDOM"
 WORK=$(mktemp -d "$RUNNER_TEMP/stopped-move-reader.XXXXXX")
 chmod 700 "$WORK"
-STORE=/var/lib/briqyard
+STORE=/var/lib/briqyard/state
 POOL=byard
 pass=0; fail=0
+phase=admission; failed_phase=
 ok()  { pass=$((pass+1)); echo "  ok   $1"; }
-bad() { fail=$((fail+1)); echo "  FAIL $1"; }
+bad() { fail=$((fail+1)); failed_phase=${failed_phase:-$phase}; echo "  FAIL $1"; }
 check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 
 M=; PARKED=; ORDINARY=; M_NS="$T-source"; P_NS="$T-parked"; O_NS="$T-ordinary"
 SOURCE_RECORD=; PARKED_RECORD=; DAEMON_TOUCHED=; MATCH_PARENT=; MISMATCH_PARENT=
 JOURNAL_IDS=; FLEET_TOUCHED=; OWNED_ROOTS=
 
-curl() { command curl --max-time 5 "$@"; }
+curl() { command curl --max-time 5 "${headers[@]}" "$@"; }
+machine_id() { jq -er '.id | select(type == "string" and test("^m_[a-z0-9_-]{1,62}$"))'; }
 api_code() {
   curl -sS -o "$WORK/response.json" -w '%{http_code}' "$1" || return 1
 }
@@ -47,7 +57,8 @@ private_parent_absent() {
 wait_daemon() {
   local ready=0
   for _ in $(seq 1 60); do
-    if curl -fsS http://127.0.0.1:7420/v1/status > "$WORK/status.json" 2>/dev/null; then
+    if curl -fsS http://127.0.0.1:7420/v1/status > "$WORK/status.json" 2>/dev/null \
+      && jq -e '.stopped_move_reader_v1 == true' "$WORK/status.json" >/dev/null; then
       ready=1
       break
     fi
@@ -123,55 +134,63 @@ cleanup() {
     if [ -n "$M" ] && [ -z "$FLEET_TOUCHED" ]; then
       briqyard machine stop "$M" >/dev/null 2>&1
     fi
-    sudo systemctl stop briqyardd >/dev/null 2>&1
-    for id in $JOURNAL_IDS; do sudo rm -f "$STORE/stopped-moves/$id.json"; done
+    sudo systemctl stop briqyardd >/dev/null 2>&1 || rc=1
+    for id in $JOURNAL_IDS; do sudo rm -f "$STORE/stopped-moves/$id.json" || rc=1; done
     if [ -n "$SOURCE_RECORD" ] && [ -f "$SOURCE_RECORD" ]; then
-      sudo mv "$SOURCE_RECORD" "$STORE/machines/$M.json"
+      sudo mv "$SOURCE_RECORD" "$STORE/machines/$M.json" || rc=1
     fi
     if [ -n "$PARKED_RECORD" ] && [ -f "$PARKED_RECORD" ]; then
-      sudo mv "$PARKED_RECORD" "$STORE/machines/$PARKED.json"
+      sudo mv "$PARKED_RECORD" "$STORE/machines/$PARKED.json" || rc=1
     fi
-    sudo systemctl start briqyardd >/dev/null 2>&1
-    wait_daemon >/dev/null 2>&1
+    sudo systemctl start briqyardd >/dev/null 2>&1 && wait_daemon >/dev/null 2>&1 || rc=1
   fi
   if [ -n "$FLEET_TOUCHED" ]; then
-    sudo systemctl start briqyard-fleet >/dev/null 2>&1
-    wait_fleet >/dev/null 2>&1
+    sudo systemctl start briqyard-fleet >/dev/null 2>&1 && wait_fleet >/dev/null 2>&1 || rc=1
   fi
   for parent in "$MATCH_PARENT" "$MISMATCH_PARENT"; do
-    [ -z "$parent" ] || sudo zfs destroy -r "$parent" >/dev/null 2>&1
+    [ -z "$parent" ] || private_parent_absent "$parent" \
+      || sudo zfs destroy -r "$parent" >/dev/null 2>&1 || rc=1
   done
   for parent in $OWNED_ROOTS; do
-    sudo zfs destroy "$parent" >/dev/null 2>&1
+    sudo zfs destroy "$parent" >/dev/null 2>&1 || rc=1
   done
   for id in "$M" "$PARKED" "$ORDINARY"; do
-    [ -z "$id" ] || briqyard machine destroy "$id" >/dev/null 2>&1
+    [ -z "$id" ] || timeout 60 briqyard machine destroy "$id" >/dev/null 2>&1 || rc=1
   done
   for ns in "$M_NS" "$P_NS" "$O_NS"; do
-    for id in $(briqyard machine ls --namespace "$ns" 2>/dev/null | awk 'NR>1 {print $1}'); do
-      briqyard machine destroy "$id" >/dev/null 2>&1
+    for id in $(timeout 10 briqyard machine ls --namespace "$ns" 2>/dev/null | awk 'NR>1 {print $1}'); do
+      [[ "$id" =~ ^m_[a-z0-9_-]{1,62}$ ]] || { rc=1; continue; }
+      timeout 60 briqyard machine destroy "$id" >/dev/null 2>&1 || rc=1
     done
-    briqyard namespace rm "$ns" >/dev/null 2>&1
+    timeout 60 briqyard namespace rm "$ns" >/dev/null 2>&1 || rc=1
   done
-  rm -rf "$WORK"
+  rm -rf "$WORK" || rc=1
+  if [ "$rc" != 0 ]; then
+    echo "::error title=Stopped move native fixture phase::${failed_phase:-$phase}"
+  fi
   [ -n "$SUITE_DONE" ] || suite_early_end "$rc"
+  exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 
 echo "== native stopped-move reader"
 check "fresh one-host disposable setup" \
-  'sudo systemctl is-active --quiet briqyardd && sudo systemctl is-active --quiet briqyard-fleet && sudo zpool list -H -o name "$POOL" | grep -qx "$POOL" && curl -fsS http://127.0.0.1:7430/v1/hosts | jq -e '\''length == 1 and .[0].id == "local" and .[0].state == "ready"'\'' >/dev/null && curl -fsS http://127.0.0.1:7420/v1/status | jq -e '\''.machines == 0 and .running == 0'\'' >/dev/null'
+  'sudo systemctl is-active --quiet briqyardd && sudo systemctl is-active --quiet briqyard-fleet && sudo zpool list -H -o name "$POOL" | grep -qx "$POOL" && curl -fsS http://127.0.0.1:7430/v1/hosts | jq -e '\''length == 1 and .[0].id == "local" and .[0].state == "ready"'\'' >/dev/null && curl -fsS http://127.0.0.1:7420/v1/status | jq -e '\''.machines == 0 and .running == 0 and .stopped_move_reader_v1 == true'\'' >/dev/null'
 if [ "$fail" -ne 0 ]; then suite_summary; exit; fi
-existing=$(sudo find "$STORE/stopped-moves" -maxdepth 1 -name '*.json' -print -quit)
+existing=$(sudo find "$STORE/stopped-moves" "$STORE/stopped-move-address-holds" -maxdepth 1 -name '*.json' -print -quit)
 if [ -n "$existing" ]; then
   bad "fresh reader store has no pre-existing custody"
   suite_summary
   exit
 fi
 
-M=$(briqyard machine run --image alpine:3.20 --name "$T-source" --namespace "$M_NS" --memory 128 -- sleep 3600 | jq -er .id)
-PARKED=$(briqyard machine run --image alpine:3.20 --name "$T-parked" --namespace "$P_NS" --memory 128 -- sleep 3600 | jq -er .id)
+phase=workload-setup
+M=$(briqyard machine run --image alpine:3.20 --name "$T-source" --namespace "$M_NS" --memory 128 --volume 1G:/data --sleep never -- sleep 3600 | machine_id)
+PARKED=$(briqyard machine run --image alpine:3.20 --name "$T-parked" --namespace "$P_NS" --memory 128 --volume 1G:/data --sleep never -- sleep 3600 | machine_id)
+briqyard machine exec "$M" -- sh -c 'printf "root-mark" >/root/mark && printf "data-mark" >/data/mark && sync' >/dev/null
+source_guids=$(sudo zfs get -H -o value guid "$POOL/m/$M/root" "$POOL/m/$M/data")
+parked_guids=$(sudo zfs get -H -o value guid "$POOL/m/$PARKED/root" "$POOL/m/$PARKED/data")
 briqyard machine stop "$M" >/dev/null
 briqyard machine stop "$PARKED" >/dev/null
 wait_stopped "$M"
@@ -182,6 +201,7 @@ MACHINE_DIR="$STORE/machines"
 SOURCE_RECORD="$WORK/$M.machine.json"
 PARKED_RECORD="$WORK/$PARKED.machine.json"
 sudo cp "$MACHINE_DIR/$M.json" "$SOURCE_RECORD"
+phase=positive-restart
 DAEMON_TOUCHED=1
 sudo systemctl stop briqyardd
 sudo jq '.stopped_reason = "host"' "$MACHINE_DIR/$M.json" > "$WORK/$M.host-stopped.json"
@@ -196,6 +216,7 @@ wait_stopped "$M"
 M_VERSION=$(briqyard machine get "$M" | jq -er '.version | numbers')
 sudo cp "$MACHINE_DIR/$M.json" "$SOURCE_RECORD"
 
+phase=custody-setup
 MATCH_OP="${T}-match"; MISMATCH_OP="${T}-mismatch"
 layout=$(sudo zfs list -H -o name -d 2 -r "$POOL")
 for parent in "$POOL/moves" "$POOL/moves/target"; do
@@ -211,9 +232,10 @@ MISMATCH_PARENT="$POOL/moves/target/$MISMATCH_OP"
 sudo zfs create -o canmount=off -o mountpoint=none "$MATCH_PARENT/root"
 sudo zfs create -o canmount=off -o mountpoint=none "$MISMATCH_PARENT/root"
 MATCH_GUID=$(sudo zfs get -H -o value guid "$MATCH_PARENT")
-MISMATCH_GUID=$(python3 - "$MATCH_GUID" <<'PY'
+MISMATCH_ACTUAL_GUID=$(sudo zfs get -H -o value guid "$MISMATCH_PARENT")
+MISMATCH_GUID=$(python3 - "$MISMATCH_ACTUAL_GUID" <<'PY'
 import sys
-print(int(sys.argv[1]) ^ 1)
+print((int(sys.argv[1]) ^ 1) or 2)
 PY
 )
 
@@ -249,6 +271,7 @@ PY
   sudo test ! -L "$STORE/stopped-moves/$machine.json"
   JOURNAL_IDS="$JOURNAL_IDS $machine"
   sudo install -m 0600 "$record" "$STORE/stopped-moves/$machine.json"
+  sudo sync "$STORE/stopped-moves/$machine.json"
 }
 
 sudo test -f "$MACHINE_DIR/$PARKED.json"
@@ -262,22 +285,26 @@ write_record "$PARKED" "${T}-parked" "$P_NS" "$P_VERSION" reader_remote local ta
 write_record "m_${T}-match" "$MATCH_OP" "${T}-ns-match" 0 reader_remote local target_aborted "$MATCH_GUID"
 write_record "m_${T}-mismatch" "$MISMATCH_OP" "${T}-ns-mismatch" 0 reader_remote local target_aborted "$MISMATCH_GUID"
 sudo mv "$MACHINE_DIR/$PARKED.json" "$PARKED_RECORD"
+sudo sync "$MACHINE_DIR/$M.json" "$MACHINE_DIR" "$STORE/stopped-moves"
 
+phase=reader-recovery
 sudo systemctl start briqyardd
 wait_daemon
-check "stopped source stays fenced from direct route and receives no startup boot" \
-  'move_unresolved "http://127.0.0.1:7420/v1/machines/$M" && start_is_fenced "http://127.0.0.1:7420/v1/machines/$M/start" && no_boot_window'
-check "recordless target stays fenced and its root backing survives startup" \
-  'move_unresolved "http://127.0.0.1:7420/v1/machines/$PARKED" && zfs_exists "$POOL/m/$PARKED/root"'
+check "stopped source stays fenced with unchanged root and data backing and no startup boot" \
+  'move_unresolved "http://127.0.0.1:7420/v1/machines/$M" && start_is_fenced "http://127.0.0.1:7420/v1/machines/$M/start" && no_boot_window && [ "$(sudo zfs get -H -o value guid "$POOL/m/$M/root" "$POOL/m/$M/data")" = "$source_guids" ]'
+check "recordless target stays fenced and keeps its root and data backing" \
+  'move_unresolved "http://127.0.0.1:7420/v1/machines/$PARKED" && [ "$(sudo zfs get -H -o value guid "$POOL/m/$PARKED/root" "$POOL/m/$PARKED/data")" = "$parked_guids" ]'
 check "terminal private parent is reaped when its GUID matches" \
   'private_parent_absent "$MATCH_PARENT"'
 check "terminal private parent is retained when its GUID differs" \
   'zfs_exists "$MISMATCH_PARENT"'
 
+phase=restore-control
 sudo systemctl stop briqyardd
 for id in $JOURNAL_IDS; do sudo rm -f "$STORE/stopped-moves/$id.json"; done
 sudo mv "$SOURCE_RECORD" "$MACHINE_DIR/$M.json"
 sudo mv "$PARKED_RECORD" "$MACHINE_DIR/$PARKED.json"
+sudo sync "$MACHINE_DIR/$M.json" "$MACHINE_DIR/$PARKED.json" "$MACHINE_DIR" "$STORE/stopped-moves"
 sudo systemctl start briqyardd
 wait_daemon
 sudo systemctl start briqyard-fleet
@@ -286,7 +313,12 @@ SOURCE_RECORD=; PARKED_RECORD=
 check "fleet has no stale custody latch" \
   'curl -fsS http://127.0.0.1:7430/v1/hosts | jq -e '\''length == 1 and .[0].id == "local" and ((.[0].stopped_move_custody // false) == false)'\'' >/dev/null'
 DAEMON_TOUCHED=; FLEET_TOUCHED=; SOURCE_RECORD=; JOURNAL_IDS=
-ORDINARY=$(briqyard machine run --image alpine:3.20 --name "$T-ordinary" --namespace "$O_NS" --memory 128 -- sleep 3600 | jq -er .id)
+briqyard machine start "$M" >/dev/null
+timeout 60 briqyard machine wait --for running "$M" >/dev/null
+check "root and data files survive the stopped-reader fence" \
+  '[ "$(briqyard machine exec "$M" -- cat /root/mark)" = root-mark ] && [ "$(briqyard machine exec "$M" -- cat /data/mark)" = data-mark ]'
+ORDINARY=$(briqyard machine run --image alpine:3.20 --name "$T-ordinary" --namespace "$O_NS" --memory 128 -- sleep 3600 | machine_id)
 check "ordinary workload still boots and answers" \
   '[ "$(briqyard machine exec "$ORDINARY" -- hostname)" = "$T-ordinary" ]'
+phase=cleanup
 suite_summary

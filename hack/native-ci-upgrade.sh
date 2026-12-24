@@ -583,6 +583,14 @@ for id in $(briqyard machine ls --namespace $NS | awk 'NR>1{print $1}'); do
 done
 briqyard namespace rm $NS >/dev/null || die "upgrade namespace cleanup"
 
+if BRIQYARD_NATIVE_STOPPED_MOVE_READER=native-ci-upgrade bash "$HARNESS/native-stopped-move-reader.sh"; then
+  echo "result: stopped-move startup fence, backing and ordinary workload verified"
+  echo "::notice title=Stopped move native reader::Startup fence, backing and ordinary workload verified"
+else
+  echo "::error title=Stopped move native reader::Disposable reader fixture failed"
+  die "stopped-move startup reader qualification"
+fi
+
 # Exact candidate seals must run before the authority fixture restores source assets.
 if [ "$SEALED_SIBLINGS" = 1 ]; then
   echo "== sealed siblings on unchanged candidate artifacts"

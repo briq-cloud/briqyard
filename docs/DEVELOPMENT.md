@@ -551,6 +551,13 @@ Every test and suite ends what it starts, however it ends (ADR 0049):
   three checks cover the candidate's stopped-move reader and, for a retained binary without one,
   refusal before activation and continuity of an unrelated endpoint. The probe creates and
   removes only its own reader marker. It does not start or settle a move.
+- `hack/native-stopped-move-reader.sh`: nine checks on the disposable upgrade and two-host
+  runners, with one daemon enrolled during the fixture. A normal host-stopped machine starts
+  on recovery; the same generation with source custody cannot start. The reader preserves
+  source and recordless target root and data backing, reaps only exact private parents,
+  and leaves ordinary workloads usable after test-owned custody is removed. An upgrade
+  run reports `Stopped move native reader` after the fixture and its cleanup succeed.
+  This does not exercise relocation or a two-host survivor settlement.
 - `hack/native-mixed-authority.py`: after upgrade continuity checks and workload cleanup, the runner exercises the selected
   candidate standalone authority against the published source daemon, using the
   existing scoped driver. The safe receipt verifies running executable digests,
