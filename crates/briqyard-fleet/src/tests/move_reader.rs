@@ -258,6 +258,84 @@ fn registry_header() -> &'static str {
 }
 
 #[tokio::test]
+async fn loss_claim_started_during_a_listing_is_not_reported_as_absence() {
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    for path in [
+        "/v1/machines",
+        "/v1/machines?namespace=ns",
+        "/v1/machines?partial=true",
+        "/v1/endpoints",
+        "/v1/top",
+        "/v1/backups",
+        "/v1/lineages",
+    ] {
+        let (f, _daemons) = fleet_with_daemons(2).await;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let router = Router::new().fallback({
+            let entered = entered.clone();
+            let release = release.clone();
+            move || {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    entered.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), release.notified())
+                        .await
+                        .unwrap();
+                    Json(json!([]))
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let move_entry = entry("m_1", "ns", &[], "published");
+        let loss: crate::peer_loss::LossIntent = serde_json::from_value(json!({
+            "claim": {
+                "acknowledge_permanent_loss": true,
+                "expected_predecessor": {
+                    "tls_fingerprint": "a".repeat(64),
+                    "enrollment_id": null
+                },
+                "operations": [move_entry["identity"]]
+            },
+            "retirement_id": "0123456789abcdef0123456789abcdef"
+        }))
+        .unwrap();
+        {
+            let mut reg = f.st.reg.lock().unwrap();
+            reg.hosts.get_mut("d2").unwrap().url = url;
+            reg.fenced_moves = moves(&[("m_1", move_entry)]);
+            reg.settle_fences();
+        }
+        let st = f.st.clone();
+        let request = tokio::spawn(async move { call(&st, "GET", path, "api", None).await });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        f.st.reg
+            .lock()
+            .unwrap()
+            .peer_losses
+            .insert("d1".into(), loss);
+        release.notify_one();
+        let (status, headers, body) = request.await.unwrap();
+        server.abort();
+        if path.contains("partial=true") {
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert_eq!(headers.get(registry_header()).unwrap(), "d1,d2", "{path}");
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+            unavailable(status, &json(&body));
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_lost_move_never_routes_or_allows_replacement_from_stale_indexes() {
     let (f, ds) = fleet_with_daemons(2).await;
     let m = ds[0].stub.add("ns", "web", 256);

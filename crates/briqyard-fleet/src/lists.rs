@@ -80,23 +80,10 @@ pub(super) async fn list_machines(State(st): S, headers: HeaderMap, uri: Uri) ->
         }
         let (_, data) = read(resp).await;
         match serde_json::from_slice::<Vec<serde_json::Value>>(&data) {
-            Ok(ms) => {
-                let mut reg = st.reg.lock().unwrap();
-                for mut m in ms {
-                    let (namespace, id) = (
-                        m["namespace"].as_str().unwrap_or(""),
-                        m["id"].as_str().unwrap_or(""),
-                    );
-                    if reg.vacated_value(&h.id, &m) || reg.hidden_report(&h.id, namespace, id) {
-                        continue;
-                    }
-                    if let Some(id) = m["id"].as_str() {
-                        reg.machines.insert(id.to_string(), h.id.clone());
-                    }
-                    m["host"] = serde_json::Value::String(h.id.clone());
-                    all.push(m);
-                }
-            }
+            Ok(ms) => all.extend(ms.into_iter().map(|mut m| {
+                m["host"] = serde_json::Value::String(h.id.clone());
+                m
+            })),
             Err(_) if partial => {
                 if !unanswered.contains(&h.id) {
                     unanswered.push(h.id.clone())
@@ -105,8 +92,29 @@ pub(super) async fn list_machines(State(st): S, headers: HeaderMap, uri: Uri) ->
             Err(e) => return unreadable(&h, e),
         }
     }
+    {
+        let mut reg = st.reg.lock().unwrap();
+        match crate::move_fence::listing(&reg, namespace.as_deref(), partial) {
+            Ok(held) => unanswered.extend(held),
+            Err(refused) => return refused.into_response(),
+        }
+        all.retain(|m| {
+            let host = m["host"].as_str().expect("host set by fleet");
+            let namespace = m["namespace"].as_str().unwrap_or("");
+            let id = m["id"].as_str();
+            if reg.vacated_value(host, m) || reg.hidden_report(host, namespace, id.unwrap_or("")) {
+                return false;
+            }
+            if let Some(id) = id {
+                reg.machines.insert(id.to_string(), host.to_string());
+            }
+            true
+        });
+    }
     let mut out = Json(all).into_response();
     if !unanswered.is_empty() {
+        unanswered.sort_unstable();
+        unanswered.dedup();
         // A 200 without the header reads as complete: when the header cannot be built (a
         // static host id is any string), fail the listing rather than send it without.
         match HeaderValue::from_str(&unanswered.join(",")) {
@@ -166,7 +174,7 @@ pub(super) async fn list_endpoints(State(st): S, headers: HeaderMap) -> Response
         }
         reg.listed()
     };
-    let mut all: Vec<api::Endpoint> = Vec::new();
+    let mut reports = Vec::new();
     for h in hosts {
         let resp = forward(
             &st,
@@ -182,20 +190,28 @@ pub(super) async fn list_endpoints(State(st): S, headers: HeaderMap) -> Response
         }
         let (_, data) = read(resp).await;
         match serde_json::from_slice::<Vec<api::Endpoint>>(&data) {
-            Ok(eps) => {
-                let reg = &mut *st.reg.lock().unwrap();
-                for e in eps {
-                    if !reg.vacated_machine_on(&h.id, &e.machine_id)
-                        && !reg.hidden_endpoint(&h.id, &e.id, &e.machine_id)
-                    {
-                        reg.endpoints.insert(e.id.clone(), h.id.clone());
-                        all.push(e);
-                    }
-                }
-            }
+            Ok(eps) => reports.push((h.id, eps)),
             Err(e) => return unreadable(&h, e),
         }
     }
+    let all = {
+        let mut reg = st.reg.lock().unwrap();
+        if let Err(refused) = crate::move_fence::listing(&reg, None, false) {
+            return refused.into_response();
+        }
+        let mut all = Vec::new();
+        for (host, eps) in reports {
+            for e in eps {
+                if !reg.vacated_machine_on(&host, &e.machine_id)
+                    && !reg.hidden_endpoint(&host, &e.id, &e.machine_id)
+                {
+                    reg.endpoints.insert(e.id.clone(), host.clone());
+                    all.push(e);
+                }
+            }
+        }
+        all
+    };
     Json(all).into_response()
 }
 
@@ -212,7 +228,7 @@ pub(super) async fn all_backups(State(st): S, headers: HeaderMap, uri: Uri) -> R
         Some(q) => format!("/v1/backups?{q}"),
         None => "/v1/backups".into(),
     };
-    let mut all: Vec<api::Backup> = Vec::new();
+    let mut reports = Vec::new();
     for h in hosts {
         let resp = forward(&st, &h, Method::GET, &path, &headers, Bytes::new()).await;
         if !resp.status().is_success() {
@@ -220,16 +236,25 @@ pub(super) async fn all_backups(State(st): S, headers: HeaderMap, uri: Uri) -> R
         }
         let (_, data) = read(resp).await;
         match serde_json::from_slice::<Vec<api::Backup>>(&data) {
-            Ok(bs) => {
-                let reg = st.reg.lock().unwrap();
-                all.extend(
-                    bs.into_iter()
-                        .filter(|b| !reg.withheld(&h.id, &b.namespace, &b.machine_id)),
-                )
-            }
+            Ok(bs) => reports.push((h.id, bs)),
             Err(e) => return unreadable(&h, e),
         }
     }
+    let all = {
+        let reg = st.reg.lock().unwrap();
+        if let Err(refused) = crate::move_fence::listing(&reg, namespace.as_deref(), false) {
+            return refused.into_response();
+        }
+        reports
+            .into_iter()
+            .flat_map(|(host, backups)| {
+                let reg = &*reg;
+                backups
+                    .into_iter()
+                    .filter(move |b| !reg.withheld(&host, &b.namespace, &b.machine_id))
+            })
+            .collect::<Vec<_>>()
+    };
     Json(all).into_response()
 }
 
@@ -304,19 +329,19 @@ pub(super) async fn top(State(st): S, headers: HeaderMap, uri: Uri) -> Response 
         }
         let (_, data) = read(resp).await;
         match serde_json::from_slice::<Vec<api::TopMachine>>(&data) {
-            Ok(ms) => {
-                let reg = st.reg.lock().unwrap();
-                all.extend(
-                    ms.into_iter()
-                        .filter(|m| !reg.withheld(&h.id, &m.namespace, &m.machine_id))
-                        .map(|m| api::TopMachine {
-                            host: h.id.clone(),
-                            ..m
-                        }),
-                )
-            }
+            Ok(ms) => all.extend(ms.into_iter().map(|m| api::TopMachine {
+                host: h.id.clone(),
+                ..m
+            })),
             Err(e) => return unreadable(&h, e),
         }
+    }
+    {
+        let reg = st.reg.lock().unwrap();
+        if let Err(refused) = crate::move_fence::listing(&reg, namespace.as_deref(), false) {
+            return refused.into_response();
+        }
+        all.retain(|m| !reg.withheld(&m.host, &m.namespace, &m.machine_id));
     }
     Json(all).into_response()
 }
@@ -630,20 +655,19 @@ pub(super) async fn list_lineages(State(st): S, headers: HeaderMap, uri: Uri) ->
         }
         let (_, data) = read(response).await;
         match serde_json::from_slice::<Vec<api::Lineage>>(&data) {
-            Ok(lineages) => {
-                let reg = st.reg.lock().unwrap();
-                all.extend(
-                    lineages
-                        .into_iter()
-                        .filter(|lineage| !reg.withheld(&host.id, &lineage.team, ""))
-                        .map(|lineage| api::Lineage {
-                            host: host.id.clone(),
-                            ..lineage
-                        }),
-                )
-            }
+            Ok(lineages) => all.extend(lineages.into_iter().map(|lineage| api::Lineage {
+                host: host.id.clone(),
+                ..lineage
+            })),
             Err(error) => return unreadable(&host, error),
         }
+    }
+    {
+        let reg = st.reg.lock().unwrap();
+        if let Err(refused) = crate::move_fence::listing(&reg, None, false) {
+            return refused.into_response();
+        }
+        all.retain(|lineage| !reg.withheld(&lineage.host, &lineage.team, ""));
     }
     Json(all).into_response()
 }
