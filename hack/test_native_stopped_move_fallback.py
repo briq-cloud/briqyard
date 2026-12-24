@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -23,6 +24,40 @@ def run(script, *args):
 
 
 class CompatibleFallback(unittest.TestCase):
+    def test_address_rows_use_the_on_disk_tenants_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            tenants = store / "tenants"
+            endpoints = store / "endpoints"
+            tenants.mkdir()
+            endpoints.mkdir()
+            created = "2026-12-24T00:00:00Z"
+            namespace = tenants / "old-addresses.json"
+            namespace.write_text(json.dumps({"subnet_index": 12, "created_at": created}))
+            host = "old-addresses.byard.localhost"
+            for protocol in ("tcp", "http"):
+                (endpoints / f"ep_{protocol}.json").write_text(json.dumps({
+                    "id": f"ep_{protocol}", "created_at": created, "port": 8080,
+                    "host": host if protocol == "http" else "",
+                }))
+            script = (
+                '. "$1"; sudo() { "$@"; }; STORE=$2; COMPAT_NS=old-addresses; '
+                'compatible_address_rows ep_tcp ep_http 10.64.12.0/24 30000'
+            )
+            result = run(script, HELPER, store)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {
+                "subnet": {"index": 12, "cidr": "10.64.12.0/24", "created_at": created},
+                "endpoints": [
+                    {"id": "ep_tcp", "created_at": created, "guest_port": 8080,
+                     "delivery": {"tcp": "127.0.0.1:30000"}},
+                    {"id": "ep_http", "created_at": created, "guest_port": 8080,
+                     "delivery": {"http": host}},
+                ],
+            })
+            namespace.unlink()
+            self.assertNotEqual(run(script, HELPER, store).returncode, 0)
+
     def test_bundle_is_distinct_and_keeps_all_other_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
             head = Path(tmp) / "head"

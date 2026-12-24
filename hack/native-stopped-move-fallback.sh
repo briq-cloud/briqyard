@@ -95,9 +95,25 @@ compatible_address_controls() {
     '.code == "invalid" and .error == $reason' "$WORK/response.json" >/dev/null
 }
 
+compatible_address_rows() {
+  local tcp_id=$1 http_id=$2 subnet=$3 port=$4
+  sudo jq -en \
+    --slurpfile ns "$STORE/tenants/$COMPAT_NS.json" \
+    --slurpfile tcp "$STORE/endpoints/$tcp_id.json" \
+    --slurpfile http "$STORE/endpoints/$http_id.json" \
+    --arg cidr "$subnet" --arg addr "127.0.0.1:$port" '
+    {
+      subnet:{index:$ns[0].subnet_index,cidr:$cidr,created_at:$ns[0].created_at},
+      endpoints:[
+        ($tcp[0] | {id,created_at,guest_port:.port,delivery:{tcp:$addr}}),
+        ($http[0] | {id,created_at,guest_port:.port,delivery:{http:.host}})
+      ]
+    }'
+}
+
 compatible_reader_cycle() {
   local head=$1 alt="$WORK/compatible-release" fixture="$WORK/fail-activate.sh" tcp http id version
-  local tcp_id http_id port label host subnet before active restored head_sha alt_sha raw backed_version rc=0
+  local tcp_id http_id port label host subnet before active restored head_sha alt_sha row backed_version rc=0
   COMPAT_CLASSES=$2
   phase=compatible-release
   compatible_release "$head" "$alt"
@@ -133,25 +149,19 @@ compatible_reader_cycle() {
   port=$(jq -er '.host_port | numbers' <<<"$tcp")
   host=$(jq -er '.host | strings' <<<"$http")
   subnet=$(direct_briqyard namespace get "$COMPAT_NS" | jq -er '.subnet | strings')
-  sudo jq -n \
-    --slurpfile ns "$STORE/namespaces/$COMPAT_NS.json" \
-    --slurpfile tcp "$STORE/endpoints/$tcp_id.json" \
-    --slurpfile http "$STORE/endpoints/$http_id.json" \
-    --arg cidr "$subnet" --arg addr "127.0.0.1:$port" '
-    {
-      subnet:{index:$ns[0].subnet_index,cidr:$cidr,created_at:$ns[0].created_at},
-      endpoints:[
-        ($tcp[0] | {id,created_at,guest_port:.port,delivery:{tcp:$addr}}),
-        ($http[0] | {id,created_at,guest_port:.port,delivery:{http:.host}})
-      ]
-    }' > "$WORK/compatible-addresses.json"
+  phase=compatible-read-source-rows
+  compatible_address_rows "$tcp_id" "$http_id" "$subnet" "$port" \
+    > "$WORK/compatible-addresses.json"
+  phase=compatible-remove-source-rows
   direct_briqyard machine destroy "$id" >/dev/null
   COMPAT_SOURCE=
   timeout 60 env BRIQYARD_URL=http://127.0.0.1:7420 briqyard namespace rm "$COMPAT_NS"
-  for raw in "machines/$id" "endpoints/$tcp_id" "endpoints/$http_id" "namespaces/$COMPAT_NS"; do
-    sudo test ! -e "$STORE/$raw.json"
+  for row in "machines/$id" "endpoints/$tcp_id" "endpoints/$http_id" "tenants/$COMPAT_NS"; do
+    sudo test ! -e "$STORE/$row.json"
   done
+  phase=compatible-baseline-reuse
   compatible_probe_allocations "$port" "$subnet" free
+  phase=compatible-install-holds
   direct_briqyard machine stop "$M" >/dev/null
   BRIQYARD_URL=http://127.0.0.1:7420 wait_stopped "$M"
   backed_version=$(direct_briqyard machine get "$M" | jq -er '.version | numbers')
