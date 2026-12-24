@@ -303,6 +303,7 @@ impl Manager {
             tap,
             mac: netw::mac_for(ip),
             resume: rec.suspended,
+            diff_scope: rec.resuspend_class(),
             memory_clone: self.clone_backing(&rec).map_err(fail)?,
             boot_identity: rec.boot_identity.clone(),
             disk: self.disk_rate(&rec),

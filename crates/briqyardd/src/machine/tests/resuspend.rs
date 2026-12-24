@@ -46,6 +46,19 @@ async fn a_pending_suspend_does_not_keep_a_machine_from_being_destroyed() {
 }
 
 #[tokio::test]
+async fn recovering_an_interrupted_suspend_removes_the_scratch_copy() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let e = h.add("m_scratch", state::STOPPING, 256);
+    e.rec.lock().unwrap().resuspend_intent = Some(stop::IDLE.into());
+    let scratch = h.m.inner.cfg.run_dir().join("m_scratch/.resuspend-diff");
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(scratch.join("mem"), b"a partial copy").unwrap();
+    h.m.recover().await.unwrap();
+    assert!(!scratch.exists());
+}
+
+#[tokio::test]
 async fn a_resume_that_never_answers_is_given_up() {
     let h = harness("10.64.0.0/22", 4096).await;
     h.namespace("t1");

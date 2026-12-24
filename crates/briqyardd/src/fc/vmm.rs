@@ -26,6 +26,8 @@ pub struct Boot {
     pub mac: String,
     /// Resume from the snapshot next to the sockets when there is one.
     pub resume: bool,
+    /// A kind of machine an ordinary suspend may take a Diff of: its restore tracks writes.
+    pub diff_scope: bool,
     /// Strict named memory load: distinct from legacy resume/cold-fallback semantics.
     pub memory_clone: Option<MemoryClone>,
     /// Effective identity persisted by the manager before launch.
@@ -1138,6 +1140,7 @@ impl Firecracker {
     #[cfg(target_os = "linux")]
     fn diff_restore_eligible(&self, boot: &Boot) -> bool {
         self.resuspend_diff
+            && boot.diff_scope
             && self.version.starts_with("v1.19.0/")
             && (boot.resume || boot.memory_clone.is_some())
             && boot.jail.is_some()
@@ -1246,19 +1249,25 @@ impl Firecracker {
             snapshot.is_ok(),
         );
         if let Err(err) = snapshot {
-            let started = Instant::now();
-            let resumed = c.resume().await;
-            stage(
-                operation,
-                "resume_after_error",
-                machine,
-                vm.pid,
-                started,
-                resumed.is_ok(),
-            );
+            // A tracked suspend is undone by its caller, under a deadline.
+            if !try_diff {
+                let started = Instant::now();
+                let resumed = c.resume().await;
+                stage(
+                    operation,
+                    "resume_after_error",
+                    machine,
+                    vm.pid,
+                    started,
+                    resumed.is_ok(),
+                );
+            }
             let _ = tokio::fs::remove_file(vm.outside("snap.state")).await;
             let _ = tokio::fs::remove_file(vm.outside("snap.mem")).await;
-            return Err(err.context("snapshot (resumed)"));
+            return Err(err.context(match try_diff {
+                true => "snapshot",
+                false => "snapshot (resumed)",
+            }));
         }
         Ok(())
     }

@@ -3,7 +3,6 @@ use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::sync::Mutex;
 
-const SCRATCH: &str = ".resuspend-diff";
 const STATE: &str = ".resuspend-diff/state";
 const MEMORY: &str = ".resuspend-diff/mem";
 
@@ -55,7 +54,7 @@ impl DiffEpoch {
     pub(super) async fn capture(&self, vm: &Vm, base: &File, c: &Client) -> Result<()> {
         use crate::profile::suspend_cut;
         let machine = vm.dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let dir = vm.outside(SCRATCH);
+        let dir = vm.outside(DIFF_SCRATCH);
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)

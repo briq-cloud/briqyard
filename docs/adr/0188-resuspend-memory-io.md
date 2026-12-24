@@ -126,14 +126,15 @@ a reflink of the file the guest was restored from.
 | its own suspend pair | yes |
 | a named memory snapshot it was restored to | yes: the restored file is only read |
 | a seed or a memory fork (an active clone) | yes: the shared memory is opened read-only, only the clone's reflink is written |
-| cold boot, nested, balloon-enabled, gateway, template builder, warm or assigned slot | no: Full as before |
+| cold boot, nested, balloon-enabled, gateway, template builder, warm or assigned slot | no: Full, and the restore tracks nothing |
 
 - Only jailed File restores on Firecracker 1.19.0 with a known no-balloon identity and a
   no-device readback. Adopted processes stay Full, and taking a named snapshot is always Full.
 - The daemon pins the read-only restore inode and never writes it or changes its ownership.
   An intervening snapshot consumes the epoch before even trying to pause.
 - If cloning, writing or publishing fails, remove the partial pair, then take a fresh durable
-  Full. A Full never opens a partial file of the same length.
+  Full. A Full never opens a partial file of the same length. If that fails too, the guest is
+  resumed under the 30 s bound below. Recovery removes the scratch copy a killed daemon left.
 - Check the merged inode and length before publishing. Sync files and renames before committing
   the suspended record. The artifacts are still `snap.state` and `snap.mem`: no new format.
 - The record holds a transient `resuspend_intent` from before the pause. Before commit the
@@ -191,13 +192,19 @@ The guest rewrites a quarter of its RAM.
 
 A 2 GiB seed clone took 0.43 / 0.41 s. No cost of tracking shows above the run-to-run spread.
 Stop time follows the memory changed since the wake: the gain shrinks as the guest rewrites more.
-Data read from disk into guest memory by the block device was intact after the next wake.
+Data read from disk was intact after the next wake, but this check cannot tell a captured page
+from one read again: see below.
 
 ## Rollback
 
 The published 0.2.33 daemon woke the merged file of an image machine and of a seed clone, RAM
-and disk intact, without a cold boot (run 51504160395). Settle every suspend intent and remove
-the config field first. A changed Firecracker digest is already a cold-boot fence.
+and disk intact, without a cold boot (run 51504160395). A changed Firecracker digest is already
+a cold-boot fence.
+
+Never go to an older daemon directly from one with the setting on: a suspend in flight at the
+hand-over would be settled by killing its guest. First restart this daemon with the field
+removed, check that no record holds `resuspend_intent`, then install the older one, which also
+refuses the unknown field.
 
 ## Interruption
 
@@ -223,7 +230,18 @@ by a unit test, not by this harness.
 
 ## Before enabling
 
-- Keep it off on shared hosts until the points below are settled.
+Keep it off on shared hosts until each of these is done.
+
+- Compare a Diff against a Full of the same pause, byte for byte, with the deployed block queues:
+  a device-only write to a clean page, and network and vsock traffic.
+- Crash the host or the pool around the record's rename and its sync: a durable suspended record
+  must always wake the matching RAM and disk.
+- Hand over (SIGUSR2) and stop (SIGTERM) a busy host at deployment sizes, short of space, with
+  the Full fallback: every guest settles or is reported.
+- Settle what `snapshot_gb_hours` counts: it sums each file's blocks, so blocks shared with a
+  seed are counted once per clone. Measure peak pool headroom with several clones.
+- Keep the exact checked Firecracker artifact: `v1.19.0` names a version, not its patches.
 - Not measured: a balloon (excluded), clones above 4 GiB, guests above 8 GiB, a full host under
   memory pressure.
-- Host or VMM loss before a durable pair exists cannot preserve volatile RAM.
+
+Host or VMM loss before a durable pair exists cannot preserve volatile RAM.

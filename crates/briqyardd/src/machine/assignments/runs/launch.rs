@@ -74,6 +74,7 @@ impl Manager {
             tap,
             mac: netw::mac_for(rec.ip.parse()?),
             resume: matches!(current.mode, Mode::Checkpoint { .. }),
+            diff_scope: false,
             memory_clone: None,
             boot_identity: Some(current.expected_boot_identity.clone()),
             disk: self.disk_rate(rec),

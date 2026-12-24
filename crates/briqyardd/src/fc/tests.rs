@@ -709,6 +709,7 @@ fn a_snapshot_load_opens_every_drive_again_the_modules_included() {
         tap: "tm1".into(),
         mac: String::new(),
         resume: true,
+        diff_scope: false,
         memory_clone: None,
         boot_identity: None,
         disk: DiskRate::default(),

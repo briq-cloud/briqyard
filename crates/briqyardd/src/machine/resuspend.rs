@@ -68,7 +68,15 @@ impl Manager {
 
     async fn discard_uncommitted_suspend(&self, record: &Record) -> Result<()> {
         anyhow::ensure!(!record.suspended, "cannot discard a committed suspend");
-        for path in self.suspended_paths(record) {
+        let paths = self.suspended_paths(record);
+        // A daemon that died while writing a Diff never dropped its scratch copy.
+        let scratch = paths[1].with_file_name(fc::DIFF_SCRATCH);
+        match tokio::fs::remove_dir_all(&scratch).await {
+            Ok(()) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err).with_context(|| format!("discard {}", scratch.display())),
+        }
+        for path in paths {
             match tokio::fs::remove_file(&path).await {
                 Ok(()) => (),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),

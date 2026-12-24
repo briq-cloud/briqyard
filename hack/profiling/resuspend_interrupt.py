@@ -139,7 +139,7 @@ def reopen_barrier(out, phase, fault):
         raise RuntimeError("recovery barrier stayed closed after another start")
 
 
-def cell(out, base, case, index, seed):
+def cell(out, base, jail_base, case, index, seed):
     phase, _, fault = case.partition("+")
     if seed:
         # The cut lands on the clone's first suspend, whose base is the seed's shared memory.
@@ -170,6 +170,9 @@ def cell(out, base, case, index, seed):
         if fault:
             reopen_barrier(out, phase, fault)
         recovered = json.loads(record.read_bytes())
+        root = jail_base / "firecracker" / machine_id.replace("_", "-") / "root"
+        if (root / ".resuspend-diff").exists():
+            raise RuntimeError("recovery left the scratch copy of the guest's memory")
         if phase in BEFORE_COMMIT and fault:
             # No suspend committed and no guest to resume: the memory is gone, the disk is not.
             if recovered["suspended"] or recovered["pid"] == prior["pid"]:
@@ -242,7 +245,7 @@ def main():
                 before = seed.artifacts(jail_base) if seed else None
                 for index, phase in enumerate(args.phase):
                     try:
-                        cell(out, base, phase, index, seed)
+                        cell(out, base, jail_base, phase, index, seed)
                     except Exception as error:
                         failure(out, error)
                         emit(out, kind="phase_failed", phase=phase,

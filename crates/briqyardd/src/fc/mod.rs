@@ -35,6 +35,9 @@ mod settlement;
 mod tests;
 mod vmm;
 
+/// Where a tracked Diff is written, in the machine's directory, until it is published.
+pub(crate) const DIFF_SCRATCH: &str = ".resuspend-diff";
+
 pub use balloon::*;
 pub use balloon_metrics::*;
 pub use client::*;
