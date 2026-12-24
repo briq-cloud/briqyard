@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.2.35 — 2026-12-24
+
+### Upgrade notes
+
+- **The init does not change (ADR 0101).** Seeds and named templates sealed on v0.2.34 stay usable. Compare each architecture's `briqyard-init` digest in the candidate and v0.2.34 `SHA256SUMS`.
+- **A hand-over or a start can take up to 60 s longer** while VMMs that are exiting go away (#374, ADR 0189). Wait 150 s for `serving again`, not 90 s.
+- **Upgrade the fleet for the create signals.** Its `capacity` refusal of a create that asked no host says `dispatched: false` (#375, ADR 0190), and a caller can send `x-briqyard-will-retry: true` so that a refusal it retries is not counted in `briqyard_fleet_unschedulable_total` (#377, ADR 0191). An older fleet sends no field and counts every try.
+- **A sealed sandbox seed can be stopped** to free its reservation; its clones are not affected and nothing starts it again (#378, ADR 0192). Rolling back to v0.2.34 with a stopped sealed seed has not been tested.
+- **`resuspend_diff` is new, off by default and experimental** (#372, ADR 0188). Leave it off outside disposable hosts. Where it was set, remove it, restart this daemon and check that no record holds `resuspend_intent` before installing an older one.
+
+### Documentation
+
+- correct the e2e check totals (#373) ([3f47f043](https://github.com/briq-cloud/briqyard/commit/3f47f0430463f4fcee1331a7b472445a65d76f74))
+
+
+### Features
+
+- say when a create refused for capacity asked no host (#375) ([ef9296e1](https://github.com/briq-cloud/briqyard/commit/ef9296e1bd287fcd7140cc34c4bfabf92be06031))
+
+- a sealed sandbox seed stops on request (#378) ([058c4196](https://github.com/briq-cloud/briqyard/commit/058c4196df73823951306e4a09a0787a66aba90b))
+
+
+### Fixes
+
+- the startup barrier waits for a VMM that is still exiting (#374) ([3d7c61d4](https://github.com/briq-cloud/briqyard/commit/3d7c61d43c6fa65704876b66a72a28b45cdf6cae))
+
+- do not count a capacity refusal the caller will retry (#377) ([13e23a2a](https://github.com/briq-cloud/briqyard/commit/13e23a2a9487a6162b1310c4a1d998db09cd49bc))
+
+- move the warm config tests to the end of the file (#380) ([9a150001](https://github.com/briq-cloud/briqyard/commit/9a1500016db5d630f9db5f9f2d11d2fbcf26bc42))
+
+
+### Performance
+
+- suspend a restored guest from a reflink and tracked Diff (#372) ([7a2a0dca](https://github.com/briq-cloud/briqyard/commit/7a2a0dcab03ad7c39accda4bc75834ef10b09dab))
+
 ## 0.2.34 — 2026-12-23
 
 ### Upgrade notes
