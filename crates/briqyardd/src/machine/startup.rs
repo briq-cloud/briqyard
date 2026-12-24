@@ -531,17 +531,16 @@ impl Manager {
                 }
                 continue;
             }
-            if !matches!(
+            if (!matches!(
                 rec.state.as_str(),
                 state::RUNNING | state::STARTING | state::STOPPING
             ) || rec
                 .clone_origin
                 .as_ref()
-                .is_some_and(|o| o.stage != templates::CloneStage::Active)
+                .is_some_and(|o| o.stage != templates::CloneStage::Active))
+                && !self.settle_recovered_process(&rec.id).await
             {
-                if !self.settle_recovered_process(&rec.id).await {
-                    continue;
-                }
+                continue;
             }
             // Its create's task went with the previous daemon. One from an image is taken up
             // again, its partial disks gone first: the record holds what it needs. What a fork
