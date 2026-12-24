@@ -213,7 +213,7 @@ pub(super) async fn verify(
     epoch: Option<&str>,
     store: Option<&ObjectStore>,
     registry: &Registry,
-) -> Result<()> {
+) -> Result<HashSet<String>> {
     let Some(epoch) = epoch else {
         anyhow::ensure!(
             registry.fenced_moves.is_empty()
@@ -224,7 +224,7 @@ pub(super) async fn verify(
                     .any(|h| h.stopped_move_custody == Some(true)),
             "registry has stopped-move custody without a trusted move floor"
         );
-        return Ok(());
+        return Ok(HashSet::new());
     };
     anyhow::ensure!(
         briqyard_api::valid_id(epoch),
@@ -239,7 +239,23 @@ pub(super) async fn verify(
     .context("stopped-move floor check timed out")?
 }
 
-async fn verify_epoch(epoch: &str, store: &ObjectStore, registry: &Registry) -> Result<()> {
+pub(super) async fn verify_startup(
+    epoch: Option<&str>,
+    store: Option<&ObjectStore>,
+    registry: &mut Registry,
+) -> Result<()> {
+    let sealed = verify(epoch, store, registry).await?;
+    for (host, loss) in &mut registry.peer_losses {
+        loss.seal_verified = sealed.contains(host);
+    }
+    Ok(())
+}
+
+async fn verify_epoch(
+    epoch: &str,
+    store: &ObjectStore,
+    registry: &Registry,
+) -> Result<HashSet<String>> {
     let prefix = prefix(epoch);
     let sentinel = format!("{prefix}/epoch");
     let facts = store
@@ -328,6 +344,7 @@ async fn verify_epoch(epoch: &str, store: &ObjectStore, registry: &Registry) -> 
         );
     }
     anyhow::ensure!(found_epoch, "trusted stopped-move floor epoch is missing");
+    let mut sealed = HashSet::new();
     for (host, claim) in &registry.peer_losses {
         let recorded = losses.get(host.as_str());
         claim.validate_loaded(registry, host)?;
@@ -356,6 +373,7 @@ async fn verify_epoch(epoch: &str, store: &ObjectStore, registry: &Registry) -> 
                 claim.finalized,
                 "registry is missing the finalized stopped-move host loss"
             );
+            sealed.insert(host.clone());
         }
     }
     for (operation, entry) in moves {
@@ -374,7 +392,7 @@ async fn verify_epoch(epoch: &str, store: &ObjectStore, registry: &Registry) -> 
             );
         }
     }
-    Ok(())
+    Ok(sealed)
 }
 
 #[cfg(test)]
@@ -625,5 +643,77 @@ pub(super) mod tests {
         .unwrap();
         assert!(verify(Some(epoch), Some(&store), &pending).await.is_err());
         assert!(verify(Some(epoch), Some(&store), &settled).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_surviving_owner_is_not_routed_from_an_unsealed_archive() {
+        use crate::registry::{Fence, HostRec};
+
+        let (_root, store) = fixture();
+        let mut reg = registry("published");
+        reg.hosts.insert(
+            "h_b".into(),
+            HostRec {
+                id: "h_b".into(),
+                url: "https://127.0.0.1:7420".into(),
+                tls_fingerprint: "a".repeat(64),
+                ..Default::default()
+            },
+        );
+        let identity = &reg.fenced_moves.iter().next().unwrap().identity;
+        let predecessor = briqyard_api::tls::fingerprint(b"previous host");
+        let retirement = "1234567890abcdef1234567890abcdef";
+        let loss: LossIntent = serde_json::from_value(json!({
+            "claim": {
+                "acknowledge_permanent_loss": true,
+                "expected_predecessor": {"tls_fingerprint": predecessor},
+                "operations": [identity]
+            },
+            "retirement_id": retirement,
+            "survivors": {
+                "h_b": {
+                    "url": "https://127.0.0.1:7420",
+                    "predecessor": {"tls_fingerprint": "a".repeat(64)},
+                    "daemon": "h_b"
+                }
+            },
+            "outcomes": [{
+                "survivor": {
+                    "format": "v1", "identity": identity, "daemon": "h_b",
+                    "phase": "target_published"
+                },
+                "fleet": {"format": "v1", "identity": identity, "phase": "published"}
+            }],
+            "finalized": true
+        }))
+        .unwrap();
+        reg.retirements.insert(
+            "h_a".into(),
+            crate::retirement::tombstone(Some(predecessor), None, 1, retirement.into()),
+        );
+        reg.peer_losses.insert("h_a".into(), loss.clone());
+        seed_intent(&store, &reg).await;
+        for fact in [LossFact::Claim, LossFact::Survivors, LossFact::Decision] {
+            anchor_loss("epoch_1", &store, "h_a", fact, &loss, true)
+                .await
+                .unwrap();
+        }
+        let bytes = serde_json::to_vec(&reg).unwrap();
+        let mut restored = serde_json::from_slice::<Registry>(&bytes).unwrap();
+        verify_startup(Some("epoch_1"), Some(&store), &mut restored)
+            .await
+            .unwrap();
+        assert!(matches!(
+            restored.fence_machine("m_1"),
+            Fence::Unavailable(_)
+        ));
+        anchor_loss("epoch_1", &store, "h_a", LossFact::Finalized, &loss, true)
+            .await
+            .unwrap();
+        verify_startup(Some("epoch_1"), Some(&store), &mut restored)
+            .await
+            .unwrap();
+        assert_eq!(restored.fence_machine("m_1"), Fence::Owner("h_b"));
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
     }
 }

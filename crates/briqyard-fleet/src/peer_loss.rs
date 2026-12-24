@@ -73,12 +73,14 @@ pub(super) struct LossIntent {
     #[serde(default)]
     pub(super) finalized: bool,
     #[serde(skip)]
+    pub(super) seal_verified: bool,
+    #[serde(skip)]
     revision: u64,
 }
 
 impl LossIntent {
     pub(crate) fn pending(&self) -> bool {
-        !self.finalized
+        !self.finalized || !self.seal_verified
     }
 
     pub(super) fn validate_loaded(&self, reg: &Registry, id: &str) -> Result<()> {
@@ -272,6 +274,26 @@ pub(super) async fn receipt(State(st): S, Path(id): Path<String>) -> Result<Resp
         anchor(&st, &id, move_floor::LossFact::Survivors, false).await?;
     }
     anchor(&st, &id, move_floor::LossFact::Finalized, false).await?;
+    {
+        let mut reg = st.reg.lock().unwrap();
+        let current = reg
+            .peer_losses
+            .get_mut(&id)
+            .filter(|current| {
+                current.finalized
+                    && current.revision == loss.revision
+                    && current.retirement_id == loss.retirement_id
+                    && current.claim == loss.claim
+                    && current.survivors == loss.survivors
+                    && current.outcomes == loss.outcomes
+            })
+            .context("verified loss claim changed")
+            .map_err(registry_error)?;
+        if !current.seal_verified {
+            current.seal_verified = true;
+            reg.settle_fences();
+        }
+    }
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(Receipt {
@@ -493,6 +515,7 @@ pub(super) async fn declare(
                     ),
                     outcomes: Vec::new(),
                     finalized: false,
+                    seal_verified: false,
                     revision: 0,
                 },
             );
@@ -659,7 +682,6 @@ pub(super) async fn declare(
         let loss = reg.peer_losses.get_mut(&id).expect("intent retained");
         loss.finalized = true;
         loss.revision = revision;
-        reg.settle_fences();
     }
     st.save().await.map_err(registry_error)?;
     anchor(&st, &id, move_floor::LossFact::Finalized, true).await?;
@@ -808,6 +830,7 @@ mod tests {
                 },
             }],
             finalized: true,
+            seal_verified: true,
             revision: 17,
         };
         let bytes = serde_json::to_vec(&intent).unwrap();
@@ -815,6 +838,7 @@ mod tests {
         assert_eq!(recovered.claim, claim);
         assert_eq!(recovered.retirement_id, intent.retirement_id);
         assert_eq!(recovered.outcomes, intent.outcomes);
+        assert!(recovered.pending());
     }
 
     #[test]

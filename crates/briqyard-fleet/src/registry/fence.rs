@@ -109,9 +109,9 @@ pub enum Fence<'a> {
 }
 
 impl<'a> Fence<'a> {
-    fn held(self) -> Option<&'a FleetMove> {
+    fn held(self) -> Option<Self> {
         match self {
-            Fence::Unavailable(m) | Fence::Lost(m) => Some(m),
+            Fence::Unavailable(_) | Fence::Lost(_) => Some(self),
             _ => None,
         }
     }
@@ -207,13 +207,13 @@ impl Registry {
         }
     }
 
-    /// The first unresolved or lost move that names any of these, if one does.
+    /// The first unresolved or lost fence that names any of these, if one does.
     pub fn fenced(
         &self,
         namespaces: &[&str],
         machines: &[&str],
         endpoints: &[&str],
-    ) -> Option<&FleetMove> {
+    ) -> Option<Fence<'_>> {
         namespaces
             .iter()
             .find_map(|n| self.fence_namespace(n).held())

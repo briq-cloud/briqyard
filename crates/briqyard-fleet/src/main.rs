@@ -565,12 +565,12 @@ async fn run(args: Args) -> Result<()> {
     }
     let epoch = cfg.stopped_move_floor_epoch.as_deref();
     move_floor::verify_local(&cfg.state_dir, epoch)?;
-    let raw = Registry::load(&state_path)?;
+    let mut raw = Registry::load(&state_path)?;
     let published = backup::Backup::open(&cfg.backup)?;
-    move_floor::verify(
+    move_floor::verify_startup(
         epoch,
         published.as_ref().map(backup::Backup::floor_store),
-        &raw,
+        &mut raw,
     )
     .await?;
     let reg = initialize_registry(&cfg, raw)?;

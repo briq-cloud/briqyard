@@ -430,6 +430,48 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
         assert!(!reg.retirements.contains_key("h_lost"));
     }
     replacement.store(false, Ordering::SeqCst);
+    let seal = "fleet/stopped-moves/epoch_1/peer-loss/h_lost/finalized.json";
+    store
+        .create_verified_bytes(seal, b"conflicting test seal")
+        .await
+        .unwrap();
+    let (status, _, body) = call(&f.st, "POST", LOST, "api", Some(input.clone())).await;
+    assert!(!status.is_success(), "{body}");
+    let mut unsealed = Registry::load(&f.st.state_path).unwrap();
+    assert!(unsealed.peer_losses["h_lost"].finalized);
+    assert!(!unsealed.hosts.contains_key("h_lost"));
+    assert!(unsealed.retirements.contains_key("h_lost"));
+
+    async fn assert_unsealed(st: &Arc<AppState>) {
+        for path in [
+            "/v1/machines/m_1",
+            "/v1/machines",
+            "/v1/machines?namespace=ns_1",
+        ] {
+            let (status, _, body) = call(st, "GET", path, "api", None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+            assert_eq!(json(&body)["code"], "move_unresolved", "{path}: {body}");
+        }
+        let (status, headers, body) =
+            call(st, "GET", "/v1/machines?partial=true", "api", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            headers[crate::lists::UNANSWERED_HOSTS],
+            "h_live,h_lost",
+            "{body}"
+        );
+        let (status, _, body) = call(st, "GET", LOST, "api", None).await;
+        assert!(!status.is_success(), "{body}");
+    }
+    assert_unsealed(&f.st).await;
+    store.delete(seal).await.unwrap();
+    assert!(
+        move_floor::verify_startup(Some("epoch_1"), Some(store), &mut unsealed)
+            .await
+            .is_ok()
+    );
+    *f.st.reg.lock().unwrap() = unsealed;
+    assert_unsealed(&f.st).await;
     let (status, _, body) = call(&f.st, "POST", LOST, "api", Some(input.clone())).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(json(&body)["outcomes"][0]["fleet"]["phase"], "lost");
@@ -437,7 +479,14 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
         json(&body)["outcomes"][0]["survivor"]["daemon"],
         "daemon_live"
     );
-    let terminal = Registry::load(&f.st.state_path).unwrap();
+    let mut terminal = Registry::load(&f.st.state_path).unwrap();
+    assert!(matches!(
+        terminal.fence_machine("m_1"),
+        registry::Fence::Unavailable(_)
+    ));
+    move_floor::verify_startup(Some("epoch_1"), Some(store), &mut terminal)
+        .await
+        .unwrap();
     assert!(matches!(
         terminal.fence_machine("m_1"),
         registry::Fence::Lost(_)
@@ -453,6 +502,9 @@ async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_repl
     let (status, _, replay) = call(&f.st, "GET", LOST, "api", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json(&body), json(&replay));
+    let (status, _, lost_machine) = call(&f.st, "GET", "/v1/machines/m_1", "api", None).await;
+    assert_eq!(status, StatusCode::GONE, "{lost_machine}");
+    assert_eq!(json(&lost_machine)["code"], "move_lost");
     let (status, _, other_receipt) =
         call(&f.st, "GET", "/v1/hosts/h_lost/retirement", "api", None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{other_receipt}");
