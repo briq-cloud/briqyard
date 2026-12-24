@@ -195,4 +195,5 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0185: A resumed guest gets the host's wall clock before it is served](0185-wall-clock-after-a-resume.md)
 - [0186: Guests have pressure stall information](0186-guest-pressure-stall-information.md)
 - [0188: Bound memory I/O when suspending a restored guest](0188-resuspend-memory-io.md)
+- [0189: The startup barrier waits for a VMM that is exiting](0189-the-startup-barrier-waits-for-an-exiting-vmm.md)
 - [0190: A create refused before any host was asked says so](0190-undispatched-capacity.md)

@@ -962,7 +962,7 @@ registry backups, operator archives and local backing/reference scopes are exclu
 sudo systemctl kill --kill-whom=main -s SIGUSR2 briqyardd
 ```
 
-A hand-over takes a few seconds, at most about 65 s, then the new daemon starts. Wait 90 s for `serving again` in the journal. `handover refused; daemon remains serving` means the daemon is up: read the reason first. Neither line:
+A hand-over takes a few seconds, at most about 65 s, then the new daemon starts, which may wait up to 60 s more for VMMs that are exiting (ADR 0189). Wait 150 s for `serving again` in the journal. `handover refused; daemon remains serving` means the daemon is up: read the reason first. Neither line:
 
 ```bash
 sudo systemctl kill --kill-whom=main -s KILL briqyardd
@@ -1431,8 +1431,10 @@ namespace mutation tickets.
 `memory_protection` with `recovery_unresolved` refuses placement across the host.
 The host-condition alert fires when this condition remains true for a minute.
 Recovery waits up to 10 seconds for previous service members before reconciliation.
-It never exempts or signals an unknown process. The API does not serve during
-that wait; queued connections can reach their request deadline. After timeout,
+It never exempts or signals an unknown process. It also waits up to 60 seconds
+for VMMs that are exiting as it starts; one still not gone then is logged
+(`VMM still exiting`, with its pid and process state) and keeps the host closed
+(ADR 0189). The API does not serve during these waits; queued connections can reach their request deadline. After timeout,
 only health, status, metrics and OpenAPI routes serve; other routes return 503
 while the fault remains. Read-only machine records retain endpoint listeners:
 recorded running machines keep forwarding traffic, without wake or adoption.

@@ -204,3 +204,86 @@ fn identity_follows_the_directory_not_its_name() {
     assert_ne!(first, f.held().identity().unwrap());
     assert_eq!(first, held.identity().unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_leaf_says_who_is_in_it_and_whether_it_is_on_the_way_out() {
+    let f = Fixture::new();
+    let set = |procs: &str, events: &str| {
+        control(&f.path, "cgroup.procs", procs);
+        control(&f.path, "cgroup.events", events);
+    };
+    let occupant = || f.held().occupant("m_owned").ok();
+    assert_eq!(occupant(), Some(Occupant::Nobody), "an empty, settled leaf");
+    set("", "populated 1\nfrozen 0\n");
+    assert_eq!(
+        occupant(),
+        Some(Occupant::Exiting),
+        "populated, no member left"
+    );
+    set("", "populated 1\nfrozen 1\n");
+    assert_eq!(occupant(), None, "a frozen leaf");
+    let me = std::process::id();
+    set(&format!("{me}\n"), "populated 1\nfrozen 0\n");
+    assert_eq!(occupant(), Some(Occupant::Running(me)));
+    set(&format!("{me}\n1\n"), "populated 1\nfrozen 0\n");
+    assert_eq!(occupant(), None, "a second member");
+    // Not reaped, so its `stat` stays with the exiting flag on.
+    let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+    let stat = || std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !stat().contains(") Z ") && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    set(&format!("{}\n", child.id()), "populated 1\nfrozen 0\n");
+    let exiting = occupant();
+    child.wait().unwrap();
+    assert_eq!(exiting, Some(Occupant::Exiting), "a member that has exited");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_an_exit_ends_when_the_process_is_gone_or_at_the_deadline() {
+    let began = tokio::time::Instant::now();
+    let deadline = began + std::time::Duration::from_secs(10);
+    let mut looks = 0;
+    let look = || {
+        looks += 1;
+        Ok::<_, &str>((looks >= 3).then_some("empty"))
+    };
+    assert_eq!(look_until_gone(deadline, look).await, Ok(Some("empty")));
+    // A refusal stands: a later look that would pass is not taken.
+    let mut looks = 0;
+    let look = || {
+        looks += 1;
+        if looks == 1 {
+            Err("two members")
+        } else {
+            Ok(Some("one member"))
+        }
+    };
+    assert_eq!(look_until_gone(deadline, look).await, Err("two members"));
+    assert!(tokio::time::Instant::now() < deadline);
+    let stuck = || Ok::<Option<()>, &str>(None);
+    assert_eq!(look_until_gone(deadline, stuck).await, Ok(None));
+    assert!(tokio::time::Instant::now() >= deadline);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_leaf_left_populated_by_an_exiting_vmm_is_looked_at_until_it_is_empty() {
+    let f = Fixture::new();
+    control(&f.path, "cgroup.events", "populated 1\nfrozen 0\n");
+    let leaf = f.held();
+    let look = || {
+        leaf.occupant("m_owned")
+            .map(|o| (o != Occupant::Exiting).then_some(o))
+            .map_err(|e| e.kind())
+    };
+    let gone = async {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        control(&f.path, "cgroup.events", "populated 0\nfrozen 0\n");
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let (seen, ()) = tokio::join!(look_until_gone(deadline, look), gone);
+    assert_eq!(seen, Ok(Some(Occupant::Nobody)));
+}
