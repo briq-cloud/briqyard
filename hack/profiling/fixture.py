@@ -57,11 +57,9 @@ def size(mib):
 
 def seed_config(base, sizes):
     """Seeds need an authenticated API and one reviewed recipe per shape."""
-    # A sealed builder cannot be stopped: its idle reservation stays beside its clone's.
-    memory_mb = max(base["capacity"]["memory_mb"], 2 * max(sizes) + 2048)
     init = hashlib.sha256(Path(base["init"]).read_bytes()).hexdigest()
     os.environ["BRIQYARD_TOKEN"] = TOKEN
-    return dict(base, token=TOKEN, capacity=dict(base["capacity"], memory_mb=memory_mb), templates={
+    return dict(base, token=TOKEN, templates={
         "enabled": True, "init_ready_init_sha256": init, "sandbox_recipes": [
             {"image": SEED_IMAGE, "image_config_digest": SEED_CONFIG, "init_sha256": init,
              "size": size(mib), "volume_gb": 0} for mib in sizes]})
