@@ -259,6 +259,15 @@ mod tests {
     }
 
     #[test]
+    fn a_full_host_is_not_under_memory_pressure_by_default() {
+        let t = config::Conditions::default();
+        assert_eq!(
+            memory(1000, 1000, &t),
+            (false, "1000 MB of 1000 committed (100%)".into())
+        );
+    }
+
+    #[test]
     fn memory_is_under_pressure_over_its_share() {
         assert_eq!(
             memory(950, 1000, &DEFAULT),
