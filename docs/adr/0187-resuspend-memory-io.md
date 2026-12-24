@@ -104,8 +104,9 @@ a reflink into a fresh scratch inode. An intervening snapshot consumes the epoch
 before even trying to pause. Named snapshots and assignment checkpoints stay Full.
 
 If cloning, writing, or publishing fails, remove any partial pair before taking
-a fresh durable Full. Never let Full open a partial, same-length clone. Durable
-Diff writes into the clone; both files and the directory rename are synced before
+a fresh durable Full. Never let Full open a partial, same-length clone. Check the
+merged inode and its length before publishing. Durable Diff writes into the clone;
+both files and the directory rename are synced before
 the usual suspended record is attempted. The final artifacts are still `snap.state`
 and `snap.mem`, not a sparse Diff to be applied at wake.
 

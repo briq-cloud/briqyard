@@ -70,6 +70,14 @@ impl DiffEpoch {
         c.snapshot_create_diff(&vm.inside(STATE), &vm.inside(MEMORY))
             .await
             .context("write durable Diff")?;
+        let pinned = out.metadata()?;
+        let merged = fs::symlink_metadata(vm.outside(MEMORY))?;
+        anyhow::ensure!(
+            merged.is_file()
+                && (merged.dev(), merged.ino()) == (pinned.dev(), pinned.ino())
+                && merged.len() == base.metadata()?.len(),
+            "Diff did not leave a complete reflinked memory file"
+        );
 
         let state = vm.outside("snap.state");
         let memory = vm.outside("snap.mem");
