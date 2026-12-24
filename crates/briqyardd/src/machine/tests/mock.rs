@@ -171,8 +171,6 @@ pub(super) struct Mock {
     /// The init is older than a ping's wall clock.
     pub(in crate::machine) init_without_clock: std::sync::atomic::AtomicBool,
     pub(in crate::machine) assigned_resume_loss: AtomicBool,
-    /// Machines whose process recovery cannot prove gone.
-    pub(in crate::machine) stuck_processes: Mutex<std::collections::BTreeSet<String>>,
     pub(in crate::machine) assigned_resume_credentials: AtomicBool,
     pub(in crate::machine) destination_ack_loss: AtomicBool,
     pub(in crate::machine) run_fault: std::sync::atomic::AtomicU32,
@@ -279,7 +277,6 @@ impl Mock {
             service_fault: std::sync::atomic::AtomicU32::new(0),
             init_without_clock: std::sync::atomic::AtomicBool::new(false),
             assigned_resume_loss: AtomicBool::new(false),
-            stuck_processes: Mutex::new(Default::default()),
             assigned_resume_credentials: AtomicBool::new(false),
             destination_ack_loss: AtomicBool::new(false),
             run_fault: std::sync::atomic::AtomicU32::new(0),
@@ -545,9 +542,6 @@ impl fc::Vmm for Mock {
             anyhow::bail!("synthetic process ownership unresolved");
         }
         self.record(format!("recover-stopped {id}"));
-        if self.stuck_processes.lock().unwrap().contains(id) {
-            anyhow::bail!("VMM death proof unavailable; retain machine for recovery");
-        }
         for (pid, owner) in self.processes() {
             if owner == id {
                 self.kill(pid);

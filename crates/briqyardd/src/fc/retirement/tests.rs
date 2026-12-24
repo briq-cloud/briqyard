@@ -249,17 +249,46 @@ async fn the_wait_for_an_exit_ends_when_the_leaf_adds_up_or_at_the_deadline() {
             Ok("empty")
         }
     };
-    assert_eq!(
-        look_until_gone(deadline, look, || true).await,
-        Ok(Some("empty"))
-    );
+    assert_eq!(look_until_gone(deadline, look, || true).await, Ok("empty"));
     assert_eq!(
         look_until_gone(deadline, || Err::<(), _>("foreign"), || false).await,
         Err("foreign")
     );
+    assert!(tokio::time::Instant::now() < deadline);
     assert_eq!(
         look_until_gone(deadline, || Err::<(), _>("populated"), || true).await,
-        Ok(None)
+        Err("populated")
     );
+    assert!(tokio::time::Instant::now() >= deadline);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_leaf_left_populated_by_an_exiting_vmm_is_looked_at_until_it_is_empty() {
+    let f = Fixture::new();
+    control(&f.path, "cgroup.events", "populated 1\nfrozen 0\n");
+    let leaf = f.held();
+    let wait = std::time::Duration::from_secs(60);
+    let gone = async {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        control(&f.path, "cgroup.events", "populated 0\nfrozen 0\n");
+    };
+    let seen = look_until_gone(
+        tokio::time::Instant::now() + wait,
+        || leaf.inventory("m_owned"),
+        || leaf.exiting("m_owned"),
+    );
+    let (seen, ()) = tokio::join!(seen, gone);
+    assert_eq!(seen.unwrap(), Vec::<u32>::new());
+
+    control(&f.path, "cgroup.events", "populated 1\nfrozen 0\n");
+    let deadline = tokio::time::Instant::now() + wait;
+    let stuck = look_until_gone(
+        deadline,
+        || leaf.inventory("m_owned"),
+        || leaf.exiting("m_owned"),
+    )
+    .await;
+    assert!(stuck.is_err(), "still not gone: the host stays closed");
     assert!(tokio::time::Instant::now() >= deadline);
 }

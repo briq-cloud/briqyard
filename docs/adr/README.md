@@ -194,4 +194,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0184: Hosts a new namespace takes after the others](0184-second-choice-hosts.md)
 - [0185: A resumed guest gets the host's wall clock before it is served](0185-wall-clock-after-a-resume.md)
 - [0186: Guests have pressure stall information](0186-guest-pressure-stall-information.md)
-- [0189: An exiting VMM does not close the host](0189-an-exiting-vmm-does-not-close-the-host.md)
+- [0189: The startup barrier waits for a VMM that is exiting](0189-the-startup-barrier-waits-for-an-exiting-vmm.md)

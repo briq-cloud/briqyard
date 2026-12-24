@@ -454,22 +454,23 @@ fn exiting_process(pid: u32) -> bool {
 }
 
 /// Looks again while `exiting` says a process is on its way out: its cgroup does not add up
-/// until it is gone. `None` when it is still exiting at `deadline`.
+/// until it is gone. At `deadline` the last look's error stands.
 pub(super) async fn look_until_gone<T, E>(
     deadline: tokio::time::Instant,
     mut look: impl FnMut() -> Result<T, E>,
     mut exiting: impl FnMut() -> bool,
-) -> Result<Option<T>, E> {
+) -> Result<T, E> {
     loop {
-        if let Ok(seen) = look() {
-            return Ok(Some(seen));
+        let seen = look();
+        if seen.is_ok() {
+            return seen;
         }
         if !exiting() {
             // It may have finished exiting between the two looks.
-            return look().map(Some);
+            return look();
         }
         if tokio::time::Instant::now() >= deadline {
-            return Ok(None);
+            return seen;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

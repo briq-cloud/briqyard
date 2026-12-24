@@ -26,7 +26,6 @@ struct Epoch {
     #[cfg(target_os = "linux")]
     live: Option<Arc<super::memory::ProcessIdentity>>,
     pid: Option<u32>,
-    exiting: bool,
 }
 impl Epoch {
     fn empty() -> Self {
@@ -34,7 +33,6 @@ impl Epoch {
         Self {
             done,
             pid: None,
-            exiting: false,
             #[cfg(target_os = "linux")]
             live: None,
         }
@@ -53,10 +51,6 @@ impl Launches {
         for entry in recovered.entries {
             let mut epoch = Epoch::empty();
             epoch.pid = entry.pid;
-            if entry.exiting {
-                epoch.done = watch::channel(false).1;
-                epoch.exiting = true;
-            }
             #[cfg(target_os = "linux")]
             {
                 if entry.live.is_some() {
@@ -244,7 +238,6 @@ impl Launches {
             return Err(anyhow!("managed spawning is closed during recovery"));
         }
         self.owner_check()?;
-        self.settle_exited(id);
         let mut entries = self.entries.lock().unwrap();
         if !entries.get(id).is_some_and(|entry| *entry.done.borrow()) {
             return Err(anyhow!(
@@ -265,7 +258,6 @@ impl Launches {
             Epoch {
                 done: receiver,
                 pid: None,
-                exiting: false,
                 #[cfg(target_os = "linux")]
                 live: None,
             },
@@ -285,26 +277,7 @@ impl Launches {
         self.check_epoch(id)
     }
 
-    /// For a VMM the barrier found still exiting, its leaf adding up again, empty, is the
-    /// proof of death.
-    fn settle_exited(&self, id: &str) {
-        #[cfg(target_os = "linux")]
-        {
-            let mut entries = self.entries.lock().unwrap();
-            if let Some(entry) = entries.get_mut(id).filter(|entry| entry.exiting) {
-                let gone = super::retirement::Leaf::capture(id)
-                    .is_ok_and(|leaf| leaf.is_none_or(|leaf| leaf.check(id).is_ok()));
-                if gone {
-                    *entry = Epoch::empty();
-                }
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = id;
-    }
-
     fn check_epoch(&self, id: &str) -> Result<()> {
-        self.settle_exited(id);
         if self
             .entries
             .lock()

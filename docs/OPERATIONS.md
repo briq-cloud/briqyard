@@ -1430,11 +1430,10 @@ namespace mutation tickets.
 `memory_protection` with `recovery_unresolved` refuses placement across the host.
 The host-condition alert fires when this condition remains true for a minute.
 Recovery waits up to 10 seconds for previous service members before reconciliation.
-It never exempts or signals an unknown process. It also waits up to 10 seconds
-for VMMs that are exiting as it starts. One machine whose VMM is still not gone is
-left as recorded, logged (`VMM not proven gone`) and unable to launch until the next
-start; the host opens without it (ADR 0189). The API does not serve during
-that wait; queued connections can reach their request deadline. After timeout,
+It never exempts or signals an unknown process. It also waits up to 60 seconds
+for VMMs that are exiting as it starts; one still not gone then is logged
+(`VMM still exiting`, with its pid and process state) and keeps the host closed
+(ADR 0189). The API does not serve during these waits; queued connections can reach their request deadline. After timeout,
 only health, status, metrics and OpenAPI routes serve; other routes return 503
 while the fault remains. Read-only machine records retain endpoint listeners:
 recorded running machines keep forwarding traffic, without wake or adoption.

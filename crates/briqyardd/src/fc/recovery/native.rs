@@ -208,27 +208,18 @@ impl Barrier {
         // One wait for the whole inventory, however many processes are on their way out.
         let exits_by = tokio::time::Instant::now() + EXIT_WAIT;
         for id in ids {
-            let seen = super::super::retirement::look_until_gone(
+            let (held, members, live) = super::super::retirement::look_until_gone(
                 exits_by,
                 || observe(&id),
-                || {
-                    super::super::retirement::Leaf::capture(&id)
-                        .is_ok_and(|leaf| leaf.is_some_and(|leaf| leaf.exiting(&id)))
-                },
+                || exiting(&id),
             )
-            .await?;
-            let (held, members, live) = match seen {
-                Some(seen) => seen,
-                None => {
-                    tracing::error!(
-                        machine = id,
-                        "VMM still exiting: its machine stays closed, the host opens"
-                    );
-                    let leaf = super::super::retirement::Leaf::capture(&id)?
-                        .ok_or_else(|| anyhow!("VMM cgroup of {id} vanished during recovery"))?;
-                    (Held::Exiting(leaf.identity()?), Vec::new(), None)
+            .await
+            .inspect_err(|_| {
+                if exiting(&id) {
+                    let pid = machines.iter().find(|m| m.id == id).map_or(0, |m| m.pid);
+                    log_stuck(&id, pid, inventory.elapsed());
                 }
-            };
+            })?;
             observed.push((id, held, members, live));
         }
         tracing::info!(
@@ -312,15 +303,7 @@ impl Barrier {
         }
         let mut entries = Vec::new();
         for (id, held, members, live) in observed {
-            let exiting = matches!(held, Held::Exiting(_));
             match held {
-                Held::Exiting(identity) => {
-                    let leaf = super::super::retirement::Leaf::capture(&id)?
-                        .ok_or_else(|| anyhow!("VMM cgroup of {id} vanished during recovery"))?;
-                    if leaf.identity()? != identity {
-                        return Err(anyhow!("VMM cgroup of {id} was replaced during recovery"));
-                    }
-                }
                 Held::Leaf(leaf) => {
                     if leaf.inventory(&id)? != members {
                         return Err(anyhow!("VMM membership changed during recovery"));
@@ -358,7 +341,6 @@ impl Barrier {
                 id,
                 pid: members.first().copied(),
                 live,
-                exiting,
             });
         }
         tracing::info!(
@@ -381,7 +363,28 @@ impl Barrier {
 const PARENT_ENTRIES: usize = MAX_LEAVES + 1024;
 
 /// How long the barrier waits for VMMs that are exiting as the daemon starts.
-const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn exiting(id: &str) -> bool {
+    super::super::retirement::Leaf::capture(id)
+        .is_ok_and(|leaf| leaf.is_some_and(|leaf| leaf.exiting(id)))
+}
+
+fn log_stuck(id: &str, pid: u32, waited: std::time::Duration) {
+    let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let (_, rest) = stat.rsplit_once(')')?;
+            rest.split_whitespace().next().map(str::to_owned)
+        });
+    tracing::error!(
+        machine = id,
+        pid,
+        state = state.as_deref().unwrap_or("gone"),
+        waited_ms = waited.as_millis() as u64,
+        "VMM still exiting: the host stays closed"
+    );
+}
 
 type Observed = (
     Held,
@@ -428,8 +431,6 @@ fn observe(id: &str) -> Result<Observed> {
 
 /// What the barrier keeps of a machine's cgroup between its first look and its last.
 enum Held {
-    /// A VMM still exiting at the deadline: the leaf's inode. Nothing is proven of it.
-    Exiting((u64, u64)),
     /// A leaf with a VMM process in it: held open, with its memberships.
     Leaf(super::super::retirement::Leaf),
     /// A leaf with no process: its inode, looked at again at the end.
