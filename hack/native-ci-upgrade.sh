@@ -40,7 +40,7 @@ check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 . "$HARNESS/suite-end.sh"
 die() { echo "SETUP FAILED: $*" >&2; exit 1; }
 fleet() { env BRIQYARD_URL=$FLEET briqyard "$@"; }
-dapi() { curl -fsS -H "Authorization: Bearer $TOKEN" "$@"; }
+dapi() { curl -fsS -m 150 -H "Authorization: Bearer $TOKEN" "$@"; }
 hostf() { dapi "$FLEET/v1/hosts" | jq -r ".[] | select(.id == \"local\") | $1"; }
 leaves() { sudo find "$PARENT" -mindepth 1 -maxdepth 1 -type d -name 'm-*' | wc -l; }
 made() { sudo find "$PARENT" -mindepth 1 -maxdepth 1 -type d -name 'm-5ca1*' | wc -l; }
@@ -124,6 +124,7 @@ import yaml
 p = Path('/etc/briqyard/config.yaml')
 c = yaml.safe_load(p.read_text())
 c['token'] = os.environ['TOKEN']
+c['suspend_on_sleep'] = True
 c['backup'] = {'store': 'file:///var/lib/briqyard/backups'}
 c['network']['host_ports'] = [9443]
 c['ingress'].update(tcp_ports='30000-32767', http='127.0.0.1:8080', advertise='127.0.0.1')
@@ -221,7 +222,7 @@ alive() { # <id> <phase>: a machine that was left running
 declare -A PID_OF
 snap_pids() { for id in "$@"; do PID_OF[$id]=$(vmm "$id"); done; }
 bound() { sudo python3 -c 'import yaml; t = yaml.safe_load(open("/etc/briqyard/config.yaml"))["templates"]; print(t["init_ready_init_sha256"], *[r["init_sha256"] for r in t["sandbox_recipes"]])'; }
-fleet_ready() { for _ in $(seq 1 90); do dapi "$FLEET/v1/hosts" 2>/dev/null | jq -e 'length == 1 and all(.state == "ready")' >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+fleet_ready() { for _ in $(seq 1 90); do curl -fsS -m 5 -H "Authorization: Bearer $TOKEN" "$FLEET/v1/hosts" 2>/dev/null | jq -e 'length == 1 and all(.state == "ready")' >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 
 echo "== state made on $PREV"
 OR=$(run old-running) || die old-running; reg $OR old-running m-or; mark $OR m-or
@@ -263,6 +264,7 @@ BK=$(briqyard machine backup "$NV" | jq -er .id) || die backup
 for id in $NS1 $FS $CS $OS; do suspend $id || die "suspend ${NAME[$id]}"; done
 briqyard machine stop $NST >/dev/null || die stop
 for _ in $(seq 1 180); do [ "$(briqyard machine get $NI | jq -r .suspended)" = true ] && break; sleep 1; done
+briqyard machine get $NI | jq -c '{state,suspended,stopped_reason}'
 check "head: the idle machine went to sleep by itself" '[ "$(briqyard machine get $NI | jq -r .suspended)" = true ]'
 # Wake one of each on the head first, then put them back, so the head's behaviour is on record.
 sleep 15
@@ -277,16 +279,16 @@ for f in briqyard-fleet briqyard; do
   [ "$(sha256sum "$WORK/$f" | cut -d' ' -f1)" = "$(awk -v n="$f-linux-x86_64" '$2 == n {print $1}' "$WORK/prev.sums")" ] || die "$f checksum"
   sudo install -m 0755 "$WORK/$f" /usr/local/bin/$f
 done
-sudo systemctl restart briqyard-fleet; sleep 5
-check "rollback: $PREV's fleet refuses second_choice_hosts" '! dapi "$FLEET/v1/status" >/dev/null 2>&1'
+sudo systemctl restart --no-block briqyard-fleet; sleep 8
+check "rollback: $PREV's fleet refuses second_choice_hosts" '! curl -fsS -m 5 -H "Authorization: Bearer $TOKEN" "$FLEET/v1/status" >/dev/null 2>&1'
 sudo journalctl -u briqyard-fleet -n 40 --no-pager -o cat | grep -m3 -i second_choice | cut -c1-200
 sudo sed -i '/second_choice_hosts/d' /etc/briqyard/fleet.yaml
-sudo systemctl reset-failed briqyard-fleet; sudo systemctl restart briqyard-fleet
+sudo systemctl reset-failed briqyard-fleet; sudo timeout 60 systemctl restart briqyard-fleet
 check "rollback: without the key the older fleet serves the newer host, ready" 'fleet_ready && [ "$(hostf .version)" = "$HEAD_VER" ]'
 check "mixed: a create through the older fleet on the newer host" 'M=$(fleet machine run --image alpine:3.20 --name mixed --namespace $NS --memory 128 -- sleep 600 | jq -er .id) && wait_running "$M" && [ "$(x "$M" echo up)" = up ]'
 echo "== rollback of the host through the older fleet"
 classes=(); [ -z "$CLASSES" ] || classes=(--runtime-class "$CLASSES")
-out=$(fleet host upgrade local --release "$REL_URL" --stay-draining --require-ready "${classes[@]}" 2>&1); rrc=$?
+out=$(timeout 600 env BRIQYARD_URL=$FLEET briqyard host upgrade local --release "$REL_URL" --stay-draining --require-ready "${classes[@]}" 2>&1); rrc=$?
 echo "$out" | sed 's/^/       /'
 check "rollback: the older fleet's host upgrade to $PREV succeeds" '[ "$rrc" = 0 ]'
 fleet host undrain local >/dev/null 2>&1
