@@ -67,6 +67,37 @@ async fn the_ingress_opens_no_listener_for_an_endpoint_gone() {
     assert!(!listening(ep.host_port.unwrap()).await);
 }
 
+#[tokio::test]
+async fn a_captured_ingress_route_refuses_a_removed_endpoint() {
+    let h = harness_config(|c| c.ingress.tcp_ports = "39200-39299".into()).await;
+    h.namespace("t1");
+    h.add("m_abc123", state::RUNNING, 256);
+    let ing = crate::ingress::Ingress::new(
+        h.m.clone(),
+        "127.0.0.1",
+        "",
+        Duration::from_secs(1),
+        std::sync::Arc::new(briqyard_api::listeners::Listeners::none()),
+    );
+    let ep =
+        h.m.create_endpoint(
+            "m_abc123",
+            api::CreateEndpointRequest {
+                port: 8080,
+                protocol: "tcp".into(),
+                host: String::new(),
+            },
+        )
+        .unwrap();
+    let captured = h.m.endpoint(&ep.id).unwrap();
+    h.m.delete_endpoint(&ep.id).unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(1), ing.dial(&captured))
+        .await
+        .expect("removed endpoint was not refused before dialing")
+        .unwrap_err();
+    assert_eq!(refused.to_string(), "endpoint is no longer published");
+}
+
 // --- exec sessions (ADR 0029) ---
 
 fn session_req(cmd: &[&str], tty: bool) -> api::session::ExecSession {

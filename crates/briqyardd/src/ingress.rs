@@ -287,6 +287,14 @@ impl Ingress {
         }
     }
 
+    fn check_route(&self, ep: &EndpointRec) -> Result<()> {
+        anyhow::ensure!(
+            self.mgr.endpoint(&ep.id).as_ref() == Some(ep),
+            "endpoint is no longer published"
+        );
+        Ok(())
+    }
+
     /// Connects to the machine's port, waking it, waiting for it to be ready (ADR 0022) and
     /// for the port to listen, all within the wake timeout. The machine is in use while the
     /// connection waits (ADR 0053), so it cannot go back to sleep under it; one that stops
@@ -296,6 +304,7 @@ impl Ingress {
         &self,
         ep: &EndpointRec,
     ) -> Result<(TcpStream, watch::Receiver<bool>)> {
+        self.check_route(ep)?;
         let _waiting = self.mgr.in_use(&ep.machine_id)?;
         let deadline = tokio::time::Instant::now() + self.wake_timeout;
         let ip = tokio::time::timeout(
@@ -312,26 +321,30 @@ impl Ingress {
         let connected = tokio::select! {
             biased;
             _ = held.changed() => Err(anyhow!("{addr}: the machine stopped")),
-            connected = self.connect(&ep.machine_id, addr, deadline) => connected,
+            connected = self.connect(ep, addr, deadline) => connected,
         };
         Ok((connected?, held))
     }
 
     async fn connect(
         &self,
-        machine: &str,
+        ep: &EndpointRec,
         addr: SocketAddr,
         deadline: tokio::time::Instant,
     ) -> Result<TcpStream> {
         loop {
+            self.check_route(ep)?;
             let tried =
                 tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await;
             let why = match tried {
-                Ok(Ok(c)) => return Ok(c),
+                Ok(Ok(c)) => {
+                    self.check_route(ep)?;
+                    return Ok(c);
+                }
                 Ok(Err(e)) => format!("{addr} did not answer: {e}"),
                 Err(_) => format!("{addr} did not answer"),
             };
-            if !self.mgr.is_running(machine) {
+            if !self.mgr.is_running(&ep.machine_id) {
                 return Err(anyhow!("{why}: the machine stopped"));
             }
             if tokio::time::Instant::now() > deadline {
