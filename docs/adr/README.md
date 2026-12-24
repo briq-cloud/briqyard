@@ -197,3 +197,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0188: Bound memory I/O when suspending a restored guest](0188-resuspend-memory-io.md)
 - [0189: The startup barrier waits for a VMM that is exiting](0189-the-startup-barrier-waits-for-an-exiting-vmm.md)
 - [0190: A create refused before any host was asked says so](0190-undispatched-capacity.md)
+- [0191: A host switches the execution journal log on](0191-switching-the-journal-log-on.md)

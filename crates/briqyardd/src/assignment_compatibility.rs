@@ -1,5 +1,6 @@
 //! Read-only downgrade inspection and a permanent, crash-durable assignment floor.
 use anyhow::{Context, Result};
+use briqyard_api::execution::admission::{LogMode, JOURNAL_LOG_CAPABILITY};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -245,6 +246,7 @@ pub async fn check_required_candidate(
     // an admitted writer or a daemon restart may raise the floor before replacement.
     requirement(root)?;
     check_candidate(executable, deadline).await?;
+    check_journal_log_candidate(LogMode::selected(), executable, deadline).await?;
     probe(
         executable,
         "assigned-run-capabilities",
@@ -275,6 +277,26 @@ pub async fn check_required_candidate(
     .await?;
     Ok(())
 }
+/// While this daemon writes the journal log (ADR 0191), its replacement must read one: a
+/// hand-over leaves the log to the next process. A later writer may answer more lines.
+async fn check_journal_log_candidate(
+    log: LogMode,
+    executable: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    if !log.writes() {
+        return Ok(());
+    }
+    let answer = answer(executable, "execution-journal-capabilities", deadline).await;
+    anyhow::ensure!(
+        answer.is_ok_and(|bytes| bytes
+            .split(|byte| *byte == b'\n')
+            .any(|line| line == JOURNAL_LOG_CAPABILITY.as_bytes())),
+        "replacement cannot read the execution journal log this host writes"
+    );
+    Ok(())
+}
+
 pub const POLICY_FORK_CAPABILITY: &[u8] = b"policy-fork-v1\n";
 
 /// A replacement must keep policy forks (ADR 0176) while any record of one exists, in any
@@ -333,6 +355,19 @@ async fn probe(
     expected: &[u8],
     deadline: tokio::time::Instant,
 ) -> Result<()> {
+    anyhow::ensure!(
+        answer(executable, command, deadline).await? == expected,
+        "replacement cannot preserve destination assignments"
+    );
+    Ok(())
+}
+
+/// The first 128 bytes a successful capability command prints, within `deadline`.
+async fn answer(
+    executable: &Path,
+    command: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let mut child = tokio::process::Command::new(executable)
         .arg(command)
@@ -350,19 +385,14 @@ async fn probe(
         let mut bytes = Vec::new();
         stdout.read_to_end(&mut bytes).await?;
         anyhow::ensure!(
-            bytes == expected,
-            "replacement cannot preserve destination assignments"
-        );
-        anyhow::ensure!(
             child.wait().await?.success(),
             "assignment compatibility command failed"
         );
-        Ok::<(), anyhow::Error>(())
+        Ok::<Vec<u8>, anyhow::Error>(bytes)
     };
     tokio::time::timeout_at(deadline, probe)
         .await
-        .context("assignment compatibility probe timed out")??;
-    Ok(())
+        .context("assignment compatibility probe timed out")?
 }
 
 #[cfg(test)]
@@ -735,6 +765,32 @@ mod tests {
         .await
         .is_err());
     }
+    /// ADR 0191: a daemon that writes the log hands over only to a runtime that reads it.
+    #[tokio::test]
+    async fn a_log_writer_requires_its_candidate_to_read_the_log() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("candidate");
+        for (body, reads) in [
+            ("exit 2", false),
+            ("printf 'execution-journal-log-v9\\n'", false),
+            ("printf 'execution-journal-log-v1\\n'; exit 1", false),
+            ("printf 'execution-journal-log-v1\\n'", true),
+            (
+                "printf 'execution-journal-log-v1\\nexecution-journal-log-writer-v1\\n'",
+                true,
+            ),
+        ] {
+            std::fs::write(&executable, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            let on = check_journal_log_candidate(LogMode::On, &executable, deadline).await;
+            assert_eq!(on.is_ok(), reads, "{body}: {on:?}");
+            let off = check_journal_log_candidate(LogMode::Off, &executable, deadline).await;
+            assert!(off.is_ok(), "{body}: {off:?}");
+        }
+    }
+
     #[test]
     fn corrupt_floor_prevents_any_run_publication() {
         let dir = tempfile::tempdir().unwrap();
