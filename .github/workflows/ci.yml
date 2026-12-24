@@ -67,24 +67,6 @@ jobs:
       - run: cargo check --manifest-path fuzz/Cargo.toml --locked
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
-  temporary-packet-fixture:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: |
-          sudo apt-get update -qq && sudo apt-get install -y iproute2 nftables
-          uname -r && nft --version
-          cargo build -p briqyardd --example siblings-rules
-          sudo python3 hack/network-siblings.py target/debug/examples/siblings-rules
-      - name: Control, the fixture must fail without the reply rule
-        run: |
-          sed -i '/ip daddr @egress_none drop/d' crates/briqyardd/src/netw/nft.rs
-          cargo build -p briqyardd --example siblings-rules
-          if out=$(sudo python3 hack/network-siblings.py target/debug/examples/siblings-rules 2>&1); then exit 1; fi
-          echo "$out" | tail -25
-          echo "$out" | grep -q database_none
   # Keeps a release build on main and saves the cache the PRs of native.yml read (ADR 0108).
   native-cache:
     if: github.event_name == 'push'
