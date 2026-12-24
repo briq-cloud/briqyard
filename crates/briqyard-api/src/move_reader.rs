@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::num::NonZeroU64;
 
 pub const CAPABILITY: &str = "fenced-move-reader-v1";
@@ -297,6 +298,63 @@ impl UnreservedAbortReceipt {
             && self.host.identity.valid()
             && self.host.phase == HostPhase::TargetAborted
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpDeliveryAcknowledgment {
+    pub fleet: FleetMove,
+    pub daemon: String,
+    pub reservations_sha256: String,
+    pub publisher_policy_sha256: String,
+    pub route_generation: NonZeroU64,
+    pub replacements: Vec<TcpDeliveryReplacement>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpDeliveryReplacement {
+    pub endpoint: String,
+    pub address: SocketAddr,
+}
+
+impl TcpDeliveryAcknowledgment {
+    pub fn valid(&self) -> bool {
+        let identity = &self.fleet.identity;
+        let mut destinations = HashSet::new();
+        self.fleet.phase == FleetPhase::Published
+            && identity.valid()
+            && crate::valid_id(&self.daemon)
+            && [&self.reservations_sha256, &self.publisher_policy_sha256]
+                .into_iter()
+                .all(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            && !self.replacements.is_empty()
+            && self.replacements.len() == identity.endpoints.len()
+            && identity
+                .endpoints
+                .iter()
+                .zip(&self.replacements)
+                .all(|(endpoint, replacement)| {
+                    let ip = replacement.address.ip().to_canonical();
+                    &replacement.endpoint == endpoint
+                        && replacement.address.port() != 0
+                        && !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && destinations.insert((ip, replacement.address.port()))
+                })
+    }
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpDeliveryObserved {
+    pub acknowledgment: TcpDeliveryAcknowledgment,
+    pub observed_for_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

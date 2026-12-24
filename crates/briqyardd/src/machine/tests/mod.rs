@@ -315,6 +315,7 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             advertise: "127.0.0.1".into(),
             machines: Mutex::new(HashMap::new()),
             stopped_moves: Default::default(),
+            stopped_move_delivery_observed: Default::default(),
             address_holds: Mutex::new(std::collections::HashSet::new()),
             launch_holds: Mutex::new(BTreeMap::new()),
             left_at_close: Mutex::new(BTreeMap::new()),

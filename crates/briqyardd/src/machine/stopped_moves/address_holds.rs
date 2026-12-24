@@ -1,7 +1,9 @@
 use super::*;
 use briqyard_api::move_reader::{
-    ConfirmUnreservedAbort, FleetPhase, Format, MoveIdentity, UnreservedAbortReceipt,
+    ConfirmUnreservedAbort, FleetPhase, Format, MoveIdentity, TcpDeliveryAcknowledgment,
+    TcpDeliveryObserved, UnreservedAbortReceipt,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
@@ -18,6 +20,52 @@ pub(super) struct AddressHold {
     never_reserved: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unreserved_abort_receipt: Option<UnreservedAbortReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tcp_publisher_policy_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tcp_delivery_acknowledgment: Option<TcpDeliveryAcknowledgment>,
+}
+
+impl AddressHold {
+    pub(super) fn reservations_sha256(&self) -> Result<String> {
+        let manifest = serde_json::to_vec(&(
+            self.format,
+            &self.identity,
+            &self.daemon,
+            self.disposition,
+            &self.subnet,
+            &self.endpoints,
+            &self.never_reserved,
+            &self.tcp_publisher_policy_sha256,
+        ))?;
+        Ok(format!("{:x}", Sha256::digest(&manifest)))
+    }
+
+    fn matches_tcp_acknowledgment(&self, ack: &TcpDeliveryAcknowledgment) -> Result<bool> {
+        if !ack.valid()
+            || self.disposition != FleetPhase::Published
+            || ack.fleet.identity != self.identity
+            || ack.daemon != self.daemon
+            || self.tcp_publisher_policy_sha256.as_deref()
+                != Some(ack.publisher_policy_sha256.as_str())
+            || ack.reservations_sha256 != self.reservations_sha256()?
+        {
+            return Ok(false);
+        }
+        let mut old = HashSet::new();
+        for endpoint in &self.endpoints {
+            match endpoint.delivery {
+                Delivery::Tcp(addr) => {
+                    old.insert((addr.ip().to_canonical(), addr.port()));
+                }
+                Delivery::Http(_) => return Ok(false),
+            }
+        }
+        Ok(ack
+            .replacements
+            .iter()
+            .all(|r| !old.contains(&(r.address.ip().to_canonical(), r.address.port()))))
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -83,6 +131,12 @@ impl AddressHolds {
                         && hold.subnet.is_none()
                         && hold.endpoints.is_empty(),
                     "unreserved abort receipt conflicts with stopped move"
+                );
+            }
+            if let Some(ack) = &hold.tcp_delivery_acknowledgment {
+                anyhow::ensure!(
+                    hold.matches_tcp_acknowledgment(ack)?,
+                    "TCP delivery acknowledgment conflicts with stopped-move reservations"
                 );
             }
             anyhow::ensure!(
@@ -213,6 +267,57 @@ impl AddressHolds {
 }
 
 impl Manager {
+    pub async fn acknowledge_stopped_move_tcp_delivery(
+        &self,
+        acknowledgment: TcpDeliveryAcknowledgment,
+    ) -> Result<TcpDeliveryObserved, MError> {
+        if !acknowledgment.valid() || acknowledgment.daemon != self.inner.host_id {
+            return Err(invalid("invalid stopped-move TCP delivery acknowledgment"));
+        }
+        if self.recovery_fault().is_some() || self.started().at == api::DaemonStart::default().at {
+            return Err(MError::MoveUnresolved);
+        }
+        let _transition = self.inner.namespace_lifecycle.write().await;
+        let store = &self.inner.store;
+        let mut moves = MoveReaders::load(store, &self.inner.host_id)?;
+        let identity = &acknowledgment.fleet.identity;
+        let hold = moves
+            .address_holds
+            .records
+            .get_mut(&identity.machine)
+            .ok_or(MError::MoveUnresolved)?;
+        if !hold.matches_tcp_acknowledgment(&acknowledgment)?
+            || hold
+                .tcp_delivery_acknowledgment
+                .as_ref()
+                .is_some_and(|prior| prior != &acknowledgment)
+        {
+            return Err(MError::MoveUnresolved);
+        }
+        if hold.tcp_delivery_acknowledgment.is_none() {
+            store.sync_dir(RECORDS)?;
+            hold.tcp_delivery_acknowledgment = Some(acknowledgment.clone());
+            store.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, &identity.machine, hold)?;
+        } else {
+            store.sync_dir(STOPPED_MOVE_ADDRESS_HOLDS)?;
+        }
+        let observed_for_ms = self
+            .inner
+            .stopped_move_delivery_observed
+            .lock()
+            .unwrap()
+            .entry(identity.operation.clone())
+            .or_insert_with(tokio::time::Instant::now)
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        Ok(TcpDeliveryObserved {
+            acknowledgment,
+            observed_for_ms,
+        })
+    }
+
     pub async fn confirm_unreserved_abort(
         &self,
         claim: ConfirmUnreservedAbort,

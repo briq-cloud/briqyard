@@ -689,6 +689,169 @@ mod tests {
         assert!(MoveReaders::load(s, &h.m.inner.host_id).is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn tcp_acknowledgment_binds_the_manifest_and_the_timer_restarts() {
+        use briqyard_api::move_reader::{TcpDeliveryAcknowledgment, TcpDeliveryReplacement};
+        use std::num::NonZeroU64;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let h = harness("10.64.0.0/22", 4096).await;
+        let mut journal = custody(HostPhase::SourceRetired, &record());
+        journal.identity.namespace = "retired_source".into();
+        journal.identity.endpoints.push("ep_other".into());
+        let s = &h.m.inner.store;
+        let key = &journal.identity.machine;
+        let created_at = Utc::now();
+        persist(s, &journal);
+        let mut manifest = serde_json::json!({
+            "format": "v1",
+            "identity": journal.identity,
+            "daemon": journal.daemon,
+            "disposition": "published",
+            "tcp_publisher_policy_sha256": "b".repeat(64),
+            "subnet": {"index": 0, "cidr": h.m.inner.range.subnet(0).unwrap().cidr(), "created_at": created_at},
+            "endpoints": [
+                {"id": "ep_held", "created_at": created_at, "guest_port": 80,
+                 "delivery": {"tcp": "127.0.0.1:20000"}},
+                {"id": "ep_other", "created_at": created_at, "guest_port": 81,
+                 "delivery": {"tcp": "127.0.0.1:20001"}},
+            ],
+        });
+        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &manifest)
+            .unwrap();
+        h.m.load_records(true).unwrap();
+        h.m.inner.started.lock().unwrap().at = Utc::now();
+        let reservations = || {
+            MoveReaders::load(s, &h.m.inner.host_id)
+                .unwrap()
+                .address_holds
+                .records
+                .get(key)
+                .unwrap()
+                .reservations_sha256()
+                .unwrap()
+        };
+        let command = TcpDeliveryAcknowledgment {
+            daemon: journal.daemon.clone(),
+            fleet: FleetMove {
+                format: Format::V1,
+                identity: journal.identity.clone(),
+                phase: FleetPhase::Published,
+            },
+            reservations_sha256: reservations(),
+            publisher_policy_sha256: "b".repeat(64),
+            route_generation: NonZeroU64::new(42).unwrap(),
+            replacements: ["10.42.0.1:20000", "10.42.0.1:20001"]
+                .into_iter()
+                .zip(&journal.identity.endpoints)
+                .map(|(address, endpoint)| TcpDeliveryReplacement {
+                    endpoint: endpoint.clone(),
+                    address: address.parse().unwrap(),
+                })
+                .collect(),
+        };
+        let mut bad = command.clone();
+        bad.replacements.pop();
+        assert!(h
+            .m
+            .acknowledge_stopped_move_tcp_delivery(bad)
+            .await
+            .is_err());
+        let mut bad = command.clone();
+        bad.reservations_sha256 = "f".repeat(64);
+        assert!(h
+            .m
+            .acknowledge_stopped_move_tcp_delivery(bad)
+            .await
+            .is_err());
+        let mut bad = command.clone();
+        bad.publisher_policy_sha256 = "f".repeat(64);
+        assert!(h
+            .m
+            .acknowledge_stopped_move_tcp_delivery(bad)
+            .await
+            .is_err());
+        let mut bad = command.clone();
+        bad.replacements[1].address = "[::ffff:127.0.0.1]:20000".parse().unwrap();
+        assert!(h
+            .m
+            .acknowledge_stopped_move_tcp_delivery(bad)
+            .await
+            .is_err());
+        let mut mixed = manifest.clone();
+        mixed["endpoints"][1]["delivery"] = serde_json::json!({"http": "old.example.test"});
+        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &mixed)
+            .unwrap();
+        let mut bad = command.clone();
+        bad.reservations_sha256 = reservations();
+        assert!(h
+            .m
+            .acknowledge_stopped_move_tcp_delivery(bad)
+            .await
+            .is_err());
+        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &manifest)
+            .unwrap();
+
+        s.fail_sync_after.store(1, Relaxed);
+        s.fail_next_sync.store(true, Relaxed);
+        assert!(h
+            .m
+            .acknowledge_stopped_move_tcp_delivery(command.clone())
+            .await
+            .is_err());
+        assert!(h
+            .m
+            .inner
+            .stopped_move_delivery_observed
+            .lock()
+            .unwrap()
+            .is_empty());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let first =
+            h.m.acknowledge_stopped_move_tcp_delivery(command.clone())
+                .await
+                .unwrap();
+        assert_eq!(first.observed_for_ms, 0);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(
+            h.m.acknowledge_stopped_move_tcp_delivery(command.clone())
+                .await
+                .unwrap()
+                .observed_for_ms,
+            10_000,
+        );
+        let mut newer = command.clone();
+        newer.route_generation = NonZeroU64::new(43).unwrap();
+        assert!(h
+            .m
+            .acknowledge_stopped_move_tcp_delivery(newer)
+            .await
+            .is_err());
+        h.m.inner
+            .stopped_move_delivery_observed
+            .lock()
+            .unwrap()
+            .clear();
+        h.m.load_records(true).unwrap();
+        let after =
+            h.m.acknowledge_stopped_move_tcp_delivery(command.clone())
+                .await
+                .unwrap();
+        assert_eq!(after.acknowledgment, command);
+        assert_eq!(after.observed_for_ms, 0);
+        let mut held_ports = Vec::new();
+        h.m.stopped_move_tcp_ports(&mut held_ports);
+        held_ports.sort_unstable();
+        assert_eq!(held_ports, [20000, 20001]);
+        assert_eq!(h.m.stopped_move_custody_report(), Some(true));
+
+        manifest = s.get(STOPPED_MOVE_ADDRESS_HOLDS, key).unwrap().unwrap();
+        manifest["endpoints"][0]["delivery"]["tcp"] = serde_json::json!("127.0.0.1:29900");
+        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &manifest)
+            .unwrap();
+        assert!(MoveReaders::load(s, &h.m.inner.host_id).is_err());
+    }
+
     #[tokio::test]
     async fn partial_address_cleanup_still_reserves_ports_labels_and_subnets_after_restart() {
         let h = harness_config(|cfg| {
