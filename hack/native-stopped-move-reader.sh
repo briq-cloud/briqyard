@@ -32,6 +32,7 @@ check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 M=; PARKED=; ORDINARY=; M_NS="$T-source"; P_NS="$T-parked"; O_NS="$T-ordinary"
 SOURCE_RECORD=; PARKED_RECORD=; DAEMON_TOUCHED=; MATCH_PARENT=; MISMATCH_PARENT=
 JOURNAL_IDS=; HOLD_IDS=; FLEET_TOUCHED=; OWNED_ROOTS=; PRIVATE_SUBNET=
+COMPAT_SOURCE=; COMPAT_NS=; COMPAT_PROBE_NS=; COMPAT_RESTORE=
 PRIVATE_MACHINE="m_${T}-private"
 PRIVATE_FIXTURE="$HARNESS/native-private-move-receipts.py"
 FD_FIXTURE="$HARNESS/native-stopped-move-fds.py"
@@ -164,6 +165,9 @@ cleanup() {
     fi
     sudo systemctl start briqyardd >/dev/null 2>&1 && wait_daemon >/dev/null 2>&1 || rc=1
   fi
+  if [ -n "$COMPAT_RESTORE" ]; then
+    compatible_install "$COMPAT_RESTORE" "$HARNESS/bootstrap-host.sh" "$WORK/restore-on-exit.log" || rc=1
+  fi
   if [ -n "$FLEET_TOUCHED" ]; then
     sudo systemctl start briqyard-fleet >/dev/null 2>&1 && wait_fleet >/dev/null 2>&1 || rc=1
   fi
@@ -176,6 +180,13 @@ cleanup() {
   done
   for id in "$M" "$PARKED" "$ORDINARY"; do
     [ -z "$id" ] || timeout 60 briqyard machine destroy "$id" >/dev/null 2>&1 || rc=1
+  done
+  for ns in "$COMPAT_NS" "$COMPAT_PROBE_NS"; do
+    [ -n "$ns" ] || continue
+    if [ "$ns" = "$COMPAT_NS" ] && [ -n "$COMPAT_SOURCE" ]; then
+      BRIQYARD_URL=http://127.0.0.1:7420 timeout 60 briqyard machine destroy "$COMPAT_SOURCE" >/dev/null 2>&1 || rc=1
+    fi
+    BRIQYARD_URL=http://127.0.0.1:7420 timeout 60 briqyard namespace rm "$ns" >/dev/null 2>&1 || rc=1
   done
   for ns in "$M_NS" "$P_NS" "$O_NS"; do
     for id in $(timeout 10 briqyard machine ls --namespace "$ns" 2>/dev/null | awk 'NR>1 {print $1}'); do
@@ -265,13 +276,13 @@ PY
 )
 
 write_record() {
-  local machine=$1 operation=$2 namespace=$3 version=$4 source=$5 target=$6 phase=$7 guid=${8:-} endpoint=${9:-}
+  local machine=$1 operation=$2 namespace=$3 version=$4 source=$5 target=$6 phase=$7 guid=${8:-}
   local record="$WORK/$machine.json"
-  python3 - "$record" "$machine" "$operation" "$namespace" "$version" "$source" "$target" "$phase" "$HOST_ID" "$guid" "$endpoint" <<'PY'
+  python3 - "$record" "$machine" "$operation" "$namespace" "$version" "$source" "$target" "$phase" "$HOST_ID" "$guid" "${@:9}" <<'PY'
 import json
 import sys
 
-path, machine, operation, namespace, version, source, target, phase, daemon, guid, endpoint = sys.argv[1:]
+path, machine, operation, namespace, version, source, target, phase, daemon, guid, *endpoints = sys.argv[1:]
 record = {
     "format": "v1",
     "identity": {
@@ -281,7 +292,7 @@ record = {
         "stopped_version": int(version),
         "source": source,
         "target": target,
-        "endpoints": [endpoint] if endpoint else [],
+        "endpoints": endpoints,
     },
     "daemon": daemon,
     "phase": phase,
@@ -444,5 +455,9 @@ else
 fi
 check "ordinary workload still boots and answers" \
   '[ "$(briqyard machine exec "$ORDINARY" -- hostname)" = "$T-ordinary" ]'
+if [ "$BRIQYARD_NATIVE_STOPPED_MOVE_READER" = native-ci-upgrade ] && [ "$fail" = 0 ]; then
+  . "$HARNESS/native-stopped-move-fallback.sh"
+  compatible_reader_cycle "${1:?head release directory}" "${2-}"
+fi
 phase=cleanup
 suite_summary

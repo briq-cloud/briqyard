@@ -583,7 +583,7 @@ for id in $(briqyard machine ls --namespace $NS | awk 'NR>1{print $1}'); do
 done
 briqyard namespace rm $NS >/dev/null || die "upgrade namespace cleanup"
 
-if BRIQYARD_NATIVE_STOPPED_MOVE_READER=native-ci-upgrade bash "$HARNESS/native-stopped-move-reader.sh"; then
+if BRIQYARD_NATIVE_STOPPED_MOVE_READER=native-ci-upgrade bash "$HARNESS/native-stopped-move-reader.sh" "$HEAD_DIR" "$CLASSES"; then
   echo "result: stopped-move startup fence, backing and ordinary workload verified"
   echo "::notice title=Stopped move native reader::Startup fence, backing and ordinary workload verified"
   echo "::notice title=Stopped move private receipts::Private abort, restart and reuse verified"
