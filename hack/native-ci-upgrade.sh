@@ -536,6 +536,7 @@ if [ "$rrc" = 0 ]; then
   old_reader_rc=$?
   if [ "$old_reader_rc" = 0 ] && [ "$old_reader" = stopped-move-rollback-v1 ]; then
     echo "result: retained daemon already reads stopped-move state; pre-reader refusal not tested"
+    echo "::notice title=Stopped move retained reader::Previous artifact already compatible; refusal not tested"
   elif [ "$old_reader_rc" = 2 ] && [ -z "$old_reader" ]; then
     MOVE_PROBE_MARKER=$(sudo python3 -c 'from pathlib import Path; import yaml; data = yaml.safe_load(Path("/etc/briqyard/config.yaml").read_text()).get("data_dir", "/var/lib/briqyard"); print(Path(data) / "state/meta/required-stopped-move-reader")') || die "stopped-move probe state root"
     MOVE_PROBE_FILE=$(sudo mktemp "${MOVE_PROBE_MARKER%/*}/.native-stopped-move.XXXXXX") || die "stopped-move probe file"
@@ -560,12 +561,16 @@ if [ "$rrc" = 0 ]; then
     fi
     check "the refused rollback keeps the unrelated endpoint serving" '[ "$(curl -fsS -m 5 "http://$WEBADDR/")" = upgrade-ci-page ]'
     cleanup_move_probe || die "remove the test-owned stopped-move floor"
-    [ "$fail" != 0 ] || echo "result: pre-reader retained rollback refused with the candidate and unrelated endpoint unchanged"
+    if [ "$fail" = 0 ]; then
+      echo "result: pre-reader retained rollback refused with the candidate and unrelated endpoint unchanged"
+      echo "::notice title=Stopped move retained reader::Refusal verified; running candidate and unrelated endpoint unchanged"
+    fi
   else
     die "could not classify the retained stopped-move reader"
   fi
 else
   echo "result: no successful unarmed rollback; pre-reader refusal not tested"
+  echo "::notice title=Stopped move retained reader::Unarmed rollback did not succeed; refusal not tested"
 fi
 sleep 1
 for p in "${PROBES[@]}"; do kill "$p" 2>/dev/null; done; PROBES=()
