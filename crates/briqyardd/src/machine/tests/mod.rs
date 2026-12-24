@@ -28,6 +28,7 @@ mod observe;
 mod probing;
 mod quotas;
 mod recovery;
+mod resuspend;
 mod retirement;
 mod scoped_exec;
 mod sessions;
