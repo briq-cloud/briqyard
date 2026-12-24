@@ -82,8 +82,8 @@ jobs:
       - name: Build the head
         run: |
           start=$SECONDS
-          CARGO_PROFILE_RELEASE_OPT_LEVEL=3 cargo build --release --locked --workspace --exclude briqyard-init
-          cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
+          cargo build --release --locked --workspace --exclude briqyard-init
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
           echo "head build on the runner: $((SECONDS-start)) s" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Rehearse briqyard inside a nested machine
         run: |

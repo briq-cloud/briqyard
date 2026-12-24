@@ -114,8 +114,8 @@ jobs:
           sudo apt-get install -y musl-tools pkg-config libssl-dev bc jq openssl postgresql-client openssh-server python3-yaml
           features=()
           if [ "$INTERRUPT" = true ]; then features+=(--features briqyardd/suspend-qualification); fi
-          CARGO_PROFILE_RELEASE_OPT_LEVEL=3 cargo build --release --locked --workspace --exclude briqyard-init "${features[@]}"
-          cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
+          cargo build --release --locked --workspace --exclude briqyard-init "${features[@]}"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
       - name: Install release baseline without rebuilding
         if: ${{ (inputs.suites == 'resuspend' || inputs.suites == 'snapshot-diff') && inputs.ref == 'v0.2.33' }}
         run: |

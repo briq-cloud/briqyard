@@ -9,10 +9,11 @@ where size counts; the daemon, the fleet and the CLI run on hosts with memory to
 
 ## Decision
 
-The host binaries are built with `CARGO_PROFILE_RELEASE_OPT_LEVEL=3`, set on each command that
-builds them: the release, CI and the dev builds, so that what is tested is what ships. `Cargo.toml`
-keeps `"s"`, so the init is built as before and keeps its digest (ADR 0101). Thin LTO, one codegen
-unit and the generic CPU baseline stay.
+`Cargo.toml` says `opt-level = 3`, so every build of the daemon, the fleet and the CLI has it, the
+tests and dev builds included: what is tested is what ships. The commands that build the init set
+`CARGO_PROFILE_RELEASE_OPT_LEVEL=s`, so it is built as before and keeps its digest (ADR 0101);
+`hack/test_release.py` fails on a release build of the init without it. Thin LTO, one codegen unit
+and the generic CPU baseline stay.
 
 ## Numbers
 
@@ -28,7 +29,7 @@ installed in turn over five rounds. Medians.
 | fleet CPU per exec, ms | 0.265 | 0.240 | 0.240 | 0.235 | 0.240 |
 | fleet CPU per list of 100, ms | 1.64 | 1.30 | 1.30 | 1.27 | 1.28 |
 | CLI CPU per `machine ls`, ms | 4.10 | 3.86 | 3.92 | 3.82 | 3.91 |
-| exec p50 / p99, ms | 1.23 / 1.45 | 1.21 / 1.45 | 1.21 / 1.39 | 1.20 / 1.43 | 1.21 / 1.41 |
+| exec p50 / p99, ms | 1.23 / 1.45 | 1.21 / 1.45 | 1.21 / 1.39 | 1.20 / 1.42 | 1.21 / 1.41 |
 | exec p50 / p99, 25 at once, ms | 19.5 / 26.9 | 19.3 / 25.9 | 19.5 / 26.4 | 19.1 / 25.8 | 19.3 / 26.9 |
 | execs per second, 25 at once | 1282 | 1296 | 1290 | 1311 | 1296 |
 | create p50, ms | 700 | 700 | 702 | 702 | 701 |

@@ -129,8 +129,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y musl-tools pkg-config libssl-dev bc jq openssl postgresql-client openssh-server python3-yaml
-          CARGO_PROFILE_RELEASE_OPT_LEVEL=3 cargo build --release --locked --workspace --exclude briqyard-init
-          cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
+          cargo build --release --locked --workspace --exclude briqyard-init
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
           if [ -f hack/scoped-execution-native.sh ]; then
             cargo build --release --locked -p briqyard-testing --features scoped-native --bin scoped-execution-native
             cargo test --release --locked -p briqyard-fleet --no-run --message-format=json |
@@ -271,8 +271,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y musl-tools pkg-config libssl-dev bc jq openssl postgresql-client openssh-server python3-yaml
-          CARGO_PROFILE_RELEASE_OPT_LEVEL=3 cargo build --release --locked --workspace --exclude briqyard-init
-          cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
+          cargo build --release --locked --workspace --exclude briqyard-init
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
       - name: Download the checked Firecracker bundle built from this source
         if: ${{ needs.firecracker.outputs.rebuild == 'true' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -476,8 +476,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y musl-tools pkg-config libssl-dev bc jq openssl postgresql-client openssh-server python3-yaml
-          CARGO_PROFILE_RELEASE_OPT_LEVEL=3 cargo build --release --locked --workspace --exclude briqyard-init
-          cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
+          cargo build --release --locked --workspace --exclude briqyard-init
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
       - name: Download the checked Firecracker bundle built from this source
         if: ${{ needs.firecracker.outputs.rebuild == 'true' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -590,8 +590,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y musl-tools pkg-config libssl-dev bc jq openssl postgresql-client openssh-server python3-yaml
-          CARGO_PROFILE_RELEASE_OPT_LEVEL=3 cargo build --release --locked --workspace --exclude briqyard-init
-          cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
+          cargo build --release --locked --workspace --exclude briqyard-init
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
       - name: Install isolated native host and fleet
         run: bash .native-harness/hack/native-ci.sh "$GITHUB_WORKSPACE"
       - name: Measure shared hosted x86_64 runner

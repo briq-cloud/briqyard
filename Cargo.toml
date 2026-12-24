@@ -87,10 +87,10 @@ httparse = "1.10"
 # The daemon's allocator, which gives freed memory back (ADR 0052).
 tikv-jemallocator = "0.6"
 
-# The host binaries are built at opt-level 3, set on their build commands so that the init
-# keeps this profile and its digest (ADR 0193).
+# For the host binaries (ADR 0193). The guest init counts size and memory: every command that
+# builds it sets CARGO_PROFILE_RELEASE_OPT_LEVEL=s, which also keeps its digest (ADR 0101).
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true

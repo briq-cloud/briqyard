@@ -38,8 +38,8 @@ stage_build() {
   echo $$ > "$L/build.pid"
   cd "$SRC"
   rustc --version; cargo --version; nproc; free -m | sed -n 2p
-  CARGO_PROFILE_RELEASE_OPT_LEVEL=3 cargo build --release --locked --workspace --exclude briqyard-init
-  cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
+  cargo build --release --locked --workspace --exclude briqyard-init
+  CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
   ls -l "$CARGO_TARGET_DIR/release/briqyardd" "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/briqyard-init"
 }
 
