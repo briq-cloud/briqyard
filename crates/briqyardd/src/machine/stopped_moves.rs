@@ -157,6 +157,18 @@ impl MoveReaders {
     pub(super) fn keep_ids(&self) -> impl Iterator<Item = &String> {
         self.records.keys().filter(|id| self.hides_machine(id))
     }
+
+    fn sources_without_address_manifests(&self) -> impl Iterator<Item = &HostMove> {
+        self.records.values().filter(|record| {
+            matches!(
+                record.phase,
+                HostPhase::SourceFenced | HostPhase::SourceRetired
+            ) && !self
+                .address_holds
+                .records
+                .contains_key(&record.identity.machine)
+        })
+    }
 }
 
 impl Manager {
@@ -193,6 +205,44 @@ impl Manager {
                 .address_holds
                 .subnet_indices(),
         );
+    }
+
+    pub(super) fn require_known_source_endpoint_holds(
+        &self,
+        endpoints: &HashMap<String, EndpointRec>,
+    ) -> Result<(), MError> {
+        let moves = self.inner.stopped_moves.lock().unwrap();
+        if moves.sources_without_address_manifests().any(|record| {
+            let id = &record.identity;
+            id.endpoints.iter().any(|endpoint| {
+                !endpoints.get(endpoint).is_some_and(|row| {
+                    row.machine_id == id.machine
+                        && row.namespace == id.namespace
+                        && match row.protocol.as_str() {
+                            "tcp" => row.host_port.is_some_and(|port| port != 0),
+                            "http" => !row.host.is_empty(),
+                            _ => false,
+                        }
+                })
+            })
+        }) {
+            return Err(MError::MoveUnresolved);
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_known_source_subnet_holds(
+        &self,
+        namespaces: &HashMap<String, Namespace>,
+    ) -> Result<(), MError> {
+        let moves = self.inner.stopped_moves.lock().unwrap();
+        if moves
+            .sources_without_address_manifests()
+            .any(|record| !namespaces.contains_key(&record.identity.namespace))
+        {
+            return Err(MError::MoveUnresolved);
+        }
+        Ok(())
     }
 
     fn stopped_move_custody(&self) -> bool {
@@ -867,169 +917,6 @@ mod tests {
         assert!(MoveReaders::load(s, &h.m.inner.host_id).is_err());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn tcp_acknowledgment_binds_the_manifest_and_the_timer_restarts() {
-        use briqyard_api::move_reader::{TcpDeliveryAcknowledgment, TcpDeliveryReplacement};
-        use std::num::NonZeroU64;
-        use std::sync::atomic::Ordering::Relaxed;
-
-        let h = harness("10.64.0.0/22", 4096).await;
-        let mut journal = custody(HostPhase::SourceRetired, &record());
-        journal.identity.namespace = "retired_source".into();
-        journal.identity.endpoints.push("ep_other".into());
-        let s = &h.m.inner.store;
-        let key = &journal.identity.machine;
-        let created_at = Utc::now();
-        persist(s, &journal);
-        let mut manifest = serde_json::json!({
-            "format": "v1",
-            "identity": journal.identity,
-            "daemon": journal.daemon,
-            "disposition": "published",
-            "tcp_publisher_policy_sha256": "b".repeat(64),
-            "subnet": {"index": 0, "cidr": h.m.inner.range.subnet(0).unwrap().cidr(), "created_at": created_at},
-            "endpoints": [
-                {"id": "ep_held", "created_at": created_at, "guest_port": 80,
-                 "delivery": {"tcp": "127.0.0.1:20000"}},
-                {"id": "ep_other", "created_at": created_at, "guest_port": 81,
-                 "delivery": {"tcp": "127.0.0.1:20001"}},
-            ],
-        });
-        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &manifest)
-            .unwrap();
-        h.m.load_records(true).unwrap();
-        h.m.inner.started.lock().unwrap().at = Utc::now();
-        let reservations = || {
-            MoveReaders::load(s, &h.m.inner.host_id)
-                .unwrap()
-                .address_holds
-                .records
-                .get(key)
-                .unwrap()
-                .reservations_sha256()
-                .unwrap()
-        };
-        let command = TcpDeliveryAcknowledgment {
-            daemon: journal.daemon.clone(),
-            fleet: FleetMove {
-                format: Format::V1,
-                identity: journal.identity.clone(),
-                phase: FleetPhase::Published,
-            },
-            reservations_sha256: reservations(),
-            publisher_policy_sha256: "b".repeat(64),
-            route_generation: NonZeroU64::new(42).unwrap(),
-            replacements: ["10.42.0.1:20000", "10.42.0.1:20001"]
-                .into_iter()
-                .zip(&journal.identity.endpoints)
-                .map(|(address, endpoint)| TcpDeliveryReplacement {
-                    endpoint: endpoint.clone(),
-                    address: address.parse().unwrap(),
-                })
-                .collect(),
-        };
-        let mut bad = command.clone();
-        bad.replacements.pop();
-        assert!(h
-            .m
-            .acknowledge_stopped_move_tcp_delivery(bad)
-            .await
-            .is_err());
-        let mut bad = command.clone();
-        bad.reservations_sha256 = "f".repeat(64);
-        assert!(h
-            .m
-            .acknowledge_stopped_move_tcp_delivery(bad)
-            .await
-            .is_err());
-        let mut bad = command.clone();
-        bad.publisher_policy_sha256 = "f".repeat(64);
-        assert!(h
-            .m
-            .acknowledge_stopped_move_tcp_delivery(bad)
-            .await
-            .is_err());
-        let mut bad = command.clone();
-        bad.replacements[1].address = "[::ffff:127.0.0.1]:20000".parse().unwrap();
-        assert!(h
-            .m
-            .acknowledge_stopped_move_tcp_delivery(bad)
-            .await
-            .is_err());
-        let mut mixed = manifest.clone();
-        mixed["endpoints"][1]["delivery"] = serde_json::json!({"http": "old.example.test"});
-        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &mixed)
-            .unwrap();
-        let mut bad = command.clone();
-        bad.reservations_sha256 = reservations();
-        assert!(h
-            .m
-            .acknowledge_stopped_move_tcp_delivery(bad)
-            .await
-            .is_err());
-        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &manifest)
-            .unwrap();
-
-        s.fail_sync_after.store(1, Relaxed);
-        s.fail_next_sync.store(true, Relaxed);
-        assert!(h
-            .m
-            .acknowledge_stopped_move_tcp_delivery(command.clone())
-            .await
-            .is_err());
-        assert!(h
-            .m
-            .inner
-            .stopped_move_delivery_observed
-            .lock()
-            .unwrap()
-            .is_empty());
-        tokio::time::advance(Duration::from_secs(60)).await;
-        let first =
-            h.m.acknowledge_stopped_move_tcp_delivery(command.clone())
-                .await
-                .unwrap();
-        assert_eq!(first.observed_for_ms, 0);
-        tokio::time::advance(Duration::from_secs(10)).await;
-        assert_eq!(
-            h.m.acknowledge_stopped_move_tcp_delivery(command.clone())
-                .await
-                .unwrap()
-                .observed_for_ms,
-            10_000,
-        );
-        let mut newer = command.clone();
-        newer.route_generation = NonZeroU64::new(43).unwrap();
-        assert!(h
-            .m
-            .acknowledge_stopped_move_tcp_delivery(newer)
-            .await
-            .is_err());
-        h.m.inner
-            .stopped_move_delivery_observed
-            .lock()
-            .unwrap()
-            .clear();
-        h.m.load_records(true).unwrap();
-        let after =
-            h.m.acknowledge_stopped_move_tcp_delivery(command.clone())
-                .await
-                .unwrap();
-        assert_eq!(after.acknowledgment, command);
-        assert_eq!(after.observed_for_ms, 0);
-        let mut held_ports = Vec::new();
-        h.m.stopped_move_tcp_ports(&mut held_ports);
-        held_ports.sort_unstable();
-        assert_eq!(held_ports, [20000, 20001]);
-        assert_eq!(h.m.stopped_move_custody_report(), Some(true));
-
-        manifest = s.get(STOPPED_MOVE_ADDRESS_HOLDS, key).unwrap().unwrap();
-        manifest["endpoints"][0]["delivery"]["tcp"] = serde_json::json!("127.0.0.1:29900");
-        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &manifest)
-            .unwrap();
-        assert!(MoveReaders::load(s, &h.m.inner.host_id).is_err());
-    }
-
     #[tokio::test]
     async fn partial_address_cleanup_still_reserves_ports_labels_and_subnets_after_restart() {
         let h = harness_config(|cfg| {
@@ -1153,6 +1040,135 @@ mod tests {
         let namespaces = h.m.inner.namespaces.lock().unwrap();
         assert_eq!(h.m.free_namespace_subnet(&namespaces).unwrap(), 2);
         assert_eq!(h.m.stopped_move_custody_report(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn missing_source_address_evidence_refuses_only_new_allocations() {
+        for phase in [HostPhase::SourceFenced, HostPhase::SourceRetired] {
+            let h = harness_config(|cfg| {
+                cfg.ingress.tcp_ports = "20000-20002".into();
+                cfg.ingress.http = "127.0.0.1:8080".into();
+            })
+            .await;
+            h.ready().await;
+            let observer = h.m.create_made(h.request("observer")).await.unwrap();
+            let endpoint = |port, protocol: &str| api::CreateEndpointRequest {
+                port,
+                protocol: protocol.into(),
+                host: String::new(),
+            };
+            let ordinary =
+                h.m.create_endpoint(&observer.id, endpoint(80, "tcp"))
+                    .unwrap();
+            let old_subnet = {
+                let namespaces = h.m.inner.namespaces.lock().unwrap();
+                h.m.free_namespace_subnet(&namespaces).unwrap()
+            };
+            let mut journal = custody(phase, &record());
+            journal.identity.namespace = "old_namespace".into();
+            persist(&h.m.inner.store, &journal);
+            h.m.load_records(true).unwrap();
+
+            assert!(h.m.get(&observer.id).is_ok());
+            assert_eq!(
+                h.m.create_endpoint(&observer.id, endpoint(80, "tcp"))
+                    .unwrap()
+                    .id,
+                ordinary.id
+            );
+            for protocol in ["tcp", "http"] {
+                assert!(matches!(
+                    h.m.create_endpoint(&observer.id, endpoint(81, protocol)),
+                    Err(MError::MoveUnresolved)
+                ));
+            }
+            let namespaces = h.m.inner.namespaces.lock().unwrap();
+            assert!(matches!(
+                h.m.free_namespace_subnet(&namespaces)
+                    .unwrap_err()
+                    .downcast_ref::<MError>(),
+                Some(MError::MoveUnresolved)
+            ));
+            drop(namespaces);
+
+            let store = &h.m.inner.store;
+            store
+                .put_durable(
+                    crate::store::NAMESPACES,
+                    &journal.identity.namespace,
+                    &NamespaceRec {
+                        id: journal.identity.namespace.clone(),
+                        subnet_index: old_subnet,
+                        created_at: Utc::now(),
+                        quota: api::Quota::default(),
+                        quota_version: 1,
+                    },
+                )
+                .unwrap();
+            let old = EndpointRec {
+                id: journal.identity.endpoints[0].clone(),
+                machine_id: journal.identity.machine.clone(),
+                namespace: journal.identity.namespace.clone(),
+                port: 80,
+                protocol: "tcp".into(),
+                host_port: Some(20001),
+                host: String::new(),
+                created_at: Utc::now(),
+            };
+            store.put_durable("endpoints", &old.id, &old).unwrap();
+            h.m.load_records(true).unwrap();
+            assert!(h.m.endpoint(&old.id).is_none());
+            assert_eq!(
+                h.m.create_endpoint(&observer.id, endpoint(81, "tcp"))
+                    .unwrap()
+                    .host_port,
+                Some(20002)
+            );
+            let namespaces = h.m.inner.namespaces.lock().unwrap();
+            assert!(h.m.free_namespace_subnet(&namespaces).unwrap() > old_subnet);
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_committed_source_keeps_its_complete_address_manifest() {
+        let h = harness("10.64.0.0/22", 4096).await;
+        let mut record = custody(HostPhase::SourceFenced, &record());
+        record.identity.endpoints.push("ep_old_http".into());
+        let created_at = Utc::now();
+        let store = &h.m.inner.store;
+        let key = &record.identity.machine;
+        let mut manifest = serde_json::json!({
+            "format": "v1",
+            "identity": record.identity,
+            "daemon": record.daemon,
+            "disposition": "lost",
+            "subnet": {"index": 0, "cidr": h.m.inner.range.subnet(0).unwrap().cidr(), "created_at": created_at},
+            "endpoints": [
+                {"id": "ep_held", "created_at": created_at, "guest_port": 80,
+                 "delivery": {"tcp": "127.0.0.1:20000"}},
+                {"id": "ep_old_http", "created_at": created_at, "guest_port": 80,
+                 "delivery": {"http": "old.example.test"}}
+            ],
+        });
+        store
+            .put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &manifest)
+            .unwrap();
+        for phase in [HostPhase::SourceFenced, HostPhase::SourceRetired] {
+            record.phase = phase;
+            persist(store, &record);
+            h.m.load_records(true).unwrap();
+            let mut ports = Vec::new();
+            h.m.stopped_move_tcp_ports(&mut ports);
+            assert_eq!(ports, [20000]);
+            assert!(h.m.stopped_move_http_label_held("old.example.test"));
+            let namespaces = h.m.inner.namespaces.lock().unwrap();
+            assert_eq!(h.m.free_namespace_subnet(&namespaces).unwrap(), 1);
+        }
+        manifest["subnet"] = serde_json::Value::Null;
+        store
+            .put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &manifest)
+            .unwrap();
+        assert!(h.m.load_records(true).is_err());
     }
 
     #[tokio::test]

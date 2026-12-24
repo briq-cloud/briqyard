@@ -149,7 +149,6 @@ impl Manager {
             advertise,
             machines: Mutex::new(HashMap::new()),
             stopped_moves: Default::default(),
-            stopped_move_delivery_observed: Default::default(),
             address_holds: Mutex::new(std::collections::HashSet::new()),
             launch_holds: Mutex::new(BTreeMap::new()),
             left_at_close: Mutex::new(BTreeMap::new()),

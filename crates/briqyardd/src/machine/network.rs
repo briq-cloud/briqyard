@@ -16,6 +16,7 @@ impl Manager {
         &self,
         namespaces: &HashMap<String, Namespace>,
     ) -> Result<u32> {
+        self.require_known_source_subnet_holds(namespaces)?;
         let mut used: Vec<u32> = namespaces.values().map(|t| t.rec.subnet_index).collect();
         self.stopped_move_subnets(&mut used);
         used.extend(

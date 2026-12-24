@@ -1067,7 +1067,6 @@ struct Inner {
     advertise: String,
     machines: Mutex<HashMap<String, Arc<Entry>>>,
     stopped_moves: Mutex<stopped_moves::MoveReaders>,
-    stopped_move_delivery_observed: Mutex<HashMap<String, tokio::time::Instant>>,
     /// Destination slots reserved by moves before their record commits. Allocated under machines.
     address_holds: Mutex<std::collections::HashSet<(u32, u8)>>,
     launch_holds: Mutex<BTreeMap<String, launch_identity::LaunchIdentity>>,

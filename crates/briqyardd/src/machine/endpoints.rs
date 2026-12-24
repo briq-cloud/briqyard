@@ -103,6 +103,7 @@ impl Manager {
         {
             return Ok(self.endpoint_view(ex));
         }
+        self.require_known_source_endpoint_holds(&endpoints)?;
         let mut ep = EndpointRec {
             id: new_id("ep"),
             machine_id: machine_id.to_string(),

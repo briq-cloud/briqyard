@@ -18,7 +18,6 @@ impl AddressHold {
                             .private_tcp_abort
                             .as_ref()
                             .is_some_and(|tcp| { tcp.endpoints.len() == self.endpoints.len() }))
-                    && self.tcp_publisher_policy_sha256.is_none()
                     && claim.fleet.phase == FleetPhase::Aborted
                     && claim.fleet.identity == self.identity
                     && claim.daemon == self.daemon

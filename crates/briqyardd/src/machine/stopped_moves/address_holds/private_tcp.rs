@@ -16,7 +16,6 @@ impl AddressHold {
         if let Some(claim) = &self.private_tcp_abort {
             anyhow::ensure!(
                 self.disposition == FleetPhase::Aborted
-                    && self.tcp_publisher_policy_sha256.is_none()
                     && claim.fleet.phase == FleetPhase::Aborted
                     && claim.fleet.identity == self.identity
                     && claim.daemon == self.daemon
