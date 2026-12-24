@@ -1,5 +1,4 @@
 use super::log::{self, Layout, Owner, Tail};
-use super::log_writer::LogMode;
 use super::*;
 use std::{
     fs::OpenOptions,
@@ -15,7 +14,13 @@ type GuardedJournalOpen<'a> = (
 );
 impl Journal {
     pub fn open(root: &Path, role: Role) -> Result<Self, Error> {
-        Self::open_inner(root, role, None, CommitPath::selected(), LogMode::Off)
+        Self::open_inner(
+            root,
+            role,
+            None,
+            CommitPath::selected(),
+            LogMode::selected(),
+        )
     }
 
     /// A journal on `commit_path` whatever the process selected, from its first write on.
@@ -24,8 +29,7 @@ impl Journal {
         Self::open_inner(root, role, None, commit_path, LogMode::Off)
     }
 
-    /// A journal that writes `journal.log`. Only this release's tests open one: no
-    /// production path can (ADR 0175).
+    /// A journal that writes `journal.log` whatever the process selected.
     #[cfg(test)]
     pub(super) fn open_logged(root: &Path, role: Role) -> Result<Self, Error> {
         Self::open_inner(root, role, None, CommitPath::selected(), LogMode::On)

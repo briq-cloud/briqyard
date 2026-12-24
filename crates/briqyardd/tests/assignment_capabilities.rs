@@ -22,7 +22,7 @@ fn capability_commands_preserve_legacy_stdout_without_opening_state() {
             ("state-capabilities", b"launch-identity-v1\n".as_slice()),
             (
                 "execution-journal-capabilities",
-                b"execution-journal-log-v1\n".as_slice(),
+                b"execution-journal-log-v1\nexecution-journal-log-writer-v1\n".as_slice(),
             ),
             (
                 "assignment-capabilities",

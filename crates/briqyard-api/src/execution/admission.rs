@@ -8,6 +8,7 @@ mod capacity;
 mod commit_path;
 mod commit_stats;
 mod log;
+mod log_mode;
 mod log_tool;
 mod log_writer;
 mod storage;
@@ -17,7 +18,8 @@ pub use commit_stats::CommitStats;
 use compaction::{
     capacity_at, compact_authority, near_capacity, over_capacity, over_records, serialise,
 };
-pub use log::{LogRefusal, JOURNAL_LOG_CAPABILITY};
+pub use log::{LogRefusal, JOURNAL_LOG_CAPABILITY, JOURNAL_LOG_WRITER_CAPABILITY};
+pub use log_mode::LogMode;
 pub use log_tool::{fold_directory, read_directory, repair_tail, ReadReport, RepairReport};
 #[cfg(test)]
 use storage::read_state;
@@ -264,7 +266,7 @@ pub struct Journal {
     stored_bytes: usize,
     commits: CommitStats,
     commit_path: CommitPath,
-    /// `Some` only for the journals this release's tests open (ADR 0175).
+    /// `Some` while this journal writes `journal.log`.
     log: Option<log_writer::LogWriter>,
     /// The `seq` of the last commit, which a snapshot carries.
     seq: u64,

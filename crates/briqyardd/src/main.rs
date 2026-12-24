@@ -149,8 +149,9 @@ async fn run(args: Args) -> Result<()> {
     }
     if matches!(args.cmd, Some(Cmd::ExecutionJournalCapabilities)) {
         println!(
-            "{}",
-            briqyard_api::execution::admission::JOURNAL_LOG_CAPABILITY
+            "{}\n{}",
+            briqyard_api::execution::admission::JOURNAL_LOG_CAPABILITY,
+            briqyard_api::execution::admission::JOURNAL_LOG_WRITER_CAPABILITY
         );
         return Ok(());
     }
@@ -330,6 +331,7 @@ async fn run(args: Args) -> Result<()> {
             briqyardd::assignment_compatibility::Requirement::ScopedExecution,
         )?;
         journal_commit_path();
+        journal_log_mode();
         let journal = briqyard_api::execution::admission::Journal::open(
             &execution.journal,
             briqyard_api::execution::admission::Role::Host(mgr.host_id().into()),
@@ -613,5 +615,21 @@ fn journal_commit_path() {
     tracing::info!(
         commit = briqyard_api::execution::admission::CommitPath::selected().as_str(),
         "execution host journal commit"
+    );
+}
+
+/// `BRIQYARD_JOURNAL_LOG`, read once before the journal opens: `off` (the default) or `on`,
+/// a journal that appends to `journal.log` (ADR 0191).
+fn journal_log_mode() {
+    use briqyard_api::execution::admission::LogMode;
+    if let Err(value) = LogMode::from_env() {
+        tracing::warn!(
+            value,
+            "unknown BRIQYARD_JOURNAL_LOG, not writing the journal log"
+        );
+    }
+    tracing::info!(
+        log = LogMode::selected().as_str(),
+        "execution host journal log"
     );
 }

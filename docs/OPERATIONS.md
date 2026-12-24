@@ -1609,8 +1609,8 @@ The switch and the legacy path are removed once a release that carries the lean 
 ### Journal files, refused opens and rollbacks (ADR 0175)
 
 Each execution journal is a directory: `journal.json` (the snapshot), `journal.next` (only while a
-write is in progress or went wrong), `writer.lock`, and from the release that writes logs
-`journal.log`. The release carrying ADR 0175's reader reads a log and writes none: a journal it stops cleanly is today's v1
+write is in progress or went wrong), `writer.lock`, and `journal.log` while the journal
+[writes a log](#switching-the-journal-log-on). A journal stopped cleanly is one v1 `journal.json`
 file. A `journal.json` that starts `{"v":2,` is a v2 snapshot with a log beside it; every runtime
 older than that release refuses it.
 
@@ -1627,6 +1627,27 @@ runs, and none of it is guessed: **read the refusal first** (`journalctl -u briq
 | `a frame removes a key the journal does not hold` | A frame that cannot follow its snapshot: a log from another moment or a damaged disk | Do not repair and do not run `repair-tail` (it refuses). Keep the directory for the owner |
 | `journal.log is larger than a log may be (32 MiB)` | A log no writer of this format produces (a writer snapshots at 4 MiB): a file replaced or grown by hand, or a newer release that raised its threshold past this reader's bound | Do not repair; `journal fold` of this release refuses it too. Start the release that wrote it and stop it with SIGTERM, which folds, then roll back. Keep the directory for the owner |
 | `a guarded open needs a v1 journal.json with no log or an empty one` | A sealed start found a live log | Stop the predecessor with SIGTERM if it runs, or `journal fold` its directory, then start again |
+
+#### Switching the journal log on
+
+By default every commit rewrites `journal.json`. With the log on, a commit appends to
+`journal.log` and syncs it, so its cost no longer grows with the file
+([ADR 0191](adr/0191-switching-the-journal-log-on.md)). Set it per process; a restart applies it:
+
+| Journal | Unit | Where |
+| --- | --- | --- |
+| host | `briqyardd` | `BRIQYARD_JOURNAL_LOG=on` in `/etc/briqyard/briqyardd.env`, applied by a hand-over |
+| regional authority | `briq-execution-authority` | `Environment=BRIQYARD_JOURNAL_LOG=on` in a drop-in, or in the env file the unit loads |
+
+Each logs what it holds, `execution host journal log` or `execution authority journal log`, with
+`log = "on"` or `"off"`. The open converts a v1 journal; nothing runs by hand.
+
+- **Every script that reads a journal reads it through `journal read`** (below) before the log is
+  on: `journal.json` alone is then a stale snapshot.
+- **Off again:** remove the setting and restart. The open folds the log into a v1 file.
+- **Rollback** to v0.2.28 or later needs nothing: it reads the log and folds it.
+- **Disk full:** the failed write can leave an incomplete frame. Free space, then
+  [a torn tail](#a-torn-tail).
 
 #### A retained `journal.next`
 
@@ -1699,8 +1720,9 @@ predecessor with SIGTERM, or fold its directory, before it.
 #### Probe
 
 `briqyardd execution-journal-capabilities` and `briqyard-fleet execution-journal-capabilities`
-print `execution-journal-log-v1`. An older binary fails the command: that failure is how a caller
-tells a runtime that cannot read a log. `scoped-execution-capabilities` is unchanged.
+print `execution-journal-log-v1` (reads a log), then `execution-journal-log-writer-v1` (can write
+one; v0.2.28 to v0.2.34 print the first line only). An older binary fails the command: that failure
+is how a caller tells a runtime that cannot read a log. `scoped-execution-capabilities` is unchanged.
 
 Every operation of the regional authority listener that takes the issuer lock logs one INFO line, `diagnostic = "execution_authority_timing"`, to split queueing, holding, journal commits and host calls. It carries no grant, token, key, id or payload.
 
