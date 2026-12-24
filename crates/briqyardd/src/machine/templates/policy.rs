@@ -313,15 +313,19 @@ impl Manager {
     }
 }
 
+/// A sandbox builder: the machine a seed is sealed from.
+pub(in crate::machine) fn is_seed(r: &Record) -> bool {
+    r.template_birth
+        .as_ref()
+        .is_some_and(|b| b.profile == guest::SANDBOX_READY_V1)
+}
+
 /// A sandbox builder's sealed artifacts, by snapshot: what its clones are made from. None for
 /// any other machine.
 pub(in crate::machine) fn seed_artifacts(
     r: &Record,
 ) -> impl Iterator<Item = (&str, &CloneArtifact)> {
-    let seed = r
-        .template_birth
-        .as_ref()
-        .is_some_and(|b| b.profile == guest::SANDBOX_READY_V1);
+    let seed = is_seed(r);
     r.snapshots
         .iter()
         .filter(move |_| seed)

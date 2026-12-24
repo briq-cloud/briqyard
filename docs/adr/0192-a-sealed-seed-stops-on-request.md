@@ -19,9 +19,11 @@ machine's. Its disks, sealed files and readers are untouched, and new clones sta
 **Nothing starts it again.** `start`, `restart` and `wake` stay refused, and no restart policy
 applies to a stop on request. The way back to a running seed is a new seal.
 
-**The daemon's start never boots a sealed seed**, although it boots again what the host stopped.
-It has no use for the process, and a daemon that died in the middle of a stop on request records
-the seed as stopped by the host. So a seed still running at a host reboot stays stopped after it.
+**The daemon's start never boots a sandbox seed**, although it boots again what the host stopped.
+A sealed one has no use for the process, and a daemon that died in the middle of a stop on request
+records the seed as stopped by the host, with its seal or, if that was deleted meanwhile, without
+it. So a seed still running at a host reboot stays stopped after it. One the reboot stopped before
+its seal stays stopped too: its seal run has failed.
 
 **Sealed means recorded, with its bytes verified.** A seal writes its record before the record
 in memory names the artifact, so one that failed to write it leaves none. Once the record is

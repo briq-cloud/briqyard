@@ -265,7 +265,6 @@ impl Manager {
             *saved = snapshot.clone();
             Ok(())
         })?;
-        std::fs::File::open(self.inner.store.dir("machines"))?.sync_all()?;
         self.inner.verified_templates.lock().unwrap().insert((
             r.id,
             snapshot.id.clone(),

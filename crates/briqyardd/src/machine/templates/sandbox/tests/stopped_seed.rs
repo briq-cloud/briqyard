@@ -99,11 +99,14 @@ async fn only_a_plain_stop_is_added_to_what_a_sealed_seed_permits() {
     assert_eq!(h.m.get(&id).unwrap().state, state::RUNNING);
 }
 
-#[tokio::test]
-async fn a_seed_the_host_stopped_is_not_booted_again() {
+/// A daemon's start over a seed recorded as stopped by the host, its seal kept or deleted.
+async fn host_stopped_seed_stays_down(sealed: bool) {
     let (h, source, seed) = source().await;
     let id = source.snapshot().id;
     let reading = clone(&h, &seed, "one").await;
+    if !sealed {
+        source.rec.lock().unwrap().snapshots.clear();
+    }
     // What a daemon's start records for a seed whose process is gone: one running at a reboot,
     // or one whose stop on request the daemon before did not live to record.
     source.set_state(state::STOPPED, |r| {
@@ -127,6 +130,16 @@ async fn a_seed_the_host_stopped_is_not_booted_again() {
         h.m.usage().0.memory_mb,
         api::vmm_memory_mb(image_size().memory_mb).unwrap()
     );
+}
+
+#[tokio::test]
+async fn a_seed_the_host_stopped_is_not_booted_again() {
+    host_stopped_seed_stays_down(true).await;
+}
+
+#[tokio::test]
+async fn a_seed_whose_seal_was_deleted_while_it_stopped_is_not_booted_again() {
+    host_stopped_seed_stays_down(false).await;
 }
 
 #[tokio::test]
