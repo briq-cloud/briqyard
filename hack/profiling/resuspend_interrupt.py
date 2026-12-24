@@ -119,11 +119,31 @@ def cut(out, server, machine_id, phase, fault, record):
                 child.wait(timeout=5)
 
 
+def closed_barrier():
+    said = run("journalctl", "--output", "cat", f"_PID={daemon_pid()}")
+    return next((line for line in said.splitlines() if "recovery barrier unresolved" in line), None)
+
+
+def reopen_barrier(out, phase, fault):
+    """A daemon that starts while a killed VMM is still exiting closes spawning until its next
+    start. Recorded, then given that start the same way, by a crash."""
+    line = closed_barrier()
+    if line is None:
+        return
+    emit(out, kind="barrier_closed", phase=phase, fault=fault, line=line[:400])
+    pid = daemon_pid()
+    run("systemctl", "reset-failed", "briqyardd")
+    os.kill(pid, signal.SIGKILL)
+    service_ready(pid)
+    if closed_barrier() is not None:
+        raise RuntimeError("recovery barrier stayed closed after another start")
+
+
 def cell(out, base, case, index, seed):
     phase, _, fault = case.partition("+")
     if seed:
         # The cut lands on the clone's first suspend, whose base is the seed's shared memory.
-        machine_id, disk = seed.clone(f"interrupt-{index}"), "/root/mark"
+        machine_id, disk = seed.clone(f"interrupt-clone-{index}"), "/root/mark"
     else:
         disk = "/data/mark"
         machine_id = json.loads(machine(
@@ -147,6 +167,8 @@ def cell(out, base, case, index, seed):
         emit(out, kind="cell", phase=phase, fault=fault)
         with cut_socket() as server:
             cut(out, server, machine_id, phase, fault, record)
+        if fault:
+            reopen_barrier(out, phase, fault)
         recovered = json.loads(record.read_bytes())
         if phase in BEFORE_COMMIT and fault:
             # No suspend committed and no guest to resume: the memory is gone, the disk is not.
