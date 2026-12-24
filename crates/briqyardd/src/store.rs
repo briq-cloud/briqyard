@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 /// The directory of the namespaces' records. It keeps its name from before namespaces were
 /// called tenants (ADR 0055): hosts already hold records there.
 pub const NAMESPACES: &str = "tenants";
+pub(crate) const STOPPED_MOVE_ADDRESS_HOLDS: &str = "stopped-move-address-holds";
 
 #[derive(Clone)]
 pub struct Store {
@@ -111,6 +112,7 @@ impl Store {
             "execution-idle-protection",
             "execution-namespace-fence",
             "stopped-moves",
+            STOPPED_MOVE_ADDRESS_HOLDS,
         ] {
             private_dir(&root.join(d))?;
         }

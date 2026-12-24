@@ -407,15 +407,17 @@ def stopped_move_floor(root):
             if source.read(len(MOVE_ROLLBACK) + 1) != MOVE_ROLLBACK:
                 raise ValueError("invalid stopped move reader floor")
         armed = True
-    records = root / "stopped-moves"
-    try:
-        info = records.lstat()
-    except FileNotFoundError:
-        return armed
-    if not stat.S_ISDIR(info.st_mode):
-        raise ValueError("invalid stopped move journal directory")
-    with os.scandir(records) as entries:
-        return next(entries, None) is not None or armed
+    for kind in ("stopped-moves", "stopped-move-address-holds"):
+        records = root / kind
+        try:
+            info = records.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("invalid stopped move journal directory")
+        with os.scandir(records) as entries:
+            armed = next(entries, None) is not None or armed
+    return armed
 
 def required(config):
     path = pathlib.Path(config)

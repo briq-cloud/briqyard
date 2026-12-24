@@ -122,7 +122,11 @@ impl Manager {
         }
         if before.as_ref() != Some(&after) {
             moves.records.insert(id.clone(), after.clone());
-            moves = MoveReaders::from_records(moves.records, &self.inner.host_id)?;
+            moves = MoveReaders::from_records(
+                moves.records,
+                moves.address_holds.records,
+                &self.inner.host_id,
+            )?;
             moves.check_at_load(&store.list("machines")?, &store.list("endpoints")?)?;
             if let Err(error) = store.put_durable(RECORDS, id, &after) {
                 if role == Survivor::Target {

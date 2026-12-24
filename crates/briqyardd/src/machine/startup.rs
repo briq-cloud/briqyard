@@ -412,11 +412,16 @@ impl Manager {
     pub(super) fn load_records(&self, read_only: bool) -> Result<()> {
         let st = &self.inner.store;
         let moves = stopped_moves::MoveReaders::load(st, &self.inner.host_id)?;
+        moves.check_address_range(&self.inner.range)?;
+        let namespaces = st.list::<NamespaceRec>(crate::store::NAMESPACES)?;
+        for rec in &namespaces {
+            moves.check_namespace_reservation(rec)?;
+        }
         if !read_only && moves.has_custody() {
             moves.check_at_load(&st.list("machines")?, &st.list("endpoints")?)?;
         }
         *self.inner.stopped_moves.lock().unwrap() = moves;
-        for mut rec in st.list::<NamespaceRec>(crate::store::NAMESPACES)? {
+        for mut rec in namespaces {
             if rec.quota_version == 0 && !read_only {
                 // A record from before quota versions: a reader can only hold a version
                 // above 0, so it gets one, written as any quota write is.

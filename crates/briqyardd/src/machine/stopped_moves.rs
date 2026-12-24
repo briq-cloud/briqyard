@@ -1,9 +1,11 @@
 use super::*;
 use briqyard_api::move_reader::{HostMove, HostPhase};
 
+mod address_holds;
 mod loss;
 
 pub(super) const RECORDS: &str = "stopped-moves";
+use crate::store::STOPPED_MOVE_ADDRESS_HOLDS;
 
 fn terminal_private_role(phase: HostPhase) -> Option<&'static str> {
     match phase {
@@ -18,6 +20,7 @@ pub(super) struct MoveReaders {
     records: BTreeMap<String, HostMove>,
     namespaces: std::collections::HashSet<String>,
     endpoints: std::collections::HashSet<String>,
+    address_holds: address_holds::AddressHolds,
 }
 
 impl MoveReaders {
@@ -29,10 +32,18 @@ impl MoveReaders {
         let mut budget = crate::store::InspectionBudget::new(
             tokio::time::Instant::now() + Duration::from_secs(5),
         );
-        Self::from_records(store.inspect::<HostMove>(RECORDS, &mut budget)?, daemon)
+        Self::from_records(
+            store.inspect(RECORDS, &mut budget)?,
+            store.inspect(STOPPED_MOVE_ADDRESS_HOLDS, &mut budget)?,
+            daemon,
+        )
     }
 
-    fn from_records(records: BTreeMap<String, HostMove>, daemon: &str) -> Result<Self> {
+    fn from_records(
+        records: BTreeMap<String, HostMove>,
+        address_holds: BTreeMap<String, address_holds::AddressHold>,
+        daemon: &str,
+    ) -> Result<Self> {
         let mut operations = std::collections::HashSet::new();
         let mut namespaces = std::collections::HashSet::new();
         let mut endpoints = std::collections::HashSet::new();
@@ -65,10 +76,12 @@ impl MoveReaders {
                 held_endpoints.extend(identity.endpoints.iter().cloned());
             }
         }
+        let address_holds = address_holds::AddressHolds::load(address_holds, &records)?;
         Ok(Self {
             records,
             namespaces: held_namespaces,
             endpoints: held_endpoints,
+            address_holds,
         })
     }
 
@@ -101,6 +114,7 @@ impl MoveReaders {
             }
         }
         for e in endpoints {
+            self.address_holds.check_endpoint(e)?;
             if let Some(m) = self
                 .records
                 .get(&e.machine_id)
@@ -120,12 +134,51 @@ impl MoveReaders {
         Ok(())
     }
 
+    pub(super) fn check_namespace_reservation(&self, rec: &NamespaceRec) -> Result<()> {
+        self.address_holds.check_namespace(rec)
+    }
+
+    pub(super) fn check_address_range(&self, range: &Range) -> Result<()> {
+        self.address_holds.check_range(range)
+    }
+
     pub(super) fn keep_ids(&self) -> impl Iterator<Item = &String> {
         self.records.keys().filter(|id| self.hides_machine(id))
     }
 }
 
 impl Manager {
+    pub(super) fn stopped_move_tcp_ports(&self, used: &mut Vec<u16>) {
+        used.extend(
+            self.inner
+                .stopped_moves
+                .lock()
+                .unwrap()
+                .address_holds
+                .tcp_ports(),
+        );
+    }
+
+    pub(super) fn stopped_move_http_label_held(&self, host: &str) -> bool {
+        self.inner
+            .stopped_moves
+            .lock()
+            .unwrap()
+            .address_holds
+            .has_http_label(host)
+    }
+
+    pub(super) fn stopped_move_subnets(&self, used: &mut Vec<u32>) {
+        used.extend(
+            self.inner
+                .stopped_moves
+                .lock()
+                .unwrap()
+                .address_holds
+                .subnet_indices(),
+        );
+    }
+
     fn stopped_move_custody(&self) -> bool {
         self.inner
             .stopped_moves
@@ -265,7 +318,7 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::tests::{harness, record};
+    use crate::machine::tests::{harness, harness_config, record};
     use briqyard_api::move_reader::{Format, MoveIdentity};
 
     fn custody(phase: HostPhase, record: &Record) -> HostMove {
@@ -542,6 +595,131 @@ mod tests {
         h.m.recover_and_sweep_at_start().await.unwrap();
         assert!(zfs.exists(parent).await.unwrap());
         assert!(zfs.exists(&live).await.unwrap());
+        assert_eq!(h.m.stopped_move_custody_report(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn partial_address_cleanup_still_reserves_ports_labels_and_subnets_after_restart() {
+        let h = harness_config(|cfg| {
+            cfg.ingress.tcp_ports = "20000-20002".into();
+            cfg.ingress.http = "127.0.0.1:8080".into();
+            cfg.ingress.domain = "example.test".into();
+        })
+        .await;
+        h.ready().await;
+        let mut journal = custody(HostPhase::SourceRetired, &record());
+        journal.identity.namespace = "old_namespace".into();
+        journal.identity.endpoints = vec!["ep_old_tcp".into(), "ep_old_http".into()];
+        let s = &h.m.inner.store;
+        let (old_namespace, conflict_namespace) = ("old_namespace", "conflict");
+        let created_at = Utc::now();
+        persist(s, &journal);
+        s.put_durable(
+            STOPPED_MOVE_ADDRESS_HOLDS,
+            &journal.identity.machine,
+            &serde_json::json!({
+                "format": "v1",
+                "identity": journal.identity,
+                "daemon": journal.daemon,
+                "disposition": "published",
+                "subnet": {"index": 0, "cidr": h.m.inner.range.subnet(0).unwrap().cidr(), "created_at": created_at},
+                "endpoints": [
+                    {"id": "ep_old_tcp", "created_at": created_at, "guest_port": 80,
+                     "delivery": {"tcp": "127.0.0.1:20000"}},
+                    {"id": "ep_old_http", "created_at": created_at, "guest_port": 80,
+                     "delivery": {"http": "old.example.test"}}
+                ],
+            }),
+        )
+        .unwrap();
+        assert!(MoveReaders::load(s, &h.m.inner.host_id)
+            .unwrap()
+            .check_address_range(&Range::parse("10.99.0.0/22").unwrap())
+            .is_err());
+        let mut old = EndpointRec {
+            id: "ep_old_tcp".into(),
+            machine_id: journal.identity.machine.clone(),
+            namespace: old_namespace.into(),
+            port: 80,
+            protocol: "tcp".into(),
+            host_port: Some(20000),
+            host: String::new(),
+            created_at,
+        };
+        s.put_durable("endpoints", &old.id, &old).unwrap();
+        h.m.load_records(true).unwrap();
+        assert!(h.m.endpoint(&old.id).is_none());
+        s.delete_durable("endpoints", &old.id).unwrap();
+
+        old.id = "ep_replacement".into();
+        old.machine_id = "m_replacement".into();
+        old.namespace = conflict_namespace.into();
+        s.put_durable("endpoints", &old.id, &old).unwrap();
+        assert!(h.m.load_records(true).is_err());
+        assert!(s
+            .get::<EndpointRec>("endpoints", &old.id)
+            .unwrap()
+            .is_some());
+        s.delete_durable("endpoints", &old.id).unwrap();
+
+        let conflicting_subnet = NamespaceRec {
+            id: conflict_namespace.into(),
+            subnet_index: 0,
+            created_at,
+            quota: api::Quota::default(),
+            quota_version: 1,
+        };
+        s.put_durable(
+            crate::store::NAMESPACES,
+            conflict_namespace,
+            &conflicting_subnet,
+        )
+        .unwrap();
+        assert!(h.m.load_records(true).is_err());
+        s.delete_durable(crate::store::NAMESPACES, conflict_namespace)
+            .unwrap();
+        h.m.inner.endpoints.lock().unwrap().clear();
+        h.m.load_backing_at_start().await.unwrap();
+        h.m.recover_and_sweep_at_start().await.unwrap();
+
+        let observer = h.m.create_made(h.request("observer")).await.unwrap();
+        assert_eq!(
+            h.m.create_endpoint(
+                &observer.id,
+                api::CreateEndpointRequest {
+                    port: 80,
+                    protocol: "tcp".into(),
+                    host: String::new()
+                },
+            )
+            .unwrap()
+            .host_port,
+            Some(20001)
+        );
+        assert!(h
+            .m
+            .create_endpoint(
+                &observer.id,
+                api::CreateEndpointRequest {
+                    port: 80,
+                    protocol: "http".into(),
+                    host: "old".into()
+                },
+            )
+            .is_err());
+        assert!(h
+            .m
+            .create_endpoint(
+                &observer.id,
+                api::CreateEndpointRequest {
+                    port: 80,
+                    protocol: "http".into(),
+                    host: "unrelated".into()
+                },
+            )
+            .is_ok());
+        let namespaces = h.m.inner.namespaces.lock().unwrap();
+        assert_eq!(h.m.free_namespace_subnet(&namespaces).unwrap(), 2);
         assert_eq!(h.m.stopped_move_custody_report(), Some(true));
     }
 

@@ -17,6 +17,7 @@ impl Manager {
         namespaces: &HashMap<String, Namespace>,
     ) -> Result<u32> {
         let mut used: Vec<u32> = namespaces.values().map(|t| t.rec.subnet_index).collect();
+        self.stopped_move_subnets(&mut used);
         used.extend(
             self.inner
                 .launch_holds

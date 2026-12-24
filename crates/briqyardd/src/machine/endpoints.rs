@@ -102,7 +102,8 @@ impl Manager {
             created_at: Utc::now(),
         };
         if proto == "tcp" {
-            let used: Vec<u16> = endpoints.values().filter_map(|x| x.host_port).collect();
+            let mut used: Vec<u16> = endpoints.values().filter_map(|x| x.host_port).collect();
+            self.stopped_move_tcp_ports(&mut used);
             ep.host_port = Some(free_tcp_port(&self.inner.cfg.ingress.tcp_ports, used)?);
         } else {
             if self.inner.cfg.ingress.http.is_empty() {
@@ -119,7 +120,9 @@ impl Manager {
                 return Err(invalid("host must be a DNS label"));
             }
             ep.host = format!("{label}.{}", self.inner.cfg.ingress.domain);
-            if endpoints.values().any(|x| x.host == ep.host) {
+            if endpoints.values().any(|x| x.host == ep.host)
+                || self.stopped_move_http_label_held(&ep.host)
+            {
                 return Err(invalid(format!("host {} is taken", ep.host)));
             }
         }
