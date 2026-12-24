@@ -1,5 +1,6 @@
 //! Kernel observations, only for the explicitly supported official service lineage.
 use super::{
+    super::retirement::{exiting_process, Occupant},
     fs::{self, Dir, Owner},
     lock::DomainLock,
     unit, *,
@@ -205,36 +206,16 @@ impl Barrier {
         // leaves left by machines that are gone, and a held leaf costs a dozen descriptors.
         let inventory = std::time::Instant::now();
         let mut observed = Vec::new();
+        // One wait for the whole inventory, however many processes are on their way out.
+        let exits_by = tokio::time::Instant::now() + EXIT_WAIT;
         for id in ids {
-            let leaf = super::super::retirement::Leaf::capture(&id)
-                .with_context(|| format!("opening the VMM cgroup of {id}"))?;
-            let members = leaf
-                .as_ref()
-                .map(|leaf| leaf.inventory(&id))
-                .transpose()
-                .with_context(|| format!("VMM cgroup of {id} is not a settled leaf (shape, membership, populated or frozen)"))?
-                .unwrap_or_default();
-            // The supported jailer leaves one VMM process. A launcher/foreign member or
-            // multiple potential creators remains unresolved; never infer it died.
-            if members.len() > 1 {
-                return Err(anyhow!("unsettled VMM cgroup candidates in {id}"));
-            }
-            let live = if let Some(pid) = members.first() {
-                Some(Arc::new(
-                    super::super::memory::ProcessIdentity::open(&id, *pid)
-                        .context("unresolved VMM cgroup member")?,
-                ))
-            } else {
-                None
-            };
-            if let (Some(live), Some(pid)) = (&live, members.first()) {
-                live.confirm_group(&id, *pid)?;
-            }
-            let held = match leaf {
-                Some(leaf) if members.is_empty() => Held::Idle(leaf.identity()?),
-                Some(leaf) => Held::Leaf(leaf),
-                None => Held::Absent,
-            };
+            let (held, members, live) =
+                super::super::retirement::look_until_gone(exits_by, || observe(&id))
+                    .await?
+                    .ok_or_else(|| {
+                        let pid = machines.iter().find(|m| m.id == id).map_or(0, |m| m.pid);
+                        still_exiting(&id, pid, inventory.elapsed())
+                    })?;
             observed.push((id, held, members, live));
         }
         tracing::info!(
@@ -317,16 +298,23 @@ impl Barrier {
             }
         }
         let mut entries = Vec::new();
-        for (id, held, members, live) in observed {
+        for (id, held, mut members, mut live) in observed {
             match held {
                 Held::Leaf(leaf) => {
-                    if leaf.inventory(&id)? != members {
-                        return Err(anyhow!("VMM membership changed during recovery"));
-                    }
-                    if let (Some(live), Some(pid)) = (&live, members.first()) {
-                        live.confirm_group(&id, *pid)?;
-                    } else {
+                    // Its VMM may have begun to exit since the first look, during the waits
+                    // for the others.
+                    let gone = super::super::retirement::look_until_gone(exits_by, || {
+                        still_there(&leaf, &id, &members, live.as_deref())
+                    })
+                    .await?
+                    .ok_or_else(|| {
+                        let pid = members.first().copied().unwrap_or(0);
+                        still_exiting(&id, pid, inventory.elapsed())
+                    })? == There::Gone;
+                    if gone {
                         leaf.check(&id)?;
+                        members.clear();
+                        live = None;
                     }
                 }
                 Held::Idle(identity) => {
@@ -376,6 +364,105 @@ impl Barrier {
 /// `MAX_LEAVES` plus the parent's own control files. Past it the listing is refused, never
 /// truncated.
 const PARENT_ENTRIES: usize = MAX_LEAVES + 1024;
+
+/// How long the barrier waits for VMMs that are exiting as the daemon starts.
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn still_exiting(id: &str, pid: u32, waited: std::time::Duration) -> anyhow::Error {
+    let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let (_, rest) = stat.rsplit_once(')')?;
+            rest.split_whitespace().next().map(str::to_owned)
+        });
+    tracing::error!(
+        machine = id,
+        pid,
+        state = state.as_deref().unwrap_or("gone"),
+        waited_ms = waited.as_millis() as u64,
+        "VMM still exiting: the host stays closed"
+    );
+    anyhow!("VMM of {id} still exiting after {} s", EXIT_WAIT.as_secs())
+}
+
+type Observed = (
+    Held,
+    Vec<u32>,
+    Option<Arc<super::super::memory::ProcessIdentity>>,
+);
+
+/// A first look at a machine's cgroup. `None`: its VMM is on its way out.
+fn observe(id: &str) -> Result<Option<Observed>> {
+    let leaf = super::super::retirement::Leaf::capture(id)
+        .with_context(|| format!("opening the VMM cgroup of {id}"))?;
+    // The supported jailer leaves one VMM process. A launcher/foreign member or
+    // multiple potential creators remains unresolved; never infer it died.
+    let occupant = leaf
+        .as_ref()
+        .map(|leaf| leaf.occupant(id))
+        .transpose()
+        .with_context(|| {
+            format!(
+                "VMM cgroup of {id} is not a settled leaf (shape, membership, populated or frozen)"
+            )
+        })?;
+    let member = match occupant {
+        Some(Occupant::Exiting) => return Ok(None),
+        Some(Occupant::Running(pid)) => Some(pid),
+        Some(Occupant::Nobody) | None => None,
+    };
+    let mut live = None;
+    if let Some(pid) = member {
+        let identified = super::super::memory::ProcessIdentity::open(id, pid)
+            .context("unresolved VMM cgroup member")
+            .and_then(|identity| {
+                identity.confirm_group(id, pid)?;
+                Ok(identity)
+            });
+        match identified {
+            Ok(identity) => live = Some(Arc::new(identity)),
+            // It began to exit while it was being identified.
+            Err(_) if exiting_process(pid) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    let members: Vec<u32> = member.into_iter().collect();
+    let held = match leaf {
+        Some(leaf) if members.is_empty() => Held::Idle(leaf.identity()?),
+        Some(leaf) => Held::Leaf(leaf),
+        None => Held::Absent,
+    };
+    Ok(Some((held, members, live)))
+}
+
+#[derive(PartialEq, Eq)]
+enum There {
+    Running,
+    Gone,
+}
+
+/// The last look at a leaf first seen with a VMM in it. `None`: it is on its way out.
+fn still_there(
+    leaf: &super::super::retirement::Leaf,
+    id: &str,
+    members: &[u32],
+    live: Option<&super::super::memory::ProcessIdentity>,
+) -> Result<Option<There>> {
+    match leaf.occupant(id)? {
+        Occupant::Exiting => Ok(None),
+        Occupant::Nobody => Ok(Some(There::Gone)),
+        Occupant::Running(pid) => {
+            let live = live
+                .filter(|_| members == [pid])
+                .ok_or_else(|| anyhow!("VMM membership changed during recovery"))?;
+            match live.confirm_group(id, pid) {
+                Ok(()) => Ok(Some(There::Running)),
+                Err(_) if exiting_process(pid) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+    }
+}
 
 /// What the barrier keeps of a machine's cgroup between its first look and its last.
 enum Held {
