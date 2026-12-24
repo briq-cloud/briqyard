@@ -306,7 +306,9 @@ fd_fixture() {
 }
 
 prepare_held_listener_restart() {
-  local held stale stale_id version stale_path
+  local held stale stale_id version stale_path response
+  phase=held-listener-workload-ready
+  BRIQYARD_URL=http://127.0.0.1:7420 timeout 60 briqyard machine wait --for ready "$ORDINARY" >/dev/null
   phase=held-listener-allocate
   held=$(direct_briqyard endpoint add "$ORDINARY" 8080)
   stale=$(direct_briqyard endpoint add "$ORDINARY" 8081)
@@ -322,7 +324,9 @@ prepare_held_listener_restart() {
   fd_fixture before "$HELD_PORT" "$STALE_PORT" > "$WORK/fd-inodes"
   read -r HELD_INODE STALE_INODE < "$WORK/fd-inodes"
   phase=held-listener-positive-traffic
-  [ "$(command curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$HELD_PORT/")" = stopped-move-reader ]
+  response=$(command curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$HELD_PORT/")
+  phase=held-listener-positive-body
+  [ "$response" = stopped-move-reader ]
   phase=held-listener-stop-machine
   direct_briqyard machine stop "$ORDINARY" >/dev/null
   BRIQYARD_URL=http://127.0.0.1:7420 wait_stopped "$ORDINARY"
