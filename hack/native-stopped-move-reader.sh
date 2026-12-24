@@ -72,16 +72,20 @@ wait_daemon() {
   [ "$ready" = 1 ]
 }
 wait_fleet() {
-  local ready=0
+  local admission=${1:-no}
   for _ in $(seq 1 60); do
-    if curl -fsS http://127.0.0.1:7430/v1/hosts \
-      | jq -e 'length == 1 and .[0].id == "local" and .[0].state == "ready"' >/dev/null 2>&1; then
-      ready=1
-      break
+    if curl -fsS http://127.0.0.1:7430/v1/hosts 2>/dev/null \
+      | jq -e 'length == 1 and .[0].id == "local" and .[0].state == "ready"
+          and (.[0].capacity.memory_mb | numbers) > 0' >/dev/null 2>&1; then
+      if [ "$admission" = no ] || curl -fsS http://127.0.0.1:7430/v1/status 2>/dev/null \
+        | jq -e '.hosts == 1 and .ready == 1 and any(.regions[]?; .largest_slot
+            | (.memory_mb | numbers) >= 384 and (.disk_mb | numbers) >= 3072)' >/dev/null 2>&1; then
+        return 0
+      fi
     fi
     sleep 1
   done
-  [ "$ready" = 1 ]
+  return 1
 }
 wait_stopped() {
   local ready=0
@@ -207,7 +211,7 @@ trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 
 echo "== native stopped-move reader"
 check "fresh one-host disposable setup" \
-  'sudo systemctl is-active --quiet briqyardd && sudo systemctl is-active --quiet briqyard-fleet && sudo zpool list -H -o name "$POOL" | grep -qx "$POOL" && curl -fsS http://127.0.0.1:7430/v1/hosts | jq -e '\''length == 1 and .[0].id == "local" and .[0].state == "ready"'\'' >/dev/null && curl -fsS http://127.0.0.1:7420/v1/status | jq -e '\''.machines == 0 and .running == 0 and .stopped_move_reader_v1 == true'\'' >/dev/null'
+  'sudo systemctl is-active --quiet briqyardd && sudo systemctl is-active --quiet briqyard-fleet && sudo zpool list -H -o name "$POOL" | grep -qx "$POOL" && curl -fsS http://127.0.0.1:7420/v1/status | jq -e '\''.machines == 0 and .running == 0 and .stopped_move_reader_v1 == true'\'' >/dev/null'
 if [ "$fail" -ne 0 ]; then suite_summary; exit; fi
 existing=$(sudo find "$STORE/stopped-moves" "$STORE/stopped-move-address-holds" -maxdepth 1 -name '*.json' -print -quit)
 if [ -n "$existing" ]; then
@@ -215,6 +219,9 @@ if [ -n "$existing" ]; then
   suite_summary
   exit
 fi
+
+check "fleet observes one local host with room for the reader workload" 'wait_fleet yes'
+if [ "$fail" -ne 0 ]; then suite_summary; exit; fi
 
 phase=workload-setup
 M=$(briqyard machine run --image alpine:3.20 --name "$T-source" --namespace "$M_NS" --memory 128 --volume 1G:/data --sleep never -- sleep 3600 | machine_id)
