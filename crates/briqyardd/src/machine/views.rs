@@ -2,6 +2,26 @@
 
 use super::*;
 
+#[derive(Debug)]
+pub(super) enum ReserveError {
+    Compute(MError),
+    Other(MError),
+}
+
+impl From<MError> for ReserveError {
+    fn from(error: MError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<ReserveError> for MError {
+    fn from(error: ReserveError) -> Self {
+        match error {
+            ReserveError::Compute(error) | ReserveError::Other(error) => error,
+        }
+    }
+}
+
 impl Manager {
     // --- lookup and views ---
 
@@ -173,6 +193,14 @@ impl Manager {
     /// and the map is every request's. Nothing else moves the machine meanwhile: its own lock
     /// is held.
     pub(super) fn reserve(&self, e: &Entry, image: Option<image::Image>) -> Result<(), MError> {
+        self.reserve_with_provenance(e, image).map_err(Into::into)
+    }
+
+    pub(super) fn reserve_with_provenance(
+        &self,
+        e: &Entry,
+        image: Option<image::Image>,
+    ) -> Result<(), ReserveError> {
         let namespace = e.rec.lock().unwrap().namespace.clone();
         let mut applied = None;
         // A memory snapshot taken under another Firecracker or host kernel is not loaded
@@ -208,13 +236,15 @@ impl Manager {
                         used.cpu_millis().saturating_sub(own.cpu_millis()),
                         self.capacity().cpu_millis(),
                         size.cpu_millis(),
-                    )?;
+                    )
+                    .map_err(ReserveError::Compute)?;
                     let used = used.memory_mb.saturating_sub(own_host);
                     admit(
                         used,
                         self.capacity().memory_mb,
                         host_memory(size.memory_mb)?,
-                    )?;
+                    )
+                    .map_err(ReserveError::Compute)?;
                     *e.memory_protection.lock().unwrap() = None;
                     e.set_state(state::STARTING, |r| {
                         r.egress_tag = None;
@@ -252,7 +282,7 @@ impl Manager {
         if let Some(x) = over {
             e.note(x.event(format!("start refused: {x}")));
             let _ = self.save(e);
-            return Err(MError::Quota(x.to_string()));
+            return Err(MError::Quota(x.to_string()).into());
         }
         if let Some(fields) = applied {
             e.note(
