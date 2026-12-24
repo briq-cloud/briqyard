@@ -199,5 +199,5 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0190: A create refused before any host was asked says so](0190-undispatched-capacity.md)
 - [0191: A refusal the caller retries is not counted](0191-refusals-the-caller-retries.md)
 - [0192: A sealed sandbox seed stops on request](0192-a-sealed-seed-stops-on-request.md)
-- [0196: A seed create makes its two disks side by side](0196-seed-disks-side-by-side.md)
 - [0196: Close endpoint connections when their machine goes](0196-close-endpoint-connections-on-machine-exit.md)
+- [0198: A seed create makes its two disks side by side](0198-seed-disks-side-by-side.md)

@@ -1103,7 +1103,7 @@ impl Manager {
                     return cloned.await;
                 }
                 // The two disks share only their parent dataset: it is made first, then both
-                // at once (ADR 0196). Both end before either's error is returned, so a failed
+                // at once (ADR 0198). Both end before either's error is returned, so a failed
                 // create destroys nothing a command still works on.
                 z.create_parent(&root).await?;
                 let (cloned, volume) = tokio::join!(cloned, self.make_volume(&r));

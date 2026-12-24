@@ -1,4 +1,4 @@
-# ADR 0196: A seed create makes its two disks side by side
+# ADR 0198: A seed create makes its two disks side by side
 
 Date: 2026-12-24 · Status: accepted
 

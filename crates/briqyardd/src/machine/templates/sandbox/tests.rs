@@ -214,7 +214,7 @@ async fn an_accepted_seed_create_replays_during_the_pass_without_verifying_a_dam
     assert!(matches!(how, Make::Existing));
     assert_eq!(h.m.inner.template_hashes.load(Relaxed), 0);
 }
-/// ADR 0196: each disk is made while the other still is, and a create that one of them
+/// ADR 0198: each disk is made while the other still is, and a create that one of them
 /// failed answers only after the other ended, then destroys both.
 #[tokio::test]
 async fn a_volume_seed_create_ends_after_both_disks_when_either_fails() {
