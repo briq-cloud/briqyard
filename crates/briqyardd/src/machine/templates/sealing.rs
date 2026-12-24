@@ -256,17 +256,15 @@ impl Manager {
             memory: fingerprint(&files[1])?,
         });
         // The existing source record is the manifest. Publish it only after durable bytes.
-        {
-            let mut r = e.rec.lock().unwrap();
+        self.save_first(e, |r| {
             let saved = r
                 .snapshots
                 .iter_mut()
                 .find(|s| s.id == snapshot.id)
                 .ok_or_else(|| invalid("snapshot disappeared before publication"))?;
             *saved = snapshot.clone();
-        }
-        self.save(e)?;
-        std::fs::File::open(self.inner.store.dir("machines"))?.sync_all()?;
+            Ok(())
+        })?;
         self.inner.verified_templates.lock().unwrap().insert((
             r.id,
             snapshot.id.clone(),

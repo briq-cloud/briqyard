@@ -444,11 +444,14 @@ impl Manager {
         at: Option<u64>,
     ) -> Result<api::Machine, MError> {
         let e = self.own_entry(id)?;
+        if !suspend {
+            self.verify_seed_now(&e.snapshot()).await;
+        }
         if e.snapshot().assigned_run.is_none() {
             if self.assigned_lifecycle(&e.snapshot()) && e.snapshot().pid == 0 {
                 self.check_assigned_bound_record(&e.snapshot())?;
             } else {
-                self.ordinary_operation(&e.snapshot())?;
+                self.stop_operation(&e.snapshot(), stop::USER, suspend)?;
             }
         }
         self.stop_entry(&e, stop::USER, timeout, suspend, at)
@@ -519,7 +522,7 @@ impl Manager {
                     return Ok(());
                 }
                 state::RUNNING => {
-                    self.ordinary_operation(&r)?;
+                    self.stop_operation(&r, why, suspend)?;
                 }
                 state::STOPPING => {
                     if r.resuspend_intent.is_some() {

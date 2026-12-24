@@ -18,10 +18,22 @@ impl Manager {
         self.inner.store.sync_dir("machines")
     }
 
-    /// A gateway's put generation, on disk before it is the record's: the record as it would be is
-    /// written, and replaces the one in memory only once it is, under the locks of every other
-    /// writer of the record (ADR 0180). A write that fails leaves the generation as it was.
+    /// A gateway's put generation, on disk before it is the record's (ADR 0180).
     pub(super) fn save_gateway_generation(&self, e: &Entry, generation: u64) -> Result<()> {
+        self.save_first(e, |next| {
+            next.gateway_generation = generation;
+            Ok(())
+        })
+    }
+
+    /// An edit on disk before it is the record's: the record as it would be is written, and
+    /// replaces the one in memory only once it is, under the locks of every other writer of the
+    /// record. A write that fails leaves the record as it was.
+    pub(super) fn save_first(
+        &self,
+        e: &Entry,
+        edit: impl FnOnce(&mut Record) -> Result<()>,
+    ) -> Result<()> {
         let removed = e.removed.lock().unwrap();
         if *removed {
             return Ok(());
@@ -30,7 +42,7 @@ impl Manager {
         {
             let mut r = e.rec.lock().unwrap();
             let mut next = r.clone();
-            next.gateway_generation = generation;
+            edit(&mut next)?;
             next.updated_at = Utc::now();
             self.inner.store.put("machines", &next.id, &next)?;
             *r = next;

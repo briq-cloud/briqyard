@@ -492,9 +492,15 @@ pub(super) fn sleeps_at(
     last_used?.checked_add_signed(w)
 }
 
-/// A namespace's machine the host stopped: what the daemon's start boots again.
+/// A namespace's machine the host stopped: what the daemon's start boots again. A sandbox seed
+/// is not (ADR 0192): sealed, its clones read its files, so booting it would only take its
+/// memory back. That covers a stop on request the daemon did not live to record, whatever was
+/// deleted since.
 pub(super) fn stopped_by_host(r: &Record) -> bool {
-    r.state == state::STOPPED && r.stopped_reason == stop::HOST && r.is_namespaces()
+    r.state == state::STOPPED
+        && r.stopped_reason == stop::HOST
+        && r.is_namespaces()
+        && !templates::is_seed(r)
 }
 
 /// Whether the sleep window has run out at `now`. A clock that went backwards (a last use

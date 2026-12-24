@@ -4,6 +4,7 @@ use crate::machine::tests::{harness_config, Harness};
 mod concurrent;
 mod gateway_policy;
 mod recipe_evidence;
+mod stopped_seed;
 mod unbound;
 
 async fn source() -> (Harness, Arc<Entry>, api::SandboxSeed) {
