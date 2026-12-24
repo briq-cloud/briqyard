@@ -13,7 +13,8 @@ and durations; the `native-*-log` artifacts contain their complete output. These
 not required checks yet. Stress, monitoring, alerts, qualification, restore and scale run on separate runners in parallel. On a PR, `monitoring` and `alerts` run only when a path they read changed (`hack/native-suites.py` holds the list; a release PR and a dispatch run them, [ADR 0110](adr/0110-select-monitoring-suites-by-diff.md)). The qualification suite (`hack/qualify.sh`, [ADR 0095](adr/0095-qualification-batch.md)) kills the daemon, the fleet and the VMMs mid-operation, checks isolation and OOM containment against real attempts, and fills the pool. The alerts suite drives the production Grafana rules to firing and resolved against a local webhook, and the monitoring suite does so for Not answering ([ADR 0094](adr/0094-alerts-fire-and-resolve-in-ci.md)). Monitoring covers a
 ready daemon and an explicitly unreachable registered host (18 checks). The two-host job boots
 an independent Ubuntu 24.04 QEMU/KVM host (2 vCPUs, 6 GiB), provisions it through the shared
-bootstrap and development installer, and runs all 29 two-host and 10 restore checks.
+bootstrap and development installer, and runs all 29 two-host, 10 restore and 8 stopped-move
+reader checks.
 The parallel restore suite emits JSONL results for files, bytecode, both disks,
 Postgres, backup chains and interruption. After the existing two-host suites, the
 off-host qualification uses a fleet-held source key, destroys its source machine,

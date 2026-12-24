@@ -22,6 +22,8 @@ cleanup() {
 own_two_host_exit
 KEEP_SECOND_HOST=1 bash "$HARNESS/native-two-host-probe.sh"
 bash "$HARNESS/native-ci.sh" "$PWD"
+BRIQYARD_NATIVE_STOPPED_MOVE_READER=native-ci-two-hosts bash "$HARNESS/native-stopped-move-reader.sh" \
+  2>&1 | tee native-logs/stopped-move-reader.log
 # Preserve native-ci's one-host setup; add the second static host before its bootstrap
 # asks this fleet for the key. Plain HTTP on the private QEMU user network, as on fc2.
 sudo python3 - <<'PY'
