@@ -166,8 +166,46 @@ mod tests {
     use briqyard_api::listeners::Listeners;
     use briqyard_api::move_reader::FleetMove;
     use std::net::TcpListener;
+    use std::ops::RangeInclusive;
     use std::os::unix::net::UnixDatagram;
     use std::sync::atomic::Ordering::Relaxed;
+
+    fn implicit_tcp_ports() -> RangeInclusive<u16> {
+        #[cfg(target_os = "linux")]
+        {
+            let bounds = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+            let mut bounds = bounds
+                .split_whitespace()
+                .map(|bound| bound.parse::<u16>().unwrap());
+            bounds.next().unwrap()..=bounds.next().unwrap()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            49152..=65535
+        }
+    }
+
+    fn distinct_explicit_listeners() -> [TcpListener; 3] {
+        static NEXT: Mutex<u16> = Mutex::new(20000);
+        let mut next = NEXT.lock().unwrap();
+        let implicit = implicit_tcp_ports();
+        std::array::from_fn(|_| {
+            (1024..=u16::MAX)
+                .find_map(|_| {
+                    let port = *next;
+                    *next = port.checked_add(1).unwrap_or(1024);
+                    if implicit.contains(&port) {
+                        return None;
+                    }
+                    match TcpListener::bind(("127.0.0.1", port)) {
+                        Ok(listener) => Some(listener),
+                        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => None,
+                        Err(err) => panic!("binding private TCP fixture port {port}: {err}"),
+                    }
+                })
+                .expect("no unprivileged TCP fixture port outside the implicit range")
+        })
+    }
 
     struct Fixture {
         h: Harness,
@@ -199,8 +237,7 @@ mod tests {
                 phase: HostPhase::TargetAborted,
                 cleanup_parent_guid: None,
             };
-            let sockets: [TcpListener; 3] =
-                std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+            let sockets = distinct_explicit_listeners();
             let addrs = sockets
                 .each_ref()
                 .map(|socket| socket.local_addr().unwrap());
@@ -288,6 +325,17 @@ mod tests {
                 .confirm_private_tcp_abort(ingress, self.claim.clone())
                 .await
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn private_tcp_fixtures_do_not_use_implicit_local_ports() {
+        let ephemeral = implicit_tcp_ports();
+        let fixture = Fixture::new().await;
+        assert!(fixture
+            .addrs
+            .iter()
+            .all(|addr| !ephemeral.contains(&addr.port())));
     }
 
     #[tokio::test]
