@@ -706,6 +706,12 @@ async fn one_machine_whose_process_is_not_proven_gone_does_not_close_the_host() 
         .lock()
         .unwrap()
         .insert("m_stuck".into());
+    let known = [("m_stuck", 999_999), ("m_other", pid)]
+        .map(|(id, pid)| fc::RecoveryMachine { id: id.into(), pid });
+    {
+        use crate::fc::Vmm;
+        h.host.initialize_recovery(&known).await.unwrap();
+    }
 
     let (adopted, stopped, gone, _) = h.m.recover_and_sweep_at_start().await.unwrap();
 
