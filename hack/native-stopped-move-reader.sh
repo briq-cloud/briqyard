@@ -31,7 +31,9 @@ check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 
 M=; PARKED=; ORDINARY=; M_NS="$T-source"; P_NS="$T-parked"; O_NS="$T-ordinary"
 SOURCE_RECORD=; PARKED_RECORD=; DAEMON_TOUCHED=; MATCH_PARENT=; MISMATCH_PARENT=
-JOURNAL_IDS=; FLEET_TOUCHED=; OWNED_ROOTS=
+JOURNAL_IDS=; HOLD_IDS=; FLEET_TOUCHED=; OWNED_ROOTS=; PRIVATE_SUBNET=
+PRIVATE_MACHINE="m_${T}-private"
+PRIVATE_FIXTURE="$HARNESS/native-private-move-receipts.py"
 
 curl() { command curl --max-time 5 "${headers[@]}" "$@"; }
 machine_id() { jq -er '.id | select(type == "string" and test("^m_[a-z0-9_-]{1,62}$"))'; }
@@ -126,6 +128,21 @@ host_start_control() {
   wait_restarted || return 1
   CONTROL_SECONDS=$((SECONDS - began))
 }
+private_bridge_index() {
+  local subnet_index
+  subnet_index=$(jq -er '.subnet.index | numbers' "$WORK/private-hold.json") || return 1
+  ip -j -d link show dev "by$subnet_index" \
+    | jq -er 'select(length == 1) | .[0] | select(.linkinfo.info_kind == "bridge") | .ifindex'
+}
+private_receipts_replay() {
+  local bridge
+  bridge=$(private_bridge_index) || return 1
+  curl -fsS "http://127.0.0.1:7420/v1/namespaces/$O_NS" \
+    | jq -e --arg subnet "$PRIVATE_SUBNET" '.subnet == $subnet' >/dev/null || return 1
+  python3 "$PRIVATE_FIXTURE" replay "$WORK" \
+    && [ "$(private_bridge_index)" = "$bridge" ] \
+    && [ "$(BRIQYARD_URL=http://127.0.0.1:7420 briqyard machine exec "$ORDINARY" -- hostname)" = "$T-ordinary" ]
+}
 cleanup() {
   local rc=$?
   trap - EXIT
@@ -136,6 +153,7 @@ cleanup() {
     fi
     sudo systemctl stop briqyardd >/dev/null 2>&1 || rc=1
     for id in $JOURNAL_IDS; do sudo rm -f "$STORE/stopped-moves/$id.json" || rc=1; done
+    for id in $HOLD_IDS; do sudo rm -f "$STORE/stopped-move-address-holds/$id.json" || rc=1; done
     if [ -n "$SOURCE_RECORD" ] && [ -f "$SOURCE_RECORD" ]; then
       sudo mv "$SOURCE_RECORD" "$STORE/machines/$M.json" || rc=1
     fi
@@ -217,6 +235,11 @@ M_VERSION=$(briqyard machine get "$M" | jq -er '.version | numbers')
 sudo cp "$MACHINE_DIR/$M.json" "$SOURCE_RECORD"
 
 phase=custody-setup
+if [ "$BRIQYARD_NATIVE_STOPPED_MOVE_READER" = native-ci-upgrade ]; then
+  curl -fsS http://127.0.0.1:7420/v1/namespaces > "$WORK/namespaces.json"
+  PRIVATE_SUBNET=$(python3 "$PRIVATE_FIXTURE" prepare "$WORK" "$T" "$HOST_ID")
+  test -n "$PRIVATE_SUBNET"
+fi
 MATCH_OP="${T}-match"; MISMATCH_OP="${T}-mismatch"
 layout=$(sudo zfs list -H -o name -d 2 -r "$POOL")
 for parent in "$POOL/moves" "$POOL/moves/target"; do
@@ -284,6 +307,18 @@ write_record "$M" "${T}-source" "$M_NS" "$M_VERSION" local reader_remote source_
 write_record "$PARKED" "${T}-parked" "$P_NS" "$P_VERSION" reader_remote local target_publishing
 write_record "m_${T}-match" "$MATCH_OP" "${T}-ns-match" 0 reader_remote local target_aborted "$MATCH_GUID"
 write_record "m_${T}-mismatch" "$MISMATCH_OP" "${T}-ns-mismatch" 0 reader_remote local target_aborted "$MISMATCH_GUID"
+if [ -n "$PRIVATE_SUBNET" ]; then
+  for dir in stopped-moves stopped-move-address-holds; do
+    sudo test ! -e "$STORE/$dir/$PRIVATE_MACHINE.json"
+    sudo test ! -L "$STORE/$dir/$PRIVATE_MACHINE.json"
+  done
+  JOURNAL_IDS="$JOURNAL_IDS $PRIVATE_MACHINE"
+  HOLD_IDS="$HOLD_IDS $PRIVATE_MACHINE"
+  sudo install -m 0600 "$WORK/private-host.json" "$STORE/stopped-moves/$PRIVATE_MACHINE.json"
+  sudo install -m 0600 "$WORK/private-hold.json" "$STORE/stopped-move-address-holds/$PRIVATE_MACHINE.json"
+  sudo sync "$STORE/stopped-moves/$PRIVATE_MACHINE.json" \
+    "$STORE/stopped-move-address-holds/$PRIVATE_MACHINE.json" "$STORE/stopped-move-address-holds"
+fi
 sudo mv "$MACHINE_DIR/$PARKED.json" "$PARKED_RECORD"
 sudo sync "$MACHINE_DIR/$M.json" "$MACHINE_DIR" "$STORE/stopped-moves"
 
@@ -299,12 +334,28 @@ check "terminal private parent is reaped when its GUID matches" \
 check "terminal private parent is retained when its GUID differs" \
   'zfs_exists "$MISMATCH_PARENT"'
 
+if [ -n "$PRIVATE_SUBNET" ]; then
+  phase=private-receipts
+  check "private receipts refuse out-of-order and busy reservations, then settle" \
+    'python3 "$PRIVATE_FIXTURE" settle "$WORK"'
+  if [ "$fail" -ne 0 ]; then suite_summary; exit; fi
+  sudo systemctl stop briqyardd
+  sudo systemctl start briqyardd
+  wait_daemon
+  ORDINARY=$(BRIQYARD_URL=http://127.0.0.1:7420 briqyard machine run --image alpine:3.20 \
+    --name "$T-ordinary" --namespace "$O_NS" --memory 128 -- sleep 3600 | machine_id)
+  check "receipt replay after restart preserves reused ports and the ordinary namespace" \
+    'private_receipts_replay'
+fi
+
 phase=restore-control
 sudo systemctl stop briqyardd
 for id in $JOURNAL_IDS; do sudo rm -f "$STORE/stopped-moves/$id.json"; done
+for id in $HOLD_IDS; do sudo rm -f "$STORE/stopped-move-address-holds/$id.json"; done
 sudo mv "$SOURCE_RECORD" "$MACHINE_DIR/$M.json"
 sudo mv "$PARKED_RECORD" "$MACHINE_DIR/$PARKED.json"
-sudo sync "$MACHINE_DIR/$M.json" "$MACHINE_DIR/$PARKED.json" "$MACHINE_DIR" "$STORE/stopped-moves"
+sudo sync "$MACHINE_DIR/$M.json" "$MACHINE_DIR/$PARKED.json" "$MACHINE_DIR" \
+  "$STORE/stopped-moves" "$STORE/stopped-move-address-holds"
 sudo systemctl start briqyardd
 wait_daemon
 sudo systemctl start briqyard-fleet
@@ -312,12 +363,14 @@ wait_fleet
 SOURCE_RECORD=; PARKED_RECORD=
 check "fleet has no stale custody latch" \
   'curl -fsS http://127.0.0.1:7430/v1/hosts | jq -e '\''length == 1 and .[0].id == "local" and ((.[0].stopped_move_custody // false) == false)'\'' >/dev/null'
-DAEMON_TOUCHED=; FLEET_TOUCHED=; SOURCE_RECORD=; JOURNAL_IDS=
+DAEMON_TOUCHED=; FLEET_TOUCHED=; SOURCE_RECORD=; JOURNAL_IDS=; HOLD_IDS=
 briqyard machine start "$M" >/dev/null
 timeout 60 briqyard machine wait --for running "$M" >/dev/null
 check "root and data files survive the stopped-reader fence" \
   '[ "$(briqyard machine exec "$M" -- cat /root/mark)" = root-mark ] && [ "$(briqyard machine exec "$M" -- cat /data/mark)" = data-mark ]'
-ORDINARY=$(briqyard machine run --image alpine:3.20 --name "$T-ordinary" --namespace "$O_NS" --memory 128 -- sleep 3600 | machine_id)
+if [ -z "$ORDINARY" ]; then
+  ORDINARY=$(briqyard machine run --image alpine:3.20 --name "$T-ordinary" --namespace "$O_NS" --memory 128 -- sleep 3600 | machine_id)
+fi
 check "ordinary workload still boots and answers" \
   '[ "$(briqyard machine exec "$ORDINARY" -- hostname)" = "$T-ordinary" ]'
 phase=cleanup
