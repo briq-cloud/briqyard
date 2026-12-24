@@ -255,7 +255,7 @@ impl Manager {
     }
 
     /// An ordinary stop, and one of a sealed sandbox seed: its clones read the sealed files, not
-    /// its process, so a request may end that and give its memory back (ADR 0191). Only that:
+    /// its process, so a request may end that and give its memory back (ADR 0192). Only that:
     /// no suspend, and nothing starts it again.
     pub(in crate::machine) fn stop_operation(
         &self,
