@@ -133,6 +133,8 @@ def cell(out, base, case, index, seed):
         ))["id"]
     record = base / f"{machine_id}.json"
     try:
+        # The cuts come faster than the unit's crash-loop bound of five starts in ten seconds.
+        run("systemctl", "reset-failed", "briqyardd")
         machine("wait", "--for", "running", machine_id)
         guest(machine_id, f"echo old > /dev/shm/mark; echo old > {disk}; sync")
         if not seed:
@@ -181,7 +183,8 @@ def cell(out, base, case, index, seed):
         # Before the cleanup, which may fail for the same reason and hide this one.
         lines = run("journalctl", "--unit", "briqyardd", "--output", "cat", "--since", "-3min").splitlines()
         said = [line[:400] for line in lines if '"ERROR"' in line or '"WARN"' in line]
-        emit(out, kind="daemon_said", phase=case, lines=said[-6:])
+        unit = run("systemctl", "show", "-P", "Result", "briqyardd").strip()
+        emit(out, kind="daemon_said", phase=case, unit=unit, lines=said[-6:])
         raise
     finally:
         try:
