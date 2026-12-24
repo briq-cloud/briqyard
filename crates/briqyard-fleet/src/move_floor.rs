@@ -356,6 +356,7 @@ async fn verify_epoch(
     );
     let mut evidence = EpochEvidence::default();
     let mut seen = HashMap::<&str, HashSet<Fact>>::new();
+    let mut bound_intents = HashSet::new();
     let mut losses = HashMap::<&str, HashSet<LossFact>>::new();
     let mut decided = HashSet::<(&str, Fact)>::new();
     let mut found_epoch = false;
@@ -450,6 +451,9 @@ async fn verify_epoch(
             "registry disagrees with the trusted stopped-move floor for {}",
             anchor.operation
         );
+        if anchor.fact == Fact::Intent && anchor.registration_digest.is_some() {
+            bound_intents.insert(entry.identity.operation.as_str());
+        }
         anyhow::ensure!(
             seen.entry(&entry.identity.operation)
                 .or_default()
@@ -509,6 +513,16 @@ async fn verify_epoch(
         let staged = registry
             .stopped_move_decisions
             .contains_key(&entry.identity.machine);
+        if bound_intents.contains(operation) {
+            anyhow::ensure!(
+                !recorded.is_some_and(|facts| {
+                    facts.contains(&Fact::Lost)
+                        || (!staged
+                            && (facts.contains(&Fact::Published) || facts.contains(&Fact::Aborted)))
+                }),
+                "participant-bound stopped-move intent has a legacy outcome for {operation}"
+            );
+        }
         if entry.phase != FleetPhase::Preparing || staged {
             anyhow::ensure!(
                 recorded.is_some_and(|s| s.contains(&Fact::Intent)),

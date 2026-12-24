@@ -247,6 +247,31 @@ async fn a_replaced_member_and_stage_cannot_change_an_anchored_intent() {
 }
 
 #[tokio::test]
+async fn a_bound_intent_cannot_settle_against_a_legacy_terminal_fact() {
+    for (abort, fact, owner) in [
+        (false, Fact::Published, "h_b"),
+        (true, Fact::Aborted, "h_a"),
+        (false, Fact::Lost, "h_b"),
+    ] {
+        let (_root, store) = fixture();
+        let mut r = staged(abort, true);
+        seed_intent(&store, &r).await;
+        r.stopped_move_decisions.clear();
+        r.hosts.get_mut(owner).unwrap().tls_fingerprint = pin("replacement");
+        if fact == Fact::Lost {
+            r.fenced_moves.get_mut("m_1").unwrap().phase = FleetPhase::Lost;
+        }
+        anchor(&store, &r, fact).await;
+        let checked = verify(Some(EPOCH), Some(&store), &r).await;
+        let started = verify_startup(Some(EPOCH), Some(&store), &mut r, |_| {
+            panic!("a mixed old and new decision must never be persisted")
+        })
+        .await;
+        assert!(checked.is_err() && started.is_err(), "{fact:?}");
+    }
+}
+
+#[tokio::test]
 async fn raw_registry_rejects_duplicate_stages_before_creating_a_decision() {
     let (root, store) = fixture();
     let original = staged(false, true);
@@ -368,6 +393,12 @@ async fn missing_decision_write_failure_leaves_both_terminal_routes_fenced() {
 
 #[tokio::test]
 async fn normal_decision_keeps_a_later_participant_loss_fenced_until_sealed() {
+    for staged_normal in [false, true] {
+        assert_participant_loss_fenced_until_sealed(staged_normal).await;
+    }
+}
+
+async fn assert_participant_loss_fenced_until_sealed(staged_normal: bool) {
     for (lost, lost_daemon, survivor, survivor_daemon, survivor_phase, derived) in [
         (
             "h_a",
@@ -387,11 +418,16 @@ async fn normal_decision_keeps_a_later_participant_loss_fenced_until_sealed() {
         ),
     ] {
         let (_root, store) = fixture();
-        let mut r = staged(false, true);
+        let mut r = staged(false, staged_normal);
         let identity = r.fenced_moves.iter().next().unwrap().identity.clone();
         let lost_pin = pin(lost_daemon);
         seed_intent(&store, &r).await;
-        let bytes = install_decision(&store, &r).await;
+        let bytes = if staged_normal {
+            Some(install_decision(&store, &r).await)
+        } else {
+            r.stopped_move_decisions.clear();
+            None
+        };
         let retirement = "1234567890abcdef1234567890abcdef";
         let mut loss: LossIntent = serde_json::from_value(json!({
             "claim": {
@@ -445,7 +481,7 @@ async fn normal_decision_keeps_a_later_participant_loss_fenced_until_sealed() {
         } else {
             assert_single_owner(&r, "h_b");
         }
-        assert_eq!(store.get_small_bytes(DECISION, BYTES).await.unwrap(), bytes);
+        assert_eq!(store.get_bytes_if_present(DECISION).await.unwrap(), bytes);
     }
 }
 
