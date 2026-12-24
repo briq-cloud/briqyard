@@ -483,7 +483,7 @@ def required(config):
                     needed = max(needed, 1)
     return needed
 
-def probe(binary, command, expected):
+def probe(binary, command, *expected):
     child = subprocess.Popen([binary, command], stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
@@ -501,7 +501,7 @@ def probe(binary, command, expected):
             output += chunk
             if len(output) >= 128:
                 raise ValueError("assignment capability output too long")
-        if output != expected or child.wait(timeout=max(.001, deadline - time.monotonic())) != 0:
+        if output not in expected or child.wait(timeout=max(.001, deadline - time.monotonic())) != 0:
             raise ValueError("candidate lacks destination assignment support")
     finally:
         if child.poll() is None:
@@ -519,6 +519,13 @@ try:
     probe(sys.argv[1], "assigned-run-lifecycle-capabilities", b"assigned-run-lifecycle-v1\n")
     probe(sys.argv[1], "assigned-update-capabilities", b"assigned-update-v3\n")
     probe(sys.argv[1], "scoped-execution-capabilities", b"scoped-execution-v2\n")
+    # ADR 0193: a journal with a live log outlives the runtime that wrote it, so nothing that
+    # cannot read one is installed, whatever is installed now. A writer says a second line.
+    # The authority opens its journal with the fleet binary put beside this daemon.
+    fleet = os.path.join(os.path.dirname(sys.argv[1]), "briqyard-fleet")
+    for binary in [sys.argv[1]] + ([fleet] if os.path.lexists(fleet) else []):
+        probe(binary, "execution-journal-capabilities", b"execution-journal-log-v1\n",
+              b"execution-journal-log-v1\nexecution-journal-log-writer-v1\n")
 except Exception:
     print("assignment compatibility inspection/probe refused replacement", file=sys.stderr)
     sys.exit(1)

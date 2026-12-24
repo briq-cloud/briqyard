@@ -201,6 +201,12 @@ pub(super) fn over_records(state: &State) -> bool {
         .any(|len| len > MAX_RECORDS)
 }
 
+/// Whether the next open, which retires every current fence, would pass the retired cap. A
+/// log writer refuses such a commit: older readers fold that state without counting it.
+pub(super) fn over_records_once_reopened(state: &State) -> bool {
+    state.retired.values().map(Vec::len).sum::<usize>() + state.fences.len() > MAX_RECORDS
+}
+
 /// The one serialisation of a commit's state; a test counts them.
 pub(super) fn serialise(state: &State) -> serde_json::Result<Vec<u8>> {
     #[cfg(test)]

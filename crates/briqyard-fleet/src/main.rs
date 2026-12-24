@@ -486,7 +486,11 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
 
 async fn run(args: Args) -> Result<()> {
     if matches!(args.cmd, Some(Cmd::ExecutionJournalCapabilities)) {
-        println!("{}", api::execution::admission::JOURNAL_LOG_CAPABILITY);
+        println!(
+            "{}\n{}",
+            api::execution::admission::JOURNAL_LOG_CAPABILITY,
+            api::execution::admission::JOURNAL_LOG_WRITER_CAPABILITY
+        );
         return Ok(());
     }
     if let Some(Cmd::Journal { command }) = &args.cmd {

@@ -33,6 +33,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new(epoch: &str) -> Self {
+        Self::with_units(epoch, 2, 1)
+    }
+    fn with_units(epoch: &str, requests: u64, exec_calls: u64) -> Self {
         let fixture: Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/execution-v1.json"))
                 .unwrap();
@@ -40,7 +43,10 @@ impl Fixture {
         let grant_token = fixture["grant_token"].as_str().unwrap().to_owned();
         let mut allocations = Vec::new();
         let mut refs = Vec::new();
-        for (id, bucket, units) in [("general", "requests", 2), ("calls", "exec_calls", 1)] {
+        for (id, bucket, units) in [
+            ("general", "requests", requests),
+            ("calls", "exec_calls", exec_calls),
+        ] {
             let mut a: Allocation = serde_json::from_value(fixture["allocation"].clone()).unwrap();
             a.id = id.into();
             a.bucket = bucket.into();
@@ -899,3 +905,4 @@ mod log_tools;
 
 #[path = "tests/log_kill.rs"]
 mod log_kill;
+mod log_lifecycle;
