@@ -442,6 +442,33 @@ impl Manager {
         Ok(InUse::new(self.entry(id)?))
     }
 
+    /// Ties a connection to `id` at `ip` to its network membership (ADR 0196): the receiver
+    /// changes when that is revoked, and the revocation waits until it is dropped, so it is
+    /// dropped with the connection and held across nothing else. `None` once the membership
+    /// is revoked, or the machine no longer runs at that address.
+    pub(crate) fn hold_address(
+        &self,
+        id: &str,
+        ip: Ipv4Addr,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let e = self.entry(id).ok()?;
+        // Asked first, so that a revocation under way is not held up by new subscribers.
+        if !*e.connections.borrow() {
+            return None;
+        }
+        // Subscribed before anything is read: a revocation from here on signals it.
+        let mut held = e.connections.subscribe();
+        if !*held.borrow_and_update() {
+            return None;
+        }
+        // One read of the record: its address and its state are of the same moment.
+        let record = e.snapshot();
+        let there = record.state == state::RUNNING
+            && record.ip.parse() == Ok(ip)
+            && self.assignment_publication_allowed(&record, e.identity_trusted.load(Relaxed));
+        there.then_some(held)
+    }
+
     /// Whether the machine runs: a connection waiting for its port gives up once it does not.
     pub fn is_running(&self, id: &str) -> bool {
         self.entry(id).is_ok_and(|e| {
