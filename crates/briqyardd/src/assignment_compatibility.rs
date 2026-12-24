@@ -277,7 +277,7 @@ pub async fn check_required_candidate(
     .await?;
     Ok(())
 }
-/// While this daemon writes the journal log (ADR 0191), its replacement must read one: a
+/// While this daemon writes the journal log (ADR 0192), its replacement must read one: a
 /// hand-over leaves the log to the next process. A later writer may answer more lines.
 async fn check_journal_log_candidate(
     log: LogMode,
@@ -765,7 +765,7 @@ mod tests {
         .await
         .is_err());
     }
-    /// ADR 0191: a daemon that writes the log hands over only to a runtime that reads it.
+    /// ADR 0192: a daemon that writes the log hands over only to a runtime that reads it.
     #[tokio::test]
     async fn a_log_writer_requires_its_candidate_to_read_the_log() {
         use std::os::unix::fs::PermissionsExt;

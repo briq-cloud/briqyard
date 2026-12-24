@@ -1,4 +1,4 @@
-//! A host's dispatch evidence through the journal log (ADR 0191, ADR 0049): a process killed
+//! A host's dispatch evidence through the journal log (ADR 0192, ADR 0049): a process killed
 //! or out of disk while it admits commands keeps every admission it acknowledged, and none of
 //! them can be admitted again.
 use super::log_cases::private_directory;

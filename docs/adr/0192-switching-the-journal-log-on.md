@@ -1,4 +1,4 @@
-# ADR 0191: A host switches the execution journal log on
+# ADR 0192: A host switches the execution journal log on
 
 Date: 2026-12-24 · Status: accepted · Amends: [ADR 0175](0175-append-only-execution-journals.md) (release N+1)
 

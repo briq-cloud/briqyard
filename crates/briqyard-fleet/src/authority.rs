@@ -248,7 +248,7 @@ pub(crate) fn journal_commit_path() {
 }
 
 /// `BRIQYARD_JOURNAL_LOG`, read once before the journal opens: `off` (the default) or `on`,
-/// a journal that appends to `journal.log` (ADR 0191). A guarded start never writes one.
+/// a journal that appends to `journal.log` (ADR 0192). A guarded start never writes one.
 fn journal_log_mode() {
     use api::execution::admission::LogMode;
     if let Err(value) = LogMode::from_env() {

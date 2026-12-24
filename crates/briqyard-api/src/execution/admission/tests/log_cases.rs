@@ -754,7 +754,7 @@ fn the_writers_frames_are_the_frozen_fixture() {
 }
 
 /// An open retires the current fences. One that would end over a cap is refused before either
-/// mode writes anything: the next open would refuse the file (ADR 0191).
+/// mode writes anything: the next open would refuse the file (ADR 0192).
 #[test]
 fn an_open_that_would_pass_the_record_cap_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -774,7 +774,7 @@ fn an_open_that_would_pass_the_record_cap_writes_nothing() {
 }
 
 /// A release that only reads the log folds it without counting records, so a writer never
-/// leaves a fence that its retirement would take past the cap (ADR 0191).
+/// leaves a fence that its retirement would take past the cap (ADR 0192).
 #[test]
 fn a_log_writer_leaves_room_to_retire_every_fence() {
     let dir = tempfile::tempdir().unwrap();
