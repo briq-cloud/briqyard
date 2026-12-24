@@ -790,8 +790,7 @@ docs/adr                 every technical decision; docs/research the numbers beh
 After building `cargo build -p briqyardd --example siblings-rules` on Linux, run
 `sudo python3 hack/network-siblings.py target/debug/examples/siblings-rules`. It uses disposable
 network namespaces and local endpoints; it needs iproute2, nftables and Python 3, changes no
-host nft table and removes its own namespaces/processes on every exit. CI's `check` job runs it.
-Hold `hack/vm-lock.sh`
+host nft table and removes its own namespaces/processes on every exit. Hold `hack/vm-lock.sh`
 when running it in the shared development VM. The microVM suite also sources
 `hack/e2e-siblings.sh` (14 checks, plus adoption when the daemon's unit is available). Run both
 before pushing a network change. The normal workspace, fleet and stress gates still apply.
