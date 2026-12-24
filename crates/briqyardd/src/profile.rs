@@ -26,7 +26,8 @@ pub(crate) fn suspend_cut(machine: &str, phase: &str) {
 #[cfg(not(all(target_os = "linux", feature = "suspend-qualification")))]
 pub(crate) fn suspend_cut(_machine: &str, _phase: &str) {}
 
-/// One create stage of one machine, emitted when dropped, however its step ended. Nothing
+/// One create stage of one machine, emitted when dropped, however its step ended, so its
+/// line says nothing about completion. Nothing
 /// when profiling is off, or when `name` holds no machine id: a record key, a dataset or a
 /// path is never logged.
 pub(crate) struct Span<'a>(Option<(&'static str, &'a str, Instant)>);
@@ -51,7 +52,7 @@ fn machine_in(name: &str) -> Option<&str> {
 impl Drop for Span<'_> {
     fn drop(&mut self) {
         if let Some((name, machine, start)) = self.0 {
-            stage("create", name, machine, 0, start, !std::thread::panicking());
+            stage("create", name, machine, 0, start, None);
         }
     }
 }
@@ -62,7 +63,7 @@ pub(crate) fn stage(
     machine: &str,
     pid: u32,
     start: Instant,
-    completed: bool,
+    completed: impl Into<Option<bool>>,
 ) {
     if !tracing::enabled!(target: "briqyardd::profile", tracing::Level::DEBUG) {
         return;
@@ -77,7 +78,7 @@ pub(crate) fn stage(
         pid,
         finished_us = epoch.elapsed().as_micros() as u64,
         elapsed_us = start.elapsed().as_micros() as u64,
-        completed,
+        completed = completed.into(),
         "lifecycle stage"
     );
 }

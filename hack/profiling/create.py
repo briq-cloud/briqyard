@@ -80,14 +80,18 @@ def table(ops):
 
 
 def destroy_namespace(d, namespace):
-    """Every machine listed in the run's own namespace, the seed last, then the namespace."""
-    try:
-        listed = d.call("GET", f"/v1/machines?namespace={namespace}")
-        for m in sorted(listed, key=lambda m: m["name"] == "seed"):
-            d.call("DELETE", f"/v1/machines/{m['id']}")
-        d.call("DELETE", f"/v1/namespaces/{namespace}")
-    except OSError as error:
-        print(f"left namespace {namespace}: {error}", file=sys.stderr)
+    """Every machine listed in the run's own namespace, the seed last, then the namespace.
+    One that will not go does not keep the others."""
+    def attempt(method, path):
+        try:
+            return d.call(method, path)
+        except OSError as error:
+            print(f"cleanup {method} {path}: {error}", file=sys.stderr)
+
+    listed = attempt("GET", f"/v1/machines?namespace={namespace}") or []
+    for m in sorted(listed, key=lambda m: m["name"] == "seed"):
+        attempt("DELETE", f"/v1/machines/{m['id']}")
+    attempt("DELETE", f"/v1/namespaces/{namespace}")
 
 
 def main():
@@ -107,7 +111,8 @@ def main():
     shape = {"image": a.image, "size": {"vcpus": a.vcpus, "memory_mb": a.memory}}
     if a.volume:
         shape["volume"] = {"size_gb": a.volume, "mount": "/work"}
-    namespace = "profile-" + uuid.uuid4().hex[:8]
+    # 128 random bits: what is in it is this run's, so all of it is destroyed.
+    namespace = "profile-" + uuid.uuid4().hex
 
     def wait(machine):
         d.call("POST", f"/v1/machines/{machine}/wait?for=running&timeout=180")
@@ -139,7 +144,8 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(n) as pool:
             for r in range(a.warmup + -(-a.count // n)):
                 since = time.time()
-                gate = threading.Barrier(n)
+                # A run cut while a round is being submitted leaves workers short of peers.
+                gate = threading.Barrier(n, timeout=30)
                 batch = [f.result() for f in [pool.submit(create, r * n + i, gate) for i in range(n)]]
                 time.sleep(0.2)
                 journal = subprocess.run(a.journal.split() + ["--since", f"@{since - 1:.0f}"],
