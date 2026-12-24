@@ -56,6 +56,14 @@ pub(super) async fn create_machine_on_host(
     Ok(unmarked(create(st, headers, body, Some(exact)).await?).await)
 }
 
+/// The caller says it sends this create again if the fleet refuses it for capacity without asking
+/// a host: such a refusal is not one its own caller got, and is not counted (ADR 0190).
+pub(super) fn will_retry(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-briqyard-will-retry")
+        .is_some_and(|v| v == "true")
+}
+
 /// Marks a `capacity` refusal of a create that asked no host for the machine: `dispatched: false`,
 /// this call made nothing (ADR 0190). Only the fleet says it: `unmarked` takes the field off a
 /// host's answer.
@@ -253,6 +261,7 @@ async fn create(
         cpu_millis: req.size.cpu_millis(),
         disk_mb: disk_need(req.volume.as_ref().map(|v| v.size_gb)),
         what: "machine",
+        will_retry: will_retry(&headers),
     };
     let admission_id = crate::sandbox_admissions::header_id(&headers)?;
     enum Placement {
@@ -798,6 +807,8 @@ pub(super) struct Ask<'a> {
     pub(super) disk_mb: u64,
     /// `machine`, `gateway`, `quota`: for the refusal's message.
     pub(super) what: &'a str,
+    /// The caller asks again after a refusal of the fleet's own: logged, not counted.
+    pub(super) will_retry: bool,
 }
 
 /// No host (of the region asked) with room for a new namespace's machine: 503 `capacity`, which a
@@ -862,8 +873,10 @@ pub(super) fn unschedulable(
     ask: &Ask,
     host: Option<&str>,
 ) {
-    st.refusals
-        .count(signals::counted_region(reg, region), resource);
+    if !ask.will_retry {
+        st.refusals
+            .count(signals::counted_region(reg, region), resource);
+    }
     // An ask of any region could have had a host of any region.
     let largest = reg
         .room(&st.policy)
@@ -882,6 +895,7 @@ pub(super) fn unschedulable(
         disk_mb = ask.disk_mb,
         largest_memory_mb = largest.memory_mb,
         largest_disk_mb = largest.disk_mb,
+        will_retry = ask.will_retry,
         "unschedulable"
     );
 }
@@ -898,7 +912,12 @@ pub(super) fn host_refused(st: &AppState, host: &str, ask: &Ask, answer: &[u8]) 
     let reg = st.reg.lock().unwrap();
     if let Some(resource) = reg.host_shortage(host, ask.memory_mb, ask.disk_mb, ask.cpu_millis) {
         let region = reg.hosts.get(host).map_or("", |h| h.region.as_str());
-        unschedulable(st, &reg, region, resource, ask, Some(host));
+        // The host was asked: `dispatched: false` is not said, so no retry is promised.
+        let ask = Ask {
+            will_retry: false,
+            ..*ask
+        };
+        unschedulable(st, &reg, region, resource, &ask, Some(host));
     }
 }
 

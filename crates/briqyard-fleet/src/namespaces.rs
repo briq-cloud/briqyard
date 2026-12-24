@@ -216,6 +216,7 @@ pub(super) async fn put_on_namespace(
         cpu_millis: need_cpu_millis,
         disk_mb: need_disk_mb,
         what,
+        will_retry: false,
     };
     let at = match &body {
         Outgoing::QuotaAt(version, _) => Some(*version),
