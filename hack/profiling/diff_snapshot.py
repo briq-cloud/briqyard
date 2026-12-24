@@ -321,6 +321,15 @@ def read_value(path, offset):
         return os.pread(mem.fileno(), 64, offset)
 
 
+def check_wake(fc, bus, state, memory):
+    with Firecracker(fc, bus) as vm:
+        start = time.monotonic()
+        vm.load(state, memory, track=False)
+        load = ms(start)
+        bad_bytes = vm.oracle("GET", "get 177")
+        return load, ms(start), bad_bytes
+
+
 def cell(out, root, bus, fc, kernel, oracle, mib, round_no, tracked, eviction_group=None):
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         tmp = Path(tmp)
@@ -344,7 +353,11 @@ def cell(out, root, bus, fc, kernel, oracle, mib, round_no, tracked, eviction_gr
             start = time.monotonic()
             vm.load(base_state, base, track=tracked)
             wake = ms(start)
-            if vm.oracle("GET", "get 73") != 0:
+            try:
+                bad_base_bytes = vm.oracle("GET", "get 73")
+            except RuntimeError as error:
+                raise RuntimeError(f"base wake: {error}") from error
+            if bad_base_bytes != 0:
                 raise RuntimeError("base restore changed the guest memory")
             start = time.monotonic()
             if vm.oracle("SET", "set 177") != gpa:
@@ -366,9 +379,14 @@ def cell(out, root, bus, fc, kernel, oracle, mib, round_no, tracked, eviction_gr
             resident = stats(vm.proc.pid)
             uncached = None
             if eviction_group is not None:
-                uncached = swap_cached(eviction_group) == 0
-                swapped = swapped and resident["VmSwap"] >= PAGE // 1024 and bool(
-                    pagemap(vm.proc.pid, address) & (1 << 62))
+                cache = swap_cached(eviction_group)
+                uncached = cache == 0
+                page_status = pagemap(vm.proc.pid, address)
+                swapped = (swapped and resident["VmSwap"] >= PAGE // 1024
+                           and page_status >> 62 == 1)
+                emit(out, kind="before_eviction_diff", tracked=tracked, swapped=swapped,
+                     swap_cache_bytes=cache, swap_error=swap_error, method=method,
+                     vmm_swap_kib=resident["VmSwap"])
             start = time.monotonic()
             vm.save(merged_state, merged, "Diff")
             diff = ms(start)
@@ -382,12 +400,22 @@ def cell(out, root, bus, fc, kernel, oracle, mib, round_no, tracked, eviction_gr
             raise RuntimeError("the byte comparison did not complete")
         if original != read_value(base, offset) or read_value(full, offset) != expected:
             raise RuntimeError("scratch write changed the base or the Full oracle is wrong")
-        with Firecracker(fc, bus) as vm:
-            start = time.monotonic()
-            vm.load(merged_state, merged, track=False)
-            load = ms(start)
-            bad_bytes = vm.oracle("GET", "get 177")
-            usable = ms(start)
+        if eviction_group is not None:
+            emit(out, kind="eviction_comparison", tracked=tracked, swapped=swapped,
+                 swap_cache_empty=uncached, method=method, byte_equal=comparison == 0,
+                 changed_marker_in_diff=marker_in_diff)
+            _, full_usable, full_bad_bytes = check_wake(fc, bus, full_state, full)
+            emit(out, kind="eviction_full_wake", tracked=tracked,
+                 usable_ms=full_usable, guest_mismatches=full_bad_bytes)
+            if full_bad_bytes != 0:
+                raise RuntimeError("eviction Full oracle did not preserve memory and disk")
+        try:
+            load, usable, bad_bytes = check_wake(fc, bus, merged_state, merged)
+        except (RuntimeError, OSError) as error:
+            if eviction_group is None:
+                raise RuntimeError(f"merged wake: {error}") from error
+            load = usable = bad_bytes = None
+            emit(out, kind="eviction_merged_wake_error", tracked=tracked, error=str(error)[:250])
         emit(out, kind="sample", mib=mib, round=round_no, tracked=tracked,
              eviction_test=eviction_group is not None, swap_cache_empty=uncached,
              swapped=swapped, swap_error=swap_error, method=method, clone_error=clone_error,
@@ -400,6 +428,8 @@ def cell(out, root, bus, fc, kernel, oracle, mib, round_no, tracked, eviction_gr
              changed_marker_in_diff=marker_in_diff, guest_mismatches=bad_bytes)
         if tracked and (comparison != 0 or bad_bytes != 0):
             raise RuntimeError("tracked Diff changed memory relative to Full")
+        if comparison == 0 and bad_bytes != 0:
+            raise RuntimeError("equivalent memory file did not produce a usable Diff wake")
         return swapped and uncached
 
 
@@ -410,6 +440,7 @@ def interrupted(sig, _frame):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rounds", type=int, choices=range(1, 9), required=True)
+    ap.add_argument("--eviction-only", action="store_true")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--oracle", type=Path, required=True)
     args = ap.parse_args()
@@ -432,21 +463,29 @@ def main():
         emit(out, kind="host", firecracker=run(fc, "--version").splitlines()[0], binary_sha256=digest,
              kernel=os.uname().release, available_cpus=os.cpu_count())
         try:
-            for mib in (2048, 4096, 8192):
-                for round_no in range(1, args.rounds + 1):
-                    for tracked in (round_no % 2 == 0, round_no % 2 != 0):
-                        emit(out, kind="cell", mib=mib, tracked=tracked, round=round_no)
-                        cell(out, root, Path(bus), fc, cfg["kernel"], args.oracle, mib, round_no,
-                             tracked)
+            if not args.eviction_only:
+                for mib in (2048, 4096, 8192):
+                    for round_no in range(1, args.rounds + 1):
+                        for tracked in (round_no % 2 == 0, round_no % 2 != 0):
+                            emit(out, kind="cell", mib=mib, tracked=tracked, round=round_no)
+                            cell(out, root, Path(bus), fc, cfg["kernel"], args.oracle, mib, round_no,
+                                 tracked)
             with swap_fixture() as available:
                 emit(out, kind="swap_available", available=available)
                 if available:
                     observed = True
-                    for tracked in (False, True):
+                    failed = False
+                    for tracked in (True, False):
                         emit(out, kind="cell", mib=2048, tracked=tracked, round=0, eviction_test=True)
-                        with memory_group() as group:
-                            observed &= cell(out, root, Path(bus), fc, cfg["kernel"], args.oracle,
-                                             2048, 0, tracked, eviction_group=group)
+                        try:
+                            with memory_group() as group:
+                                observed &= cell(out, root, Path(bus), fc, cfg["kernel"], args.oracle,
+                                                 2048, 0, tracked, eviction_group=group)
+                        except Exception as error:
+                            emit(out, kind="eviction_failure", tracked=tracked, error=str(error)[:390])
+                            failed = True
+                    if failed:
+                        raise RuntimeError("a dirty-page eviction cell failed")
                     if not observed:
                         raise RuntimeError("did not observe a swapped marker with empty swap cache in both modes")
                 else:

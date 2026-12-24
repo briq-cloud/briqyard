@@ -38,6 +38,10 @@ on:
         description: Run only the instrumented resuspend cells
         default: false
         type: boolean
+      snapshot_diff_eviction_only:
+        description: Run only the dirty-page eviction control for snapshot-diff
+        default: false
+        type: boolean
 permissions:
   contents: read
   actions: read
@@ -184,13 +188,16 @@ jobs:
         timeout-minutes: 42
         env:
           ROUNDS: ${{ inputs.rounds }}
+          EVICTION_ONLY: ${{ inputs.snapshot_diff_eviction_only }}
         run: |
           mkdir -p native-logs
           cc -static -std=c11 -O2 -Wall -Wextra -Werror \
             .native-harness/hack/profiling/diff-guest.c -o "$RUNNER_TEMP/diff-guest"
+          control=()
+          if [ "$EVICTION_ONLY" = true ]; then control+=(--eviction-only); fi
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" python3 \
             .native-harness/hack/profiling/diff_snapshot.py --rounds "$ROUNDS" \
-            --oracle "$RUNNER_TEMP/diff-guest" --out "$PWD/native-logs/diff-snapshot.jsonl"
+            --oracle "$RUNNER_TEMP/diff-guest" --out "$PWD/native-logs/diff-snapshot.jsonl" "${control[@]}"
       - name: Result
         if: always()
         run: |

@@ -84,6 +84,22 @@ and disk checks. This is one round and a raw Firecracker test, not a daemon stop
 | 4 GiB | 0.432 / 0.544 s | 21.70 / 22.62 s | 0.143 / 0.150 s |
 | 8 GiB | 0.787 / 0.942 s | 42.85 / 43.48 s | 0.157 / 0.156 s |
 
+[Five-round run 51477543236](https://github.com/briq-cloud/briqyard/actions/runs/51477543236)
+completed all 30 ordinary cells. Each used a real reflink, matched Full byte for
+byte, and woke with both markers intact. The separate eviction control later
+timed out at a guest read and did not emit a page-state or byte-comparison receipt.
+
+| RAM | Pause + reflink + durable Diff median, tracked / untracked | Same-pause Full median, tracked / untracked | Usable wake median, tracked / untracked |
+|---:|---:|---:|---:|
+| 2 GiB | 0.210 / 0.259 s | 10.81 / 10.83 s | 0.149 / 0.149 s |
+| 4 GiB | 0.380 / 0.448 s | 21.25 / 21.71 s | 0.167 / 0.158 s |
+| 8 GiB | 0.710 / 0.811 s | 43.47 / 43.37 s | 0.179 / 0.178 s |
+
+At 8 GiB the tracked pause-plus-capture range was 0.708–0.716 s; untracked was
+0.802–0.814 s. The reflink took about 0.68 s in both; the Diff call took a
+median 0.027 s tracked and 0.130 s untracked. This sparse fixture is not a
+measurement of tracking overhead during sustained guest work.
+
 The pinned Firecracker source uses the KVM and device dirty bitmaps with tracking
 enabled, and `mincore` residency otherwise. Residency is not a write set: clean
 cached pages can be included, and Linux `mincore` can omit a swapped page after its
