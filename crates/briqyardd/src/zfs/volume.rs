@@ -129,7 +129,8 @@ impl Zfs {
         let settle = self.settle(until);
         tokio::pin!(settle);
         loop {
-            match self.link(name, until).await {
+            let probe = until.min(Instant::now() + PROBE_WAIT);
+            match self.link(name, probe).await {
                 Link::Right(dev) => return Ok(Some(dev)),
                 Link::Wrong(..) => return settle.await.map(|()| None),
                 Link::Missing => {}
@@ -366,6 +367,48 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(f.zfs.device("m/x/root").await.unwrap(), made);
         assert!(t0.elapsed() < SETTLE_WAIT, "{:?}", t0.elapsed());
+    }
+
+    /// The link appears while `udevadm settle` still runs: the device is answered at once.
+    #[tokio::test]
+    async fn a_link_that_appears_beside_settle_ends_the_wait() {
+        let f = Fake::open("byard").await.unwrap();
+        let made = f.zfs.create("m/x/root", 1 << 20).await.unwrap();
+        let link = f.links().join("byard/m/x/root");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(f.dev().join("hang.udevadm"), "").unwrap();
+        f.calls();
+        let zfs = f.zfs.clone();
+        let wait = tokio::spawn(async move { zfs.device("m/x/root").await });
+        let mut calls = vec![];
+        while !calls.iter().any(|c| c == SETTLE) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            calls.extend(f.calls());
+        }
+        std::os::unix::fs::symlink(&made, &link).unwrap();
+        let t0 = Instant::now();
+        assert_eq!(wait.await.unwrap().unwrap(), made);
+        assert!(t0.elapsed() < SETTLE_WAIT / 2, "{:?}", t0.elapsed());
+    }
+
+    /// The link first names a device that never answers, then udev moves it: the look at the
+    /// stale device is cut short, and the wait has its time left.
+    #[tokio::test]
+    async fn a_stale_device_that_stalls_leaves_the_wait_its_time() {
+        let s = Scripts::new();
+        let (zvol_id, stale) = (s.zvol_id.clone(), s.dev.join("stale"));
+        let f = s.open("byard").await.unwrap();
+        let made = f.zfs.create("m/x/root", 1 << 20).await.unwrap();
+        std::fs::write(&stale, "").unwrap();
+        let link = f.links().join("byard/m/x/root");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&stale, &link).unwrap();
+        let script = std::fs::read_to_string(&zvol_id).unwrap();
+        let hang = format!("\n[ \"$1\" = \"{}\" ] && exec sleep 60\n", stale.display());
+        std::fs::write(&zvol_id, script.replacen('\n', &hang, 1)).unwrap();
+        let t0 = Instant::now();
+        assert_eq!(f.zfs.device("m/x/root").await.unwrap(), made);
+        assert!(t0.elapsed() < LINK_WAIT / 2, "{:?}", t0.elapsed());
     }
 
     /// A restore's swap (ADR 0046): udev dropped the events of both renames, so the link at the

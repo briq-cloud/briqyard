@@ -29,6 +29,9 @@ pub const STALL_AFTER: Duration = Duration::from_secs(60);
 const LINK_WAIT: Duration = Duration::from_secs(15);
 /// How often a new volume's link is looked for.
 const LINK_POLL: Duration = Duration::from_millis(2);
+/// How long one of those looks may take: a device that does not answer is left to the rest of
+/// the wait.
+const PROBE_WAIT: Duration = Duration::from_secs(1);
 /// The part of it `udevadm settle` may take.
 const SETTLE_WAIT: Duration = Duration::from_secs(5);
 

@@ -23,7 +23,8 @@ The waits for a device went from 83 to 22 ms per create one at a time, and from 
 ## Decisions
 
 **The link is looked at first, and then beside `udevadm settle`.** Once it names a device whose
-`zvol_id` is the volume, that device is taken and `settle` is left.
+`zvol_id` is the volume, that device is taken and `settle` is left. Each of these looks is cut
+at 1 s, so a stale device that does not answer leaves the recovery below its time.
 
 **What hands a device out does not change.** It is `zvol_id`'s answer (ADR 0046), and `settle` was
 never a check: a link could still name the old disk's device after it. A wrong link waits for
