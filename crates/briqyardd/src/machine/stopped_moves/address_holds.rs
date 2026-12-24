@@ -1,5 +1,7 @@
 use super::*;
-use briqyard_api::move_reader::{FleetPhase, Format, MoveIdentity};
+use briqyard_api::move_reader::{
+    ConfirmUnreservedAbort, FleetPhase, Format, MoveIdentity, UnreservedAbortReceipt,
+};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
@@ -14,6 +16,8 @@ pub(super) struct AddressHold {
     endpoints: Vec<EndpointHold>,
     #[serde(default)]
     never_reserved: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unreserved_abort_receipt: Option<UnreservedAbortReceipt>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -72,6 +76,15 @@ impl AddressHolds {
             });
             anyhow::ensure!(valid_owner, "address hold has no exact terminal move");
             let id = &hold.identity;
+            if let Some(receipt) = &hold.unreserved_abort_receipt {
+                anyhow::ensure!(
+                    receipt.valid()
+                        && moves.get(&id.machine) == Some(&receipt.host)
+                        && hold.subnet.is_none()
+                        && hold.endpoints.is_empty(),
+                    "unreserved abort receipt conflicts with stopped move"
+                );
+            }
             anyhow::ensure!(
                 hold.disposition != FleetPhase::Published
                     || (hold.subnet.is_some() && hold.never_reserved.is_empty()),
@@ -180,6 +193,12 @@ impl AddressHolds {
         Ok(())
     }
 
+    pub(super) fn has_unreserved_receipt(&self, machine: &str) -> bool {
+        self.records
+            .get(machine)
+            .is_some_and(|hold| hold.unreserved_abort_receipt.is_some())
+    }
+
     pub(super) fn tcp_ports(&self) -> impl Iterator<Item = u16> + '_ {
         self.tcp.iter().copied()
     }
@@ -190,5 +209,95 @@ impl AddressHolds {
 
     pub(super) fn subnet_indices(&self) -> impl Iterator<Item = u32> + '_ {
         self.subnets.iter().copied()
+    }
+}
+
+impl Manager {
+    pub async fn confirm_unreserved_abort(
+        &self,
+        claim: ConfirmUnreservedAbort,
+    ) -> Result<UnreservedAbortReceipt, MError> {
+        if claim.daemon != self.inner.host_id
+            || claim.fleet.phase != FleetPhase::Aborted
+            || !claim.fleet.identity.valid()
+        {
+            return Err(invalid("invalid stopped-move unreserved abort claim"));
+        }
+        if self.recovery_fault().is_some() || self.started().at == api::DaemonStart::default().at {
+            return Err(MError::MoveUnresolved);
+        }
+        let _transition = self.inner.namespace_lifecycle.write().await;
+        let store = &self.inner.store;
+        let mut moves = MoveReaders::load(store, &self.inner.host_id)?;
+        let id = &claim.fleet.identity;
+        let host = moves
+            .records
+            .get(&id.machine)
+            .filter(|r| r.phase == HostPhase::TargetAborted && r.identity == *id)
+            .ok_or(MError::MoveUnresolved)?;
+        let hold = moves
+            .address_holds
+            .records
+            .get_mut(&id.machine)
+            .filter(|h| h.subnet.is_none() && h.endpoints.is_empty())
+            .ok_or(MError::MoveUnresolved)?;
+        if let Some(receipt) = &hold.unreserved_abort_receipt {
+            if receipt.claim != claim {
+                return Err(MError::MoveUnresolved);
+            }
+            store.sync_dir(STOPPED_MOVE_ADDRESS_HOLDS)?;
+            return Ok(receipt.clone());
+        }
+        let reserved = self.namespace_of(&id.namespace).is_some()
+            || self.assignment_namespace_held(&id.namespace)
+            || self
+                .inner
+                .namespace_reserved
+                .lock()
+                .unwrap()
+                .contains_key(&id.namespace)
+            || self
+                .inner
+                .launch_holds
+                .lock()
+                .unwrap()
+                .values()
+                .any(|r| r.namespace == id.namespace);
+        if reserved
+            || store
+                .get::<NamespaceRec>(crate::store::NAMESPACES, &id.namespace)?
+                .is_some()
+            || store
+                .list::<Record>("machines")?
+                .iter()
+                .any(|r| r.id == id.machine || r.namespace == id.namespace)
+            || store
+                .list::<EndpointRec>("endpoints")?
+                .iter()
+                .any(|e| e.namespace == id.namespace || id.endpoints.contains(&e.id))
+            || self.inner.zfs.exists(&format!("m/{}", id.machine)).await?
+            || self
+                .inner
+                .zfs
+                .exists(&format!("moves/target/{}", id.operation))
+                .await?
+        {
+            return Err(MError::MoveUnresolved);
+        }
+        store.sync_dir(RECORDS)?;
+        store.sync_dir(crate::store::NAMESPACES)?;
+        store.sync_dir("machines")?;
+        store.sync_dir("endpoints")?;
+        let receipt = UnreservedAbortReceipt {
+            host: host.clone(),
+            claim,
+        };
+        hold.unreserved_abort_receipt = Some(receipt.clone());
+        store.put_durable(
+            STOPPED_MOVE_ADDRESS_HOLDS,
+            &receipt.host.identity.machine,
+            hold,
+        )?;
+        Ok(receipt)
     }
 }

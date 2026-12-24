@@ -97,6 +97,10 @@ impl MoveReaders {
         endpoints: &[EndpointRec],
     ) -> Result<()> {
         for r in records {
+            anyhow::ensure!(
+                !self.address_holds.has_unreserved_receipt(&r.id),
+                "unreserved target still has an ordinary machine record"
+            );
             if let Some(m) = self.records.get(&r.id).filter(|m| m.phase.hides_machine()) {
                 anyhow::ensure!(
                     r.namespace == m.identity.namespace
@@ -319,7 +323,9 @@ impl Manager {
 mod tests {
     use super::*;
     use crate::machine::tests::{harness, harness_config, record};
-    use briqyard_api::move_reader::{Format, MoveIdentity};
+    use briqyard_api::move_reader::{
+        ConfirmUnreservedAbort, FleetMove, FleetPhase, Format, MoveIdentity,
+    };
 
     fn custody(phase: HostPhase, record: &Record) -> HostMove {
         HostMove {
@@ -596,6 +602,87 @@ mod tests {
         assert!(zfs.exists(parent).await.unwrap());
         assert!(zfs.exists(&live).await.unwrap());
         assert_eq!(h.m.stopped_move_custody_report(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn only_an_exact_unreserved_abort_can_issue_a_durable_replayable_receipt() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let h = harness("10.64.0.0/22", 4096).await;
+        h.m.load_backing_at_start().await.unwrap();
+        h.m.recover_and_sweep_at_start().await.unwrap();
+        h.m.inner.started.lock().unwrap().at = Utc::now();
+        let mut journal = custody(HostPhase::TargetAborted, &record());
+        journal.identity.namespace = "unreserved_target".into();
+        let s = &h.m.inner.store;
+        let key = &journal.identity.machine;
+        persist(s, &journal);
+        let mut hold = serde_json::json!({
+            "format": "v1",
+            "identity": journal.identity,
+            "daemon": journal.daemon,
+            "disposition": "aborted",
+            "subnet": null,
+            "endpoints": [],
+            "never_reserved": journal.identity.endpoints,
+        });
+        let claim = ConfirmUnreservedAbort {
+            daemon: journal.daemon.clone(),
+            fleet: FleetMove {
+                format: Format::V1,
+                identity: journal.identity.clone(),
+                phase: FleetPhase::Aborted,
+            },
+        };
+        assert!(h.m.confirm_unreserved_abort(claim.clone()).await.is_err());
+        hold["subnet"] = serde_json::json!({
+            "index": 0,
+            "cidr": h.m.inner.range.subnet(0).unwrap().cidr(),
+            "created_at": Utc::now(),
+        });
+        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &hold)
+            .unwrap();
+        assert!(h.m.confirm_unreserved_abort(claim.clone()).await.is_err());
+        hold["subnet"] = serde_json::Value::Null;
+        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &hold)
+            .unwrap();
+
+        let private_root = "moves/target/mv_1/root";
+        h.pool.zfs.create(private_root, 1 << 20).await.unwrap();
+        assert!(h.m.confirm_unreserved_abort(claim.clone()).await.is_err());
+        assert!(h.pool.zfs.exists(private_root).await.unwrap());
+        h.pool.zfs.destroy("moves/target/mv_1").await.unwrap();
+
+        let mut stale = claim.clone();
+        stale.fleet.identity.stopped_version += 1;
+        assert!(h.m.confirm_unreserved_abort(stale.clone()).await.is_err());
+        s.fail_sync_after.store(4, Relaxed);
+        s.fail_next_sync.store(true, Relaxed);
+        assert!(h.m.confirm_unreserved_abort(claim.clone()).await.is_err());
+        assert!(MoveReaders::load(s, &h.m.inner.host_id)
+            .unwrap()
+            .address_holds
+            .has_unreserved_receipt(key));
+
+        h.m.load_records(true).unwrap();
+        h.pool.calls();
+        let receipt = h.m.confirm_unreserved_abort(claim.clone()).await.unwrap();
+        assert!(receipt.valid());
+        assert_eq!(receipt.host, journal);
+        assert_eq!(receipt.claim, claim);
+        assert!(h.m.confirm_unreserved_abort(stale).await.is_err());
+        assert!(h.pool.calls().is_empty());
+        assert!(matches!(
+            h.m.check_move_namespace(&journal.identity.namespace),
+            Err(MError::MoveUnresolved)
+        ));
+        assert_eq!(h.m.stopped_move_custody_report(), Some(true));
+
+        let mut bad: serde_json::Value = s.get(STOPPED_MOVE_ADDRESS_HOLDS, key).unwrap().unwrap();
+        bad["unreserved_abort_receipt"]["host"]["phase"] = serde_json::json!("target_abandoned");
+        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &bad)
+            .unwrap();
+        assert!(MoveReaders::load(s, &h.m.inner.host_id).is_err());
     }
 
     #[tokio::test]

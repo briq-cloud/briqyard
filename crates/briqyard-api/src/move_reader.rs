@@ -5,6 +5,8 @@ use std::num::NonZeroU64;
 pub const CAPABILITY: &str = "fenced-move-reader-v1";
 pub const ROLLBACK_CAPABILITY: &str = "stopped-move-rollback-v1";
 pub const SETTLE_PEER_LOSS_PATH: &str = "/internal/stopped-moves/v1/settle-peer-loss";
+pub const CONFIRM_UNRESERVED_ABORT_PATH: &str =
+    "/internal/stopped-moves/v1/confirm-unreserved-abort";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -270,6 +272,31 @@ pub struct FleetMove {
     pub format: Format,
     pub identity: MoveIdentity,
     pub phase: FleetPhase,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmUnreservedAbort {
+    pub fleet: FleetMove,
+    pub daemon: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnreservedAbortReceipt {
+    pub claim: ConfirmUnreservedAbort,
+    pub host: HostMove,
+}
+
+impl UnreservedAbortReceipt {
+    pub fn valid(&self) -> bool {
+        self.claim.fleet.phase == FleetPhase::Aborted
+            && self.claim.fleet.identity == self.host.identity
+            && self.claim.daemon == self.host.daemon
+            && crate::valid_id(&self.host.daemon)
+            && self.host.identity.valid()
+            && self.host.phase == HostPhase::TargetAborted
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

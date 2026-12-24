@@ -105,6 +105,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             api::move_reader::SETTLE_PEER_LOSS_PATH,
             post(settle_move_peer_loss),
         )
+        .route(
+            api::move_reader::CONFIRM_UNRESERVED_ABORT_PATH,
+            post(confirm_unreserved_abort),
+        )
         .route("/v1/openapi.yaml", get(openapi))
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
@@ -213,6 +217,19 @@ async fn settle_move_peer_loss(
         .into());
     }
     Ok(Json(st.mgr.settle_move_peer_loss(claim).await?))
+}
+
+async fn confirm_unreserved_abort(
+    State(st): S,
+    Json(claim): Json<api::move_reader::ConfirmUnreservedAbort>,
+) -> Result<Json<api::move_reader::UnreservedAbortReceipt>, AppError> {
+    if st.token.is_empty() {
+        return Err(MError::Unsupported(
+            "stopped-move settlement requires daemon authentication".into(),
+        )
+        .into());
+    }
+    Ok(Json(st.mgr.confirm_unreserved_abort(claim).await?))
 }
 
 /// The routes of a namespace, under `prefix`.
