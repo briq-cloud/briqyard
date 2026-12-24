@@ -116,58 +116,105 @@ reflink matched Full and woke with both markers in 0.116 s. Without tracking
 the merged file omitted the marker and the guest did not wake successfully.
 Both independent Full controls woke with both markers.
 
-## Daemon timing
-
-[Run 51485810195](https://github.com/briq-cloud/briqyard/actions/runs/51485810195):
-ordinary suspend through the daemon on the disposable KVM fixture, with the
-setting on and no balloon. All 15 restored cells had a successful Diff stage
-and checked both RAM and disk markers across both wakes. The 15 cold stops
-stayed Full. These five-round medians precede the interrupted-suspend recovery change.
-
-| RAM | Cold Full stop | Restored tracked stop | Wake from the merged pair |
-|---:|---:|---:|---:|
-| 2 GiB | 0.833 s | 0.306 s | 0.199 s |
-| 4 GiB | 1.351 s | 0.462 s | 0.180 s |
-| 8 GiB | 2.503 s | 0.766 s | 0.186 s |
-
-At 8 GiB the repeat stop ranged from 0.755 to 0.793 s. The median durable
-Diff publication stage took 0.401 s and exit through notification took
-0.343 s. The earlier Full baseline on this runner class was 34.02 s;
-these were separate runs, not paired measurements.
-
 ## Prototype
 
-Use tracked Diff only for ordinary suspend after a regular, jailed File restore
-on Firecracker 1.19.0, with a known legacy no-balloon identity and a no-device
-readback. Cold boots, adopted processes, named restores, nested guests, and
-balloon-enabled guests do not get an epoch. The daemon pins the read-only
-restore inode, never writes or changes ownership on it, and gives Firecracker
-a reflink into a fresh scratch inode. An intervening snapshot consumes the epoch
-before even trying to pause. Named snapshots and assignment checkpoints stay Full.
+`resuspend_diff` is off by default. When it is on, an ordinary suspend takes a tracked Diff into
+a reflink of the file the guest was restored from.
 
-If cloning, writing, or publishing fails, remove any partial pair before taking
-a fresh durable Full. Never let Full open a partial, same-length clone. Check the
-merged inode and its length before publishing. Durable Diff writes into the clone.
-Sync the files and directory renames before committing the suspended record.
-The final artifacts are still `snap.state` and `snap.mem`, not a sparse Diff
-to be applied at wake.
+| Restored from | Diff |
+|---|---|
+| its own suspend pair | yes |
+| a seed or a memory fork (an active clone) | yes: the shared memory is opened read-only, only the clone's reflink is written |
+| cold boot, nested, balloon-enabled, gateway, template builder, warm or assigned slot | no: Full as before |
 
-Record a transient intent before pausing. Before commit the original VMM owns
-guest state, even if both files exist. Sync the record directory before killing
-the VMM; on uncertain sync keep both the original process and the pair. Restart
-resumes the exact original process before commit, or settles that process
-and keeps the pair after commit. The intent is absent from the settled record.
-Host or VMM loss before a durable pair exists cannot preserve volatile RAM.
+- Only jailed File restores on Firecracker 1.19.0 with a known no-balloon identity and a
+  no-device readback. Adopted processes and named snapshots stay Full.
+- The daemon pins the read-only restore inode and never writes it or changes its ownership.
+  An intervening snapshot consumes the epoch before even trying to pause.
+- If cloning, writing or publishing fails, remove the partial pair, then take a fresh durable
+  Full. A Full never opens a partial file of the same length.
+- Check the merged inode and length before publishing. Sync files and renames before committing
+  the suspended record. The artifacts are still `snap.state` and `snap.mem`: no new format.
+- The record holds a transient `resuspend_intent` from before the pause. Before commit the
+  original VMM owns guest state, even if both files exist. On restart the daemon resumes that
+  process before commit, or settles it and keeps the pair after commit. A guest that cannot
+  resume ends that one machine; it does not close spawning.
 
-## Safety and compatibility gates
+## Daemon results
 
-Do not enable the setting on shared hosts. Verify daemon-loss recovery at
-each changed phase and physical disk state against the unchanged path. A
-failed save before record rename must preserve the running guest. A failed
-directory sync after rename must not resume or kill it until a sync succeeds.
-Verify actual device writes and measure tracking overhead during useful guest work.
+Disposable KVM runner, setting on, no balloon.
+[Run 51490067417](https://github.com/briq-cloud/briqyard/actions/runs/51490067417), medians of five.
 
-For rollback, settle all suspend intents and remove the experimental config field
-before starting the published 0.2.33 daemon. Verify that it wakes a pair produced by the prototype with the
-same checked Firecracker binary. A changed Firecracker digest is already a
-cold-boot fence. The raw Firecracker test is not a daemon rollback test.
+| Guest RAM | Stop after a cold boot | Stop after a wake | Wake from the merged file | Stop after a wake, published 0.2.33 |
+|---:|---:|---:|---:|---:|
+| 2 GiB | 0.88 s | 0.31 s | 0.32 s | 8.68 s |
+| 4 GiB | 1.67 s | 0.48 s | 0.31 s | 17.06 s |
+| 8 GiB | 3.14 s | 0.82 s | 0.33 s | 34.02 s |
+
+The last column is the earlier run above, not a paired measurement.
+
+Seed clones, setting off and on,
+[run 51495140803](https://github.com/briq-cloud/briqyard/actions/runs/51495140803), medians of three.
+
+| Guest RAM | Stop | Off | On |
+|---:|---|---:|---:|
+| 2 GiB | first | 7.73 s | 0.22 s |
+| 2 GiB | later | 7.89 s | 0.22 s |
+| 2 GiB | first, after another clone stopped twice | 0.86 s | 0.25 s |
+| 4 GiB | first | 15.57 s | 0.30 s |
+| 4 GiB | later | 15.86 s | 0.31 s |
+
+The third row suggests that the baseline is much lower when the host already caches the seed's
+memory, here from the other clone's stops. All 12 cells left the seed's memory and state files with the same digest and inode, and
+a later clone saw none of an earlier clone's writes. 8 GiB clones are not measured: the builder
+and one clone do not fit the runner.
+
+## Cost of tracking
+
+[Run 51490076272](https://github.com/briq-cloud/briqyard/actions/runs/51490076272), three rounds,
+repeated by [run 51494891735](https://github.com/briq-cloud/briqyard/actions/runs/51494891735).
+The guest rewrites a quarter of its RAM.
+
+| Median, off / on | 2 GiB | 4 GiB | 8 GiB |
+|---|---:|---:|---:|
+| Cold boot | 0.90 / 0.91 s | 1.13 / 1.15 s | 1.27 / 1.27 s |
+| Wake | 0.29 / 0.27 s | 0.24 / 0.27 s | 0.26 / 0.27 s |
+| First write pass | 4.88 / 5.07 s | 9.66 / 9.79 s | 20.01 / 19.38 s |
+| Later write passes | 0.15 / 0.16 s | 0.29 / 0.29 s | 0.57 / 0.58 s |
+| Stop after that work | 8.86 / 2.93 s | 19.84 / 5.62 s | 37.98 / 7.52 s |
+
+A 2 GiB seed clone took 0.43 / 0.41 s. No cost of tracking shows above the run-to-run spread.
+Stop time follows the memory changed since the wake: the gain shrinks as the guest rewrites more.
+Data read from disk into guest memory by the block device was intact after the next wake.
+
+## Rollback
+
+The published 0.2.33 daemon woke the merged file of an image machine and of a seed clone, RAM
+and disk intact, without a cold boot (run 51490067417). Settle every suspend intent and remove
+the config field first. A changed Firecracker digest is already a cold-boot fence.
+
+## Interruption
+
+The daemon is killed at each phase, for an image machine and for a seed clone's first suspend,
+and the save of the suspended record is made to fail once.
+[Run 51499710542](https://github.com/briq-cloud/briqyard/actions/runs/51499710542) passed all 23
+cases on both.
+
+| Cut | Cases | Result |
+|---|---:|---|
+| before commit, and the failed save | 12 | same VMM resumed, RAM and disk intact |
+| after commit | 4 | new pair kept; wake restored RAM and disk |
+| VMM killed or hung too, before commit | 4 | guest ended without a suspend; disk intact, RAM lost |
+| VMM killed or hung too, after commit | 3 | new pair kept |
+
+The first run of the VMM-lost cases showed something separate. A daemon that starts while a killed
+VMM is still exiting can find its cgroup unsettled and refuse all new machines until its next
+start (run 51497104799). This ADR does not change that recovery check. The harness records it
+and starts the daemon once more; the passing run did not hit it.
+
+## Before enabling
+
+- Keep it off on shared hosts until the points below are settled.
+- Not measured: a balloon (excluded), clones above 4 GiB, guests above 8 GiB, a full host under
+  memory pressure.
+- Host or VMM loss before a durable pair exists cannot preserve volatile RAM.
