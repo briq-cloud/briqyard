@@ -560,7 +560,11 @@ Every test and suite ends what it starts, however it ends (ADR 0049):
   The authenticated upgrade adds two checks: it refuses a subnet before its TCP receipts and
   a TCP receipt while one port is busy, then settles both. After restart, exact replay leaves
   the reissued subnet and both listening ports alone. `Stopped move private receipts` confirms
-  these checks and cleanup. Neither fixture exercises relocation or a two-host survivor settlement.
+  these checks and cleanup. A third upgrade-only check puts an ordinary TCP endpoint into
+  source custody before restart. The exact socket stays with PID 1 without serving traffic,
+  while a distinct unused socket leaves the store. `Stopped move held listener` confirms
+  that check and cleanup. These checks do not exercise held-listener withdrawal, relocation,
+  or a two-host survivor settlement.
 - `hack/native-mixed-authority.py`: after upgrade continuity checks and workload cleanup, the runner exercises the selected
   candidate standalone authority against the published source daemon, using the
   existing scoped driver. The safe receipt verifies running executable digests,

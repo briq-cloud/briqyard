@@ -34,12 +34,14 @@ SOURCE_RECORD=; PARKED_RECORD=; DAEMON_TOUCHED=; MATCH_PARENT=; MISMATCH_PARENT=
 JOURNAL_IDS=; HOLD_IDS=; FLEET_TOUCHED=; OWNED_ROOTS=; PRIVATE_SUBNET=
 PRIVATE_MACHINE="m_${T}-private"
 PRIVATE_FIXTURE="$HARNESS/native-private-move-receipts.py"
+FD_FIXTURE="$HARNESS/native-stopped-move-fds.py"
 
 curl() { command curl --max-time 5 "${headers[@]}" "$@"; }
 machine_id() { jq -er '.id | select(type == "string" and test("^m_[a-z0-9_-]{1,62}$"))'; }
 api_code() {
   curl -sS -o "$WORK/response.json" -w '%{http_code}' "$1" || return 1
 }
+direct_briqyard() { BRIQYARD_URL=http://127.0.0.1:7420 briqyard "$@"; }
 move_unresolved() {
   local code
   code=$(api_code "$1") || return 1
@@ -263,13 +265,13 @@ PY
 )
 
 write_record() {
-  local machine=$1 operation=$2 namespace=$3 version=$4 source=$5 target=$6 phase=$7 guid=${8:-}
+  local machine=$1 operation=$2 namespace=$3 version=$4 source=$5 target=$6 phase=$7 guid=${8:-} endpoint=${9:-}
   local record="$WORK/$machine.json"
-  python3 - "$record" "$machine" "$operation" "$namespace" "$version" "$source" "$target" "$phase" "$HOST_ID" "$guid" <<'PY'
+  python3 - "$record" "$machine" "$operation" "$namespace" "$version" "$source" "$target" "$phase" "$HOST_ID" "$guid" "$endpoint" <<'PY'
 import json
 import sys
 
-path, machine, operation, namespace, version, source, target, phase, daemon, guid = sys.argv[1:]
+path, machine, operation, namespace, version, source, target, phase, daemon, guid, endpoint = sys.argv[1:]
 record = {
     "format": "v1",
     "identity": {
@@ -279,7 +281,7 @@ record = {
         "stopped_version": int(version),
         "source": source,
         "target": target,
-        "endpoints": [],
+        "endpoints": [endpoint] if endpoint else [],
     },
     "daemon": daemon,
     "phase": phase,
@@ -295,6 +297,51 @@ PY
   JOURNAL_IDS="$JOURNAL_IDS $machine"
   sudo install -m 0600 "$record" "$STORE/stopped-moves/$machine.json"
   sudo sync "$STORE/stopped-moves/$machine.json"
+}
+
+fd_fixture() {
+  sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+    BRIQYARD_NATIVE_STOPPED_MOVE_READER="$BRIQYARD_NATIVE_STOPPED_MOVE_READER" \
+    python3 "$FD_FIXTURE" "$@"
+}
+
+prepare_held_listener_restart() {
+  local held stale stale_id version stale_path
+  held=$(direct_briqyard endpoint add "$ORDINARY" 8080)
+  stale=$(direct_briqyard endpoint add "$ORDINARY" 8081)
+  HELD_ID=$(jq -er '.id | select(type == "string" and test("^ep_[a-z0-9_-]{1,61}$"))' <<<"$held")
+  stale_id=$(jq -er '.id | select(type == "string" and test("^ep_[a-z0-9_-]{1,61}$"))' <<<"$stale")
+  HELD_PORT=$(jq -er '.host_port | numbers' <<<"$held")
+  STALE_PORT=$(jq -er '.host_port | numbers' <<<"$stale")
+  [ "$HELD_ID" != "$stale_id" ]
+  OLD_PID=$(sudo systemctl show -p MainPID --value briqyardd)
+  [[ "$OLD_PID" =~ ^[1-9][0-9]*$ ]]
+  fd_fixture before "$HELD_PORT" "$STALE_PORT" > "$WORK/fd-inodes"
+  read -r HELD_INODE STALE_INODE < "$WORK/fd-inodes"
+  [ "$(command curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$HELD_PORT/")" = stopped-move-reader ]
+  direct_briqyard machine stop "$ORDINARY" >/dev/null
+  BRIQYARD_URL=http://127.0.0.1:7420 wait_stopped "$ORDINARY"
+  version=$(direct_briqyard machine get "$ORDINARY" | jq -er '.version | numbers')
+  stale_path="$STORE/endpoints/$stale_id.json"
+  sudo test -f "$stale_path"
+  sudo test ! -L "$stale_path"
+  sudo jq -e --arg id "$stale_id" --arg machine "$ORDINARY" --argjson port "$STALE_PORT" \
+    '.id == $id and .machine_id == $machine and .host_port == $port' "$stale_path" >/dev/null
+  write_record "$ORDINARY" "${T}-fd-held" "$O_NS" "$version" local reader_remote source_fenced "" "$HELD_ID"
+  sudo rm "$stale_path"
+  sudo sync "$STORE/endpoints" "$STORE/stopped-moves"
+  sudo systemctl restart briqyardd
+  wait_daemon
+}
+
+held_listener_survived() {
+  local pid
+  pid=$(sudo systemctl show -p MainPID --value briqyardd) || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" != "$OLD_PID" ] \
+    && move_unresolved "http://127.0.0.1:7420/v1/endpoints/$HELD_ID" \
+    && start_is_fenced "http://127.0.0.1:7420/v1/machines/$ORDINARY/start" \
+    && fd_fixture after "$HELD_PORT" "$STALE_PORT" "$HELD_INODE" "$STALE_INODE" \
+    && sudo jq -e '.state == "stopped" and .pid == 0' "$MACHINE_DIR/$ORDINARY.json" >/dev/null
 }
 
 sudo test -f "$MACHINE_DIR/$PARKED.json"
@@ -342,10 +389,16 @@ if [ -n "$PRIVATE_SUBNET" ]; then
   sudo systemctl stop briqyardd
   sudo systemctl start briqyardd
   wait_daemon
-  ORDINARY=$(BRIQYARD_URL=http://127.0.0.1:7420 briqyard machine run --image alpine:3.20 \
-    --name "$T-ordinary" --namespace "$O_NS" --memory 128 -- sleep 3600 | machine_id)
+  ORDINARY=$(direct_briqyard machine run --image python:3.12-alpine --name "$T-ordinary" \
+    --namespace "$O_NS" --memory 128 --readiness tcp:8080 \
+    -- sh -c 'mkdir -p /www; echo stopped-move-reader >/www/index.html; exec python3 -m http.server 8080 -d /www' | machine_id)
   check "receipt replay after restart preserves reused ports and the ordinary namespace" \
     'private_receipts_replay'
+  if [ "$fail" -ne 0 ]; then suite_summary; exit; fi
+  phase=held-listener
+  prepare_held_listener_restart
+  check "restart keeps the exact held PID 1 listener non-serving and drops the stale listener" \
+    'held_listener_survived'
 fi
 
 phase=restore-control
@@ -370,6 +423,8 @@ check "root and data files survive the stopped-reader fence" \
   '[ "$(briqyard machine exec "$M" -- cat /root/mark)" = root-mark ] && [ "$(briqyard machine exec "$M" -- cat /data/mark)" = data-mark ]'
 if [ -z "$ORDINARY" ]; then
   ORDINARY=$(briqyard machine run --image alpine:3.20 --name "$T-ordinary" --namespace "$O_NS" --memory 128 -- sleep 3600 | machine_id)
+else
+  briqyard machine start "$ORDINARY" >/dev/null
 fi
 check "ordinary workload still boots and answers" \
   '[ "$(briqyard machine exec "$ORDINARY" -- hostname)" = "$T-ordinary" ]'
