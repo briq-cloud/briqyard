@@ -128,9 +128,9 @@ jobs:
         run: |
           test -s "$NATIVE_FIRECRACKER_BUNDLE"
           if [ "$RESUSPEND" = true ]; then
-            sudo install -d /etc/systemd/system/briqyardd.service.d
-            printf '[Service]\nEnvironment=BRIQYARD_LOG=info,briqyardd::profile=debug\n' |
-              sudo tee /etc/systemd/system/briqyardd.service.d/resuspend.conf >/dev/null
+            sudo install -d -m 0700 /etc/briqyard
+            printf 'BRIQYARD_LOG=info,briqyardd::profile=debug\n' |
+              sudo bash -c 'umask 077; set -o noclobber; tee >/etc/briqyard/briqyardd.env'
           fi
           bash .native-harness/hack/native-ci.sh "$GITHUB_WORKSPACE"
           # What the host runs: the configured binary, by its digest.
@@ -168,7 +168,7 @@ jobs:
           ROUNDS: ${{ inputs.rounds }}
         run: |
           mkdir -p native-logs
-          sudo apt-get install -y strace
+          sudo apt-get install -y bpftrace strace
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" python3 \
             .native-harness/hack/profiling/resuspend.py --rounds "$ROUNDS" \
             --revision "$(git rev-parse HEAD)" --out "$PWD/native-logs/resuspend.jsonl"

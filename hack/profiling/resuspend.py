@@ -2,6 +2,7 @@
 """Measure durable suspend on a disposable GitHub-hosted briqyard installation."""
 
 import argparse
+import contextlib
 import hashlib
 import json
 import mmap
@@ -22,9 +23,10 @@ from suspend import summarize
 
 IMAGE = "alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
 CONFIG = Path("/etc/briqyard/config.yaml")
-PROFILE = Path("/etc/systemd/system/briqyardd.service.d/resuspend.conf")
+PROFILE = Path("/etc/briqyard/briqyardd.env")
 MODES = ["baseline", "read_before_stop", "populate_before_stop", "read_after_wake"]
 MIB = 1024**2
+ZFS_READ_PROBES = ("zpl_read_folio", "zpl_readpage")
 
 
 def run(*argv, timeout=180):
@@ -109,6 +111,48 @@ def syscall_times(trace):
     return totals
 
 
+@contextlib.contextmanager
+def zfs_reads(pid, tmp, times):
+    probe = subprocess.run(("bpftrace", "-l", "kprobe:zpl_read*"), check=True, text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15).stdout.splitlines()
+    name = next((name for name in ZFS_READ_PROBES if f"kprobe:{name}" in probe), None)
+    if name is None:
+        raise RuntimeError("ZFS did not expose a mapped-read probe")
+    program = f'''
+        BEGIN {{ printf("ready\\n"); }}
+        kprobe:{name} /pid == {pid}/ {{ @started[tid] = nsecs; }}
+        kretprobe:{name} /@started[tid]/ {{
+            @ns = sum(nsecs - @started[tid]); @count = count(); delete(@started[tid]);
+        }}
+        END {{ clear(@started); }}
+    '''
+    path = Path(tmp) / "mapped-reads"
+    with path.open("w") as raw:
+        proc = subprocess.Popen(("bpftrace", "-q", "-B", "line", "-e", program),
+                                stdout=raw, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(300):
+                if path.read_text().startswith("ready\n"):
+                    break
+                if proc.poll() is not None:
+                    raise RuntimeError("could not attach mapped-read probe")
+                time.sleep(0.02)
+            else:
+                raise RuntimeError("mapped-read probe did not attach")
+            yield
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+    values = dict(re.findall(r"^@(ns|count): (\d+)$", path.read_text(), re.M))
+    times.update(zfs_mapped_read_us=int(values.get("ns", "0")) // 1000,
+                 zfs_mapped_read_calls=int(values.get("count", "0")))
+
+
 def sample_stop(out, revision, machine_id, data_dir, jail, mib, round_no, mode, wake_ms):
     pid = json.loads((data_dir / "state/machines" / f"{machine_id}.json").read_text())["pid"]
     first = memory_stats(pid)
@@ -137,21 +181,25 @@ def sample_stop(out, revision, machine_id, data_dir, jail, mib, round_no, mode, 
                 tracer.terminate()
                 tracer.wait(timeout=5)
                 raise
-        since = int(time.time())
-        sampler.start()
-        start = time.monotonic()
         try:
-            stop(machine_id)
-            stop_ms = ms(start)
+            probe = zfs_reads(pid, tmp, syscalls) if tracer is not None else contextlib.nullcontext()
+            with probe:
+                since = int(time.time())
+                sampler.start()
+                start = time.monotonic()
+                try:
+                    stop(machine_id)
+                    stop_ms = ms(start)
+                finally:
+                    done.set()
+                    sampler.join(timeout=5)
         finally:
-            done.set()
-            sampler.join(timeout=5)
             if tracer is not None:
                 if tracer.poll() is None:
                     tracer.send_signal(signal.SIGINT)
                 tracer.wait(timeout=5)
         if tracer is not None:
-            syscalls = syscall_times(trace)
+            syscalls.update(syscall_times(trace))
 
     logs = run("journalctl", "--unit", "briqyardd", "--since", f"@{since}", "--output", "cat")
     profile = summarize(logs.splitlines(), machine_id, pid, revision)
@@ -263,6 +311,8 @@ def main():
     ap.add_argument("--rounds", type=int, required=True, choices=range(1, 9))
     ap.add_argument("--revision", required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--sizes", type=int, choices=(2048, 4096, 8192, 16384), nargs="+",
+                    default=(2048, 4096, 8192))
     args = ap.parse_args()
     if (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.geteuid() != 0
             or not Path("/dev/kvm").is_char_device() or not CONFIG.exists() or not PROFILE.exists()):
@@ -288,14 +338,17 @@ def main():
              arc_max_bytes=Path("/sys/module/zfs/parameters/zfs_arc_max").read_text().strip())
         try:
             run("briqyard", "status")
-            for mib in (2048, 8192, 16384):
+            measured = []
+            for mib in args.sizes:
                 if mib + 256 > cfg["capacity"]["memory_mb"]:
                     emit(out, kind="skipped", mib=mib, reason="outside native fixture admission")
                     continue
+                measured.append(mib)
                 for round_no in range(1, args.rounds + 1):
                     modes = MODES[round_no % len(MODES):] + MODES[:round_no % len(MODES)]
                     for mode in modes:
                         sample_cell(out, args.revision, data_dir, jail_base, mib, round_no, mode)
+            for mib in measured:
                 sample_cell(out, args.revision, data_dir, jail_base, mib, 0, "baseline")
             emit(out, kind="complete")
         except Exception as error:

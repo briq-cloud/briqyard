@@ -14,15 +14,16 @@ size. It does not yet say how much time is in page faults versus writes or syncs
 ## Measurement
 
 Use the `resuspend` suite in `native firecracker`, on the checked Firecracker bundle and a
-disposable KVM runner. Compare the same state at 2, 8 and 16 GiB: a cold guest's first stop, a
+disposable KVM runner. Compare the same state at 2, 4 and 8 GiB: a cold guest's first stop, a
 restored guest's stop, a sequential source read before stop, a populated source mapping before
 stop, and a sequential read after wake. Do not turn off durability. The harness checks a
 memory-only marker and disk checksum across both wakes and checks that Firecracker produced
 new Full snapshots of the requested size.
 
 Report stop and wake times, time spent prefetching, stage timings from ADR 0063, file bytes
-and blocks, fault counters and RSS. Use separate traced runs to time snapshot writes and
-syncs. A write syscall may include source-page faults: it is not a pure storage-write timer.
+and blocks, fault counters and RSS. Use separate traced runs to time ZFS mapped reads and
+snapshot writes and syncs. A write syscall may include source-page faults: it is not a pure
+storage-write timer. Traced timings are diagnostic, not part of the latency comparison.
 The memory deltas are samples before process exit; Linux page-cache eviction is not proof
 that ZFS's ARC is cold. The 16 GiB case needs a runner with room for the guest, the VMM
 overhead and host reservations. The harness records a skip instead of overriding admission.
