@@ -292,6 +292,39 @@ for seal_gb in 0 1; do
   seal_source_nonce="$T-$seal_gb-source"
   seal_source_reply=$(briqyard machine exec --timeout 10s "$seal_builder" -- echo "$seal_source_nonce" 2>&1) || seal_source_rc=$?
   check "seed $seal_gb source keeps its exec barrier across sibling activation" 'seal_source_blocked "$seal_source_rc" "$seal_source_reply" "$seal_source_nonce"'
+  if [ "$seal_gb" = 0 ]; then
+    # A sealed seed stops on request: its clones read its files, not its process (ADR 0192).
+    seal_used() { seal_api "$BRIQYARD_URL/v1/status" | jq -er .used.memory_mb; }
+    seal_stopped() { seal_api "$BRIQYARD_URL/v1/machines/$seal_builder" | jq -e '.state == "stopped" and .stopped_reason == "user"' >/dev/null; }
+    seal_siblings_read() {
+      [ "$(briqyard machine exec "${seal_siblings[0]}" -- cat /tmp/native-seal-nonce)" = "$T-0-first" ] &&
+        [ "$(briqyard machine exec "${seal_siblings[1]}" -- cat /tmp/native-seal-nonce)" = "$T-0-second" ]
+    }
+    # A new clone of the stopped seed, which it names as its memory's origin.
+    seal_from_stopped() {
+      local id from
+      id=$(jq -n --arg ns "$T" --arg image "$seal_image" --arg name "$1" --arg source "$seal_builder" --argjson seed "$seal_source" \
+        '{namespace:$ns,name:$name,image:$image,size:{vcpus:1,memory_mb:256},sleep:"never",start:true,cmd:["/bin/sh","-ec","sleep infinity"],sandbox_seed:{machine_id:$source,snapshot:$seed.snapshot,generation:$seed.generation,request_id:$name}}' |
+        seal_api -H 'Content-Type: application/json' -d @- "$BRIQYARD_URL/v1/machines" | jq -er .id) || return 1
+      seal_api -X POST "$BRIQYARD_URL/v1/machines/$id/wait?for=running&timeout=120" >/dev/null || return 1
+      from=$(seal_api "$BRIQYARD_URL/v1/machines/$id" | jq -r '.memory_origin.source_machine')
+      [ "$from" = "$seal_builder" ] && [ "$(briqyard machine exec "$id" -- echo from-a-stopped-seed)" = from-a-stopped-seed ] &&
+        briqyard machine rm "$id" >/dev/null
+    }
+    seal_used_before=$(seal_used)
+    briqyard machine stop "$seal_builder" >/dev/null
+    seal_used_after=$(seal_used)
+    check "stopped seed gives back its memory ($seal_used_before MB used, then $seal_used_after)" '[ $((seal_used_before - seal_used_after)) = 512 ]'
+    check 'stopped seed is stopped on request' seal_stopped
+    check 'clones of the stopped seed keep running' seal_siblings_read
+    check 'a new clone starts from the stopped seed' 'seal_from_stopped sealed-after-stop'
+    handover
+    check 'a hand-over leaves the seed stopped' seal_stopped
+    check 'clones of the stopped seed run on after a hand-over' seal_siblings_read
+    check 'a new clone starts from the stopped seed after a hand-over' 'seal_from_stopped sealed-after-handover'
+    check 'a stopped seed is not started again' '! briqyard machine start "$seal_builder" >/dev/null 2>&1'
+    check 'a stopped seed is not deleted while clones read it' '! briqyard machine rm "$seal_builder" >/dev/null 2>&1'
+  fi
   for seal_machine in "${seal_siblings[@]}"; do briqyard machine rm "$seal_machine" >/dev/null; done
   if [ "$seal_gb" = 1 ]; then . "$(dirname "${BASH_SOURCE[0]}")/e2e-unbound.sh"; fi
   # The cleanup trap destroys the positive-DATA source after its pool and claims.

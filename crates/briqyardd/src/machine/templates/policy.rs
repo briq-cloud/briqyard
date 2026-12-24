@@ -254,6 +254,21 @@ impl Manager {
         Ok(())
     }
 
+    /// An ordinary stop, and one of a sealed sandbox seed: its clones read the sealed files, not
+    /// its process, so a request may end that and give its memory back (ADR 0191). Only that:
+    /// no suspend, and nothing starts it again.
+    pub(in crate::machine) fn stop_operation(
+        &self,
+        r: &Record,
+        why: &str,
+        suspend: bool,
+    ) -> Result<(), MError> {
+        if why == stop::USER && !suspend && sealed_seed(r) {
+            return Ok(());
+        }
+        self.ordinary_operation(r)
+    }
+
     pub(in crate::machine) fn ordinary_operation(&self, r: &Record) -> Result<(), MError> {
         if r.launch_identity.is_some() {
             let entry = self.entry(&r.id)?;
@@ -278,6 +293,13 @@ impl Manager {
         }
         Ok(())
     }
+}
+
+fn sealed_seed(r: &Record) -> bool {
+    r.template_birth
+        .as_ref()
+        .is_some_and(|b| b.profile == guest::SANDBOX_READY_V1)
+        && r.snapshots.iter().any(|s| s.clone_artifact.is_some())
 }
 
 pub(in crate::machine) fn builder_config() -> guest::Config {

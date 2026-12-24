@@ -23,6 +23,11 @@ never claims a volume-free seed, and a create without one never claims a volume 
 are refused. Other capacities need separately qualified topology. The admin bearer owns
 destination assignment; metadata does not establish tenant authorization.
 
+A sealed seed may be stopped (`briqyard machine stop`, ADR 0192): it then reserves no memory or
+CPU, and clones of it keep running and new ones start from it. A suspend, a start and a restart
+are refused, so running it again means sealing a new one. It is destroyed as before, once no
+clone reads it.
+
 A request ID is durable within its destination namespace. Preserve it on retries and
 preserve the entire create body. A different body conflicts, and destroy does not reset
 consumption. A lost response or interrupted bind never authorizes a second slot or

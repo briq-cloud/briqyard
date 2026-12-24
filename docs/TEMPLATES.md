@@ -52,7 +52,8 @@ behavior; it does not change the already-running main process.
 
 Memory restore uses the same immutable File inode through retained read-only jail
 links. Missing or incompatible backing fails creation; it never falls back cold.
-Every clone reserves its full configured capacity. Snapshot/source deletion,
+Every clone reserves its full configured capacity. A sealed sandbox seed may be stopped to give
+its own back (ADR 0192). Snapshot/source deletion,
 restore and root replacement conflict while a durable reader exists. Destroying a
 clone releases the reader only after confirmed VMM exit and local backing cleanup.
 
