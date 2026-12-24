@@ -26,12 +26,17 @@ mod memory;
 mod process;
 mod process_proof;
 mod recovery;
+#[cfg(target_os = "linux")]
+mod resuspend;
 #[cfg(any(target_os = "linux", test))]
 mod retirement;
 mod settlement;
 #[cfg(test)]
 mod tests;
 mod vmm;
+
+/// Where a tracked Diff is written, in the machine's directory, until it is published.
+pub(crate) const DIFF_SCRATCH: &str = ".resuspend-diff";
 
 pub use balloon::*;
 pub use balloon_metrics::*;

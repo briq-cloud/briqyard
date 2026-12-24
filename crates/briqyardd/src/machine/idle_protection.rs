@@ -423,6 +423,7 @@ impl Manager {
         why: &str,
         deadline: tokio::time::Instant,
         event: Ev,
+        resuspend: bool,
     ) -> bool {
         entry.set_state_when(
             state::STOPPING,
@@ -431,9 +432,12 @@ impl Manager {
                     || (entry.in_flight.load(Relaxed) == 0
                         && self.idle_stop_allowed(record, Utc::now()))
             },
-            |_| {
+            |record| {
                 *entry.stop_req.lock().unwrap() = Some(why.into());
                 *entry.stop_deadline.lock().unwrap() = Some(deadline);
+                if resuspend {
+                    record.resuspend_intent = Some(why.into());
+                }
                 Some(event)
             },
         )

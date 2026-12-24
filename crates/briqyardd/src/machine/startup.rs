@@ -116,6 +116,8 @@ impl Manager {
                     pci: cfg.pci,
                     block_queues: cfg.block_queues,
                     console_max: (cfg.console_max_mb as u64) << 20,
+                    #[cfg(target_os = "linux")]
+                    resuspend_diff: cfg.resuspend_diff,
                     version: fc::vmm_version(&cfg.firecracker)?,
                     identity: fc::BootIdentity::read(
                         &cfg.kernel,
@@ -503,6 +505,14 @@ impl Manager {
         let ready = self.take_handed_ready();
         for e in entries {
             let rec = e.snapshot();
+            if rec.resuspend_intent.is_some() && rec.state == state::STOPPING {
+                if self.recover_resuspend(&e, ready.contains(&rec.id)).await? {
+                    adopted += 1;
+                } else {
+                    stopped += 1;
+                }
+                continue;
+            }
             if rec.assigned_run.is_some() {
                 if self.recover_current_run(&e).await {
                     adopted += 1;
@@ -834,6 +844,18 @@ impl Manager {
         if self.verify_live_launch(e, &vm).is_err() {
             return Ok(false);
         }
+        self.finish_adoption(e, vm, ready).await?;
+        Ok(true)
+    }
+
+    pub(super) async fn finish_adoption(
+        &self,
+        e: &Arc<Entry>,
+        vm: fc::Vm,
+        ready: bool,
+    ) -> Result<()> {
+        let rec = e.snapshot();
+        let pid = vm.pid;
         let publication = self.begin_execution_mutation(
             std::slice::from_ref(&rec.namespace),
             execution_fence::MutationMode::Broaden,
@@ -872,7 +894,7 @@ impl Manager {
             pid,
             "adopted a machine left running by a previous daemon"
         );
-        Ok(true)
+        Ok(())
     }
 
     /// Settles the machine's state once its process is gone.

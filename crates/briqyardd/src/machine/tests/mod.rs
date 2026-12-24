@@ -28,6 +28,7 @@ mod observe;
 mod probing;
 mod quotas;
 mod recovery;
+mod resuspend;
 mod retirement;
 mod scoped_exec;
 mod sessions;
@@ -121,6 +122,7 @@ pub(in crate::machine) fn record() -> Record {
         console_offset: 0,
         suspended: false,
         suspend_synced: false,
+        resuspend_intent: None,
         fork: None,
         policy_fork: None,
         backup_bytes: 0,

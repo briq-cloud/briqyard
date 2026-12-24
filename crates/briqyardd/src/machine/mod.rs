@@ -69,6 +69,7 @@ pub use scoped_exec::{
 mod persist;
 mod probes;
 mod quotas;
+mod resuspend;
 mod shutdown;
 mod snapshots;
 mod start;
@@ -383,6 +384,8 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suspend_synced: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resuspend_intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<api::ForkOrigin>,
     /// Made by a policy-bound disk fork (ADR 0176): written with the first `creating` record,
     /// fixed for its life.
@@ -441,6 +444,28 @@ pub struct Record {
 }
 
 impl Record {
+    fn resuspend_class(&self) -> bool {
+        !self.is_gateway()
+            && self.template_birth.is_none()
+            && self.warm_slot.is_none()
+            && self.launch_identity.is_none()
+            && self.assigned_run.is_none()
+    }
+
+    fn resuspend_scope(&self) -> bool {
+        self.resuspend_class()
+            // A clone still restoring from its seed has no memory of its own to suspend.
+            && self
+                .clone_origin
+                .as_ref()
+                .is_none_or(|origin| origin.stage == templates::CloneStage::Active)
+    }
+
+    fn live_network(&self) -> bool {
+        self.state == state::RUNNING
+            || (self.state == state::STOPPING && self.resuspend_intent.is_some() && !self.suspended)
+    }
+
     /// One of the namespace's own machines: what the namespace's listing, counts and removal see.
     fn is_namespaces(&self) -> bool {
         self.role.is_none()
@@ -688,6 +713,7 @@ struct Entry {
     rec: Mutex<Record>,
     /// A stopped target was renamed but its directory sync has not succeeded yet.
     stopped_update_unsynced: AtomicBool,
+    resuspend_unsynced: AtomicBool,
     live: Mutex<Option<fc::Vm>>,
     memory_protection: Mutex<Option<fc::MemoryProtection>>,
     launch_pending: AtomicBool,
@@ -743,6 +769,7 @@ impl Entry {
             lock: Default::default(),
             rec: Mutex::new(rec),
             stopped_update_unsynced: AtomicBool::new(stopped_update_unsynced),
+            resuspend_unsynced: AtomicBool::new(false),
             live: Mutex::new(None),
             memory_protection: Mutex::new(None),
             launch_pending: AtomicBool::new(false),

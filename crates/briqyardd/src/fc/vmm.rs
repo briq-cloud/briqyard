@@ -26,6 +26,8 @@ pub struct Boot {
     pub mac: String,
     /// Resume from the snapshot next to the sockets when there is one.
     pub resume: bool,
+    /// A kind of machine an ordinary suspend may take a Diff of: its restore tracks writes.
+    pub diff_scope: bool,
     /// Strict named memory load: distinct from legacy resume/cold-fallback semantics.
     pub memory_clone: Option<MemoryClone>,
     /// Effective identity persisted by the manager before launch.
@@ -79,6 +81,8 @@ pub struct Vm {
     pub exit: watch::Receiver<Option<guest::ExitReport>>,
     /// Set before `exited` turns true when the VMM's cgroup recorded an OOM group kill.
     pub vmm_oom: VmmOom,
+    #[cfg(target_os = "linux")]
+    pub(crate) diff_epoch: Option<Arc<super::resuspend::DiffEpoch>>,
 }
 
 /// Whether the kernel killed the VMM over its cgroup's memory ceiling (ADR 0096). Shared by
@@ -98,6 +102,16 @@ impl VmmOom {
 }
 
 impl Vm {
+    pub(crate) fn has_diff_epoch(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self
+            .diff_epoch
+            .as_ref()
+            .is_some_and(|epoch| epoch.available());
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
     pub(super) fn inside(&self, name: &str) -> PathBuf {
         inside_path(self.chroot.as_deref(), &self.dir, name)
     }
@@ -276,6 +290,21 @@ pub trait Vmm: Send + Sync {
     /// refused and the machine runs on.
     async fn snapshot(&self, vm: &Vm, durable: bool) -> Result<()>;
 
+    async fn suspend_snapshot(&self, vm: &Vm) -> Result<()> {
+        self.snapshot(vm, true).await
+    }
+
+    async fn adopt_suspending(
+        &self,
+        _id: &str,
+        _dir: &Path,
+        _jail: &Jail,
+        _saved: &Incarnation,
+        _disk_io: Arc<DiskIo>,
+    ) -> Result<Vm> {
+        Err(anyhow!("interrupted suspend adoption unsupported"))
+    }
+
     /// Lets a machine `snapshot` paused run on.
     async fn resume(&self, vm: &Vm) -> Result<()>;
 
@@ -337,6 +366,8 @@ pub struct Firecracker {
     pub block_queues: Option<std::num::NonZeroU16>,
     /// A console past this size is rotated while the machine runs (ADR 0021).
     pub console_max: u64,
+    #[cfg(target_os = "linux")]
+    pub(crate) resuspend_diff: bool,
     /// [`vmm_version`] of `binary`, read once at the daemon's start.
     pub version: String,
     pub identity: BootIdentity,
@@ -544,6 +575,8 @@ impl Vmm for Firecracker {
         {
             return Err(ResumeFailed("memory/state files are missing".into()).into());
         }
+        #[cfg(target_os = "linux")]
+        let mut diff_epoch = None;
         let (proc, exit) = 'configured: {
             let mut proc = Process::start(
                 &self.binary,
@@ -588,14 +621,27 @@ impl Vmm for Firecracker {
                         let state = shared_backing(root, &artifact.state, "clone.state")?;
                         let memory = shared_backing(root, &artifact.memory, "clone.mem")?;
                         let load_started = std::time::Instant::now();
+                        #[cfg(target_os = "linux")]
+                        {
+                            diff_epoch = self.diff_base(b, &proc, "clone.mem");
+                        }
+                        #[cfg(target_os = "linux")]
+                        let track = diff_epoch.is_some();
+                        #[cfg(not(target_os = "linux"))]
+                        let track = false;
                         c.snapshot_load_paused(
                             &state,
                             &memory,
                             "eth0",
                             &b.tap,
                             &proc.inside("vsock.sock"),
+                            track,
                         )
                         .await?;
+                        #[cfg(target_os = "linux")]
+                        {
+                            Self::confirm_diff_base(&c, &proc, "clone.mem", &mut diff_epoch).await;
+                        }
                         let info = c.info().await?;
                         anyhow::ensure!(
                             info.get("state").and_then(|s| s.as_str()) == Some("Paused"),
@@ -610,13 +656,22 @@ impl Vmm for Firecracker {
                             true,
                         );
                     } else {
-                        c.snapshot_load(
-                            &proc.inside("snap.state"),
-                            &proc.inside("snap.mem"),
-                            "eth0",
-                            &b.tap,
-                        )
-                        .await?;
+                        let state = proc.inside("snap.state");
+                        let memory = proc.inside("snap.mem");
+                        #[cfg(target_os = "linux")]
+                        {
+                            diff_epoch = self.diff_base(b, &proc, "snap.mem");
+                        }
+                        #[cfg(target_os = "linux")]
+                        let track = diff_epoch.is_some();
+                        #[cfg(not(target_os = "linux"))]
+                        let track = false;
+                        c.snapshot_load_tracking(&state, &memory, "eth0", &b.tap, track)
+                            .await?;
+                        #[cfg(target_os = "linux")]
+                        {
+                            Self::confirm_diff_base(&c, &proc, "snap.mem", &mut diff_epoch).await;
+                        }
                     }
                     // The snapshot holds the limits of the run it paused: today's go on.
                     c.drive_rate("rootfs", &b.disk).await?;
@@ -685,7 +740,12 @@ impl Vmm for Firecracker {
         };
         // A snapshot is for one resume: stale files would be loaded into a different boot.
         let _ = tokio::fs::remove_file(proc.outside("snap.state")).await;
-        let _ = tokio::fs::remove_file(proc.outside("snap.mem")).await;
+        let _unlinked = tokio::fs::remove_file(proc.outside("snap.mem")).await;
+        // A clone restores from `clone.mem`; it has no `snap.mem` to consume.
+        #[cfg(target_os = "linux")]
+        if _unlinked.is_err() && b.memory_clone.is_none() {
+            diff_epoch = None;
+        }
         let exited = proc.settled();
         let vm = Vm {
             #[cfg(target_os = "linux")]
@@ -701,6 +761,8 @@ impl Vmm for Firecracker {
             exited,
             exit,
             vmm_oom: proc.vmm_oom(),
+            #[cfg(target_os = "linux")]
+            diff_epoch,
         };
         tokio::spawn(async move {
             let mut proc = proc;
@@ -722,7 +784,7 @@ impl Vmm for Firecracker {
         pid: u32,
         disk_io: Arc<DiskIo>,
     ) -> Option<Vm> {
-        self.adopt_state(id, dir, jail, pid, disk_io, "Running")
+        self.adopt_state(id, dir, jail, pid, disk_io, Some("Running"))
             .await
     }
 
@@ -734,8 +796,31 @@ impl Vmm for Firecracker {
         pid: u32,
         disk_io: Arc<DiskIo>,
     ) -> Option<Vm> {
-        self.adopt_state(id, dir, jail, pid, disk_io, "Paused")
+        self.adopt_state(id, dir, jail, pid, disk_io, Some("Paused"))
             .await
+    }
+
+    async fn adopt_suspending(
+        &self,
+        id: &str,
+        dir: &Path,
+        jail: &Jail,
+        saved: &Incarnation,
+        disk_io: Arc<DiskIo>,
+    ) -> Result<Vm> {
+        anyhow::ensure!(
+            self.verify_process(id, saved, jail.uid, jail.gid),
+            "interrupted suspend process identity is unconfirmed"
+        );
+        let vm = self
+            .adopt_state(id, dir, Some(jail), saved.pid, disk_io, None)
+            .await
+            .context("take ownership of interrupted suspend process")?;
+        anyhow::ensure!(
+            vm.incarnation.as_ref() == Some(saved),
+            "interrupted suspend incarnation changed"
+        );
+        Ok(vm)
     }
 
     async fn pause(&self, vm: &Vm) -> Result<()> {
@@ -800,49 +885,11 @@ impl Vmm for Firecracker {
     }
 
     async fn snapshot(&self, vm: &Vm, durable: bool) -> Result<()> {
-        use crate::profile::stage;
-        use std::time::Instant;
-        let c = Client::new(&vm.api);
-        let machine = vm.dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let operation = if durable {
-            "snapshot_durable"
-        } else {
-            "snapshot_unsynced"
-        };
-        let started = Instant::now();
-        let paused = c.pause().await;
-        stage(operation, "pause", machine, vm.pid, started, paused.is_ok());
-        paused.context("pause")?;
-        let started = Instant::now();
-        let snapshot = c
-            .snapshot_create(&vm.inside("snap.state"), &vm.inside("snap.mem"), durable)
-            .await;
-        // Firecracker's request includes disk flushes and, when durable, file fsyncs.
-        // This boundary cannot separate writing from syncing inside Firecracker.
-        stage(
-            operation,
-            "create",
-            machine,
-            vm.pid,
-            started,
-            snapshot.is_ok(),
-        );
-        if let Err(err) = snapshot {
-            let started = Instant::now();
-            let resumed = c.resume().await;
-            stage(
-                operation,
-                "resume_after_error",
-                machine,
-                vm.pid,
-                started,
-                resumed.is_ok(),
-            );
-            let _ = tokio::fs::remove_file(vm.outside("snap.state")).await;
-            let _ = tokio::fs::remove_file(vm.outside("snap.mem")).await;
-            return Err(err.context("snapshot (resumed)"));
-        }
-        Ok(())
+        self.capture_snapshot(vm, durable, false).await
+    }
+
+    async fn suspend_snapshot(&self, vm: &Vm) -> Result<()> {
+        self.capture_snapshot(vm, true, true).await
     }
 
     async fn resume(&self, vm: &Vm) -> Result<()> {
@@ -1090,6 +1137,141 @@ pub(super) fn drive_queues(block_queues: Option<std::num::NonZeroU16>, vcpus: u3
 }
 
 impl Firecracker {
+    #[cfg(target_os = "linux")]
+    fn diff_restore_eligible(&self, boot: &Boot) -> bool {
+        self.resuspend_diff
+            && boot.diff_scope
+            && self.version.starts_with("v1.19.0/")
+            && (boot.resume || boot.memory_clone.is_some())
+            && boot.jail.is_some()
+            && !boot.virtualization
+            && boot
+                .boot_identity
+                .as_ref()
+                .is_some_and(|i| i.known() && i.device_profile == LEGACY_PROFILE)
+    }
+
+    /// The restore's memory file, pinned for the next suspend to reflink. Only ever read: a
+    /// seed's memory is shared by every clone of it.
+    #[cfg(target_os = "linux")]
+    fn diff_base(
+        &self,
+        boot: &Boot,
+        proc: &Process,
+        name: &str,
+    ) -> Option<Arc<super::resuspend::DiffEpoch>> {
+        if !self.diff_restore_eligible(boot) {
+            return None;
+        }
+        super::resuspend::DiffEpoch::open(&proc.outside(name), proc.uid, proc.gid)
+            .inspect_err(|err| tracing::debug!(err = %err, "restore memory base unavailable"))
+            .ok()
+    }
+
+    /// After the load: no balloon discards pages, and the path still names the pinned file.
+    #[cfg(target_os = "linux")]
+    async fn confirm_diff_base(
+        c: &Client,
+        proc: &Process,
+        name: &str,
+        epoch: &mut Option<Arc<super::resuspend::DiffEpoch>>,
+    ) {
+        let Some(pinned) = epoch.as_ref() else {
+            return;
+        };
+        if !matches!(c.balloon_config().await, Ok(None))
+            || !pinned.still_names_base(&proc.outside(name))
+        {
+            *epoch = None;
+        }
+    }
+
+    async fn capture_snapshot(&self, vm: &Vm, durable: bool, try_diff: bool) -> Result<()> {
+        use crate::profile::stage;
+        use std::time::Instant;
+        #[cfg(not(target_os = "linux"))]
+        let _ = try_diff;
+        #[cfg(target_os = "linux")]
+        let epoch = vm
+            .diff_epoch
+            .as_ref()
+            .and_then(|e| e.take().map(|base| (e, base)));
+        let c = Client::new(&vm.api);
+        let machine = vm.dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let operation = if durable {
+            "snapshot_durable"
+        } else {
+            "snapshot_unsynced"
+        };
+        #[cfg(target_os = "linux")]
+        if try_diff && epoch.is_some() {
+            crate::profile::suspend_cut(machine, "before_pause");
+        }
+        let started = Instant::now();
+        let paused = c.pause().await;
+        stage(operation, "pause", machine, vm.pid, started, paused.is_ok());
+        paused.context("pause")?;
+        let started = Instant::now();
+        let snapshot = async {
+            #[cfg(target_os = "linux")]
+            if let Some((epoch, base)) = epoch.filter(|_| try_diff) {
+                crate::profile::suspend_cut(machine, "paused");
+                let diff = epoch.capture(vm, &base, &c).await;
+                stage(operation, "diff", machine, vm.pid, started, diff.is_ok());
+                match diff {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        tracing::warn!(machine, err = %err, "Diff suspend fell back to Full");
+                        for name in ["snap.mem", "snap.state"] {
+                            match tokio::fs::remove_file(vm.outside(name)).await {
+                                Ok(()) => {}
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(err) => {
+                                    return Err(err).context("discard failed Diff publication")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            c.snapshot_create(&vm.inside("snap.state"), &vm.inside("snap.mem"), durable)
+                .await
+        }
+        .await;
+        // Firecracker's request includes disk flushes and, when durable, file fsyncs.
+        // This boundary cannot separate writing from syncing inside Firecracker.
+        stage(
+            operation,
+            "create",
+            machine,
+            vm.pid,
+            started,
+            snapshot.is_ok(),
+        );
+        if let Err(err) = snapshot {
+            // A tracked suspend is undone by its caller, under a deadline.
+            if !try_diff {
+                let started = Instant::now();
+                let resumed = c.resume().await;
+                stage(
+                    operation,
+                    "resume_after_error",
+                    machine,
+                    vm.pid,
+                    started,
+                    resumed.is_ok(),
+                );
+            }
+            let _ = tokio::fs::remove_file(vm.outside("snap.state")).await;
+            let _ = tokio::fs::remove_file(vm.outside("snap.mem")).await;
+            return Err(err.context(match try_diff {
+                true => "snapshot",
+                false => "snapshot (resumed)",
+            }));
+        }
+        Ok(())
+    }
+
     /// Reads the log pipe Firecracker was told at its boot into the console again: the
     /// previous daemon's end went with it, and a pipe nobody reads loses the lines. A machine
     /// booted by a daemon from before ADR 0115 has none; its logs went to the serial console.
@@ -1127,7 +1309,7 @@ impl Firecracker {
         jail: Option<&Jail>,
         pid: u32,
         disk_io: Arc<DiskIo>,
-        expected: &str,
+        expected: Option<&str>,
     ) -> Option<Vm> {
         if !cfg!(target_os = "linux") || self.machine_of(pid).as_deref() != Some(id) {
             return None;
@@ -1136,9 +1318,13 @@ impl Firecracker {
         #[cfg(target_os = "linux")]
         let identity = self.launches.recovered_identity(id, pid).ok()?;
         let client = Client::new(&api);
-        let running = match tokio::time::timeout(Duration::from_secs(3), client.info()).await {
-            Ok(Ok(info)) if expected == "Running" => api_running(&info),
-            Ok(Ok(info)) => info["state"] == expected,
+        let wait = if expected.is_none() { 120 } else { 3 };
+        let running = match tokio::time::timeout(Duration::from_secs(wait), client.info()).await {
+            Ok(Ok(info)) => match expected {
+                Some("Running") => api_running(&info),
+                Some(state) => info["state"] == state,
+                None => matches!(info["state"].as_str(), Some("Running" | "Paused")),
+            },
             _ => false,
         };
         if !running {
@@ -1222,12 +1408,14 @@ impl Firecracker {
             vsock,
             dir: dir.to_path_buf(),
             chroot,
-            resumed: expected == "Paused",
+            resumed: expected == Some("Paused"),
             boot_identity,
             incarnation: Incarnation::read(pid),
             exited,
             exit,
             vmm_oom,
+            #[cfg(target_os = "linux")]
+            diff_epoch: None,
         })
     }
 }

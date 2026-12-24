@@ -116,7 +116,7 @@ impl Manager {
         }
         for entry in &entries {
             let record = entry.snapshot();
-            if record.state == state::RUNNING && !record.egress_tag.is_some_and(valid_tag) {
+            if record.live_network() && !record.egress_tag.is_some_and(valid_tag) {
                 self.allocate_egress_tag(entry)?;
             }
         }

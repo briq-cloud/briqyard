@@ -44,7 +44,8 @@ fi
 # Use the real checked release installation path with this head's binaries.
 sudo env BRIQYARD_RELEASE="file://$R" BRIQYARD_POOL_FILE_GB="${BRIQYARD_POOL_FILE_GB:-40}" BRIQYARD_ARC_GB=1 LISTEN=127.0.0.1:7420 \
   BRIQYARD_RUNTIME_CLASSES="${NATIVE_NESTED_DIR:+nested}" bash hack/bootstrap-host.sh
-sudo python3 - <<'PY'
+sudo env NATIVE_RESUSPEND_DIFF="${NATIVE_RESUSPEND_DIFF:-false}" python3 - <<'PY'
+import os
 from pathlib import Path
 import yaml
 p=Path('/etc/briqyard/config.yaml')
@@ -55,6 +56,9 @@ c['network']['policy_forks']=True
 c['ingress'].update(tcp_ports='30000-32767', http='127.0.0.1:8080', advertise='127.0.0.1')
 c['registry_mirrors']={'docker.io':'http://127.0.0.1:7440'}
 c['capacity']={'memory_mb':12288,'vcpus':24}
+if os.environ['NATIVE_RESUSPEND_DIFF'] == 'true':
+    c['resuspend_diff'] = True
+    c['balloon'] = {'enabled': False}
 p.write_text(yaml.safe_dump(c,sort_keys=False).replace('  host_ports:\n  - 9443\n', '  host_ports: [9443]\n'))
 PY
 cat > "$RUNNER_TEMP/native-fleet.yaml" <<'YAML'

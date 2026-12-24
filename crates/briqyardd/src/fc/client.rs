@@ -6,6 +6,8 @@ use super::*;
 #[derive(Clone)]
 pub struct Client {
     socket: PathBuf,
+    #[cfg(all(target_os = "linux", feature = "suspend-qualification"))]
+    diff_cut: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -19,6 +21,8 @@ impl Client {
     pub fn new(socket: &Path) -> Self {
         Self {
             socket: socket.to_path_buf(),
+            #[cfg(all(target_os = "linux", feature = "suspend-qualification"))]
+            diff_cut: None,
         }
     }
 
@@ -37,6 +41,10 @@ impl Client {
             body.len()
         );
         s.write_all(req.as_bytes()).await?;
+        #[cfg(all(target_os = "linux", feature = "suspend-qualification"))]
+        if let Some(machine) = &self.diff_cut {
+            crate::profile::suspend_cut(machine, "diff_submitted");
+        }
         let mut r = BufReader::new(s);
         let mut line = String::new();
         r.read_line(&mut line).await?;
@@ -189,9 +197,39 @@ impl Client {
     /// fsynced before the call returns (`sync_snapshot_files`, v1.17); otherwise they are in
     /// the page cache only, and the caller syncs them before anything names them (ADR 0037).
     pub async fn snapshot_create(&self, state: &Path, mem: &Path, sync: bool) -> Result<()> {
+        self.snapshot_create_kind(state, mem, sync, "Full").await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn snapshot_create_diff(
+        &self,
+        state: &Path,
+        mem: &Path,
+        machine: &str,
+    ) -> Result<()> {
+        #[cfg(feature = "suspend-qualification")]
+        {
+            let mut client = self.clone();
+            client.diff_cut = Some(machine.to_string());
+            client.snapshot_create_kind(state, mem, true, "Diff").await
+        }
+        #[cfg(not(feature = "suspend-qualification"))]
+        {
+            let _ = machine;
+            self.snapshot_create_kind(state, mem, true, "Diff").await
+        }
+    }
+
+    async fn snapshot_create_kind(
+        &self,
+        state: &Path,
+        mem: &Path,
+        sync: bool,
+        kind: &str,
+    ) -> Result<()> {
         self.put(
             "/snapshot/create",
-            &json!({"snapshot_type": "Full", "snapshot_path": state, "mem_file_path": mem, "sync_snapshot_files": sync}),
+            &json!({"snapshot_type": kind, "snapshot_path": state, "mem_file_path": mem, "sync_snapshot_files": sync}),
         )
         .await
     }
@@ -204,12 +242,24 @@ impl Client {
         iface: &str,
         tap: &str,
     ) -> Result<()> {
-        self.put(
-            "/snapshot/load",
-            &json!({"snapshot_path": state, "mem_backend": {"backend_type": "File", "backend_path": mem}, "resume_vm": true,
-                    "network_overrides": [{"iface_id": iface, "host_dev_name": tap}]}),
-        )
-        .await
+        self.snapshot_load_tracking(state, mem, iface, tap, false)
+            .await
+    }
+
+    pub(super) async fn snapshot_load_tracking(
+        &self,
+        state: &Path,
+        mem: &Path,
+        iface: &str,
+        tap: &str,
+        track: bool,
+    ) -> Result<()> {
+        let mut payload = json!({"snapshot_path": state, "mem_backend": {"backend_type": "File", "backend_path": mem}, "resume_vm": true,
+                    "network_overrides": [{"iface_id": iface, "host_dev_name": tap}]});
+        if track {
+            payload["track_dirty_pages"] = json!(true);
+        }
+        self.put("/snapshot/load", &payload).await
     }
 
     /// Strict clone restore into a paused VM, with a fresh per-jail vsock backend.
@@ -221,19 +271,20 @@ impl Client {
         iface: &str,
         tap: &str,
         vsock: &Path,
+        track: bool,
     ) -> Result<()> {
-        self.put(
-            "/snapshot/load",
-            &json!({
-                "snapshot_path": state,
-                "mem_backend": {"backend_type": "File", "backend_path": mem},
-                "resume_vm": false,
-                "network_overrides": [{"iface_id": iface, "host_dev_name": tap}],
-                "vsock_override": {"uds_path": vsock},
-                "clock_realtime": cfg!(target_arch = "x86_64")
-            }),
-        )
-        .await
+        let mut payload = json!({
+            "snapshot_path": state,
+            "mem_backend": {"backend_type": "File", "backend_path": mem},
+            "resume_vm": false,
+            "network_overrides": [{"iface_id": iface, "host_dev_name": tap}],
+            "vsock_override": {"uds_path": vsock},
+            "clock_realtime": cfg!(target_arch = "x86_64")
+        });
+        if track {
+            payload["track_dirty_pages"] = json!(true);
+        }
+        self.put("/snapshot/load", &payload).await
     }
 
     pub async fn info(&self) -> Result<serde_json::Value> {
