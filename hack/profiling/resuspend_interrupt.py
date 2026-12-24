@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import subprocess
@@ -90,11 +91,13 @@ def cut(out, server, machine_id, phase, fault, record):
                         persisted = json.loads(record.read_bytes())
                         if bool(persisted["suspended"]) == (phase in BEFORE_COMMIT):
                             raise RuntimeError("published record disagrees with cut phase")
-                        if fault == "hung":
-                            signal.pidfd_send_signal(vmm, signal.SIGSTOP)
                         signal.pidfd_send_signal(fd, signal.SIGKILL)
-                        if fault == "vmm":
-                            signal.pidfd_send_signal(vmm, signal.SIGKILL)
+                        if fault:
+                            # A parent's death continues a stopped orphan, so the VMM is only
+                            # touched once the daemon has exited.
+                            if not select.select([fd], [], [], 10)[0]:
+                                raise RuntimeError("killed daemon did not exit")
+                            signal.pidfd_send_signal(vmm, signal.SIGKILL if fault == "vmm" else signal.SIGSTOP)
                         crashed = True
                         emit(out, kind="phase_interrupted", phase=phase, fault=fault,
                              persisted_state=persisted["state"], suspended=persisted["suspended"])
@@ -145,8 +148,12 @@ def cell(out, base, case, index, seed):
         recovered = json.loads(record.read_bytes())
         if phase in BEFORE_COMMIT and fault:
             # No suspend committed and no guest to resume: the memory is gone, the disk is not.
-            if recovered["suspended"] or recovered["state"] != "stopped" or recovered["pid"] != 0:
-                raise RuntimeError("lost guest was not settled as a plain stop")
+            if (recovered["suspended"] or recovered["state"] != "stopped" or recovered["pid"] != 0
+                    or (fault == "hung" and recovered["stopped_reason"] != "host")):
+                raise RuntimeError("lost guest was not settled as a plain stop: "
+                                   f"state={recovered['state']} suspended={recovered['suspended']} "
+                                   f"reason={recovered.get('stopped_reason')} "
+                                   f"same_pid={recovered['pid'] == prior['pid']}")
             machine("start", machine_id)
             machine("wait", "--for", "running", machine_id)
             if guest(machine_id, f"test ! -e /dev/shm/mark; cat {disk}") != "old\nnew":
