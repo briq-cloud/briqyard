@@ -171,6 +171,7 @@ pub(super) struct Mock {
     /// The init is older than a ping's wall clock.
     pub(in crate::machine) init_without_clock: std::sync::atomic::AtomicBool,
     pub(in crate::machine) assigned_resume_loss: AtomicBool,
+    pub(in crate::machine) assigned_resume_hang: AtomicBool,
     pub(in crate::machine) assigned_resume_credentials: AtomicBool,
     pub(in crate::machine) destination_ack_loss: AtomicBool,
     pub(in crate::machine) run_fault: std::sync::atomic::AtomicU32,
@@ -277,6 +278,7 @@ impl Mock {
             service_fault: std::sync::atomic::AtomicU32::new(0),
             init_without_clock: std::sync::atomic::AtomicBool::new(false),
             assigned_resume_loss: AtomicBool::new(false),
+            assigned_resume_hang: AtomicBool::new(false),
             assigned_resume_credentials: AtomicBool::new(false),
             destination_ack_loss: AtomicBool::new(false),
             run_fault: std::sync::atomic::AtomicU32::new(0),
@@ -844,6 +846,9 @@ impl fc::Vmm for Mock {
         self.resume_slot(vm.pid)
     }
     async fn resume_assigned(&self, vm: &fc::Vm) -> Result<()> {
+        if self.assigned_resume_hang.load(Relaxed) {
+            std::future::pending::<()>().await;
+        }
         let (_, _, exited) = self.proc_at(&vm.vsock)?;
         anyhow::ensure!(!*exited.borrow(), "assigned process exited");
         if self.paused.lock().unwrap().remove(&vm.pid) {

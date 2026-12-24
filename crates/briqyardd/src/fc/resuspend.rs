@@ -68,7 +68,13 @@ impl DiffEpoch {
             .create_new(true)
             .mode(0o600)
             .open(vm.outside(MEMORY))?;
-        rustix::fs::ioctl_ficlone(&out, base).context("reflink restore memory")?;
+        let source = base.try_clone()?;
+        // Up to a second on a large guest: not on an async worker.
+        let out = tokio::task::spawn_blocking(move || {
+            rustix::fs::ioctl_ficlone(&out, &source).map(|()| out)
+        })
+        .await?
+        .context("reflink restore memory")?;
         let uid = rustix::fs::Uid::from_raw(self.uid);
         let gid = rustix::fs::Gid::from_raw(self.gid);
         rustix::fs::fchown(&out, Some(uid), Some(gid))?;

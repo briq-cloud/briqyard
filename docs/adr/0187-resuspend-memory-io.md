@@ -124,6 +124,7 @@ a reflink of the file the guest was restored from.
 | Restored from | Diff |
 |---|---|
 | its own suspend pair | yes |
+| a named memory snapshot it was restored to | yes: the restored file is only read |
 | a seed or a memory fork (an active clone) | yes: the shared memory is opened read-only, only the clone's reflink is written |
 | cold boot, nested, balloon-enabled, gateway, template builder, warm or assigned slot | no: Full as before |
 
@@ -138,7 +139,7 @@ a reflink of the file the guest was restored from.
 - The record holds a transient `resuspend_intent` from before the pause. Before commit the
   original VMM owns guest state, even if both files exist. On restart the daemon resumes that
   process before commit, or settles it and keeps the pair after commit. A guest that cannot
-  resume ends that one machine; it does not close spawning.
+  resume, or does not answer it within 30 s, ends that one machine; it does not close spawning.
 
 ## Daemon results
 

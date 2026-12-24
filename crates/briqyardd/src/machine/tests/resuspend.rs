@@ -44,3 +44,24 @@ async fn a_pending_suspend_does_not_keep_a_machine_from_being_destroyed() {
     h.m.destroy(&made.id, None).await.unwrap();
     assert!(h.m.entry(&made.id).is_err());
 }
+
+#[tokio::test]
+async fn a_resume_that_never_answers_is_given_up() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let e = h.add("m_hung", state::STOPPING, 256);
+    let dir = h.m.inner.cfg.run_dir().join("m_hung");
+    let pid = h.host.left_running("m_hung", &dir);
+    e.rec.lock().unwrap().resuspend_intent = Some(stop::IDLE.into());
+    let io = e.disk_io.clone();
+    let vm = h.m.inner.vmm.adopt("m_hung", &dir, None, pid, io).await;
+    h.host.assigned_resume_hang.store(true, Relaxed);
+    tokio::time::pause();
+    let vm = vm.unwrap();
+    let abort = h.m.abort_resuspend(&e, &vm);
+    let err = tokio::time::timeout(Duration::from_secs(3600), abort)
+        .await
+        .expect("the resume has no bound")
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("did not answer"), "{err:#}");
+}

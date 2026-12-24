@@ -1,6 +1,10 @@
 use super::*;
 use crate::profile::suspend_cut;
 
+/// A resume takes milliseconds. The VMM's API has no deadline of its own, and the recovery of
+/// every other machine waits behind this one.
+const RESUME_WAIT: Duration = Duration::from_secs(30);
+
 impl Manager {
     pub(super) fn can_resuspend(&self, record: &Record, vm: &fc::Vm) -> bool {
         self.inner.cfg.resuspend_diff
@@ -88,7 +92,9 @@ impl Manager {
 
     async fn revert_resuspend(&self, e: &Entry, vm: &fc::Vm) -> Result<()> {
         self.discard_uncommitted_suspend(&e.snapshot()).await?;
-        self.inner.vmm.resume_assigned(vm).await
+        tokio::time::timeout(RESUME_WAIT, self.inner.vmm.resume_assigned(vm))
+            .await
+            .context("the VMM did not answer the resume")?
     }
 
     fn record_resumed(&self, e: &Entry) -> Result<()> {

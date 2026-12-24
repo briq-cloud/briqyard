@@ -2,14 +2,17 @@
 """A seed's clones: their first and later suspends, and the seed and siblings left as they were."""
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import signal
+import time
 
 import yaml
 
 from fixture import restart, rendered, seed_config, seeded
-from resuspend import CONFIG, emit, failure, guest, interrupt, machine, sample_stop
+from resuspend import CONFIG, IMAGE, emit, failure, guest, interrupt, machine, sample_stop
 from resuspend_overhead import woken
 
 
@@ -69,6 +72,60 @@ def cell(out, revision, data, jail_base, setting, mib, round_no):
              siblings=sibling is not None, **common)
 
 
+def stopped(machine_id):
+    machine("stop", machine_id)
+    for _ in range(360):
+        if json.loads(machine("get", machine_id))["state"] == "stopped":
+            return
+        time.sleep(0.25)
+    raise RuntimeError("stop did not settle")
+
+
+def restored(out, revision, data, jail_base, setting, round_no):
+    """A machine taken back to a named memory snapshot resumes from that snapshot's own file."""
+    mib, mode = 2048, "tracked_diff" if setting else "full"
+    machine_id = json.loads(machine(
+        "run", "--image", IMAGE, "--name", f"restored-{int(setting)}-{round_no}", "--namespace",
+        "resuspend-ci", "--memory", str(mib), "--vcpus", "2", "--sleep", "never", "--",
+        "sleep", "86400"))["id"]
+    root = jail_base / "firecracker" / machine_id.replace("_", "-")
+
+    def restore(snapshot):
+        stopped(machine_id)
+        machine("snapshot", "restore", machine_id, snapshot)
+        machine("start", machine_id)
+        machine("wait", "--for", "running", machine_id)
+
+    def identity(path):
+        with path.open("rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+        attrs = path.stat()
+        return digest, attrs.st_ino, attrs.st_mtime_ns, attrs.st_size
+
+    try:
+        machine("wait", "--for", "running", machine_id)
+        guest(machine_id, "echo kept >/dev/shm/mark")
+        snapshot = json.loads(machine("snapshot", "create", "--memory", machine_id))["id"]
+        guest(machine_id, "echo after >>/dev/shm/mark")
+        restore(snapshot)
+        expect(machine_id, "cat /dev/shm/mark", "kept", "the restore did not resume the snapshot")
+        memory = root / "snapshots" / f"{snapshot}.mem"
+        before = identity(memory)
+        guest(machine_id, "echo one >>/dev/shm/mark")
+        sample_stop(out, revision, machine_id, data, root / "root", mib, round_no, mode, None,
+                    label="restored_snapshot_stop")
+        woken(machine_id)
+        expect(machine_id, "cat /dev/shm/mark", "kept\none", "the suspend after a restore lost memory")
+        if identity(memory) != before:
+            raise RuntimeError("the named snapshot changed")
+        restore(snapshot)
+        expect(machine_id, "cat /dev/shm/mark", "kept", "the named snapshot holds later writes")
+        emit(out, kind="restore_unchanged", resuspend_diff=setting, mib=mib, round=round_no,
+             memory_sha256=before[0])
+    finally:
+        machine("rm", machine_id)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rounds", type=int, required=True, choices=range(1, 9))
@@ -95,6 +152,7 @@ def main():
                     restart(rendered(seed_config(dict(cfg, resuspend_diff=setting), args.sizes)))
                     for mib in args.sizes:
                         cell(out, args.revision, data, jail_base, setting, mib, round_no)
+                    restored(out, args.revision, data, jail_base, setting, round_no)
             emit(out, kind="complete")
         except Exception as error:
             failure(out, error)

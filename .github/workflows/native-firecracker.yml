@@ -308,7 +308,7 @@ jobs:
             jq -c 'select(.kind == "rollback_verified" or .kind == "failure")' "$f" >> "$GITHUB_STEP_SUMMARY"
           done
           if [ -f native-logs/resuspend-clone.jsonl ]; then
-            jq -c 'select(.kind | IN("clone_wake", "seed_unchanged", "clone_failed")), select(.kind == "sample") | del(.stages)' \
+            jq -c 'select(.kind | IN("clone_wake", "seed_unchanged", "restore_unchanged", "clone_failed")), select(.kind == "sample") | del(.stages)' \
               native-logs/resuspend-clone.jsonl >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -f native-logs/resuspend-overhead.jsonl ]; then
