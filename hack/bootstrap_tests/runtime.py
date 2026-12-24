@@ -766,6 +766,28 @@ class AssignmentCompatibility(unittest.TestCase):
         self.binary.write_text(FULL_DAEMON)
         self.assertEqual(self.check().returncode, 0)
 
+    def test_a_journal_log_writer_is_replaced_only_by_a_reader(self):
+        installed = self.root / "installed"
+        reader, writer = "execution-journal-log-v1", "execution-journal-log-writer-v1"
+
+        def answers(path, *lines):
+            path.write_text("#!/bin/sh\n" + ("".join("echo %s\n" % l for l in lines) or "exit 2\n"))
+            path.chmod(0o700)
+
+        def check():
+            return subprocess.run(["bash", "-c", HELPERS + '\nruntime_journal_compatible "$@"', "check",
+                                   str(self.binary), str(installed)], capture_output=True).returncode
+
+        answers(self.binary)
+        self.assertEqual(check(), 0, "a fresh host installs what it is given")
+        for lines in ((), (reader,)):
+            answers(installed, *lines)
+            self.assertEqual(check(), 0, "nothing installed writes a log")
+        answers(installed, reader, writer)
+        for lines, accepted in (((), False), ((writer,), False), ((reader,), True), ((reader, writer), True)):
+            answers(self.binary, *lines)
+            self.assertEqual(check() == 0, accepted, lines)
+
     def test_installed_custom_root_cannot_be_hidden_by_empty_candidate_root(self):
         self.evidence("meta/required-assignment-protocol.json",
                       {"schema": 1, "protocol": "destination-assignment-v1"})

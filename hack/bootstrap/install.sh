@@ -179,6 +179,7 @@ runtime_disk_defaults "$candidate"
 chmod 0600 "$candidate"
 daemon_sha=$(sha256sum "$new/briqyardd" | awk '{print $1}')
 runtime_assignment_compatible "$new/briqyardd" "$config_path" "$candidate" || fail "assignment state requires a compatible daemon: nothing activated"
+runtime_journal_compatible "$new/briqyardd" "$binary_dir/briqyardd" || fail "the installed runtime can write an execution journal log the new daemon cannot read: nothing activated"
 fingerprint=$("$new/briqyardd" --config "$candidate" tls-fingerprint) || fail "the new briqyardd refuses the staged configuration: nothing activated"
 # Retain a complete rollback set before the first installed executable changes. Its
 # checksums cover the exact prior configuration and executables, including the daemon.

@@ -753,6 +753,46 @@ fn the_writers_frames_are_the_frozen_fixture() {
     }
 }
 
+/// An open moves the current fences to the retired ones. Where that passes the record cap, no
+/// mode writes it: the next open would refuse the file (ADR 0191).
+#[test]
+fn an_open_that_would_pass_the_record_cap_writes_nothing() {
+    for (logged, name) in [
+        (false, "a v1 journal, log on"),
+        (true, "a live log, log off"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private_directory(dir.path(), "journal");
+        let mut journal = if logged {
+            Journal::open_logged(&path, authority()).unwrap()
+        } else {
+            Journal::open(&path, authority()).unwrap()
+        };
+        let mut next = State::clone(&journal.state);
+        next.retired.insert(
+            "other".into(),
+            (0..MAX_RECORDS).map(|n| format!("{n}")).collect(),
+        );
+        next.fences.insert("other".into(), "current".into());
+        journal.persist(next).unwrap();
+        drop(journal);
+        let before: Vec<_> = ["journal.json", "journal.log"]
+            .map(|file| std::fs::read(path.join(file)).ok())
+            .into();
+        let opened = if logged {
+            Journal::open(&path, authority())
+        } else {
+            Journal::open_logged(&path, authority())
+        };
+        assert!(matches!(opened, Err(Error::Full)), "{name}");
+        let after: Vec<_> = ["journal.json", "journal.log"]
+            .map(|file| std::fs::read(path.join(file)).ok())
+            .into();
+        assert!(before == after, "{name}: the files changed");
+        assert!(!path.join("journal.next").exists(), "{name}");
+    }
+}
+
 #[test]
 #[ignore = "rewrites tests/fixtures/journal-log-v1; run it on purpose"]
 fn regenerate_the_journal_log_fixture() {

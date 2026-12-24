@@ -95,13 +95,20 @@ impl Journal {
         }
     }
 
+    /// The v1 bytes of the state, refused past a cap: an open retires the current fences, and
+    /// a file over a cap is one the next open refuses.
+    fn within_caps(&self) -> Result<Vec<u8>, Error> {
+        let v1 = serialise(&self.state).map_err(|_| Error::Persistence)?;
+        if capacity_at(&self.state, v1.len()).1 {
+            return Err(Error::Full);
+        }
+        Ok(v1)
+    }
+
     /// Makes the journal a writer of `journal.log`: the log exists and is durable before
     /// the first v2 snapshot is renamed in, and the snapshot holds the opened state.
     pub(super) fn start_log(&mut self, layout: Layout) -> Result<(), Error> {
-        let v1 = serialise(&self.state).map_err(|_| Error::Persistence)?;
-        if v1.len() as u64 > MAX_BYTES {
-            return Err(Error::Full);
-        }
+        let v1 = self.within_caps()?;
         let started = Instant::now();
         let mut times = CommitStats::default();
         let opened = {
@@ -220,7 +227,10 @@ impl Journal {
                 self.hooks.append(&mut log.file, frame, log.bytes)?;
                 #[cfg(not(test))]
                 checkpoint("append")?;
-                log.file.write_all(frame)?;
+                // One write: a short one stops the writer, its rest is never sent (ADR 0175).
+                if log.file.write(frame)? != frame.len() {
+                    return Err(std::io::ErrorKind::WriteZero.into());
+                }
                 times.write = lap(&mut stage);
                 checkpoint("append_fdatasync")?;
                 log.file.sync_data()?;
@@ -349,10 +359,7 @@ impl Journal {
     }
 
     fn fold(&mut self) -> Result<(), Error> {
-        let v1 = serialise(&self.state).map_err(|_| Error::Persistence)?;
-        if v1.len() as u64 > MAX_BYTES {
-            return Err(Error::Full);
-        }
+        let v1 = self.within_caps()?;
         let started = Instant::now();
         let mut times = CommitStats::default();
         let written = {

@@ -1695,14 +1695,15 @@ and tokens included), `incomplete_tail`, and `state`, the folded v1 state with e
 allocation token of a delegation intent replaced by its digest. It never takes `writer.lock` and
 changes nothing, so it can run beside a running unit; there it can report `incomplete_tail: true`
 (a writer in the middle of an append) or fail with `journal_changed` (a snapshot replaced
-`journal.json` under the read: run it again). Run it as root or as the owner of the directory. Fail
+`journal.json` under the read: run it again). Rarely, a restart that empties the log under the read
+gives a damaged-frame refusal: run it again before believing it. Run it as root or as the owner of the directory. Fail
 closed on an incomplete tail of a stopped unit. `briqyard-fleet authority journal-project`
 accepts the directory as well as `journal.json`.
 
 #### Before a rollback below this release, and before a guarded open
 
-A rollback to a runtime older than the release carrying ADR 0175's reader is refused by the installer
-once a release writes them. By hand, fold first, with **both units stopped**:
+Where the installed daemon can write a log, the installer refuses a runtime that cannot read one
+(older than v0.2.28). To install one by hand, fold first, with **both units stopped**:
 
 ```sh
 sudo -u <owner> briqyard-fleet journal fold <journal-dir>   # each of the two journals
@@ -1710,9 +1711,10 @@ sudo -u <owner> briqyard-fleet journal fold <journal-dir>   # each of the two jo
 
 It writes the v2 journal back as v1 as a clean stop does, keeping its instance, and prints
 `{"folded":true}`; `false` means the journal was already v1. It refuses a torn tail
-([above](#a-torn-tail)) and a running unit. A journal stopped with SIGTERM is already folded.
-One stopped with SIGKILL, or after `TimeoutStopSec`, or killed by a crash, or left by a hand-over,
-is v2 plus a log until it opens or is folded.
+([above](#a-torn-tail)) and a running unit. A stop with SIGTERM folds, but the service exits
+successfully even when the fold failed (`… not folded at stop`, `… busy at stop`): run the command
+on each journal and read its answer. One stopped with SIGKILL, or after `TimeoutStopSec`, or killed
+by a crash, or left by a hand-over, is v2 plus a log until it opens or is folded.
 
 The sealed (guarded) authority start accepts only a v1 `journal.json` with no log, or an empty log (no frames). Stop its
 predecessor with SIGTERM, or fold its directory, before it.
