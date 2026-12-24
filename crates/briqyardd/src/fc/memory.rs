@@ -855,6 +855,20 @@ mod identity_tests {
     use super::*;
     use std::os::unix::process::CommandExt;
 
+    /// `spawn` returns once `exec` can no longer fail, which is before the kernel has published
+    /// the new command line: until then it reads empty, and no process is identified by it. The
+    /// daemon identifies a VMM only after its API answered.
+    fn wait_named(pid: u32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while super::super::vmm::machine_of(pid).as_deref() != Some("m_owned") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child {pid} never showed its command line"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[tokio::test]
     async fn pidfd_death_is_not_console_eof_and_old_handles_never_signal_a_sibling() {
         struct Child(std::process::Child);
@@ -875,6 +889,7 @@ mod identity_tests {
         };
         let mut owned = launch();
         let mut sibling = launch();
+        wait_named(owned.0.id());
         let identity = ProcessIdentity::open("m_owned", owned.0.id()).unwrap();
         let mut eof = Vec::new();
         owned
@@ -916,6 +931,7 @@ mod identity_tests {
         let mut sibling = launch();
         // Ensure cleanup even if an assertion fails; Child::kill names our unreaped children.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_named(owned.id());
             assert!(ProcessIdentity::open("m_other", owned.id()).is_err());
             let identity = ProcessIdentity::open("m_owned", owned.id()).unwrap();
             identity.kill();
