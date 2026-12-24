@@ -12,6 +12,7 @@ pub const CONFIRM_PRIVATE_SUBNET_ABORT_PATH: &str =
     "/internal/stopped-moves/v1/confirm-private-subnet-abort";
 pub const CONFIRM_PRIVATE_TCP_ABORT_PATH: &str =
     "/internal/stopped-moves/v1/confirm-private-tcp-abort";
+pub const INVENTORY_PATH: &str = "/internal/stopped-moves/v1/inventory";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -333,6 +334,34 @@ pub struct ConfirmPrivateTcpAbort {
 pub struct PrivateTcpAbortReceipt {
     pub claim: ConfirmPrivateTcpAbort,
     pub host: HostMove,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveInventory {
+    pub daemon: String,
+    pub moves: Vec<MoveInventoryEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveInventoryEntry {
+    pub host: HostMove,
+    pub reservations: Option<MoveReservationInventory>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveReservationInventory {
+    pub disposition: FleetPhase,
+    pub reservations_sha256: String,
+    pub subnet_reserved: bool,
+    pub tcp_endpoints: Vec<String>,
+    pub http_endpoints: Vec<String>,
+    pub never_reserved: Vec<String>,
+    pub unreserved_abort: Option<UnreservedAbortReceipt>,
+    pub private_tcp_abort: Option<PrivateTcpAbortReceipt>,
+    pub private_subnet_abort: Option<PrivateSubnetAbortReceipt>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

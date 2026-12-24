@@ -1,8 +1,8 @@
 use super::*;
 use briqyard_api::move_reader::{
     ConfirmPrivateSubnetAbort, ConfirmPrivateTcpAbort, ConfirmUnreservedAbort, FleetPhase, Format,
-    MoveIdentity, PrivateSubnetAbortReceipt, PrivateTcpAbortReceipt, TcpDeliveryAcknowledgment,
-    TcpDeliveryObserved, UnreservedAbortReceipt,
+    MoveIdentity, MoveReservationInventory, PrivateSubnetAbortReceipt, PrivateTcpAbortReceipt,
+    TcpDeliveryAcknowledgment, TcpDeliveryObserved, UnreservedAbortReceipt,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -51,6 +51,29 @@ impl AddressHold {
             &self.tcp_publisher_policy_sha256,
         ))?;
         Ok(format!("{:x}", Sha256::digest(&manifest)))
+    }
+
+    pub(super) fn into_inventory(self) -> Result<MoveReservationInventory> {
+        let reservations_sha256 = self.reservations_sha256()?;
+        let mut tcp_endpoints = Vec::new();
+        let mut http_endpoints = Vec::new();
+        for endpoint in self.endpoints {
+            match endpoint.delivery {
+                Delivery::Tcp(_) => tcp_endpoints.push(endpoint.id),
+                Delivery::Http(_) => http_endpoints.push(endpoint.id),
+            }
+        }
+        Ok(MoveReservationInventory {
+            disposition: self.disposition,
+            reservations_sha256,
+            subnet_reserved: self.subnet.is_some(),
+            tcp_endpoints,
+            http_endpoints,
+            never_reserved: self.never_reserved,
+            unreserved_abort: self.unreserved_abort_receipt,
+            private_tcp_abort: self.private_tcp_receipt,
+            private_subnet_abort: self.private_subnet_receipt,
+        })
     }
 
     fn matches_tcp_acknowledgment(&self, ack: &TcpDeliveryAcknowledgment) -> Result<bool> {

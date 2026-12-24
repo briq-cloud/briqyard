@@ -117,6 +117,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             api::move_reader::CONFIRM_PRIVATE_TCP_ABORT_PATH,
             post(confirm_private_tcp_abort),
         )
+        .route(
+            api::move_reader::INVENTORY_PATH,
+            get(stopped_move_inventory),
+        )
         .route("/v1/openapi.yaml", get(openapi))
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
@@ -267,6 +271,19 @@ async fn confirm_private_tcp_abort(
     let axum::Extension(ingress) = ingress.ok_or(MError::MoveUnresolved)?;
     Ok(Json(
         st.mgr.confirm_private_tcp_abort(&ingress, claim).await?,
+    ))
+}
+
+async fn stopped_move_inventory(State(st): S) -> Result<impl IntoResponse, AppError> {
+    if st.token.is_empty() {
+        return Err(MError::Unsupported(
+            "stopped-move inventory requires daemon authentication".into(),
+        )
+        .into());
+    }
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(st.mgr.stopped_move_inventory().await?),
     ))
 }
 

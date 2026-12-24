@@ -512,6 +512,11 @@ Do not jump from a pre-reader release to a writer release with moves enabled. In
 complete rollback reader first. Before enabling moves, the fleet and every managed host must
 prove both their running artifact and retained fallback can read stopped-move state.
 
+On a token-protected daemon, `GET /internal/stopped-moves/v1/inventory` reports the local journal
+and its reservation receipts. This is diagnostic evidence, not proof the host is empty or
+permission to remove it. An absent reservation manifest means unknown. A failed inspection returns
+no partial inventory.
+
 #### Declare a stopped-move participant permanently lost (ADR 0187)
 
 Use this only when the host will never serve again, not during an outage or a partition. The

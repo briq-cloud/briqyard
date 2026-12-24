@@ -1,5 +1,5 @@
 use super::*;
-use briqyard_api::move_reader::{HostMove, HostPhase};
+use briqyard_api::move_reader::{HostMove, HostPhase, MoveInventory, MoveInventoryEntry};
 
 mod address_holds;
 mod loss;
@@ -29,18 +29,22 @@ impl MoveReaders {
     }
 
     pub(super) fn load(store: &Store, daemon: &str) -> Result<Self> {
-        let mut budget = crate::store::InspectionBudget::new(
-            tokio::time::Instant::now() + Duration::from_secs(5),
-        );
-        let moves = Self::from_records(
-            store.inspect(RECORDS, &mut budget)?,
-            store.inspect(STOPPED_MOVE_ADDRESS_HOLDS, &mut budget)?,
-            daemon,
-        )?;
+        let moves = Self::inspect(store, daemon)?;
         if moves.address_holds.has_private_release_receipts() {
             store.sync_dir(STOPPED_MOVE_ADDRESS_HOLDS)?;
         }
         Ok(moves)
+    }
+
+    fn inspect(store: &Store, daemon: &str) -> Result<Self> {
+        let mut budget = crate::store::InspectionBudget::new(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        );
+        Self::from_records(
+            store.inspect(RECORDS, &mut budget)?,
+            store.inspect(STOPPED_MOVE_ADDRESS_HOLDS, &mut budget)?,
+            daemon,
+        )
     }
 
     fn from_records(
@@ -213,6 +217,42 @@ impl Manager {
         }
     }
 
+    pub(crate) async fn stopped_move_inventory(&self) -> Result<MoveInventory, MError> {
+        let _turn = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.inner.namespace_lifecycle.write(),
+        )
+        .await
+        .map_err(|_| MError::MoveUnresolved)?;
+        if self.recovery_fault().is_some() || self.started().at == api::DaemonStart::default().at {
+            return Err(MError::MoveUnresolved);
+        }
+        let store = &self.inner.store;
+        let daemon = &self.inner.host_id;
+        let mut moves = MoveReaders::inspect(store, daemon).map_err(|_| MError::MoveUnresolved)?;
+        for kind in [RECORDS, STOPPED_MOVE_ADDRESS_HOLDS] {
+            store.sync_dir(kind).map_err(|_| MError::MoveUnresolved)?;
+        }
+        let entries = moves
+            .records
+            .into_iter()
+            .map(|(machine, host)| {
+                let reservations = moves
+                    .address_holds
+                    .records
+                    .remove(&machine)
+                    .map(address_holds::AddressHold::into_inventory)
+                    .transpose()?;
+                Ok(MoveInventoryEntry { host, reservations })
+            })
+            .collect::<Result<Vec<_>>>()
+            .map_err(|_| MError::MoveUnresolved)?;
+        Ok(MoveInventory {
+            daemon: daemon.clone(),
+            moves: entries,
+        })
+    }
+
     pub(super) fn check_move_machine(&self, id: &str) -> Result<(), MError> {
         if self.inner.stopped_moves.lock().unwrap().hides_machine(id) {
             return Err(MError::MoveUnresolved);
@@ -357,6 +397,140 @@ mod tests {
         store
             .put_durable(RECORDS, &record.identity.machine, record)
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn inventory_requires_authentication_and_reports_every_validated_record() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let h = harness("10.64.0.0/22", 4096).await;
+        let app = |token: &str| {
+            crate::api::router(Arc::new(crate::api::AppState {
+                mgr: h.m.clone(),
+                token: token.into(),
+                metrics_token: String::new(),
+                loopback: true,
+                openapi: "",
+                tls_fingerprint: String::new(),
+            }))
+        };
+        let request = |token: Option<&str>| {
+            let mut builder = Request::builder().uri("/internal/stopped-moves/v1/inventory");
+            if let Some(token) = token {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        let response = app("").oneshot(request(None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let app = app("test-token");
+        assert_eq!(
+            app.clone().oneshot(request(None)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let get = || app.clone().oneshot(request(Some("test-token")));
+        assert_eq!(
+            get().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        h.m.load_backing_at_start().await.unwrap();
+        h.m.recover_and_sweep_at_start().await.unwrap();
+        h.m.inner.started.lock().unwrap().at = Utc::now();
+        let empty = get().await.unwrap();
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert_eq!(empty.headers()["cache-control"], "no-store");
+        let empty: serde_json::Value =
+            serde_json::from_slice(&to_bytes(empty.into_body(), 16_384).await.unwrap()).unwrap();
+        assert_eq!(empty, serde_json::json!({"daemon":"h_test","moves":[]}));
+
+        let store = &h.m.inner.store;
+        let mut target = custody(HostPhase::TargetAborted, &record());
+        target.identity.namespace = "private_target".into();
+        persist(store, &target);
+        let mut source = target.clone();
+        source.identity.machine = "m_source".into();
+        source.identity.operation = "mv_source".into();
+        source.identity.namespace = "held_source".into();
+        source.identity.endpoints = vec!["ep_source".into()];
+        source.phase = HostPhase::SourceAborted;
+        persist(store, &source);
+        h.m.load_records(true).unwrap();
+        assert_eq!(h.m.stopped_move_custody_report(), Some(true));
+        let snapshot = || async {
+            let response = get().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await.unwrap())
+                    .unwrap();
+            value
+        };
+        let before = snapshot().await;
+        assert_eq!(before["moves"].as_array().unwrap().len(), 2);
+        for host in [&source, &target] {
+            assert!(before["moves"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["host"] == serde_json::to_value(host).unwrap()
+                    && entry["reservations"].is_null()));
+        }
+
+        let key = &target.identity.machine;
+        let hold = serde_json::json!({
+            "format": "v1",
+            "identity": target.identity,
+            "daemon": target.daemon,
+            "disposition": "aborted",
+            "subnet": null,
+            "endpoints": [],
+            "never_reserved": target.identity.endpoints,
+        });
+        store
+            .put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &hold)
+            .unwrap();
+        let claim = ConfirmUnreservedAbort {
+            daemon: target.daemon.clone(),
+            fleet: FleetMove {
+                format: Format::V1,
+                identity: target.identity.clone(),
+                phase: FleetPhase::Aborted,
+            },
+        };
+        let receipt = h.m.confirm_unreserved_abort(claim).await.unwrap();
+        store
+            .fail_next_sync
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!get().await.unwrap().status().is_success());
+        let after = snapshot().await;
+        let entry = after["moves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["host"]["identity"]["machine"] == key.as_str())
+            .unwrap();
+        assert_eq!(
+            entry["reservations"]["never_reserved"],
+            hold["never_reserved"]
+        );
+        assert_eq!(
+            entry["reservations"]["unreserved_abort"],
+            serde_json::to_value(receipt).unwrap()
+        );
+        assert_eq!(
+            entry["reservations"]["reservations_sha256"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        assert_eq!(h.m.stopped_move_custody_report(), Some(true));
+
+        store
+            .put_durable(STOPPED_MOVE_ADDRESS_HOLDS, "m_orphan", &hold)
+            .unwrap();
+        assert!(!get().await.unwrap().status().is_success());
     }
 
     #[tokio::test]
