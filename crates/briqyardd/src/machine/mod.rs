@@ -447,7 +447,11 @@ impl Record {
     fn resuspend_scope(&self) -> bool {
         !self.is_gateway()
             && self.template_birth.is_none()
-            && self.clone_origin.is_none()
+            // A clone still restoring from its seed has no memory of its own to suspend.
+            && self
+                .clone_origin
+                .as_ref()
+                .is_none_or(|origin| origin.stage == templates::CloneStage::Active)
             && self.warm_slot.is_none()
             && self.launch_identity.is_none()
             && self.assigned_run.is_none()

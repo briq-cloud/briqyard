@@ -952,6 +952,7 @@ async fn named_clone_load_is_file_backed_paused_and_uses_its_own_vsock() {
             "eth0",
             "tap-clone",
             Path::new("/vsock.sock"),
+            false,
         )
         .await
         .unwrap();

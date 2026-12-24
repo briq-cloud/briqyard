@@ -619,14 +619,28 @@ impl Vmm for Firecracker {
                         let state = shared_backing(root, &artifact.state, "clone.state")?;
                         let memory = shared_backing(root, &artifact.memory, "clone.mem")?;
                         let load_started = std::time::Instant::now();
+                        #[cfg(target_os = "linux")]
+                        {
+                            diff_epoch = self.diff_base(b, &proc, "clone.mem");
+                        }
+                        #[cfg(target_os = "linux")]
+                        let track = diff_epoch.is_some();
+                        #[cfg(not(target_os = "linux"))]
+                        let track = false;
                         c.snapshot_load_paused(
                             &state,
                             &memory,
                             "eth0",
                             &b.tap,
                             &proc.inside("vsock.sock"),
+                            track,
                         )
                         .await?;
+                        #[cfg(target_os = "linux")]
+                        {
+                            diff_epoch =
+                                Self::confirm_diff_base(&c, &proc, "clone.mem", diff_epoch).await;
+                        }
                         let info = c.info().await?;
                         anyhow::ensure!(
                             info.get("state").and_then(|s| s.as_str()) == Some("Paused"),
@@ -644,34 +658,19 @@ impl Vmm for Firecracker {
                         let state = proc.inside("snap.state");
                         let memory = proc.inside("snap.mem");
                         #[cfg(target_os = "linux")]
-                        if self.diff_restore_eligible(b) {
-                            diff_epoch = super::resuspend::DiffEpoch::open(
-                                &proc.outside("snap.mem"),
-                                proc.uid,
-                                proc.gid,
-                            )
-                            .inspect_err(|err| {
-                                tracing::debug!(err = %err, "restore memory base unavailable");
-                            })
-                            .ok();
+                        {
+                            diff_epoch = self.diff_base(b, &proc, "snap.mem");
                         }
                         #[cfg(target_os = "linux")]
                         let track = diff_epoch.is_some();
                         #[cfg(not(target_os = "linux"))]
                         let track = false;
-                        if track {
-                            c.snapshot_load_tracking(&state, &memory, "eth0", &b.tap, true)
-                                .await?;
-                            #[cfg(target_os = "linux")]
-                            if !matches!(c.balloon_config().await, Ok(None))
-                                || !diff_epoch
-                                    .as_ref()
-                                    .is_some_and(|e| e.still_names_base(&proc.outside("snap.mem")))
-                            {
-                                diff_epoch = None;
-                            }
-                        } else {
-                            c.snapshot_load(&state, &memory, "eth0", &b.tap).await?;
+                        c.snapshot_load_tracking(&state, &memory, "eth0", &b.tap, track)
+                            .await?;
+                        #[cfg(target_os = "linux")]
+                        {
+                            diff_epoch =
+                                Self::confirm_diff_base(&c, &proc, "snap.mem", diff_epoch).await;
                         }
                     }
                     // The snapshot holds the limits of the run it paused: today's go on.
@@ -742,8 +741,9 @@ impl Vmm for Firecracker {
         // A snapshot is for one resume: stale files would be loaded into a different boot.
         let _ = tokio::fs::remove_file(proc.outside("snap.state")).await;
         let _unlinked = tokio::fs::remove_file(proc.outside("snap.mem")).await;
+        // A clone restores from `clone.mem`; it has no `snap.mem` to consume.
         #[cfg(target_os = "linux")]
-        if _unlinked.is_err() {
+        if _unlinked.is_err() && b.memory_clone.is_none() {
             diff_epoch = None;
         }
         let exited = proc.settled();
@@ -1141,14 +1141,44 @@ impl Firecracker {
     fn diff_restore_eligible(&self, boot: &Boot) -> bool {
         self.resuspend_diff
             && self.version.starts_with("v1.19.0/")
-            && boot.resume
+            && (boot.resume || boot.memory_clone.is_some())
             && boot.jail.is_some()
-            && boot.memory_clone.is_none()
             && !boot.virtualization
             && boot
                 .boot_identity
                 .as_ref()
                 .is_some_and(|i| i.known() && i.device_profile == LEGACY_PROFILE)
+    }
+
+    /// The restore's memory file, pinned for the next suspend to reflink. Only ever read: a
+    /// seed's memory is shared by every clone of it.
+    #[cfg(target_os = "linux")]
+    fn diff_base(
+        &self,
+        boot: &Boot,
+        proc: &Process,
+        name: &str,
+    ) -> Option<Arc<super::resuspend::DiffEpoch>> {
+        if !self.diff_restore_eligible(boot) {
+            return None;
+        }
+        super::resuspend::DiffEpoch::open(&proc.outside(name), proc.uid, proc.gid)
+            .inspect_err(|err| tracing::debug!(err = %err, "restore memory base unavailable"))
+            .ok()
+    }
+
+    /// After the load: no balloon discards pages, and the path still names the pinned file.
+    #[cfg(target_os = "linux")]
+    async fn confirm_diff_base(
+        c: &Client,
+        proc: &Process,
+        name: &str,
+        epoch: Option<Arc<super::resuspend::DiffEpoch>>,
+    ) -> Option<Arc<super::resuspend::DiffEpoch>> {
+        let epoch = epoch?;
+        (matches!(c.balloon_config().await, Ok(None))
+            && epoch.still_names_base(&proc.outside(name)))
+        .then_some(epoch)
     }
 
     async fn capture_snapshot(&self, vm: &Vm, durable: bool, try_diff: bool) -> Result<()> {

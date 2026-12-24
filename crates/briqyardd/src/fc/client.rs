@@ -271,19 +271,20 @@ impl Client {
         iface: &str,
         tap: &str,
         vsock: &Path,
+        track: bool,
     ) -> Result<()> {
-        self.put(
-            "/snapshot/load",
-            &json!({
-                "snapshot_path": state,
-                "mem_backend": {"backend_type": "File", "backend_path": mem},
-                "resume_vm": false,
-                "network_overrides": [{"iface_id": iface, "host_dev_name": tap}],
-                "vsock_override": {"uds_path": vsock},
-                "clock_realtime": cfg!(target_arch = "x86_64")
-            }),
-        )
-        .await
+        let mut payload = json!({
+            "snapshot_path": state,
+            "mem_backend": {"backend_type": "File", "backend_path": mem},
+            "resume_vm": false,
+            "network_overrides": [{"iface_id": iface, "host_dev_name": tap}],
+            "vsock_override": {"uds_path": vsock},
+            "clock_realtime": cfg!(target_arch = "x86_64")
+        });
+        if track {
+            payload["track_dirty_pages"] = json!(true);
+        }
+        self.put("/snapshot/load", &payload).await
     }
 
     pub async fn info(&self) -> Result<serde_json::Value> {

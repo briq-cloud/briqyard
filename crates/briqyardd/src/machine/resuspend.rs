@@ -133,6 +133,9 @@ impl Manager {
             }
         }
         self.inner.vmm.recover_stopped(&record.id).await?;
+        if let Some(origin) = e.rec.lock().unwrap().clone_origin.as_mut() {
+            origin.mapping_exited = true;
+        }
         let _ = self.unplug(&record.id, &record.ip).await;
         if !record.suspended {
             self.discard_uncommitted_suspend(&record).await?;
