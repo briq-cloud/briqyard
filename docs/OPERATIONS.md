@@ -1723,7 +1723,7 @@ predecessor with SIGTERM, or fold its directory, before it.
 
 `briqyardd execution-journal-capabilities` and `briqyard-fleet execution-journal-capabilities`
 print `execution-journal-log-v1` (reads a log), then `execution-journal-log-writer-v1` (can write
-one; v0.2.28 to v0.2.34 print the first line only). An older binary fails the command: that failure
+one; v0.2.28 to v0.2.35 print the first line only). An older binary fails the command: that failure
 is how a caller tells a runtime that cannot read a log. `scoped-execution-capabilities` is unchanged.
 
 Every operation of the regional authority listener that takes the issuer lock logs one INFO line, `diagnostic = "execution_authority_timing"`, to split queueing, holding, journal commits and host calls. It carries no grant, token, key, id or payload.
