@@ -270,8 +270,7 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupt)
     cfg = yaml.safe_load(CONFIG.read_bytes())
-    if (cfg.get("listen") != "127.0.0.1:7420" or cfg.get("token")
-            or cfg.get("capacity", {}).get("memory_mb") != 18432):
+    if cfg.get("listen") != "127.0.0.1:7420" or cfg.get("token"):
         ap.error("requires the isolated, loopback native CI configuration")
     data_dir = Path(cfg.get("data_dir", "/var/lib/briqyard"))
     jail_base = Path(cfg.get("jail_dir") or data_dir / "jail")
@@ -290,6 +289,9 @@ def main():
         try:
             run("briqyard", "status")
             for mib in (2048, 8192, 16384):
+                if mib + 256 > cfg["capacity"]["memory_mb"]:
+                    emit(out, kind="skipped", mib=mib, reason="outside native fixture admission")
+                    continue
                 for round_no in range(1, args.rounds + 1):
                     modes = MODES[round_no % len(MODES):] + MODES[:round_no % len(MODES)]
                     for mode in modes:

@@ -24,8 +24,8 @@ Report stop and wake times, time spent prefetching, stage timings from ADR 0063,
 and blocks, fault counters and RSS. Use separate traced runs to time snapshot writes and
 syncs. A write syscall may include source-page faults: it is not a pure storage-write timer.
 The memory deltas are samples before process exit; Linux page-cache eviction is not proof
-that ZFS's ARC is cold. The 16 GiB case uses a sparse guest workload, not a 16 GiB resident
-working set on a standard runner.
+that ZFS's ARC is cold. The 16 GiB case needs a runner with room for the guest, the VMM
+overhead and host reservations. The harness records a skip instead of overriding admission.
 
 ## Candidates
 
