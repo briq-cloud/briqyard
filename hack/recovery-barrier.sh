@@ -9,10 +9,10 @@ daemon_pid() { systemctl show -p MainPID --value briqyardd; }
 fc_pid() {
   pgrep -a firecracker | awk -v want="${1//_/-}" '{ for (i = 1; i < NF; i++) if ($i == "--id" && $(i+1) == want) { print $1; exit } }'
 }
-run() { briqyard machine run --sleep never --namespace barrier --image "$ALPINE" --memory 4096 --vcpus 2 --name "$1" -- sleep 86400 | jq -r .id; }
+run() { briqyard machine run --sleep never --namespace barrier --image "$ALPINE" --memory "$2" --vcpus 2 --name "$1" -- sleep 86400 | jq -r .id; }
 next_daemon() {
   local old=$1 i pid
-  for i in $(seq 1 600); do
+  for i in $(seq 1 900); do
     pid=$(daemon_pid)
     if [ "$pid" != 0 ] && [ "$pid" != "$old" ] && briqyard status >/dev/null 2>&1; then return 0; fi
     sleep 0.1
@@ -21,10 +21,16 @@ next_daemon() {
   return 1
 }
 closed=0
-for round in $(seq 1 "$ROUNDS"); do
-  id=$(run "lost-$round")
+LARGE_ROUNDS=${LARGE_ROUNDS:-3}
+total=0
+# memory_mb:touched_mb. The runner has 16 GiB, so 12 GiB is the largest machine tried.
+for round in $(seq 1 "$ROUNDS") $(seq -f 'large%g' 1 "$LARGE_ROUNDS"); do
+  case $round in large*) mem=12288; fill=9000 ;; *) mem=4096; fill=1500 ;; esac
+  total=$((total+1))
+  id=$(run "lost-$round" "$mem")
   briqyard machine wait --for running "$id" >/dev/null
-  briqyard machine exec "$id" -- sh -c 'dd if=/dev/urandom of=/dev/shm/fill bs=1M count=1500 2>/dev/null'
+  briqyard machine exec "$id" -- sh -c "mount -o remount,size=95% /dev/shm; dd if=/dev/urandom of=/dev/shm/fill bs=1M count=$fill 2>/dev/null; du -m /dev/shm/fill"
+  grep VmRSS "/proc/$(fc_pid "$id")/status"
   vmm=$(fc_pid "$id")
   old=$(daemon_pid)
   systemctl reset-failed briqyardd
@@ -42,6 +48,7 @@ for round in $(seq 1 "$ROUNDS"); do
   else
     echo "round $round: open"
   fi
+  journalctl --output cat "_PID=$(daemon_pid)" | grep -E 'leaf inventory|VMM still exiting' | cut -c1-300 || true
   briqyard machine rm "$id" >/dev/null
 done
-echo "barrier closed in $closed of $ROUNDS rounds"
+echo "barrier closed in $closed of $total rounds"
