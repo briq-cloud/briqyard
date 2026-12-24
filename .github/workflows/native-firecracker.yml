@@ -181,7 +181,7 @@ jobs:
             { echo '### flood cells (queues, round, queues seen, execs ok, failed, p50 s, p95 s, max s, 4k IOPS, seq MiB/s, valid)'; echo '```'; cat native-logs/flood.tsv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -f native-logs/resuspend.jsonl ]; then
-            jq -r 'select(.kind == "sample") | [.mib, .round, .mode, .stop_ms, .wake_ms, .pause_us, .create_us, .park_us, .major_fault_delta] | @tsv' \
+            jq -r 'select(.kind == "sample" and (.traced | not)) | [.mib, .round, .mode, .stop_ms, .wake_ms, .pause_us, .create_us, .park_us, .major_fault_delta] | @tsv' \
               native-logs/resuspend.jsonl >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

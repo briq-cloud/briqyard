@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 
 import yaml
 
@@ -27,7 +28,7 @@ MIB = 1024**2
 
 
 def run(*argv, timeout=180):
-    return subprocess.run(argv, check=True, text=True, stdout=subprocess.PIPE,
+    return subprocess.run(argv, check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=timeout).stdout
 
 
@@ -169,10 +170,13 @@ def sample_stop(out, revision, machine_id, data_dir, jail, mib, round_no, mode, 
         (s["operation"], s["stage"]): s["elapsed_us"]
         for s in profile["stages"] if s["completed"]
     }
+    emit(out, kind="profile", mib=mib, round=round_no, mode=mode, stop_ms=stop_ms,
+         stages=profile["stages"], **syscalls)
     mem = (jail / "snap.mem").stat()
     if mem.st_size != mib * MIB:
         raise RuntimeError("snapshot did not capture configured memory size")
     emit(out, kind="sample", mib=mib, round=round_no, mode=mode, stop_ms=stop_ms, wake_ms=wake_ms,
+         traced=round_no == 0,
          pause_us=stages["snapshot_durable", "pause"], create_us=stages["snapshot_durable", "create"],
          record_us=stages["suspend", "record_suspended"], park_us=stages["suspend", "kill_to_notify"],
          major_fault_delta=samples[-1]["major"] - first["major"],
@@ -247,6 +251,24 @@ def interrupt(signum, _frame):
     raise SystemExit(128 + signum)
 
 
+def sample_cell(out, revision, data_dir, jail_base, mib, round_no, mode):
+    emit(out, kind="cell", mib=mib, round=round_no, mode=mode)
+    cell(out, revision, data_dir, jail_base, mib, round_no, mode)
+
+
+def failure(out, error):
+    call = None
+    if isinstance(error, subprocess.CalledProcessError):
+        call = {"command": list(error.cmd[:3]), "exit": error.returncode}
+    locations = [
+        {"function": s.name, "line": s.lineno}
+        for s in traceback.extract_tb(error.__traceback__) if Path(s.filename).name == "resuspend.py"
+    ]
+    emit(out, kind="failure", type=type(error).__name__, locations=locations, call=call,
+         missing_key=str(error) if isinstance(error, KeyError) else None,
+         fixture_error=str(error) if type(error) is RuntimeError else None)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rounds", type=int, required=True, choices=range(1, 9))
@@ -269,8 +291,10 @@ def main():
         fc = cfg["firecracker"]
         with Path(fc).open("rb") as binary:
             digest = hashlib.file_digest(binary, "sha256").hexdigest()
+        with Path("/usr/local/bin/briqyardd").open("rb") as binary:
+            daemon_digest = hashlib.file_digest(binary, "sha256").hexdigest()
         emit(out, kind="host", revision=args.revision, firecracker=run(fc, "--version").splitlines()[0],
-             firecracker_sha256=digest,
+             firecracker_sha256=digest, daemon_sha256=daemon_digest,
              kernel=os.uname().release, cpus=os.cpu_count(),
              mem_total=Path("/proc/meminfo").read_text().splitlines()[0],
              storage=run("findmnt", "-n", "-o", "FSTYPE", "--target", str(jail_base)).strip(),
@@ -284,9 +308,12 @@ def main():
                 for round_no in range(1, args.rounds + 1):
                     modes = MODES[round_no % len(MODES):] + MODES[:round_no % len(MODES)]
                     for mode in modes:
-                        cell(out, args.revision, data_dir, jail_base, mib, round_no, mode)
-                cell(out, args.revision, data_dir, jail_base, mib, 0, "baseline")
+                        sample_cell(out, args.revision, data_dir, jail_base, mib, round_no, mode)
+                sample_cell(out, args.revision, data_dir, jail_base, mib, 0, "baseline")
             emit(out, kind="complete")
+        except Exception as error:
+            failure(out, error)
+            raise SystemExit("suspend fixture failed; see failure receipt") from None
         finally:
             CONFIG.write_bytes(original)
             PROFILE.unlink(missing_ok=True)
