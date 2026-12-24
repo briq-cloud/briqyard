@@ -323,7 +323,10 @@ pub(super) fn note_reached(
     };
     let mut reg = st.reg.lock().unwrap();
     match reachable {
-        Some(true) => reg.mark_heard(&host.id, "forward"),
+        Some(true) => {
+            reg.record_peer_reply(host);
+            reg.mark_heard(&host.id, "forward");
+        }
         Some(false) => reg.mark_suspect(&host.id, "forward"),
         None => {}
     }
@@ -506,6 +509,7 @@ async fn require_status_flag(
     let Ok(resp) = asked else {
         return Err(unsupported());
     };
+    st.reg.lock().unwrap().record_peer_reply(host);
     if !resp.status().is_success() {
         return Err(unsupported());
     }

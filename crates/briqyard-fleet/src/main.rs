@@ -480,6 +480,7 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         namespaces: vec![],
         last_seen: now,
         retirement_observation: None,
+        peer_replies: 0,
         version: String::new(),
         disk_free_mb: None,
         boots_at_once: None,

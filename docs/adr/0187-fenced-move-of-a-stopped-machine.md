@@ -98,6 +98,8 @@ Never destroy a ready target stage based on a fleet timeout, expiry, restored re
 
 This is a separate administrative command, not a `--force` option. Name the exact host predecessor and all affected operations and stopped generations. Refuse a reachable host, indeterminate reachability or a changed affected set. Probe every resolved address and recheck membership and intervening host answers before committing. Persist an intent before touching survivors; a replay of the same claim resumes it, and a conflicting claim refuses.
 
+In a loss attempt, compare the predecessor's in-memory reply generation as well as its membership and heartbeat. Count a daemon's HTTP response at its headers even when the body fails, the response is not 2xx, or the connection predates the loss probe. Only the exact registered member can advance it. A replay makes fresh probes; no timestamp or reply counter from a registry archive authorizes loss.
+
 | Host permanently lost | Exact durable survivor disposition | Settlement |
 |---|---|---|
 | Source | Target already published this generation | Keep the target and its route. Do not start it as part of settlement. |

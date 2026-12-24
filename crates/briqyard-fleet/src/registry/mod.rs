@@ -109,6 +109,8 @@ pub struct HostRec {
     pub namespaces: Vec<String>,
     pub last_seen: DateTime<Utc>,
     #[serde(skip)]
+    pub peer_replies: u64,
+    #[serde(skip)]
     pub retirement_observation: Option<RetirementObservation>,
     #[serde(default)]
     pub version: String,
@@ -951,6 +953,18 @@ impl Registry {
     /// prefer another host until it answers (ADR 0169).
     pub fn mark_suspect(&mut self, host: &str, cause: &'static str) {
         self.set_suspect(host, true, cause);
+    }
+
+    pub fn record_peer_reply(&mut self, request_host: &HostRec) {
+        if let Some(current) = self.hosts.get_mut(&request_host.id).filter(|current| {
+            current.url == request_host.url
+                && current.tls_fingerprint == request_host.tls_fingerprint
+                && current.token == request_host.token
+                && current.enrollment.as_ref().map(|e| e.id())
+                    == request_host.enrollment.as_ref().map(|e| e.id())
+        }) {
+            current.peer_replies = current.peer_replies.wrapping_add(1);
+        }
     }
 
     /// Notes that `host` answered the fleet (`cause`: `read`, `probe`, `forward` or `heartbeat`).

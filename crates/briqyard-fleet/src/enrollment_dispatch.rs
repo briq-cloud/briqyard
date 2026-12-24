@@ -196,6 +196,7 @@ impl Exact {
 
     pub async fn send(
         &self,
+        st: &AppState,
         host: &HostRec,
         method: Method,
         path: &str,
@@ -221,13 +222,19 @@ impl Exact {
         };
         match request {
             Ok(request) => match self.client.execute(request).await {
-                Ok(resp) if !resp.status().is_redirection() => relay(resp, host).await,
-                Ok(_) => err(
-                    StatusCode::BAD_GATEWAY,
-                    "host_unreachable",
-                    "enrollment host redirected",
-                )
-                .into_response(),
+                Ok(resp) => {
+                    st.reg.lock().unwrap().record_peer_reply(host);
+                    if resp.status().is_redirection() {
+                        err(
+                            StatusCode::BAD_GATEWAY,
+                            "host_unreachable",
+                            "enrollment host redirected",
+                        )
+                        .into_response()
+                    } else {
+                        relay(resp, host).await
+                    }
+                }
                 Err(e) => unreachable_host(host, e),
             },
             Err(e) => unreachable_host(host, e),

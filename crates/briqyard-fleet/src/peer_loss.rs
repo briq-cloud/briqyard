@@ -433,6 +433,7 @@ pub(super) async fn declare(
         })?;
         if current.url != host.url
             || current.last_seen != host.last_seen
+            || current.peer_replies != host.peer_replies
             || current.state != host.state
             || current.token != host.token
             || current.tls_fingerprint != host.tls_fingerprint
@@ -510,12 +511,22 @@ pub(super) async fn declare(
     st.save().await.map_err(registry_error)?;
     anchor(&st, &id, move_floor::LossFact::Claim, true).await?;
     anchor(&st, &id, move_floor::LossFact::Survivors, true).await?;
-    check_unreachable(&host, "the host became reachable before settling its moves").await?;
+    check_unreachable(
+        &st,
+        &host,
+        "the host became reachable before settling its moves",
+    )
+    .await?;
 
     // The durable intent precedes every mutating survivor call. A failure remains unresolved
     // and can only be resumed by replaying this exact claim.
     let outcomes = survivors::settle(&st, &id, &claim, &observed).await?;
-    check_unreachable(&host, "the host became reachable after settling its moves").await?;
+    check_unreachable(
+        &st,
+        &host,
+        "the host became reachable after settling its moves",
+    )
+    .await?;
     {
         let mut reg = st.reg.lock().unwrap();
         let current = reg.hosts.get(&id).ok_or_else(|| {
@@ -527,6 +538,7 @@ pub(super) async fn declare(
         })?;
         if current.url != host.url
             || current.last_seen != host.last_seen
+            || current.peer_replies != host.peer_replies
             || current.state != host.state
             || current.token != host.token
             || current.tls_fingerprint != host.tls_fingerprint
@@ -600,6 +612,7 @@ pub(super) async fn declare(
     st.save().await.map_err(registry_error)?;
     anchor(&st, &id, move_floor::LossFact::Decision, true).await?;
     check_unreachable(
+        &st,
         &host,
         "the host became reachable before publishing its loss decision",
     )
@@ -614,7 +627,10 @@ pub(super) async fn declare(
         loss.validate_loaded(&reg, &id).map_err(registry_error)?;
         let current = reg.hosts.get(&id).expect("pending recorded host validated");
         survivors::recheck(&reg, &observed)?;
-        if current.last_seen != host.last_seen || !survivors::same_member(&host, current) {
+        if current.last_seen != host.last_seen
+            || current.peer_replies != host.peer_replies
+            || !survivors::same_member(&host, current)
+        {
             return Err(refusal(
                 StatusCode::CONFLICT,
                 "host_changed",
@@ -650,7 +666,7 @@ pub(super) async fn declare(
     receipt(State(st.clone()), Path(id)).await
 }
 
-async fn check_unreachable(host: &HostRec, context: &str) -> Result<(), Refusal> {
+async fn check_unreachable(st: &AppState, host: &HostRec, context: &str) -> Result<(), Refusal> {
     vacate::unreachable_by_connect(&host.url, std::time::Duration::from_secs(3))
         .await
         .map_err(|reason| {
@@ -659,7 +675,22 @@ async fn check_unreachable(host: &HostRec, context: &str) -> Result<(), Refusal>
                 "host_reachable_or_unknown",
                 format!("{context} or its reachability is indeterminate: {reason}"),
             )
-        })
+        })?;
+    if st
+        .reg
+        .lock()
+        .unwrap()
+        .hosts
+        .get(&host.id)
+        .is_some_and(|current| current.peer_replies != host.peer_replies)
+    {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            "host_reachable_or_unknown",
+            "the host replied during its loss declaration",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_proof(

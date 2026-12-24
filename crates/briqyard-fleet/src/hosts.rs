@@ -470,6 +470,7 @@ pub(super) async fn register_host(
                 }),
                 namespaces: req.namespaces.unwrap_or_default(),
                 last_seen: now,
+                peer_replies: 0,
                 version: req.version,
                 disk_free_mb: req.disk_free_mb,
                 boots_at_once: req.boots_at_once,
@@ -489,8 +490,9 @@ pub(super) async fn register_host(
             },
             now,
         );
-        if let Some(note) = pinned_note {
-            if let Some(h) = reg.hosts.get_mut(&id) {
+        if let Some(h) = reg.hosts.get_mut(&id) {
+            h.peer_replies = h.peer_replies.wrapping_add(1);
+            if let Some(note) = pinned_note {
                 h.note = note;
             }
         }
@@ -686,6 +688,7 @@ pub(super) fn new_added_host(
         stopped_move_custody: None,
         namespaces: vec![],
         last_seen: now,
+        peer_replies: 0,
         retirement_observation: None,
         version: String::new(),
         disk_free_mb: None,
@@ -854,6 +857,7 @@ pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
     let Ok(reply) = r.send().await else {
         return Read::Silent;
     };
+    st.reg.lock().unwrap().record_peer_reply(h);
     if !reply.status().is_success() {
         return Read::Answered(None);
     }

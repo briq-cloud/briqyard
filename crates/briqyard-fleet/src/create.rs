@@ -532,7 +532,7 @@ async fn create(
     let resp = match &exact {
         Some(exact) => {
             exact
-                .send(&host, Method::POST, "/v1/machines", &headers, body)
+                .send(&st, &host, Method::POST, "/v1/machines", &headers, body)
                 .await
         }
         None => {
@@ -1086,7 +1086,7 @@ async fn source_read(
     match exact {
         Some(exact) => {
             exact
-                .send(host, Method::GET, path, &HeaderMap::new(), Bytes::new())
+                .send(st, host, Method::GET, path, &HeaderMap::new(), Bytes::new())
                 .await
         }
         None => forward(st, host, Method::GET, path, &HeaderMap::new(), Bytes::new()).await,

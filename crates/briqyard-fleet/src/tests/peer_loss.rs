@@ -123,6 +123,155 @@ async fn permanent_loss_refuses_a_host_that_accepts_a_fresh_connection() {
 }
 
 #[tokio::test]
+async fn a_reply_on_an_established_connection_invalidates_the_loss_attempt() {
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    for route in ["forward", "status", "metrics"] {
+        let f = fixture();
+        let (lost_cert, lost_pin) = certificate();
+        let (survivor_cert, survivor_pin) = certificate();
+        let tls = |cert: &rcgen::CertifiedKey| {
+            api::tls::server_config(
+                cert.cert.pem().as_bytes(),
+                cert.key_pair.serialize_pem().as_bytes(),
+            )
+            .unwrap()
+        };
+        let lost_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lost_url = format!("https://{}", lost_listener.local_addr().unwrap());
+        let survivor_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let survivor_url = format!("https://{}", survivor_listener.local_addr().unwrap());
+        let sent = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let recorded = Arc::new(Notify::new());
+        let lost_server = {
+            let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls(&lost_cert)));
+            let sent = sent.clone();
+            let release = release.clone();
+            tokio::spawn(async move {
+                let (socket, _) = lost_listener.accept().await.unwrap();
+                drop(lost_listener);
+                let stream = tls.accept(socket).await.unwrap();
+                let service =
+                    hyper::service::service_fn(move |_: hyper::Request<hyper::body::Incoming>| {
+                        let (sent, release) = (sent.clone(), release.clone());
+                        async move {
+                            sent.notify_one();
+                            tokio::time::timeout(Duration::from_secs(5), release.notified())
+                                .await
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(
+                                StatusCode::NO_CONTENT.into_response(),
+                            )
+                        }
+                    });
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await
+                    .unwrap();
+            })
+        };
+        let id = operation();
+        let survivor = Router::new()
+            .route(
+                "/v1/status",
+                get(|| async { Json(json!({ "host_id": "daemon_live" })) }),
+            )
+            .route(
+                api::move_reader::SETTLE_PEER_LOSS_PATH,
+                post({
+                    let (release, recorded, id) = (release.clone(), recorded.clone(), id.clone());
+                    move || {
+                        let (release, recorded, id) =
+                            (release.clone(), recorded.clone(), id.clone());
+                        async move {
+                            release.notify_one();
+                            tokio::time::timeout(Duration::from_secs(5), recorded.notified())
+                                .await
+                                .unwrap();
+                            Json(json!({
+                                "format":"v1", "identity":id, "daemon":"daemon_live",
+                                "phase":"target_abandoned"
+                            }))
+                        }
+                    }
+                }),
+            );
+        let survivor_tls =
+            axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls(&survivor_cert)));
+        let survivor_server = tokio::spawn(async move {
+            axum_server::from_tcp_rustls(survivor_listener, survivor_tls)
+                .serve(survivor.into_make_service())
+                .await
+        });
+
+        seed(&f.st, "h_lost", 4096, 0, 0, &[]);
+        seed(&f.st, "h_live", 4096, 0, 0, &[]);
+        let prior = {
+            let mut reg = f.st.reg.lock().unwrap();
+            let lost = reg.hosts.get_mut("h_lost").unwrap();
+            lost.url = lost_url;
+            lost.tls_fingerprint = lost_pin.clone();
+            let live = reg.hosts.get_mut("h_live").unwrap();
+            live.url = survivor_url;
+            live.tls_fingerprint = survivor_pin;
+            reg.fenced_moves = serde_json::from_value(json!({
+                "m_1": {"format":"v1","identity":id,"phase":"routed"}
+            }))
+            .unwrap();
+            reg.clone()
+        };
+        move_floor::tests::seed_intent(f.st.backup.as_ref().unwrap().floor_store(), &prior).await;
+        let host = prior.hosts["h_lost"].clone();
+        let st = f.st.clone();
+        let read = tokio::spawn(async move {
+            if route == "forward" {
+                let response = crate::forward::forward(
+                    &st,
+                    &host,
+                    Method::GET,
+                    "/v1/status",
+                    &HeaderMap::new(),
+                    Bytes::new(),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            } else if route == "status" {
+                assert!(matches!(
+                    crate::hosts::read_json::<serde_json::Value>(&st, &host, "/v1/status").await,
+                    crate::hosts::Read::Answered(_)
+                ));
+            } else {
+                let response = crate::scrape::host_metrics(State(st), Path(host.id)).await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            }
+            recorded.notify_one();
+        });
+        tokio::time::timeout(Duration::from_secs(5), sent.notified())
+            .await
+            .unwrap();
+        let (status, _, body) = call(
+            &f.st,
+            "POST",
+            LOST,
+            "api",
+            Some(claim(&lost_pin, json!([id]))),
+        )
+        .await;
+        read.await.unwrap();
+        lost_server.await.unwrap();
+        survivor_server.abort();
+        assert_eq!(status, StatusCode::CONFLICT, "{route}: {body}");
+        let reg = f.st.reg.lock().unwrap();
+        assert!(reg.hosts.contains_key("h_lost"));
+        assert!(!reg.retirements.contains_key("h_lost"));
+        assert!(reg.peer_loss_pending("h_lost"));
+    }
+}
+
+#[tokio::test]
 async fn permanent_loss_keeps_pending_routes_fenced_until_the_exact_receipt_replays() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
