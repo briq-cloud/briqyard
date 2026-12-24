@@ -320,9 +320,10 @@ for seal_gb in 0 1; do
     check 'stopped seed is stopped on request' seal_stopped
     check 'clones of the stopped seed keep running' seal_siblings_read
     check 'a new clone starts from the stopped seed' 'seal_from_stopped sealed-after-stop'
-    seal_pid=$(systemctl show -p MainPID --value briqyardd)
+    seal_incarnation() { briqyard status | jq -er '.observation.incarnation | select(type == "string" and length > 0)'; }
+    seal_before=$(seal_incarnation)
     handover
-    check 'the daemon was handed over' '[ "$(systemctl show -p MainPID --value briqyardd)" != "$seal_pid" ] && briqyard status >/dev/null'
+    check 'the daemon was handed over' 'seal_after=$(seal_incarnation) && [ "$seal_after" != "$seal_before" ]'
     check 'a hand-over leaves the seed stopped' seal_stopped
     check 'clones of the stopped seed run on after a hand-over' seal_siblings_read
     check 'a new clone starts from the stopped seed after a hand-over' 'seal_from_stopped sealed-after-handover'

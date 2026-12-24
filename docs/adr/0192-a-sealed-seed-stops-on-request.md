@@ -23,8 +23,10 @@ applies to a stop on request. The way back to a running seed is a new seal.
 It has no use for the process, and a daemon that died in the middle of a stop on request records
 the seed as stopped by the host. So a seed still running at a host reboot stays stopped after it.
 
-**Sealed means a clone would be admitted.** The stop is allowed once the artifact has passed
-verification, as a clone read requires: a seal that failed to record it does not count.
+**Sealed means recorded, with its bytes verified.** A seal that failed to record its artifact
+does not count. It does not mean a new clone would be admitted: a seed sealed by an earlier
+build (another guest init or boot identity) may admit none while its existing clones read it,
+and that is the one to stop.
 
 **It is deleted as before:** `destroy` is refused while a clone reads it.
 

@@ -1,4 +1,4 @@
-//! A sealed seed stops on request (ADR 0191): its clones read its files, not its process.
+//! A sealed seed stops on request (ADR 0192): its clones read its files, not its process.
 use super::*;
 use std::time::Duration;
 
@@ -130,7 +130,7 @@ async fn a_seed_the_host_stopped_is_not_booted_again() {
 }
 
 #[tokio::test]
-async fn an_artifact_no_clone_would_be_admitted_from_does_not_authorize_a_stop() {
+async fn an_unverified_artifact_does_not_authorize_a_stop() {
     let (h, source, _) = source().await;
     let id = source.snapshot().id;
     // As a seal that failed to record its artifact leaves it: in memory, never verified.
@@ -140,4 +140,43 @@ async fn an_artifact_no_clone_would_be_admitted_from_does_not_authorize_a_stop()
         Err(MError::Conflict(_))
     ));
     assert_eq!(h.m.get(&id).unwrap().state, state::RUNNING);
+}
+
+#[tokio::test]
+async fn a_seed_no_new_clone_is_admitted_from_still_stops() {
+    let (h, source, seed) = source().await;
+    let id = source.snapshot().id;
+    // As a release that changed the guest's init leaves a seed sealed before it.
+    source.rec.lock().unwrap().snapshots[0]
+        .clone_artifact
+        .as_mut()
+        .unwrap()
+        .init_sha256 = "0".repeat(64);
+    assert!(h.m.record(destination(seed), None).await.is_err());
+    h.m.stop(&id, Duration::from_secs(1), false, None)
+        .await
+        .unwrap();
+    assert_eq!(h.m.get(&id).unwrap().state, state::STOPPED);
+}
+
+#[tokio::test]
+async fn a_seal_that_fails_to_record_its_artifact_leaves_none() {
+    let (h, source, _) = source().await;
+    let id = source.snapshot().id;
+    // The record as it is before its manifest is published.
+    source.rec.lock().unwrap().snapshots[0].clone_artifact = None;
+    let r = source.snapshot();
+    let mut snapshot = r.snapshots[0].clone();
+    for file in h.m.memory_files(&r, &snapshot.id) {
+        std::fs::write(file, b"memory").unwrap();
+    }
+    // A directory in the record's place: the save fails.
+    let record = h.m.inner.store.dir("machines").join(format!("{id}.json"));
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    assert!(h
+        .m
+        .seal_named_artifact(&source, &mut snapshot, "m".repeat(32))
+        .is_err());
+    assert!(source.snapshot().snapshots[0].clone_artifact.is_none());
 }

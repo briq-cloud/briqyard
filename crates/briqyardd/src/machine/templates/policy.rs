@@ -256,8 +256,9 @@ impl Manager {
 
     /// An ordinary stop, and one of a sealed sandbox seed: its clones read the sealed files, not
     /// its process, so a request may end that and give its memory back (ADR 0192). Only that:
-    /// no suspend, and nothing starts it again. Sealed means a clone would be admitted: a seal
-    /// that failed to record its artifact does not count.
+    /// no suspend, and nothing starts it again. Sealed means recorded with its bytes verified,
+    /// not that a new clone would be admitted: a seed an earlier build sealed may admit none
+    /// while its clones still read it.
     pub(in crate::machine) fn stop_operation(
         &self,
         r: &Record,
@@ -278,12 +279,12 @@ impl Manager {
     }
 
     /// Before a seed's stop: verifies now what the start's pass has not reached, as a clone
-    /// read does. Call it before taking any lock.
-    pub(in crate::machine) async fn verify_seed_now(&self, r: &Record) -> Result<(), MError> {
+    /// read does. One that fails is logged there, and the stop's own gate decides. Call it
+    /// before taking any lock.
+    pub(in crate::machine) async fn verify_seed_now(&self, r: &Record) {
         for (snapshot, _) in seed_artifacts(r) {
-            self.verify_template_now(&r.id, snapshot).await?;
+            let _ = self.verify_template_now(&r.id, snapshot).await;
         }
-        Ok(())
     }
 
     pub(in crate::machine) fn ordinary_operation(&self, r: &Record) -> Result<(), MError> {

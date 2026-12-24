@@ -255,18 +255,26 @@ impl Manager {
             state: fingerprint(&files[0])?,
             memory: fingerprint(&files[1])?,
         });
-        // The existing source record is the manifest. Publish it only after durable bytes.
-        {
+        // The existing source record is the manifest. Publish it only after durable bytes,
+        // and take it back out of the live record if that fails.
+        let replace = |next: SnapshotRec| -> Result<SnapshotRec> {
             let mut r = e.rec.lock().unwrap();
             let saved = r
                 .snapshots
                 .iter_mut()
-                .find(|s| s.id == snapshot.id)
+                .find(|s| s.id == next.id)
                 .ok_or_else(|| invalid("snapshot disappeared before publication"))?;
-            *saved = snapshot.clone();
+            Ok(std::mem::replace(saved, next))
+        };
+        let previous = replace(snapshot.clone())?;
+        let published = self.save(e).and_then(|()| {
+            std::fs::File::open(self.inner.store.dir("machines"))?.sync_all()?;
+            Ok(())
+        });
+        if let Err(err) = published {
+            replace(previous)?;
+            return Err(err);
         }
-        self.save(e)?;
-        std::fs::File::open(self.inner.store.dir("machines"))?.sync_all()?;
         self.inner.verified_templates.lock().unwrap().insert((
             r.id,
             snapshot.id.clone(),
