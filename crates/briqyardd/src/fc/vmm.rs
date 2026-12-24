@@ -638,8 +638,7 @@ impl Vmm for Firecracker {
                         .await?;
                         #[cfg(target_os = "linux")]
                         {
-                            diff_epoch =
-                                Self::confirm_diff_base(&c, &proc, "clone.mem", diff_epoch).await;
+                            Self::confirm_diff_base(&c, &proc, "clone.mem", &mut diff_epoch).await;
                         }
                         let info = c.info().await?;
                         anyhow::ensure!(
@@ -669,8 +668,7 @@ impl Vmm for Firecracker {
                             .await?;
                         #[cfg(target_os = "linux")]
                         {
-                            diff_epoch =
-                                Self::confirm_diff_base(&c, &proc, "snap.mem", diff_epoch).await;
+                            Self::confirm_diff_base(&c, &proc, "snap.mem", &mut diff_epoch).await;
                         }
                     }
                     // The snapshot holds the limits of the run it paused: today's go on.
@@ -1173,12 +1171,16 @@ impl Firecracker {
         c: &Client,
         proc: &Process,
         name: &str,
-        epoch: Option<Arc<super::resuspend::DiffEpoch>>,
-    ) -> Option<Arc<super::resuspend::DiffEpoch>> {
-        let epoch = epoch?;
-        (matches!(c.balloon_config().await, Ok(None))
-            && epoch.still_names_base(&proc.outside(name)))
-        .then_some(epoch)
+        epoch: &mut Option<Arc<super::resuspend::DiffEpoch>>,
+    ) {
+        let Some(pinned) = epoch.as_ref() else {
+            return;
+        };
+        if !matches!(c.balloon_config().await, Ok(None))
+            || !pinned.still_names_base(&proc.outside(name))
+        {
+            *epoch = None;
+        }
     }
 
     async fn capture_snapshot(&self, vm: &Vm, durable: bool, try_diff: bool) -> Result<()> {
