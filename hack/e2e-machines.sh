@@ -181,6 +181,11 @@ check "via: gateway name resolves" 'lookup "$V" egw.internal | grep -q "10\.6[4-
 check "none reaches a sibling"    'reach "$N" http://eside.internal:8080/'
 check "none: no internet"         '! connects "$N" "$NET"'
 check "none: outside name refused" 'lookup "$N" example.com | grep -q NXDOMAIN'
+briqyard machine set-egress "$SIB" none >/dev/null
+EP=$(briqyard endpoint add "$SIB" 8080)
+check "none: an endpoint reaches it" 'curl -fsS -m 5 "http://$(jq -r .address <<<"$EP")/" >/dev/null'
+briqyard endpoint rm "$(jq -r .id <<<"$EP")" >/dev/null
+briqyard machine set-egress "$SIB" open >/dev/null
 # The host's own services (network.host_ports, ADR 0028), checked where the suite runs on the
 # host and its config lists one: reached at the host's address by a machine with egress
 # (connected, or refused at once), dropped for none and via; the daemon's API dropped for all.

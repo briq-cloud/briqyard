@@ -805,6 +805,7 @@ registry backups, operator archives and local backing/reference scopes are exclu
   | `briqyard_pool_bytes`, `briqyard_disk_free_mb` | `kind="size\|used\|free"` | the pool |
   | `briqyard_host_condition` | `condition` | 1 while true |
   | `briqyard_events_total` | `type`, `reason` | events since the daemon started, folded repeats included |
+  | `briqyard_dns_forwards_dropped_total` | | guest DNS queries dropped at a forward limit (ADR 0197) |
   | `briqyard_{boots,resumes,suspends,execs,starts_failed,backups}_total`, `briqyard_namespaces`, `briqyard_endpoints` | | counts (`execs`: exec sessions included) |
   | `briqyard_cgroup_leaves`, `_idle` | | VMM cgroup leaves on the host, and those no running VMM explains (0 when nothing leaks; ADR 0099) |
   | `briqyard_cgroup_leaves_{retired,retire_failed}_total` | | leaves removed after their VMM went, and removals the kernel refused (retried 15 s later) |

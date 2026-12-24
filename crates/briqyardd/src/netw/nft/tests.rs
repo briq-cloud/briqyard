@@ -128,6 +128,7 @@ table inet briqyard {
 		type filter hook forward priority 0; policy drop;
 		meta nfproto ipv6 iifname "by*" drop
 		ip saddr @egress_none drop
+		ip daddr @egress_none drop
 		iifname "by*" oifname "eth0" ip saddr . tcp dport @blocked_ports ip saddr @dropped_port reject with tcp reset
 		iifname "by*" oifname "eth0" ip saddr . udp dport @blocked_ports ip saddr @dropped_port reject
 		iifname "by*" oifname "eth0" ct state new limit name ip saddr map @conn_limits ip saddr @dropped_rate drop
