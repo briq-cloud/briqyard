@@ -199,3 +199,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0190: A create refused before any host was asked says so](0190-undispatched-capacity.md)
 - [0191: A refusal the caller retries is not counted](0191-refusals-the-caller-retries.md)
 - [0192: A sealed sandbox seed stops on request](0192-a-sealed-seed-stops-on-request.md)
+- [0195: A right link is taken without waiting for udev's queue](0195-no-wait-for-udevs-queue.md)
