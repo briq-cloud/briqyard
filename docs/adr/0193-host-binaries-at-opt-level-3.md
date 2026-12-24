@@ -15,6 +15,9 @@ tests and dev builds included: what is tested is what ships. The commands that b
 `hack/test_release.py` fails on a release build of the init without it. Thin LTO, one codegen unit
 and the generic CPU baseline stay.
 
+The native jobs' cache key (ADR 0108) becomes `native-o3`: the pinned rust-cache hashes the member
+manifests, not the workspace's, so the old entry would still hit and never be replaced.
+
 ## Numbers
 
 A 4-vCPU KVM CI runner (EPYC 7763), one host with 100 stopped machines and one running, the builds
