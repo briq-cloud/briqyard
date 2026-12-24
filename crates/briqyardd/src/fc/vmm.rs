@@ -79,6 +79,8 @@ pub struct Vm {
     pub exit: watch::Receiver<Option<guest::ExitReport>>,
     /// Set before `exited` turns true when the VMM's cgroup recorded an OOM group kill.
     pub vmm_oom: VmmOom,
+    #[cfg(target_os = "linux")]
+    pub(crate) diff_epoch: Option<Arc<super::resuspend::DiffEpoch>>,
 }
 
 /// Whether the kernel killed the VMM over its cgroup's memory ceiling (ADR 0096). Shared by
@@ -276,6 +278,10 @@ pub trait Vmm: Send + Sync {
     /// refused and the machine runs on.
     async fn snapshot(&self, vm: &Vm, durable: bool) -> Result<()>;
 
+    async fn suspend_snapshot(&self, vm: &Vm) -> Result<()> {
+        self.snapshot(vm, true).await
+    }
+
     /// Lets a machine `snapshot` paused run on.
     async fn resume(&self, vm: &Vm) -> Result<()>;
 
@@ -337,6 +343,8 @@ pub struct Firecracker {
     pub block_queues: Option<std::num::NonZeroU16>,
     /// A console past this size is rotated while the machine runs (ADR 0021).
     pub console_max: u64,
+    #[cfg(target_os = "linux")]
+    pub(crate) resuspend_diff: bool,
     /// [`vmm_version`] of `binary`, read once at the daemon's start.
     pub version: String,
     pub identity: BootIdentity,
@@ -544,6 +552,8 @@ impl Vmm for Firecracker {
         {
             return Err(ResumeFailed("memory/state files are missing".into()).into());
         }
+        #[cfg(target_os = "linux")]
+        let mut diff_epoch = None;
         let (proc, exit) = 'configured: {
             let mut proc = Process::start(
                 &self.binary,
@@ -610,13 +620,38 @@ impl Vmm for Firecracker {
                             true,
                         );
                     } else {
-                        c.snapshot_load(
-                            &proc.inside("snap.state"),
-                            &proc.inside("snap.mem"),
-                            "eth0",
-                            &b.tap,
-                        )
-                        .await?;
+                        let state = proc.inside("snap.state");
+                        let memory = proc.inside("snap.mem");
+                        #[cfg(target_os = "linux")]
+                        if self.diff_restore_eligible(b) {
+                            diff_epoch = super::resuspend::DiffEpoch::open(
+                                &proc.outside("snap.mem"),
+                                proc.uid,
+                                proc.gid,
+                            )
+                            .inspect_err(|err| {
+                                tracing::debug!(err = %err, "restore memory base unavailable");
+                            })
+                            .ok();
+                        }
+                        #[cfg(target_os = "linux")]
+                        let track = diff_epoch.is_some();
+                        #[cfg(not(target_os = "linux"))]
+                        let track = false;
+                        if track {
+                            c.snapshot_load_tracking(&state, &memory, "eth0", &b.tap, true)
+                                .await?;
+                            #[cfg(target_os = "linux")]
+                            if !matches!(c.balloon_config().await, Ok(None))
+                                || !diff_epoch
+                                    .as_ref()
+                                    .is_some_and(|e| e.still_names_base(&proc.outside("snap.mem")))
+                            {
+                                diff_epoch = None;
+                            }
+                        } else {
+                            c.snapshot_load(&state, &memory, "eth0", &b.tap).await?;
+                        }
                     }
                     // The snapshot holds the limits of the run it paused: today's go on.
                     c.drive_rate("rootfs", &b.disk).await?;
@@ -685,7 +720,11 @@ impl Vmm for Firecracker {
         };
         // A snapshot is for one resume: stale files would be loaded into a different boot.
         let _ = tokio::fs::remove_file(proc.outside("snap.state")).await;
-        let _ = tokio::fs::remove_file(proc.outside("snap.mem")).await;
+        let _unlinked = tokio::fs::remove_file(proc.outside("snap.mem")).await;
+        #[cfg(target_os = "linux")]
+        if _unlinked.is_err() {
+            diff_epoch = None;
+        }
         let exited = proc.settled();
         let vm = Vm {
             #[cfg(target_os = "linux")]
@@ -701,6 +740,8 @@ impl Vmm for Firecracker {
             exited,
             exit,
             vmm_oom: proc.vmm_oom(),
+            #[cfg(target_os = "linux")]
+            diff_epoch,
         };
         tokio::spawn(async move {
             let mut proc = proc;
@@ -800,49 +841,11 @@ impl Vmm for Firecracker {
     }
 
     async fn snapshot(&self, vm: &Vm, durable: bool) -> Result<()> {
-        use crate::profile::stage;
-        use std::time::Instant;
-        let c = Client::new(&vm.api);
-        let machine = vm.dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let operation = if durable {
-            "snapshot_durable"
-        } else {
-            "snapshot_unsynced"
-        };
-        let started = Instant::now();
-        let paused = c.pause().await;
-        stage(operation, "pause", machine, vm.pid, started, paused.is_ok());
-        paused.context("pause")?;
-        let started = Instant::now();
-        let snapshot = c
-            .snapshot_create(&vm.inside("snap.state"), &vm.inside("snap.mem"), durable)
-            .await;
-        // Firecracker's request includes disk flushes and, when durable, file fsyncs.
-        // This boundary cannot separate writing from syncing inside Firecracker.
-        stage(
-            operation,
-            "create",
-            machine,
-            vm.pid,
-            started,
-            snapshot.is_ok(),
-        );
-        if let Err(err) = snapshot {
-            let started = Instant::now();
-            let resumed = c.resume().await;
-            stage(
-                operation,
-                "resume_after_error",
-                machine,
-                vm.pid,
-                started,
-                resumed.is_ok(),
-            );
-            let _ = tokio::fs::remove_file(vm.outside("snap.state")).await;
-            let _ = tokio::fs::remove_file(vm.outside("snap.mem")).await;
-            return Err(err.context("snapshot (resumed)"));
-        }
-        Ok(())
+        self.capture_snapshot(vm, durable, false).await
+    }
+
+    async fn suspend_snapshot(&self, vm: &Vm) -> Result<()> {
+        self.capture_snapshot(vm, true, true).await
     }
 
     async fn resume(&self, vm: &Vm) -> Result<()> {
@@ -1090,6 +1093,95 @@ pub(super) fn drive_queues(block_queues: Option<std::num::NonZeroU16>, vcpus: u3
 }
 
 impl Firecracker {
+    #[cfg(target_os = "linux")]
+    fn diff_restore_eligible(&self, boot: &Boot) -> bool {
+        self.resuspend_diff
+            && self.version.starts_with("v1.19.0/")
+            && boot.resume
+            && boot.jail.is_some()
+            && boot.memory_clone.is_none()
+            && !boot.virtualization
+            && boot
+                .boot_identity
+                .as_ref()
+                .is_some_and(|i| i.known() && i.device_profile == LEGACY_PROFILE)
+    }
+
+    async fn capture_snapshot(&self, vm: &Vm, durable: bool, try_diff: bool) -> Result<()> {
+        use crate::profile::stage;
+        use std::time::Instant;
+        #[cfg(not(target_os = "linux"))]
+        let _ = try_diff;
+        #[cfg(target_os = "linux")]
+        let epoch = vm
+            .diff_epoch
+            .as_ref()
+            .and_then(|e| e.take().map(|base| (e, base)));
+        let c = Client::new(&vm.api);
+        let machine = vm.dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let operation = if durable {
+            "snapshot_durable"
+        } else {
+            "snapshot_unsynced"
+        };
+        let started = Instant::now();
+        let paused = c.pause().await;
+        stage(operation, "pause", machine, vm.pid, started, paused.is_ok());
+        paused.context("pause")?;
+        let started = Instant::now();
+        let snapshot = async {
+            #[cfg(target_os = "linux")]
+            if let Some((epoch, base)) = epoch.filter(|_| try_diff) {
+                let diff = epoch.capture(vm, &base, &c).await;
+                stage(operation, "diff", machine, vm.pid, started, diff.is_ok());
+                match diff {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        tracing::warn!(machine, err = %err, "Diff suspend fell back to Full");
+                        for name in ["snap.mem", "snap.state"] {
+                            match tokio::fs::remove_file(vm.outside(name)).await {
+                                Ok(()) => {}
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(err) => {
+                                    return Err(err).context("discard failed Diff publication")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            c.snapshot_create(&vm.inside("snap.state"), &vm.inside("snap.mem"), durable)
+                .await
+        }
+        .await;
+        // Firecracker's request includes disk flushes and, when durable, file fsyncs.
+        // This boundary cannot separate writing from syncing inside Firecracker.
+        stage(
+            operation,
+            "create",
+            machine,
+            vm.pid,
+            started,
+            snapshot.is_ok(),
+        );
+        if let Err(err) = snapshot {
+            let started = Instant::now();
+            let resumed = c.resume().await;
+            stage(
+                operation,
+                "resume_after_error",
+                machine,
+                vm.pid,
+                started,
+                resumed.is_ok(),
+            );
+            let _ = tokio::fs::remove_file(vm.outside("snap.state")).await;
+            let _ = tokio::fs::remove_file(vm.outside("snap.mem")).await;
+            return Err(err.context("snapshot (resumed)"));
+        }
+        Ok(())
+    }
+
     /// Reads the log pipe Firecracker was told at its boot into the console again: the
     /// previous daemon's end went with it, and a pipe nobody reads loses the lines. A machine
     /// booted by a daemon from before ADR 0115 has none; its logs went to the serial console.
@@ -1228,6 +1320,8 @@ impl Firecracker {
             exited,
             exit,
             vmm_oom,
+            #[cfg(target_os = "linux")]
+            diff_epoch: None,
         })
     }
 }

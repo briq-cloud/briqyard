@@ -1,0 +1,93 @@
+use super::*;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::sync::Mutex;
+
+const SCRATCH: &str = ".resuspend-diff";
+const STATE: &str = ".resuspend-diff/state";
+const MEMORY: &str = ".resuspend-diff/mem";
+
+pub(crate) struct DiffEpoch {
+    base: Mutex<Option<File>>,
+    uid: u32,
+    gid: u32,
+}
+
+impl DiffEpoch {
+    pub(super) fn open(path: &Path, uid: u32, gid: u32) -> Result<Arc<Self>> {
+        let base = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .context("open restore memory base")?;
+        let attrs = base.metadata()?;
+        anyhow::ensure!(
+            attrs.is_file() && attrs.len() != 0,
+            "invalid restore memory file"
+        );
+        Ok(Arc::new(Self {
+            base: Mutex::new(Some(base)),
+            uid,
+            gid,
+        }))
+    }
+
+    pub(super) fn take(&self) -> Option<File> {
+        self.base.lock().unwrap().take()
+    }
+
+    pub(super) fn still_names_base(&self, path: &Path) -> bool {
+        let base = self.base.lock().unwrap();
+        let Some(pinned) = base.as_ref().and_then(|fd| fd.metadata().ok()) else {
+            return false;
+        };
+        fs::symlink_metadata(path).is_ok_and(|current| {
+            current.is_file()
+                && (current.dev(), current.ino(), current.len())
+                    == (pinned.dev(), pinned.ino(), pinned.len())
+        })
+    }
+
+    pub(super) async fn capture(&self, vm: &Vm, base: &File, c: &Client) -> Result<()> {
+        let dir = vm.outside(SCRATCH);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .context("create Diff scratch directory")?;
+        let _scratch = Scratch(dir.clone());
+        let scratch = File::open(dir)?;
+        let out = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(vm.outside(MEMORY))?;
+        rustix::fs::ioctl_ficlone(&out, base).context("reflink restore memory")?;
+        let uid = rustix::fs::Uid::from_raw(self.uid);
+        let gid = rustix::fs::Gid::from_raw(self.gid);
+        rustix::fs::fchown(&out, Some(uid), Some(gid))?;
+        rustix::fs::fchown(&scratch, Some(uid), Some(gid))?;
+        c.snapshot_create_diff(&vm.inside(STATE), &vm.inside(MEMORY))
+            .await
+            .context("write durable Diff")?;
+
+        let state = vm.outside("snap.state");
+        let memory = vm.outside("snap.mem");
+        let parent = File::open(state.parent().context("snapshot parent")?)?;
+        fs::rename(vm.outside(STATE), &state).context("publish Diff state")?;
+        fs::rename(vm.outside(MEMORY), &memory).context("publish merged memory")?;
+        scratch.sync_all().context("sync Diff scratch directory")?;
+        parent
+            .sync_all()
+            .context("sync published snapshot directory")?;
+        Ok(())
+    }
+}
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}

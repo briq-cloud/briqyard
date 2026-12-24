@@ -26,6 +26,8 @@ mod memory;
 mod process;
 mod process_proof;
 mod recovery;
+#[cfg(target_os = "linux")]
+mod resuspend;
 #[cfg(any(target_os = "linux", test))]
 mod retirement;
 mod settlement;

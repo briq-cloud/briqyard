@@ -6,6 +6,8 @@ use tokio::net::UnixListener;
 
 mod assigned_resume;
 mod balloon;
+#[cfg(target_os = "linux")]
+mod resuspend;
 
 #[test]
 fn the_vmm_version_is_firecrackers_and_the_kernels() {
@@ -901,6 +903,8 @@ async fn snapshot_keeps_its_durability_choice_and_resumes_after_failure() {
                 exited,
                 exit,
                 vmm_oom: Default::default(),
+                #[cfg(target_os = "linux")]
+                diff_epoch: None,
             };
             for name in ["snap.state", "snap.mem"] {
                 std::fs::write(dir.path().join(name), b"partial").unwrap();
@@ -914,6 +918,8 @@ async fn snapshot_keeps_its_durability_choice_and_resumes_after_failure() {
                 pci: false,
                 block_queues: None,
                 console_max: 0,
+                #[cfg(target_os = "linux")]
+                resuspend_diff: false,
                 version: String::new(),
                 identity: BootIdentity::ambiguous(LEGACY_PROFILE),
                 classes: Default::default(),

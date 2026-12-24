@@ -1,6 +1,6 @@
 # ADR 0187: Bound memory I/O when suspending a restored guest
 
-Date: 2026-12-24 · Status: draft; no change to snapshot behavior
+Date: 2026-12-24 · Status: draft; prototype off by default
 
 ## Problem
 
@@ -67,19 +67,58 @@ mapping reached about 8 GiB of VMM RSS before exit in every mode, while the samp
 minimum available memory remained about 12.6 GiB with the clean cache reclaimable.
 
 A linear fit through 2/4/8 GiB projects 67.8 s at 16 GiB on this runner; it is not a
-measurement and does not account for pressure on a larger VM.
+measurement and does not account for pressure on a larger VM. A separate field trace
+observed 51 s at 16 GiB. The two environments are not interchangeable.
+
+## Reflink plus Diff
+
+[Pilot run 51476547602](https://github.com/briq-cloud/briqyard/actions/runs/51476547602)
+used real `FICLONE` on the jail dataset, checked Firecracker 1.19.0, and a guest that
+changed 16 MiB of RAM and a disk marker. Each memory file matched the Full from
+the same paused guest byte for byte. All six merged pairs woke and passed the RAM
+and disk checks. This is one round and a raw Firecracker test, not a daemon stop.
+
+| RAM | Pause + reflink + durable Diff, tracked / untracked | Same-pause Full, tracked / untracked | Usable wake, tracked / untracked |
+|---:|---:|---:|---:|
+| 2 GiB | 0.228 / 0.317 s | 11.08 / 11.14 s | 0.144 / 0.140 s |
+| 4 GiB | 0.432 / 0.544 s | 21.70 / 22.62 s | 0.143 / 0.150 s |
+| 8 GiB | 0.787 / 0.942 s | 42.85 / 43.48 s | 0.157 / 0.156 s |
+
+The pinned Firecracker source uses the KVM and device dirty bitmaps with tracking
+enabled, and `mincore` residency otherwise. Residency is not a write set: clean
+cached pages can be included, and Linux `mincore` can omit a swapped page after its
+folio leaves swap cache. The pilot saw a dirty page enter swap in both modes, and
+both images still matched, but did not establish the swap cache was empty. This
+does not prove that untracked Diff preserves the dirty page after eviction. Jailed
+VMMs use `memory.swap.max=0`; the eviction experiment is a negative control, not a
+proposed host setting.
+
+## Prototype
+
+Use tracked Diff only for ordinary suspend after a regular, jailed File restore
+on Firecracker 1.19.0, with a known legacy no-balloon identity and a no-device
+readback. Cold boots, adopted processes, named restores, nested guests, and
+balloon-enabled guests do not get an epoch. The daemon pins the read-only
+restore inode, never writes or changes ownership on it, and gives Firecracker
+a reflink into a fresh scratch inode. An intervening snapshot consumes the epoch
+before even trying to pause. Named snapshots and assignment checkpoints stay Full.
+
+If cloning, writing, or publishing fails, remove any partial pair before taking
+a fresh durable Full. Never let Full open a partial, same-length clone. Durable
+Diff writes into the clone; both files and the directory rename are synced before
+the usual suspended record is attempted. The final artifacts are still `snap.state`
+and `snap.mem`, not a sparse Diff to be applied at wake.
 
 ## Safety and compatibility gates
 
-Keep the existing commit boundary: durably prepare the complete state/memory pair before
-publishing the suspended record, and kill the guest only after the suspended record is
-durable. The running and cold-stop paths must not load stale files. Verify reboot recovery
-and physical disk state against the unchanged path, including an interruption at every
-modified phase. A rollback test uses the published 0.2.33 binary and the same checked
-Firecracker binary; a changed Firecracker digest is already a cold-boot fence.
+Do not enable the setting on shared hosts. Verify reboot recovery and physical
+disk state against the unchanged path, including an interruption at every changed
+phase. The current ordinary path attempts to save the suspended record but proceeds
+to kill if that save fails; this is not proof of a durable record-before-kill
+boundary. Exercise that failure before calling the prototype safe. Verify actual
+device writes and measure the cost of tracking during useful guest work.
 
-Do not ship prefetch based on these results. Next, test a reflinked scratch base plus
-tracked Diff output against a reference Full of the same paused guest. Do not write into
-the mapped base: it can be a hard link to a retained snapshot. An intervening Full resets
-Firecracker's dirty epoch; exclude that path or prove the new base tracks it, and check
-balloon discards and device writes explicitly. No runtime optimization is selected yet.
+For rollback, remove the experimental config field before starting the published
+0.2.33 daemon and verify that it wakes a pair produced by the prototype with the
+same checked Firecracker binary. A changed Firecracker digest is already a
+cold-boot fence. The raw Firecracker test is not a daemon rollback test.

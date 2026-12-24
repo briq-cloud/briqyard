@@ -189,9 +189,24 @@ impl Client {
     /// fsynced before the call returns (`sync_snapshot_files`, v1.17); otherwise they are in
     /// the page cache only, and the caller syncs them before anything names them (ADR 0037).
     pub async fn snapshot_create(&self, state: &Path, mem: &Path, sync: bool) -> Result<()> {
+        self.snapshot_create_kind(state, mem, sync, "Full").await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn snapshot_create_diff(&self, state: &Path, mem: &Path) -> Result<()> {
+        self.snapshot_create_kind(state, mem, true, "Diff").await
+    }
+
+    async fn snapshot_create_kind(
+        &self,
+        state: &Path,
+        mem: &Path,
+        sync: bool,
+        kind: &str,
+    ) -> Result<()> {
         self.put(
             "/snapshot/create",
-            &json!({"snapshot_type": "Full", "snapshot_path": state, "mem_file_path": mem, "sync_snapshot_files": sync}),
+            &json!({"snapshot_type": kind, "snapshot_path": state, "mem_file_path": mem, "sync_snapshot_files": sync}),
         )
         .await
     }
@@ -204,12 +219,24 @@ impl Client {
         iface: &str,
         tap: &str,
     ) -> Result<()> {
-        self.put(
-            "/snapshot/load",
-            &json!({"snapshot_path": state, "mem_backend": {"backend_type": "File", "backend_path": mem}, "resume_vm": true,
-                    "network_overrides": [{"iface_id": iface, "host_dev_name": tap}]}),
-        )
-        .await
+        self.snapshot_load_tracking(state, mem, iface, tap, false)
+            .await
+    }
+
+    pub(super) async fn snapshot_load_tracking(
+        &self,
+        state: &Path,
+        mem: &Path,
+        iface: &str,
+        tap: &str,
+        track: bool,
+    ) -> Result<()> {
+        let mut payload = json!({"snapshot_path": state, "mem_backend": {"backend_type": "File", "backend_path": mem}, "resume_vm": true,
+                    "network_overrides": [{"iface_id": iface, "host_dev_name": tap}]});
+        if track {
+            payload["track_dirty_pages"] = json!(true);
+        }
+        self.put("/snapshot/load", &payload).await
     }
 
     /// Strict clone restore into a paused VM, with a fresh per-jail vsock backend.

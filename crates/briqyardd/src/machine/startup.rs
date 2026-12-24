@@ -116,6 +116,8 @@ impl Manager {
                     pci: cfg.pci,
                     block_queues: cfg.block_queues,
                     console_max: (cfg.console_max_mb as u64) << 20,
+                    #[cfg(target_os = "linux")]
+                    resuspend_diff: cfg.resuspend_diff,
                     version: fc::vmm_version(&cfg.firecracker)?,
                     identity: fc::BootIdentity::read(
                         &cfg.kernel,

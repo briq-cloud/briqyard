@@ -100,6 +100,7 @@ pub struct Config {
     /// Sleep with a memory snapshot instead of a stop, so a wake resumes in well under a
     /// second. Costs the machine's memory in disk while it sleeps.
     pub suspend_on_sleep: bool,
+    pub resuspend_diff: bool,
     pub fleet: Option<FleetClient>,
     pub backup: Backup,
     /// What the daemon advertises: memory it may hand to machines (default: the host's memory
@@ -157,6 +158,7 @@ impl Default for Config {
             boot_timeout_sec: 120,
             boots_at_once: 0,
             suspend_on_sleep: false,
+            resuspend_diff: false,
             fleet: None,
             backup: Backup::default(),
             capacity: Capacity::default(),
@@ -393,6 +395,7 @@ mod tests {
         assert_eq!(c.usage_keep_days, 90);
         assert_eq!(c.events_keep_days, 7);
         assert!(!c.suspend_on_sleep);
+        assert!(!c.resuspend_diff);
         assert!(c.fleet.is_none());
         assert_eq!(c.capacity.memory_mb, 0);
         assert_eq!(c.capacity.vcpus, 0);

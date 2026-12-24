@@ -810,6 +810,8 @@ impl fc::Vmm for Mock {
             exited: rx,
             exit,
             vmm_oom,
+            #[cfg(target_os = "linux")]
+            diff_epoch: None,
         })
     }
 

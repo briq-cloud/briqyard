@@ -73,6 +73,8 @@ impl Mock {
             exited: process.exited.subscribe(),
             exit: Self::exit_of(process),
             vmm_oom: process.vmm_oom.clone(),
+            #[cfg(target_os = "linux")]
+            diff_epoch: None,
         })
     }
 }

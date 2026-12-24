@@ -564,7 +564,7 @@ impl Manager {
             };
             let started = Instant::now();
             let suspended = suspend
-                && match self.inner.vmm.snapshot(&live, true).await {
+                && match self.inner.vmm.suspend_snapshot(&live).await {
                     Ok(()) => true,
                     Err(err) => {
                         tracing::warn!(machine = r.id, err = %err, "suspend refused, stopping");
