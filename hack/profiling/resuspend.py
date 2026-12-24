@@ -49,17 +49,6 @@ def ms(start):
     return round((time.monotonic() - start) * 1000, 3)
 
 
-def config_restart():
-    run("systemctl", "daemon-reload")
-    run("systemctl", "restart", "briqyardd")
-    for _ in range(60):
-        if subprocess.run(("briqyard", "status"), stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, timeout=5).returncode == 0:
-            return
-        time.sleep(0.25)
-    raise RuntimeError("daemon did not become ready")
-
-
 def memory_stats(pid):
     proc = Path("/proc") / str(pid)
     fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
@@ -276,17 +265,16 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
     if (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.geteuid() != 0
-            or not Path("/dev/kvm").is_char_device() or not CONFIG.exists() or PROFILE.exists()):
-        ap.error("requires a fresh disposable GitHub-hosted KVM qualification host")
+            or not Path("/dev/kvm").is_char_device() or not CONFIG.exists() or not PROFILE.exists()):
+        ap.error("requires the disposable GitHub-hosted KVM resuspend fixture")
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupt)
-    original = CONFIG.read_bytes()
-    cfg = yaml.safe_load(original)
-    if cfg.get("listen") != "127.0.0.1:7420" or cfg.get("token"):
+    cfg = yaml.safe_load(CONFIG.read_bytes())
+    if (cfg.get("listen") != "127.0.0.1:7420" or cfg.get("token")
+            or cfg.get("capacity", {}).get("memory_mb") != 18432):
         ap.error("requires the isolated, loopback native CI configuration")
     data_dir = Path(cfg.get("data_dir", "/var/lib/briqyard"))
     jail_base = Path(cfg.get("jail_dir") or data_dir / "jail")
-    cfg["capacity"]["memory_mb"] = 18432
     with args.out.open("x") as out:
         fc = cfg["firecracker"]
         with Path(fc).open("rb") as binary:
@@ -299,11 +287,8 @@ def main():
              mem_total=Path("/proc/meminfo").read_text().splitlines()[0],
              storage=run("findmnt", "-n", "-o", "FSTYPE", "--target", str(jail_base)).strip(),
              arc_max_bytes=Path("/sys/module/zfs/parameters/zfs_arc_max").read_text().strip())
-        PROFILE.parent.mkdir(exist_ok=True)
         try:
-            PROFILE.write_text("[Service]\nEnvironment=BRIQYARD_LOG=info,briqyardd::profile=debug\n")
-            CONFIG.write_text(yaml.safe_dump(cfg, sort_keys=False))
-            config_restart()
+            run("briqyard", "status")
             for mib in (2048, 8192, 16384):
                 for round_no in range(1, args.rounds + 1):
                     modes = MODES[round_no % len(MODES):] + MODES[:round_no % len(MODES)]
@@ -314,10 +299,6 @@ def main():
         except Exception as error:
             failure(out, error)
             raise SystemExit("suspend fixture failed; see failure receipt") from None
-        finally:
-            CONFIG.write_bytes(original)
-            PROFILE.unlink(missing_ok=True)
-            config_restart()
 
 
 if __name__ == "__main__":

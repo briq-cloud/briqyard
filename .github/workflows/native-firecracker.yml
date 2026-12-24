@@ -124,8 +124,15 @@ jobs:
         id: install
         env:
           NATIVE_FIRECRACKER_BUNDLE: ${{ github.workspace }}/bundle/firecracker-checked-linux-x86_64.tar.gz
+          RESUSPEND: ${{ contains(inputs.suites, 'resuspend') }}
         run: |
           test -s "$NATIVE_FIRECRACKER_BUNDLE"
+          if [ "$RESUSPEND" = true ]; then
+            sudo install -d /etc/systemd/system/briqyardd.service.d
+            printf '[Service]\nEnvironment=BRIQYARD_LOG=info,briqyardd::profile=debug\n' |
+              sudo tee /etc/systemd/system/briqyardd.service.d/resuspend.conf >/dev/null
+            export NATIVE_MEMORY_MB=18432
+          fi
           bash .native-harness/hack/native-ci.sh "$GITHUB_WORKSPACE"
           # What the host runs: the configured binary, by its digest.
           fc=$(sudo awk '/^firecracker:/ {print $2}' /etc/briqyard/config.yaml)
