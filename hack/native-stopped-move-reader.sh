@@ -307,6 +307,7 @@ fd_fixture() {
 
 prepare_held_listener_restart() {
   local held stale stale_id version stale_path
+  phase=held-listener-allocate
   held=$(direct_briqyard endpoint add "$ORDINARY" 8080)
   stale=$(direct_briqyard endpoint add "$ORDINARY" 8081)
   HELD_ID=$(jq -er '.id | select(type == "string" and test("^ep_[a-z0-9_-]{1,61}$"))' <<<"$held")
@@ -314,13 +315,18 @@ prepare_held_listener_restart() {
   HELD_PORT=$(jq -er '.host_port | numbers' <<<"$held")
   STALE_PORT=$(jq -er '.host_port | numbers' <<<"$stale")
   [ "$HELD_ID" != "$stale_id" ]
+  phase=held-listener-old-pid
   OLD_PID=$(sudo systemctl show -p MainPID --value briqyardd)
   [[ "$OLD_PID" =~ ^[1-9][0-9]*$ ]]
+  phase=held-listener-initial-fds
   fd_fixture before "$HELD_PORT" "$STALE_PORT" > "$WORK/fd-inodes"
   read -r HELD_INODE STALE_INODE < "$WORK/fd-inodes"
+  phase=held-listener-positive-traffic
   [ "$(command curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$HELD_PORT/")" = stopped-move-reader ]
+  phase=held-listener-stop-machine
   direct_briqyard machine stop "$ORDINARY" >/dev/null
   BRIQYARD_URL=http://127.0.0.1:7420 wait_stopped "$ORDINARY"
+  phase=held-listener-install-fence
   version=$(direct_briqyard machine get "$ORDINARY" | jq -er '.version | numbers')
   stale_path="$STORE/endpoints/$stale_id.json"
   sudo test -f "$stale_path"
@@ -330,18 +336,25 @@ prepare_held_listener_restart() {
   write_record "$ORDINARY" "${T}-fd-held" "$O_NS" "$version" local reader_remote source_fenced "" "$HELD_ID"
   sudo rm "$stale_path"
   sudo sync "$STORE/endpoints" "$STORE/stopped-moves"
+  phase=held-listener-restart
   sudo systemctl restart briqyardd
+  phase=held-listener-wait-daemon
   wait_daemon
 }
 
 held_listener_survived() {
   local pid
+  phase=held-listener-new-pid
   pid=$(sudo systemctl show -p MainPID --value briqyardd) || return 1
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" != "$OLD_PID" ] \
-    && move_unresolved "http://127.0.0.1:7420/v1/endpoints/$HELD_ID" \
-    && start_is_fenced "http://127.0.0.1:7420/v1/machines/$ORDINARY/start" \
-    && fd_fixture after "$HELD_PORT" "$STALE_PORT" "$HELD_INODE" "$STALE_INODE" \
-    && sudo jq -e '.state == "stopped" and .pid == 0' "$MACHINE_DIR/$ORDINARY.json" >/dev/null
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" != "$OLD_PID" ] || return 1
+  phase=held-listener-endpoint-refusal
+  move_unresolved "http://127.0.0.1:7420/v1/endpoints/$HELD_ID" || return 1
+  phase=held-listener-start-refusal
+  start_is_fenced "http://127.0.0.1:7420/v1/machines/$ORDINARY/start" || return 1
+  phase=held-listener-retained-fds
+  fd_fixture after "$HELD_PORT" "$STALE_PORT" "$HELD_INODE" "$STALE_INODE" || return 1
+  phase=held-listener-stopped-record
+  sudo jq -e '.state == "stopped" and .pid == 0' "$MACHINE_DIR/$ORDINARY.json" >/dev/null
 }
 
 sudo test -f "$MACHINE_DIR/$PARKED.json"
@@ -395,7 +408,6 @@ if [ -n "$PRIVATE_SUBNET" ]; then
   check "receipt replay after restart preserves reused ports and the ordinary namespace" \
     'private_receipts_replay'
   if [ "$fail" -ne 0 ]; then suite_summary; exit; fi
-  phase=held-listener
   prepare_held_listener_restart
   check "restart keeps the exact held PID 1 listener non-serving and drops the stale listener" \
     'held_listener_survived'
