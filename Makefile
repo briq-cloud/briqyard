@@ -7,7 +7,7 @@ ARCH ?= $(shell uname -m)
 ## build: release binaries for the machine you are on (linux for the daemon and the init)
 all: build
 build: init
-	$(CARGO) build --release --workspace --exclude briqyard-init
+	CARGO_PROFILE_RELEASE_OPT_LEVEL=3 $(CARGO) build --release --workspace --exclude briqyard-init
 
 ## init: the guest init, static (musl), for the guest's arch (the host's). Needs the target:
 ## rustup target add $(ARCH)-unknown-linux-musl

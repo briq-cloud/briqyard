@@ -22,7 +22,7 @@ TARGET=$VMHOME/target-$(basename "$SRC")
 build() {
   cargo generate-lockfile --offline 2>/dev/null || cargo generate-lockfile >/dev/null
   # The init must be static: the guest has no shared libraries of ours. musl gives that.
-  limactl shell "$VM" bash -lc "set -o pipefail; export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TARGET_DIR=$TARGET; cd '$SRC' && cargo build --release --workspace --exclude briqyard-init 2>&1 | tail -3 && cargo build --release -p briqyard-init --target \$(uname -m)-unknown-linux-musl 2>&1 | tail -3"
+  limactl shell "$VM" bash -lc "set -o pipefail; export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TARGET_DIR=$TARGET; cd '$SRC' && CARGO_PROFILE_RELEASE_OPT_LEVEL=3 cargo build --release --workspace --exclude briqyard-init 2>&1 | tail -3 && cargo build --release -p briqyard-init --target \$(uname -m)-unknown-linux-musl 2>&1 | tail -3"
 }
 
 install() {
