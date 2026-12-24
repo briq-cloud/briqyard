@@ -30,11 +30,17 @@ pub struct Ingress {
     wake_timeout: Duration,
     store: Arc<Listeners>,
     /// The accept loop of each listener, by its name in the store.
-    accepting: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    accepting: Arc<Mutex<HashMap<String, AcceptLoop>>>,
+    listener_changes: Arc<tokio::sync::Mutex<()>>,
     hosts: Arc<Mutex<HashMap<String, EndpointRec>>>,
     /// Set at a hand-over or a stop: no listener opens or accepts again.
     stopped: Arc<AtomicBool>,
     open: Arc<Open>,
+}
+
+struct AcceptLoop {
+    endpoint: Option<EndpointRec>,
+    task: JoinHandle<()>,
 }
 
 /// The connections being served, and a wake for the drain when the last one ends.
@@ -94,6 +100,7 @@ impl Ingress {
             wake_timeout: boot_timeout + Duration::from_secs(30),
             store,
             accepting: Default::default(),
+            listener_changes: Default::default(),
             hosts: Default::default(),
             stopped: Default::default(),
             open: Default::default(),
@@ -152,7 +159,13 @@ impl Ingress {
                     }
                 }
             });
-            self.accepting.lock().unwrap().insert("http".into(), h);
+            self.accepting.lock().unwrap().insert(
+                "http".into(),
+                AcceptLoop {
+                    endpoint: None,
+                    task: h,
+                },
+            );
         }
         Ok(())
     }
@@ -173,7 +186,7 @@ impl Ingress {
     pub fn stop_accepting(&self) {
         self.stopped.store(true, SeqCst);
         for (_, h) in self.accepting.lock().unwrap().drain() {
-            h.abort();
+            h.task.abort();
         }
     }
 
@@ -186,6 +199,7 @@ impl Ingress {
     /// manager's lock is let go, so a delete's can arrive before its create's: an endpoint
     /// already gone is not opened.
     pub(crate) async fn add(&self, ep: EndpointRec) -> Result<()> {
+        let _transition = self.listener_changes.lock().await;
         if self.mgr.endpoint(&ep.id).as_ref() != Some(&ep) {
             return Ok(());
         }
@@ -209,6 +223,7 @@ impl Ingress {
                 let ln = self.listen(&name, addr)?;
                 tracing::info!(endpoint = ep.id, machine = ep.machine_id, %addr, port = ep.port, "tcp endpoint listening");
                 let me = self.clone();
+                let endpoint = ep.clone();
                 let h = tokio::spawn(async move {
                     loop {
                         match ln.accept().await {
@@ -230,7 +245,13 @@ impl Ingress {
                 if self.stopped.load(SeqCst) {
                     h.abort();
                 } else {
-                    accepting.insert(name, h);
+                    accepting.insert(
+                        name,
+                        AcceptLoop {
+                            endpoint: Some(endpoint),
+                            task: h,
+                        },
+                    );
                 }
                 Ok(())
             }
@@ -246,16 +267,17 @@ impl Ingress {
             .into_iter()
             .map(|ep| (ep.id.clone(), ep))
             .collect();
-        let gone: Vec<String> = self
+        let gone: Vec<EndpointRec> = self
             .accepting
             .lock()
             .unwrap()
-            .keys()
-            .filter(|name| name.as_str() != "http" && !now.contains_key(*name))
+            .values()
+            .filter_map(|listener| listener.endpoint.as_ref())
+            .filter(|ep| now.get(&ep.id) != Some(ep))
             .cloned()
             .collect();
-        for name in gone {
-            self.remove_tcp_listener(&name).await;
+        for ep in gone {
+            self.remove_tcp_listener(&ep).await;
         }
         self.hosts
             .lock()
@@ -268,11 +290,19 @@ impl Ingress {
         }
     }
 
-    async fn remove_tcp_listener(&self, name: &str) {
-        let listener = self.accepting.lock().unwrap().remove(name);
+    async fn remove_tcp_listener(&self, ep: &EndpointRec) {
+        let _transition = self.listener_changes.lock().await;
+        let name = &ep.id;
+        let listener = {
+            let mut accepting = self.accepting.lock().unwrap();
+            if accepting.get(name).and_then(|h| h.endpoint.as_ref()) != Some(ep) {
+                return;
+            }
+            accepting.remove(name)
+        };
         if let Some(h) = listener {
-            h.abort();
-            let _ = h.await;
+            h.task.abort();
+            let _ = h.task.await;
             if let Err(e) = self.store.release(name) {
                 tracing::warn!(endpoint = name, err = %e, "endpoint listener left in the store");
             }
@@ -281,7 +311,7 @@ impl Ingress {
 
     async fn remove(&self, ep: &EndpointRec) {
         match ep.protocol.as_str() {
-            "tcp" => self.remove_tcp_listener(&ep.id).await,
+            "tcp" => self.remove_tcp_listener(ep).await,
             "http" => remove_http_route(&mut self.hosts.lock().unwrap(), ep),
             _ => {}
         }

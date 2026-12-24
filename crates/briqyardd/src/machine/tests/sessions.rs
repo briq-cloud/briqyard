@@ -68,6 +68,38 @@ async fn the_ingress_opens_no_listener_for_an_endpoint_gone() {
 }
 
 #[tokio::test]
+async fn stale_tcp_withdrawal_keeps_the_matching_current_listener() {
+    let h = harness_config(|c| c.ingress.tcp_ports = "39300-39399".into()).await;
+    h.namespace("t1");
+    h.add("m_abc123", state::RUNNING, 256);
+    let ing = crate::ingress::Ingress::new(
+        h.m.clone(),
+        "127.0.0.1",
+        "",
+        Duration::from_secs(1),
+        std::sync::Arc::new(briqyard_api::listeners::Listeners::none()),
+    );
+    let tcp = |port| api::CreateEndpointRequest {
+        port,
+        protocol: "tcp".into(),
+        host: String::new(),
+    };
+    let first = h.m.create_endpoint("m_abc123", tcp(8080)).unwrap();
+    ing.start().await.unwrap();
+    let mut stale = h.m.endpoint(&first.id).unwrap();
+    stale.created_at -= chrono::Duration::seconds(1);
+    h.m.inner.endpoint_events.send((stale, false)).unwrap();
+    let second = h.m.create_endpoint("m_abc123", tcp(8081)).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !listening(second.host_port.unwrap()).await {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    assert!(listening(first.host_port.unwrap()).await);
+    ing.stop_accepting();
+}
+
+#[tokio::test]
 async fn a_captured_ingress_route_refuses_a_removed_endpoint() {
     let h = harness_config(|c| c.ingress.tcp_ports = "39200-39299".into()).await;
     h.namespace("t1");
