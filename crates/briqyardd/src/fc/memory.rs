@@ -856,8 +856,8 @@ mod identity_tests {
     use std::os::unix::process::CommandExt;
 
     /// `spawn` returns once `exec` can no longer fail, which is before the kernel has published
-    /// the new command line: until then it reads empty, and no process is identified by it. The
-    /// daemon identifies a VMM only after its API answered.
+    /// the new command line: until then it reads empty, and no process is identified by it. A launch
+    /// identifies its VMM only after the API answered.
     fn wait_named(pid: u32) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while super::super::vmm::machine_of(pid).as_deref() != Some("m_owned") {
