@@ -256,17 +256,34 @@ impl Manager {
 
     /// An ordinary stop, and one of a sealed sandbox seed: its clones read the sealed files, not
     /// its process, so a request may end that and give its memory back (ADR 0192). Only that:
-    /// no suspend, and nothing starts it again.
+    /// no suspend, and nothing starts it again. Sealed means a clone would be admitted: a seal
+    /// that failed to record its artifact does not count.
     pub(in crate::machine) fn stop_operation(
         &self,
         r: &Record,
         why: &str,
         suspend: bool,
     ) -> Result<(), MError> {
-        if why == stop::USER && !suspend && sealed_seed(r) {
+        if why == stop::USER && !suspend && self.has_verified_seed(r) {
             return Ok(());
         }
         self.ordinary_operation(r)
+    }
+
+    fn has_verified_seed(&self, r: &Record) -> bool {
+        let verified = self.inner.verified_templates.lock().unwrap();
+        seed_artifacts(r).any(|(snapshot, a)| {
+            verified.contains(&(r.id.clone(), snapshot.into(), a.generation.clone()))
+        })
+    }
+
+    /// Before a seed's stop: verifies now what the start's pass has not reached, as a clone
+    /// read does. Call it before taking any lock.
+    pub(in crate::machine) async fn verify_seed_now(&self, r: &Record) -> Result<(), MError> {
+        for (snapshot, _) in seed_artifacts(r) {
+            self.verify_template_now(&r.id, snapshot).await?;
+        }
+        Ok(())
     }
 
     pub(in crate::machine) fn ordinary_operation(&self, r: &Record) -> Result<(), MError> {
@@ -295,11 +312,19 @@ impl Manager {
     }
 }
 
-fn sealed_seed(r: &Record) -> bool {
-    r.template_birth
+/// A sandbox builder's sealed artifacts, by snapshot: what its clones are made from. None for
+/// any other machine.
+pub(in crate::machine) fn seed_artifacts(
+    r: &Record,
+) -> impl Iterator<Item = (&str, &CloneArtifact)> {
+    let seed = r
+        .template_birth
         .as_ref()
-        .is_some_and(|b| b.profile == guest::SANDBOX_READY_V1)
-        && r.snapshots.iter().any(|s| s.clone_artifact.is_some())
+        .is_some_and(|b| b.profile == guest::SANDBOX_READY_V1);
+    r.snapshots
+        .iter()
+        .filter(move |_| seed)
+        .filter_map(|s| Some((s.id.as_str(), s.clone_artifact.as_ref()?)))
 }
 
 pub(in crate::machine) fn builder_config() -> guest::Config {

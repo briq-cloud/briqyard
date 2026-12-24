@@ -311,6 +311,8 @@ for seal_gb in 0 1; do
       [ "$from" = "$seal_builder" ] && [ "$(briqyard machine exec "$id" -- echo from-a-stopped-seed)" = from-a-stopped-seed ] &&
         briqyard machine rm "$id" >/dev/null
     }
+    # A refusal with this reason, not any failure.
+    seal_refused() { local out; out=$(briqyard machine "$1" "$seal_builder" 2>&1) && return 1; [[ "$out" == *"$2"* ]]; }
     seal_used_before=$(seal_used)
     briqyard machine stop "$seal_builder" >/dev/null
     seal_used_after=$(seal_used)
@@ -318,12 +320,14 @@ for seal_gb in 0 1; do
     check 'stopped seed is stopped on request' seal_stopped
     check 'clones of the stopped seed keep running' seal_siblings_read
     check 'a new clone starts from the stopped seed' 'seal_from_stopped sealed-after-stop'
+    seal_pid=$(systemctl show -p MainPID --value briqyardd)
     handover
+    check 'the daemon was handed over' '[ "$(systemctl show -p MainPID --value briqyardd)" != "$seal_pid" ] && briqyard status >/dev/null'
     check 'a hand-over leaves the seed stopped' seal_stopped
     check 'clones of the stopped seed run on after a hand-over' seal_siblings_read
     check 'a new clone starts from the stopped seed after a hand-over' 'seal_from_stopped sealed-after-handover'
-    check 'a stopped seed is not started again' '! briqyard machine start "$seal_builder" >/dev/null 2>&1'
-    check 'a stopped seed is not deleted while clones read it' '! briqyard machine rm "$seal_builder" >/dev/null 2>&1'
+    check 'a stopped seed is not started again' 'seal_refused start "permits status, memory seal and destroy only"'
+    check 'a stopped seed is not deleted while clones read it' 'seal_refused rm "clone readers"'
   fi
   for seal_machine in "${seal_siblings[@]}"; do briqyard machine rm "$seal_machine" >/dev/null; done
   if [ "$seal_gb" = 1 ]; then . "$(dirname "${BASH_SOURCE[0]}")/e2e-unbound.sh"; fi

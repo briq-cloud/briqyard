@@ -444,6 +444,7 @@ impl Manager {
         at: Option<u64>,
     ) -> Result<api::Machine, MError> {
         let e = self.own_entry(id)?;
+        self.verify_seed_now(&e.snapshot()).await?;
         if e.snapshot().assigned_run.is_none() {
             if self.assigned_lifecycle(&e.snapshot()) && e.snapshot().pid == 0 {
                 self.check_assigned_bound_record(&e.snapshot())?;

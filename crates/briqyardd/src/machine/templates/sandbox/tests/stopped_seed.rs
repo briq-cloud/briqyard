@@ -98,3 +98,46 @@ async fn only_a_plain_stop_is_added_to_what_a_sealed_seed_permits() {
     ));
     assert_eq!(h.m.get(&id).unwrap().state, state::RUNNING);
 }
+
+#[tokio::test]
+async fn a_seed_the_host_stopped_is_not_booted_again() {
+    let (h, source, seed) = source().await;
+    let id = source.snapshot().id;
+    let reading = clone(&h, &seed, "one").await;
+    // What a daemon's start records for a seed whose process is gone: one running at a reboot,
+    // or one whose stop on request the daemon before did not live to record.
+    source.set_state(state::STOPPED, |r| {
+        r.stopped_reason = stop::HOST.into();
+        r.pid = 0;
+        None
+    });
+    *source.live.lock().unwrap() = None;
+    h.m.close().await;
+    h.m.start_stopped_by_host();
+    // The clone the host's stop took down boots again, so the pass has run.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while h.m.get(&reading.id).unwrap().state != state::RUNNING {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the clone runs again");
+    assert_eq!(h.m.get(&id).unwrap().state, state::STOPPED);
+    assert_eq!(
+        h.m.usage().0.memory_mb,
+        api::vmm_memory_mb(image_size().memory_mb).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_artifact_no_clone_would_be_admitted_from_does_not_authorize_a_stop() {
+    let (h, source, _) = source().await;
+    let id = source.snapshot().id;
+    // As a seal that failed to record its artifact leaves it: in memory, never verified.
+    h.m.inner.verified_templates.lock().unwrap().clear();
+    assert!(matches!(
+        h.m.stop(&id, Duration::from_secs(1), false, None).await,
+        Err(MError::Conflict(_))
+    ));
+    assert_eq!(h.m.get(&id).unwrap().state, state::RUNNING);
+}
