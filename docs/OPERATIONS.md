@@ -1702,8 +1702,8 @@ accepts the directory as well as `journal.json`.
 
 #### Before a rollback below this release, and before a guarded open
 
-Where the installed daemon can write a log, the installer refuses a runtime that cannot read one
-(older than v0.2.28). To install one by hand, fold first, with **both units stopped**:
+The installer refuses a runtime that cannot read a log (older than v0.2.28). To install one by
+hand, fold first, with **both units stopped**:
 
 ```sh
 sudo -u <owner> briqyard-fleet journal fold <journal-dir>   # each of the two journals

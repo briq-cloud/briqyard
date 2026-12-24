@@ -483,7 +483,7 @@ def required(config):
                     needed = max(needed, 1)
     return needed
 
-def probe(binary, command, expected):
+def probe(binary, command, *expected):
     child = subprocess.Popen([binary, command], stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
@@ -501,7 +501,7 @@ def probe(binary, command, expected):
             output += chunk
             if len(output) >= 128:
                 raise ValueError("assignment capability output too long")
-        if output != expected or child.wait(timeout=max(.001, deadline - time.monotonic())) != 0:
+        if output not in expected or child.wait(timeout=max(.001, deadline - time.monotonic())) != 0:
             raise ValueError("candidate lacks destination assignment support")
     finally:
         if child.poll() is None:
@@ -519,20 +519,14 @@ try:
     probe(sys.argv[1], "assigned-run-lifecycle-capabilities", b"assigned-run-lifecycle-v1\n")
     probe(sys.argv[1], "assigned-update-capabilities", b"assigned-update-v3\n")
     probe(sys.argv[1], "scoped-execution-capabilities", b"scoped-execution-v2\n")
+    # ADR 0191: a journal with a live log outlives the runtime that wrote it, so nothing that
+    # cannot read one is installed, whatever is installed now. A writer says a second line.
+    probe(sys.argv[1], "execution-journal-capabilities", b"execution-journal-log-v1\n",
+          b"execution-journal-log-v1\nexecution-journal-log-writer-v1\n")
 except Exception:
     print("assignment compatibility inspection/probe refused replacement", file=sys.stderr)
     sys.exit(1)
 PYASSIGNMENT
-}
-# ADR 0191: a runtime that can write the execution journal's log ($2, the installed daemon)
-# is replaced only by one that reads it ($1): a live log is a file an older runtime refuses.
-runtime_journal_compatible() {
-  local answer
-  [ -x "$2" ] || return 0
-  answer=$(timeout 5 "$2" execution-journal-capabilities 2>/dev/null </dev/null) || return 0
-  grep -qx execution-journal-log-writer-v1 <<<"$answer" || return 0
-  answer=$(timeout 5 "$1" execution-journal-capabilities 2>/dev/null </dev/null) || return 1
-  grep -qx execution-journal-log-v1 <<<"$answer"
 }
 # A failed activation restores installed executables before leaving the old daemon running.
 # The verified rollback directory also remains available for an explicit later rollback.
@@ -542,7 +536,6 @@ cleanup_runtime_install() {
   if [ "$result" != 0 ] && [ "$activation_pending" = 1 ] && [ "$rollback_ready" = 1 ]; then
     retained_sha=$(sha256sum "$rollback/briqyardd" | awk '{print $1}') || retained_sha=""
     if [ -z "$retained_sha" ] || ! runtime_assignment_compatible "$rollback/briqyardd" "$config_path" "$rollback/config.yaml" ||
-       ! runtime_journal_compatible "$rollback/briqyardd" "$binary_dir/briqyardd" ||
        ! echo "$retained_sha  $rollback/briqyardd" | sha256sum -c --quiet -; then
       echo "   activation failed; retained daemon is incompatible with current state; compatible replacement left installed ($rollback)" >&2
       [ -z "$new" ] || rm -rf "$new"

@@ -36,18 +36,23 @@ read `journal.json` alone.
 `execution-journal-log-v1`. With the setting off the checks are the previous ones: the journal is
 v1 and any runtime takes it.
 
-**Installer.** Where the installed daemon answers the writer line, the host installer requires
-the reader line of the daemon it installs or restores, whatever the setting: the authority may
-write a log while the daemon does not.
+**Installer.** The host installer requires the reader line of every daemon it installs or
+restores, whatever is installed and whatever the setting. A live log outlives the runtime that
+wrote it: the authority is not restarted by an install, and one that is stopped folds nothing. So
+what is installed now does not say what is on disk. The floor of this installer is v0.2.28.
 
 | Transition with a live log | Result |
 | --- | --- |
 | this release → v0.2.28 or later | reads the log, folds it, goes on in v1 |
-| this release → before v0.2.28 | refused by the installer and the hand-over check; by hand the older runtime refuses the v2 file and leaves it |
+| any runtime → before v0.2.28 | refused by this release's installer; by hand the older runtime refuses the v2 file and leaves it |
 
 **Caps at open.** Opening retires the current fences. Where that passes the record cap, a log
 writer's conversion and a fold now refuse before writing, as a v1 open already did: the files stay
 as they were.
+
+**Room to retire.** A log writer refuses, as full, a commit whose retired epochs plus current
+fences pass the record cap. Releases that only read the log fold it without counting records, and
+would write a file that the next open refuses.
 
 **One write per frame.** A short count stops the writer, as ADR 0175 says; the rest of a frame is
 never sent.
