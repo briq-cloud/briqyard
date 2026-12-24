@@ -152,6 +152,10 @@ impl MoveReaders {
 }
 
 impl Manager {
+    pub fn stopped_move_listener_holds(&self) -> std::collections::HashSet<String> {
+        self.inner.stopped_moves.lock().unwrap().endpoints.clone()
+    }
+
     pub(super) fn stopped_move_tcp_ports(&self, used: &mut Vec<u16>) {
         used.extend(
             self.inner

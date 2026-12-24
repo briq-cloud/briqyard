@@ -368,7 +368,8 @@ async fn run(args: Args) -> Result<()> {
     } else {
         None
     };
-    match listeners.release_unused() {
+    let held_listener_names = mgr.stopped_move_listener_holds();
+    match listeners.release_unused_except(|name| held_listener_names.contains(name)) {
         Ok(gone) if !gone.is_empty() => tracing::info!(?gone, "listeners no longer used, closed"),
         Ok(_) => {}
         Err(e) => tracing::warn!(err = %e, "listeners no longer used left in the store"),

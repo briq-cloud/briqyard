@@ -156,13 +156,23 @@ impl Listeners {
     /// What the previous process stored and this one did not take (an endpoint removed while
     /// no process ran, a listener turned off) leaves the store and is closed.
     pub fn release_unused(&self) -> io::Result<Vec<String>> {
-        let names: Vec<String> = self
-            .inherited
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(n, _)| n)
-            .collect();
+        self.release_unused_except(|_| false)
+    }
+
+    pub fn release_unused_except(&self, retain: impl Fn(&str) -> bool) -> io::Result<Vec<String>> {
+        let names: Vec<String> = {
+            let mut inherited = self.inherited.lock().unwrap();
+            let mut removed = Vec::new();
+            inherited.retain(|name, _| {
+                if retain(name) {
+                    true
+                } else {
+                    removed.push(name.clone());
+                    false
+                }
+            });
+            removed
+        };
         // Every name is removed even when one fails: a name left behind keeps its port bound by
         // PID 1. The first failure is the answer.
         let mut first = None;
@@ -506,6 +516,38 @@ mod tests {
                 probe.addr
             );
         }
+    }
+
+    #[test]
+    fn a_retired_socket_is_kept_for_exact_withdrawal_not_generic_sweep() {
+        let n = Notify::new();
+        let held = bind(any_port()).unwrap();
+        let addr = held.local_addr().unwrap().as_socket().unwrap();
+        let unused = bind(any_port()).unwrap();
+        let listeners = Listeners::new(
+            vec![
+                ("ep_held".into(), held.into()),
+                ("ep_gone".into(), unused.into()),
+            ],
+            Some(n.path.clone()),
+        );
+        assert_eq!(
+            listeners
+                .release_unused_except(|name| name == "ep_held")
+                .unwrap(),
+            ["ep_gone"]
+        );
+        assert_eq!(bind(addr).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(
+            n.messages().into_iter().map(|(m, _)| m).collect::<Vec<_>>(),
+            ["FDSTOREREMOVE=1\nFDNAME=ep_gone\n"]
+        );
+        let probe = listeners.hold_released_tcp("ep_held", addr).unwrap();
+        assert_eq!(probe.local_addr().unwrap(), addr);
+        assert_eq!(
+            n.messages().into_iter().map(|(m, _)| m).collect::<Vec<_>>(),
+            ["FDSTOREREMOVE=1\nFDNAME=ep_held\n"]
+        );
     }
 
     #[test]

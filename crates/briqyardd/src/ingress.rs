@@ -303,8 +303,10 @@ impl Ingress {
         if let Some(h) = listener {
             h.task.abort();
             let _ = h.task.await;
-            if let Err(e) = self.store.release(name) {
-                tracing::warn!(endpoint = name, err = %e, "endpoint listener left in the store");
+            if self.mgr.check_move_endpoint(name).is_ok() {
+                if let Err(e) = self.store.release(name) {
+                    tracing::warn!(endpoint = name, err = %e, "endpoint listener left in the store");
+                }
             }
         }
     }
