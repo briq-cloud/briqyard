@@ -10,6 +10,8 @@ pub const CONFIRM_UNRESERVED_ABORT_PATH: &str =
     "/internal/stopped-moves/v1/confirm-unreserved-abort";
 pub const CONFIRM_PRIVATE_SUBNET_ABORT_PATH: &str =
     "/internal/stopped-moves/v1/confirm-private-subnet-abort";
+pub const CONFIRM_PRIVATE_TCP_ABORT_PATH: &str =
+    "/internal/stopped-moves/v1/confirm-private-tcp-abort";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -314,6 +316,22 @@ pub struct ConfirmPrivateSubnetAbort {
 #[serde(deny_unknown_fields)]
 pub struct PrivateSubnetAbortReceipt {
     pub claim: ConfirmPrivateSubnetAbort,
+    pub host: HostMove,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmPrivateTcpAbort {
+    pub fleet: FleetMove,
+    pub daemon: String,
+    pub reservations_sha256: String,
+    pub endpoints: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateTcpAbortReceipt {
+    pub claim: ConfirmPrivateTcpAbort,
     pub host: HostMove,
 }
 

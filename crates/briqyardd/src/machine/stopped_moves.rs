@@ -37,7 +37,7 @@ impl MoveReaders {
             store.inspect(STOPPED_MOVE_ADDRESS_HOLDS, &mut budget)?,
             daemon,
         )?;
-        if moves.address_holds.has_private_subnet_receipts() {
+        if moves.address_holds.has_private_release_receipts() {
             store.sync_dir(STOPPED_MOVE_ADDRESS_HOLDS)?;
         }
         Ok(moves)

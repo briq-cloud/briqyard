@@ -76,6 +76,20 @@ impl Listeners {
         Self::new(vec![], None)
     }
 
+    pub fn has_inherited(&self, name: &str) -> bool {
+        self.inherited.lock().unwrap().contains_key(name)
+    }
+
+    pub fn hold_unbound_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+        if addr.port() == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero TCP port"));
+        }
+        let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+        sock.bind(&addr.into())?;
+        sock.listen(1)?;
+        Ok(sock.into())
+    }
+
     /// A TCP listener on `addr` under `name`: the one the previous process stored, when it is
     /// on that address, else a new one, stored. A stored one on another address (the
     /// configuration changed) is closed and leaves the store.
@@ -625,6 +639,27 @@ mod tests {
                 "FDSTOREREMOVE=1\nFDNAME=ep_old\n"
             ]
         );
+    }
+
+    #[test]
+    fn an_unbound_port_probe_drops_queued_connections_before_reuse() {
+        let old = bind(any_port()).unwrap();
+        let addr = old.local_addr().unwrap().as_socket().unwrap();
+        assert_eq!(
+            Listeners::hold_unbound_tcp(addr).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        drop(old);
+        let probe = Listeners::hold_unbound_tcp(addr).unwrap();
+        let mut queued = CloseProbe::new(addr);
+        drop(probe);
+        let replacement = bind(addr).unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        assert_eq!(
+            replacement.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(queued.closed());
     }
 
     #[test]

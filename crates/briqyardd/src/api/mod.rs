@@ -113,6 +113,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             api::move_reader::CONFIRM_PRIVATE_SUBNET_ABORT_PATH,
             post(confirm_private_subnet_abort),
         )
+        .route(
+            api::move_reader::CONFIRM_PRIVATE_TCP_ABORT_PATH,
+            post(confirm_private_tcp_abort),
+        )
         .route("/v1/openapi.yaml", get(openapi))
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
@@ -247,6 +251,23 @@ async fn confirm_private_subnet_abort(
         .into());
     }
     Ok(Json(st.mgr.confirm_private_subnet_abort(claim).await?))
+}
+
+async fn confirm_private_tcp_abort(
+    State(st): S,
+    ingress: Option<axum::Extension<crate::ingress::Ingress>>,
+    Json(claim): Json<api::move_reader::ConfirmPrivateTcpAbort>,
+) -> Result<Json<api::move_reader::PrivateTcpAbortReceipt>, AppError> {
+    if st.token.is_empty() {
+        return Err(MError::Unsupported(
+            "stopped-move settlement requires daemon authentication".into(),
+        )
+        .into());
+    }
+    let axum::Extension(ingress) = ingress.ok_or(MError::MoveUnresolved)?;
+    Ok(Json(
+        st.mgr.confirm_private_tcp_abort(&ingress, claim).await?,
+    ))
 }
 
 /// The routes of a namespace, under `prefix`.

@@ -403,7 +403,9 @@ async fn run(args: Args) -> Result<()> {
         );
     }
     let handle = axum_server::Handle::new();
-    let app = api::router(state).into_make_service();
+    let app = api::router(state)
+        .layer(axum::Extension(ing.clone()))
+        .into_make_service();
     let mut server = {
         let handle = handle.clone();
         tokio::spawn(async move {

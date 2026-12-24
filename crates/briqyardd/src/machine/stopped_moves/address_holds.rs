@@ -1,14 +1,15 @@
 use super::*;
 use briqyard_api::move_reader::{
-    ConfirmPrivateSubnetAbort, ConfirmUnreservedAbort, FleetPhase, Format, MoveIdentity,
-    PrivateSubnetAbortReceipt, TcpDeliveryAcknowledgment, TcpDeliveryObserved,
-    UnreservedAbortReceipt,
+    ConfirmPrivateSubnetAbort, ConfirmPrivateTcpAbort, ConfirmUnreservedAbort, FleetPhase, Format,
+    MoveIdentity, PrivateSubnetAbortReceipt, PrivateTcpAbortReceipt, TcpDeliveryAcknowledgment,
+    TcpDeliveryObserved, UnreservedAbortReceipt,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
 mod private_subnet;
+mod private_tcp;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +32,10 @@ pub(super) struct AddressHold {
     private_subnet_abort: Option<ConfirmPrivateSubnetAbort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     private_subnet_receipt: Option<PrivateSubnetAbortReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_tcp_abort: Option<ConfirmPrivateTcpAbort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_tcp_receipt: Option<PrivateTcpAbortReceipt>,
 }
 
 impl AddressHold {
@@ -104,6 +109,7 @@ pub(super) struct AddressHolds {
     pub(super) records: BTreeMap<String, AddressHold>,
     endpoints: HashMap<String, (String, String, EndpointHold)>,
     never_reserved: HashSet<String>,
+    released_endpoints: HashSet<String>,
     namespaces: HashMap<String, Option<SubnetHold>>,
     subnets: HashSet<u32>,
     tcp: HashSet<u16>,
@@ -149,6 +155,7 @@ impl AddressHolds {
                 );
             }
             hold.check_private_subnet_abort(host)?;
+            hold.check_private_tcp_abort(host)?;
             anyhow::ensure!(
                 hold.disposition != FleetPhase::Published
                     || (hold.subnet.is_some() && hold.never_reserved.is_empty()),
@@ -164,9 +171,15 @@ impl AddressHolds {
                 );
             }
             let mut endpoint_ids: HashSet<_> = id.endpoints.iter().map(String::as_str).collect();
+            let mut local_tcp = HashSet::new();
             for endpoint in &hold.endpoints {
+                let released = hold.released_private_tcp(&endpoint.id);
                 let held = match &endpoint.delivery {
-                    Delivery::Tcp(addr) => addr.port() != 0 && view.tcp.insert(addr.port()),
+                    Delivery::Tcp(addr) => {
+                        addr.port() != 0
+                            && local_tcp.insert(addr.port())
+                            && (released || view.tcp.insert(addr.port()))
+                    }
                     Delivery::Http(name) => {
                         !name.is_empty()
                             && name.len() <= 253
@@ -178,10 +191,14 @@ impl AddressHolds {
                     held && endpoint_ids.remove(endpoint.id.as_str()),
                     "invalid or duplicate stopped-move endpoint hold"
                 );
-                view.endpoints.insert(
-                    endpoint.id.clone(),
-                    (id.machine.clone(), id.namespace.clone(), endpoint.clone()),
-                );
+                if released {
+                    view.released_endpoints.insert(endpoint.id.clone());
+                } else {
+                    view.endpoints.insert(
+                        endpoint.id.clone(),
+                        (id.machine.clone(), id.namespace.clone(), endpoint.clone()),
+                    );
+                }
             }
             for endpoint in &hold.never_reserved {
                 anyhow::ensure!(
@@ -212,6 +229,10 @@ impl AddressHolds {
         anyhow::ensure!(
             !self.never_reserved.contains(&e.id),
             "endpoint was not reserved for this stopped move"
+        );
+        anyhow::ensure!(
+            !self.released_endpoints.contains(&e.id),
+            "released stopped-move endpoint has an ordinary record"
         );
         if let Some((machine, namespace, old)) = self.endpoints.get(&e.id) {
             let same_delivery = match &old.delivery {
@@ -264,10 +285,10 @@ impl AddressHolds {
         })
     }
 
-    pub(super) fn has_private_subnet_receipts(&self) -> bool {
+    pub(super) fn has_private_release_receipts(&self) -> bool {
         self.records
             .values()
-            .any(|hold| hold.private_subnet_receipt.is_some())
+            .any(|hold| hold.private_subnet_receipt.is_some() || hold.private_tcp_receipt.is_some())
     }
 
     pub(super) fn tcp_ports(&self) -> impl Iterator<Item = u16> + '_ {

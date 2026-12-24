@@ -43,6 +43,25 @@ struct AcceptLoop {
     task: JoinHandle<()>,
 }
 
+pub(crate) struct PrivateTcpTurn<'a> {
+    ingress: &'a Ingress,
+    _turn: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl PrivateTcpTurn<'_> {
+    pub(crate) fn hold(&self, name: &str, addr: SocketAddr) -> Result<std::net::TcpListener> {
+        let ingress = self.ingress;
+        anyhow::ensure!(
+            !ingress.stopped.load(SeqCst)
+                && ingress.tcp_addr(addr.port())? == addr
+                && !ingress.accepting.lock().unwrap().contains_key(name)
+                && !ingress.store.has_inherited(name),
+            "private TCP reservation conflicts with the live ingress"
+        );
+        Ok(Listeners::hold_unbound_tcp(addr)?)
+    }
+}
+
 /// The connections being served, and a wake for the drain when the last one ends.
 #[derive(Default)]
 struct Open {
@@ -84,6 +103,13 @@ impl Drop for Served {
 }
 
 impl Ingress {
+    pub(crate) async fn private_tcp_turn(&self) -> PrivateTcpTurn<'_> {
+        PrivateTcpTurn {
+            ingress: self,
+            _turn: self.listener_changes.lock().await,
+        }
+    }
+
     pub fn new(
         mgr: Manager,
         bind: &str,
