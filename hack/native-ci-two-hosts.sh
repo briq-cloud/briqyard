@@ -24,11 +24,13 @@ KEEP_SECOND_HOST=1 bash "$HARNESS/native-two-host-probe.sh"
 bash "$HARNESS/native-ci.sh" "$PWD"
 # Preserve native-ci's one-host setup; add the second static host before its bootstrap
 # asks this fleet for the key. Plain HTTP on the private QEMU user network, as on fc2.
+printf '%s' "${PROOF_KERNEL_ARGS:-}" > /tmp/proof-kernel-args
 sudo python3 - <<'PY'
 from pathlib import Path
 import yaml
 p=Path('/etc/briqyard/config.yaml'); c=yaml.safe_load(p.read_text())
 c['capacity']={'memory_mb':4608,'vcpus':8}
+c['kernel_args']=Path('/tmp/proof-kernel-args').read_text().strip()
 p.write_text(yaml.safe_dump(c,sort_keys=False))
 p=Path('/etc/briqyard/fleet.yaml'); c=yaml.safe_load(p.read_text())
 c['listen']='0.0.0.0:7430'; c['tls']='off'
@@ -42,7 +44,7 @@ git archive HEAD > "$WORK/source.tar"
 tar -C native-release -cf "$WORK/release.tar" .
 scp_opts=(-i "$WORK/key" -P 2222 -o UserKnownHostsFile="$WORK/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes)
 scp "${scp_opts[@]}" "$WORK/source.tar" "$WORK/release.tar" "$HARNESS/install-dev.sh" ubuntu@127.0.0.1:/tmp/
-"$WORK/second-host" bash -s <<'GUEST'
+"$WORK/second-host" env PROOF_KERNEL_ARGS="${PROOF_KERNEL_ARGS:-}" bash -s <<'GUEST'
 set -euo pipefail
 mkdir -p /srv/fixture /srv/release
 cd /srv/fixture
@@ -65,6 +67,8 @@ c['ingress']['bind']='0.0.0.0'
 c['ingress']['http']='0.0.0.0:8080'
 # The VM has 6 GiB: its budget, the 512 MB it keeps and the 1 GB cache ceiling must fit in it.
 c['capacity']={'memory_mb':3840,'reserved_memory_mb':512,'vcpus':8}
+import os
+c['kernel_args']=os.environ['PROOF_KERNEL_ARGS']
 p.write_text(yaml.safe_dump(c,sort_keys=False))
 # The suites parse these scalars as in the bootstrap output.
 s=p.read_text().replace('token: fc2-token','token: "fc2-token"')
@@ -128,12 +132,7 @@ PY
 }
 rc=0
 sudo -E python3 hack/native-restore-source.py
-BRIQYARD_URL=http://127.0.0.1:7430 python3 -u hack/restore-qualify.py \
-  --source-region restore-source --destination-region restore-target \
-  --store-transfer "$PWD/hack/native-restore-transfer.sh" \
-  --allow-daemon-kill --source-offline-hook "$PWD/hack/native-restore-transfer.sh" \
-  --require offhost --rounds "${PROOF_ROUNDS:-6}" \
-  --output native-logs/restore-offhost | tee native-logs/restore-offhost.log || rc=1
+BRIQYARD_URL=http://127.0.0.1:7430 python3 -u "$HARNESS/boot-arms.py" | tee native-logs/arms.log || rc=1
 sudo sh -c 'zpool status -v; dmesg' > native-logs/source-kernel.log 2>&1 || true
 "$WORK/second-host" sh -c 'zpool status -v; dmesg' > native-logs/second-kernel.log 2>&1 || true
 exit "$rc"

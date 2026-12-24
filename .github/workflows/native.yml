@@ -17,10 +17,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [1, 2, 3, 4]
+        variant: [main, psi0, v0233]
+        runner: [1, 2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ matrix.variant == 'v0233' && 'v0.2.33' || 'main' }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: .native-harness
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -43,18 +50,18 @@ jobs:
           path: bundle
           run-id: 51516781099
           github-token: ${{ github.token }}
-      - name: Off-host Postgres restores
+      - name: Cold boots in four arms
         env:
           NATIVE_FIRECRACKER_BUNDLE: ${{ github.workspace }}/bundle/firecracker-checked-linux-x86_64.tar.gz
-          PROOF_ROUNDS: 6
-          PROOF_BOOTS: 5
+          PROOF_BOOTS: 25
+          PROOF_KERNEL_ARGS: ${{ matrix.variant == 'psi0' && 'psi=0' || '' }}
         run: |
           mkdir -p native-logs
           set -o pipefail
-          bash hack/native-ci-two-hosts.sh 2>&1 | tee native-logs/two-host-setup.log
+          bash .native-harness/hack/native-ci-two-hosts.sh 2>&1 | tee native-logs/two-host-setup.log
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: restore-crash-${{ matrix.runner }}
+          name: arms-${{ matrix.variant }}-${{ matrix.runner }}
           path: native-logs/
           if-no-files-found: ignore
