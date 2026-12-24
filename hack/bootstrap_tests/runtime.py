@@ -935,6 +935,17 @@ class AssignmentCompatibility(unittest.TestCase):
         self.assertEqual(replacement.read_text(), "complete replacement")
         self.assertIn("compatible replacement left installed", result.stderr)
 
+    def test_stopped_move_diagnostic_names_the_failed_reader_probe(self):
+        self.evidence("meta/required-stopped-move-reader", {}).write_text("stopped-move-rollback-v1\n")
+        self.binary.write_text(FULL_DAEMON)
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stopped move reader probe refused replacement", result.stderr)
+        self.binary.write_text(FULL_DAEMON.replace("scoped-execution-capabilities)", "unknown-capability)"))
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("stopped move reader probe refused replacement", result.stderr)
+
     def test_rollback_refuses_old_binary_after_assignment_appears(self):
         rollback = self.root / "rollback"
         rollback.mkdir()

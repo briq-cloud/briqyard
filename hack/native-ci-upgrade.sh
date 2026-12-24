@@ -56,9 +56,21 @@ wait_running() { briqyard machine wait --for running "$1" >/dev/null; }
 daemon_version() { briqyardd --version | awk '{print $2}'; }
 ready() { for _ in $(seq 1 90); do briqyard machine exec "$1" -- pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 PROBES=()
+MOVE_PROBE_FILE=
+MOVE_PROBE_MARKER=
+cleanup_move_probe() {
+  [ -n "$MOVE_PROBE_FILE" ] || return 0
+  if sudo test "$MOVE_PROBE_MARKER" -ef "$MOVE_PROBE_FILE"; then
+    sudo rm -- "$MOVE_PROBE_MARKER" || return 1
+  fi
+  sudo rm -- "$MOVE_PROBE_FILE" || return 1
+  sudo sync "${MOVE_PROBE_MARKER%/*}" || return 1
+  MOVE_PROBE_FILE=
+}
 cleanup() {
   local rc=$?
   set +e
+  cleanup_move_probe || rc=1
   for p in "${PROBES[@]}"; do kill "$p" 2>/dev/null; done
   sudo sh -c "cd $PARENT 2>/dev/null && find . -mindepth 1 -maxdepth 1 -type d -name 'm-5ca1*' | xargs -r rmdir 2>/dev/null"
   sudo journalctl -u briqyardd -u briqyard-fleet --no-pager -n 80 > "$WORK/journal-tail.log" 2>&1
@@ -518,6 +530,42 @@ if [ "$rrc" = 0 ]; then
     check "return to candidate preserves VMM process for $id" '[ "$(vmm "$id")" = "$was" ] && [ "$(briqyard machine get "$id" | jq -r .state)" = running ]'
   done
   check "return to candidate preserves postgres rows and volume data" '[ "$(briqyard machine exec "$PG" -- psql -U postgres -tAc "select sum(x) from t")" = 11325 ] && [ "$(briqyard machine exec "$VOL" -- cat /data/mark)" = volume-mark ]'
+  check "the candidate advertises the stopped-move rollback reader" '[ "$(timeout 5 briqyardd stopped-move-rollback-capability)" = stopped-move-rollback-v1 ]'
+  [ "$fail" = 0 ] || die "candidate not qualified for the retained stopped-move probe"
+  old_reader=$(timeout 5 "$ROLLBACK_RELEASE/briqyardd-linux-x86_64" stopped-move-rollback-capability 2>/dev/null)
+  old_reader_rc=$?
+  if [ "$old_reader_rc" = 0 ] && [ "$old_reader" = stopped-move-rollback-v1 ]; then
+    echo "result: retained daemon already reads stopped-move state; pre-reader refusal not tested"
+  elif [ "$old_reader_rc" = 2 ] && [ -z "$old_reader" ]; then
+    MOVE_PROBE_MARKER=$(sudo python3 -c 'from pathlib import Path; import yaml; data = yaml.safe_load(Path("/etc/briqyard/config.yaml").read_text()).get("data_dir", "/var/lib/briqyard"); print(Path(data) / "state/meta/required-stopped-move-reader")') || die "stopped-move probe state root"
+    MOVE_PROBE_FILE=$(sudo mktemp "${MOVE_PROBE_MARKER%/*}/.native-stopped-move.XXXXXX") || die "stopped-move probe file"
+    printf 'stopped-move-rollback-v1\n' | sudo tee "$MOVE_PROBE_FILE" >/dev/null || die "stopped-move probe bytes"
+    sudo ln -T -- "$MOVE_PROBE_FILE" "$MOVE_PROBE_MARKER" || die "stopped-move floor already present"
+    sudo sync "$MOVE_PROBE_MARKER" "${MOVE_PROBE_MARKER%/*}" || die "sync stopped-move probe"
+    reader_pid=$(systemctl show -p MainPID --value briqyardd)
+    if timeout 900 sudo env BRIQYARD_RELEASE="file://$ROLLBACK_RELEASE" BRIQYARD_RUNTIME_CLASSES="$CLASSES" BRIQYARD_POOL_FILE_GB=40 BRIQYARD_ARC_GB=1 LISTEN=127.0.0.1:7420 \
+      KERNEL_URL="file://$PRIOR_KERNEL" KERNEL_SHA256="$PRIOR_KERNEL_SHA" \
+      bash "$HARNESS/bootstrap-host.sh" > "$WORK/stopped-move-rollback.log" 2>&1; then
+      die "pre-reader rollback unexpectedly installed"
+    else
+      refusal_rc=$?
+    fi
+    [ "$refusal_rc" != 124 ] && grep -qFx 'stopped move reader probe refused replacement' "$WORK/stopped-move-rollback.log" || die "rollback did not reach the stopped-move reader refusal"
+    if [ "$(systemctl show -p MainPID --value briqyardd)" = "$reader_pid" ] \
+      && sudo sha256sum -c --quiet "$WORK/head-binaries.sums" \
+      && sudo cmp -s "$WORK/head-config.yaml" /etc/briqyard/config.yaml; then
+      ok "the stopped-move reader refuses the pre-reader retained daemon before activation"
+    else
+      bad "the stopped-move reader refuses the pre-reader retained daemon before activation"
+    fi
+    check "the refused rollback keeps the unrelated endpoint serving" '[ "$(curl -fsS -m 5 "http://$WEBADDR/")" = upgrade-ci-page ]'
+    cleanup_move_probe || die "remove the test-owned stopped-move floor"
+    [ "$fail" != 0 ] || echo "result: pre-reader retained rollback refused with the candidate and unrelated endpoint unchanged"
+  else
+    die "could not classify the retained stopped-move reader"
+  fi
+else
+  echo "result: no successful unarmed rollback; pre-reader refusal not tested"
 fi
 sleep 1
 for p in "${PROBES[@]}"; do kill "$p" 2>/dev/null; done; PROBES=()

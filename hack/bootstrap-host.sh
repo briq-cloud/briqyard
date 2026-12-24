@@ -1497,7 +1497,11 @@ try:
     probe(sys.argv[1], "assigned-update-capabilities", b"assigned-update-v3\n")
     probe(sys.argv[1], "scoped-execution-capabilities", b"scoped-execution-v2\n")
     if any(move_floor for _, move_floor in states):
-        probe(sys.argv[1], "stopped-move-rollback-capability", MOVE_ROLLBACK)
+        try:
+            probe(sys.argv[1], "stopped-move-rollback-capability", MOVE_ROLLBACK)
+        except Exception:
+            print("stopped move reader probe refused replacement", file=sys.stderr)
+            sys.exit(1)
     # ADR 0193: a journal with a live log outlives the runtime that wrote it, so nothing that
     # cannot read one is installed, whatever is installed now. A writer says a second line.
     # The authority opens its journal with the fleet binary put beside this daemon.

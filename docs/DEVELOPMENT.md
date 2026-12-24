@@ -547,6 +547,10 @@ Every test and suite ends what it starts, however it ends (ADR 0049):
   against a real fleet: it drains only the dev fleet's host `local`, so it leaves real hosts
   alone (21 checks then: `/metrics` refused without a token over `https://`;
   `BRIQYARD_METRICS_TOKEN` when the fleet has a `metrics_token`).
+- `hack/native-ci-upgrade.sh`: after an unarmed rollback succeeds and the candidate returns,
+  three checks cover the candidate's stopped-move reader and, for a retained binary without one,
+  refusal before activation and continuity of an unrelated endpoint. The probe creates and
+  removes only its own reader marker. It does not start or settle a move.
 - `hack/native-mixed-authority.py`: after upgrade continuity checks and workload cleanup, the runner exercises the selected
   candidate standalone authority against the published source daemon, using the
   existing scoped driver. The safe receipt verifies running executable digests,
