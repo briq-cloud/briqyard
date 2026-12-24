@@ -30,10 +30,14 @@ on:
         default: 'off'
         type: string
       rounds:
-        description: Rounds of the flood, every setting once per round
+        description: Rounds of the flood or resuspend measurements
         required: false
         default: '3'
         type: string
+      resuspend_trace_only:
+        description: Run only the instrumented resuspend cells
+        default: false
+        type: boolean
 permissions:
   contents: read
   actions: read
@@ -166,12 +170,15 @@ jobs:
         timeout-minutes: 42
         env:
           ROUNDS: ${{ inputs.rounds }}
+          TRACE_ONLY: ${{ inputs.resuspend_trace_only }}
         run: |
           mkdir -p native-logs
           sudo apt-get install -y bpftrace strace
+          trace=()
+          if [ "$TRACE_ONLY" = true ]; then trace+=(--trace-only); fi
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" python3 \
             .native-harness/hack/profiling/resuspend.py --rounds "$ROUNDS" \
-            --revision "$(git rev-parse HEAD)" --out "$PWD/native-logs/resuspend.jsonl"
+            --revision "$(git rev-parse HEAD)" --out "$PWD/native-logs/resuspend.jsonl" "${trace[@]}"
       - name: Result
         if: always()
         run: |

@@ -97,7 +97,7 @@ def stop(machine_id):
 
 def syscall_times(trace):
     totals = {}
-    pattern = re.compile(r"\b(write|writev|pwrite64|pwritev|fsync|fdatasync)\("
+    pattern = re.compile(r"\b(write|writev|pwrite64|pwritev|pwritev2|fsync|fdatasync)\("
                          r"\d+<[^>]+/(snap\.mem|snap\.state|root|data)>.*\s<([\d.]+)>$")
     for line in trace.read_text().splitlines():
         match = pattern.search(line)
@@ -106,7 +106,15 @@ def syscall_times(trace):
             group = "sync" if call in ("fsync", "fdatasync") else "write_including_faults"
             key = f"{path}_{group}_us"
             totals[key] = totals.get(key, 0) + round(float(elapsed) * 1_000_000)
-    if not all(totals.get(f"snap.mem_{phase}_us", 0) for phase in ("write_including_faults", "sync")):
+    return totals
+
+
+def traced_syscalls(trace_prefix):
+    totals = {}
+    for path in trace_prefix.parent.glob(f"{trace_prefix.name}.*"):
+        for field, value in syscall_times(path).items():
+            totals[field] = totals.get(field, 0) + value
+    if not {"snap.mem_write_including_faults_us", "snap.mem_sync_us"} <= totals.keys():
         raise RuntimeError("trace did not identify memory write and sync")
     return totals
 
@@ -115,13 +123,14 @@ def syscall_times(trace):
 def zfs_reads(pid, tmp, times):
     probe = subprocess.run(("bpftrace", "-l", "kprobe:zpl_read*"), check=True, text=True,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15).stdout.splitlines()
-    name = next((name for name in ZFS_READ_PROBES if f"kprobe:{name}" in probe), None)
-    if name is None:
+    symbol = next((line.removeprefix("kprobe:") for line in probe
+                   if line.startswith("kprobe:") and line.rsplit(":", 1)[-1] in ZFS_READ_PROBES), None)
+    if symbol is None:
         raise RuntimeError("ZFS did not expose a mapped-read probe")
     program = f'''
         BEGIN {{ printf("ready\\n"); }}
-        kprobe:{name} /pid == {pid}/ {{ @started[tid] = nsecs; }}
-        kretprobe:{name} /@started[tid]/ {{
+        kprobe:{symbol} /pid == {pid}/ {{ @started[tid] = nsecs; }}
+        kretprobe:{symbol} /@started[tid]/ {{
             @ns = sum(nsecs - @started[tid]); @count = count(); delete(@started[tid]);
         }}
         END {{ clear(@started); }}
@@ -164,8 +173,8 @@ def sample_stop(out, revision, machine_id, data_dir, jail, mib, round_no, mode, 
         trace = Path(tmp) / "syscalls"
         tracer = None
         if round_no == 0:
-            tracer = subprocess.Popen(("strace", "-f", "-qq", "-ttt", "-T", "-y", "-s", "0",
-                                       "-e", "trace=write,writev,pwrite64,pwritev,fsync,fdatasync",
+            tracer = subprocess.Popen(("strace", "-ff", "-qq", "-ttt", "-T", "-y", "-s", "0",
+                                       "-e", "trace=write,writev,pwrite64,pwritev,pwritev2,fsync,fdatasync",
                                        "-p", str(pid), "-o", str(trace)), stderr=subprocess.DEVNULL)
             try:
                 for _ in range(200):
@@ -199,7 +208,8 @@ def sample_stop(out, revision, machine_id, data_dir, jail, mib, round_no, mode, 
                     tracer.send_signal(signal.SIGINT)
                 tracer.wait(timeout=5)
         if tracer is not None:
-            syscalls.update(syscall_times(trace))
+            emit(out, kind="mapped_trace", mib=mib, mode=mode, **syscalls)
+            syscalls.update(traced_syscalls(trace))
 
     logs = run("journalctl", "--unit", "briqyardd", "--since", f"@{since}", "--output", "cat")
     profile = summarize(logs.splitlines(), machine_id, pid, revision)
@@ -313,6 +323,7 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--sizes", type=int, choices=(2048, 4096, 8192, 16384), nargs="+",
                     default=(2048, 4096, 8192))
+    ap.add_argument("--trace-only", action="store_true")
     args = ap.parse_args()
     if (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.geteuid() != 0
             or not Path("/dev/kvm").is_char_device() or not CONFIG.exists() or not PROFILE.exists()):
@@ -344,10 +355,11 @@ def main():
                     emit(out, kind="skipped", mib=mib, reason="outside native fixture admission")
                     continue
                 measured.append(mib)
-                for round_no in range(1, args.rounds + 1):
-                    modes = MODES[round_no % len(MODES):] + MODES[:round_no % len(MODES)]
-                    for mode in modes:
-                        sample_cell(out, args.revision, data_dir, jail_base, mib, round_no, mode)
+                if not args.trace_only:
+                    for round_no in range(1, args.rounds + 1):
+                        modes = MODES[round_no % len(MODES):] + MODES[:round_no % len(MODES)]
+                        for mode in modes:
+                            sample_cell(out, args.revision, data_dir, jail_base, mib, round_no, mode)
             for mib in measured:
                 sample_cell(out, args.revision, data_dir, jail_base, mib, 0, "baseline")
             emit(out, kind="complete")
