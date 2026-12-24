@@ -1,6 +1,82 @@
 use super::*;
 use serde::Serialize;
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WarmPolicy {
+    pub budget: api::WarmResources,
+    pub headroom: WarmHeadroom,
+    pub min_mem_available_mb: u32,
+    pub max_fills: u16,
+    pub catalog: Vec<api::WarmCatalogEntry>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WarmHeadroom {
+    pub memory_mb: u32,
+    pub cpu_millis: u32,
+    pub disk_free_gb: u32,
+}
+
+impl WarmPolicy {
+    pub(crate) fn check_capacity(&self, capacity: api::Capacity) -> Result<()> {
+        let memory = self.budget.memory_mb.checked_add(self.headroom.memory_mb);
+        let cpu = self.budget.cpu_millis.checked_add(self.headroom.cpu_millis);
+        if memory.is_none_or(|n| n > capacity.memory_mb)
+            || cpu.is_none_or(|n| n > capacity.cpu_millis())
+        {
+            bail!("templates.warm_policy: budget and headroom exceed finite host capacity");
+        }
+        Ok(())
+    }
+
+    pub(super) fn check(&self, enabled: bool) -> Result<()> {
+        if self.catalog.is_empty()
+            && !enabled
+            && self.budget == api::WarmResources::default()
+            && self.headroom.memory_mb == 0
+            && self.headroom.cpu_millis == 0
+            && self.headroom.disk_free_gb == 0
+            && self.min_mem_available_mb == 0
+            && self.max_fills == 0
+        {
+            return Ok(());
+        }
+        let b = self.budget;
+        if b.memory_mb == 0
+            || b.cpu_millis == 0
+            || b.root_disk_gb == 0
+            || self.headroom.memory_mb == 0
+            || self.headroom.cpu_millis == 0
+            || self.headroom.disk_free_gb == 0
+            || self.min_mem_available_mb == 0
+            || self.max_fills == 0
+            || self.max_fills > 32
+        {
+            bail!("templates.warm_policy requires positive budgets, headroom, memory floor and max_fills 1..32");
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut bindings = std::collections::HashSet::new();
+        for e in &self.catalog {
+            e.size.check().map_err(anyhow::Error::msg)?;
+            if !api::valid_name(&e.id)
+                || !api::valid_id(&e.namespace)
+                || !api::valid_id(&e.source_machine)
+                || !api::valid_id(&e.snapshot)
+                || !api::valid_id(&e.generation)
+                || !api::valid_name(&e.kind)
+                || e.max_ready == 0
+                || !ids.insert(e.id.clone())
+                || !bindings.insert((&e.namespace, &e.source_machine, &e.snapshot))
+            {
+                bail!("templates.warm_policy.catalog: invalid or duplicate binding");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,81 +161,5 @@ mod tests {
             load(&missing_parent).is_err(),
             "unbound pools need the warm policy"
         );
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WarmPolicy {
-    pub budget: api::WarmResources,
-    pub headroom: WarmHeadroom,
-    pub min_mem_available_mb: u32,
-    pub max_fills: u16,
-    pub catalog: Vec<api::WarmCatalogEntry>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WarmHeadroom {
-    pub memory_mb: u32,
-    pub cpu_millis: u32,
-    pub disk_free_gb: u32,
-}
-
-impl WarmPolicy {
-    pub(crate) fn check_capacity(&self, capacity: api::Capacity) -> Result<()> {
-        let memory = self.budget.memory_mb.checked_add(self.headroom.memory_mb);
-        let cpu = self.budget.cpu_millis.checked_add(self.headroom.cpu_millis);
-        if memory.is_none_or(|n| n > capacity.memory_mb)
-            || cpu.is_none_or(|n| n > capacity.cpu_millis())
-        {
-            bail!("templates.warm_policy: budget and headroom exceed finite host capacity");
-        }
-        Ok(())
-    }
-
-    pub(super) fn check(&self, enabled: bool) -> Result<()> {
-        if self.catalog.is_empty()
-            && !enabled
-            && self.budget == api::WarmResources::default()
-            && self.headroom.memory_mb == 0
-            && self.headroom.cpu_millis == 0
-            && self.headroom.disk_free_gb == 0
-            && self.min_mem_available_mb == 0
-            && self.max_fills == 0
-        {
-            return Ok(());
-        }
-        let b = self.budget;
-        if b.memory_mb == 0
-            || b.cpu_millis == 0
-            || b.root_disk_gb == 0
-            || self.headroom.memory_mb == 0
-            || self.headroom.cpu_millis == 0
-            || self.headroom.disk_free_gb == 0
-            || self.min_mem_available_mb == 0
-            || self.max_fills == 0
-            || self.max_fills > 32
-        {
-            bail!("templates.warm_policy requires positive budgets, headroom, memory floor and max_fills 1..32");
-        }
-        let mut ids = std::collections::HashSet::new();
-        let mut bindings = std::collections::HashSet::new();
-        for e in &self.catalog {
-            e.size.check().map_err(anyhow::Error::msg)?;
-            if !api::valid_name(&e.id)
-                || !api::valid_id(&e.namespace)
-                || !api::valid_id(&e.source_machine)
-                || !api::valid_id(&e.snapshot)
-                || !api::valid_id(&e.generation)
-                || !api::valid_name(&e.kind)
-                || e.max_ready == 0
-                || !ids.insert(e.id.clone())
-                || !bindings.insert((&e.namespace, &e.source_machine, &e.snapshot))
-            {
-                bail!("templates.warm_policy.catalog: invalid or duplicate binding");
-            }
-        }
-        Ok(())
     }
 }
