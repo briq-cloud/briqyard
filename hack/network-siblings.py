@@ -265,6 +265,11 @@ def main():
     nft(fixture["database_remove"])  # Already absent: a complete revocation is idempotent.
     nft(fixture["database_add"])
     probe("client", "10.64.1.4", True)
+    # A flow a machine opened delivers nothing to it once it has no egress.
+    probe("database", "192.0.2.2", True)
+    established_revocation(fixture["database_none"], "outside", "database", "192.0.2.2")
+    probe("database", "192.0.2.2", False)
+    probe("host", "10.64.1.4", True)
     # A hostile source cannot borrow a peer's IP/MAC pin.
     ns("client", "ip", "address", "add", "10.64.1.6/24", "dev", "eth0")
     spoof = PROBE.replace("socket.create_connection((sys.argv[1],int(sys.argv[2])),.45)",
@@ -280,11 +285,6 @@ def main():
     nft(fixture["gateway_replace"])
     probe("strict", "10.64.1.2", False)
     probe("client", "10.64.1.2", True)  # Explicit namespace trust includes the new peer.
-    # A flow a machine opened delivers nothing to it once it has no egress.
-    probe("database", "192.0.2.2", True)
-    established_revocation(fixture["database_none"], "outside", "database", "192.0.2.2")
-    probe("database", "192.0.2.2", False)
-    probe("host", "10.64.1.4", True)
     print("packet fixture complete")
 
 
