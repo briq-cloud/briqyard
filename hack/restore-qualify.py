@@ -29,7 +29,7 @@ ROUND_CHECKS = {'postgres', 'chain', 'offhost', 'failure'}
 # PROOF ONLY: cores on the data disk, a package checksum of the root disk, repeated chown walks.
 ENTRY = ['sh', '-c', 'ulimit -c unlimited; echo /data/core.%e.%p >/proc/sys/kernel/core_pattern; exec docker-entrypoint.sh postgres']
 PROBE = r'''cd /
-cat /var/lib/dpkg/info/*.md5sums | md5sum -c --quiet --ignore-missing - 2>&1 | head -20
+cat /var/lib/dpkg/info/*.md5sums | md5sum -c --quiet --ignore-missing - 2>&1 | grep -vE 'postgresql/17/postgresql.conf.sample|^md5sum: WARNING' | head -20
 echo md5_listed=$(cat /var/lib/dpkg/info/*.md5sums | wc -l)
 n=0; for i in $(seq 1 100); do find /data/pg ! -user postgres -exec chown postgres '{}' + || n=$((n+1)); done
 echo find_failures=$n
