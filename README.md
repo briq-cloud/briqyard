@@ -141,7 +141,7 @@ TLS, public names and access control come from a proxy in front: [docs/OPERATION
 
 ## Tests
 
-`cargo test` runs the unit tests. `hack/e2e.sh` checks a host end to end (about 220 checks); `hack/fleet-smoke.sh`, `hack/fleet-two-hosts.sh` and `hack/fleet-restore.sh` check a fleet; `hack/stress.py` runs many namespaces at once and checks the host's invariants. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+`cargo test` runs the unit tests. `hack/e2e.sh` checks a host end to end (over 300 checks); `hack/fleet-smoke.sh`, `hack/fleet-two-hosts.sh` and `hack/fleet-restore.sh` check a fleet; `hack/stress.py` runs many namespaces at once and checks the host's invariants. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## Open-source software it builds on
 
