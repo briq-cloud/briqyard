@@ -77,12 +77,14 @@ async fn failed_scratch_keeps_the_durable_full_path_and_the_restore_inode() {
 #[tokio::test]
 async fn a_tracked_suspend_that_cannot_be_written_leaves_the_resume_to_its_caller() {
     let (dir, path) = socket();
-    let server = serve(&path, vec![NO_CONTENT, BAD]);
+    let server = serve(&path, vec![NO_CONTENT, BAD, NO_CONTENT]);
     let (vmm, vm, retained) = restored(dir.path(), &path);
     std::fs::create_dir(dir.path().join(".resuspend-diff")).unwrap();
     vmm.suspend_snapshot(&vm).await.unwrap_err();
+    // The test's own request is the third: a resume by the capture would have taken its place.
+    let _ = Client::new(&path).info().await;
     let seen = server.await.unwrap();
-    assert_eq!(seen.len(), 2, "pause and the failed Full only");
+    assert!(seen[2].starts_with("GET / "), "{}", seen[2]);
     assert_eq!(body(&seen[1])["snapshot_type"], "Full");
     assert_eq!(std::fs::read(retained).unwrap(), b"retained memory");
 }
