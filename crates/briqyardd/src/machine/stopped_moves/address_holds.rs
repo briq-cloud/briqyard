@@ -154,8 +154,8 @@ impl AddressHolds {
                     "TCP delivery acknowledgment conflicts with stopped-move reservations"
                 );
             }
-            hold.check_private_subnet_abort(host)?;
             hold.check_private_tcp_abort(host)?;
+            hold.check_private_subnet_abort(host)?;
             anyhow::ensure!(
                 hold.disposition != FleetPhase::Published
                     || (hold.subnet.is_some() && hold.never_reserved.is_empty()),

@@ -13,7 +13,11 @@ impl AddressHold {
             anyhow::ensure!(
                 self.disposition == FleetPhase::Aborted
                     && self.subnet.is_some()
-                    && self.endpoints.is_empty()
+                    && (self.endpoints.is_empty()
+                        || self
+                            .private_tcp_abort
+                            .as_ref()
+                            .is_some_and(|tcp| { tcp.endpoints.len() == self.endpoints.len() }))
                     && self.tcp_publisher_policy_sha256.is_none()
                     && claim.fleet.phase == FleetPhase::Aborted
                     && claim.fleet.identity == self.identity
@@ -24,11 +28,19 @@ impl AddressHold {
         }
         if let Some(receipt) = &self.private_subnet_receipt {
             anyhow::ensure!(
-                self.private_subnet_abort.as_ref() == Some(&receipt.claim) && &receipt.host == host,
+                self.private_subnet_abort.as_ref() == Some(&receipt.claim)
+                    && &receipt.host == host
+                    && self.private_subnet_endpoints_settled(),
                 "private subnet receipt conflicts with stopped-move custody"
             );
         }
         Ok(())
+    }
+
+    fn private_subnet_endpoints_settled(&self) -> bool {
+        self.endpoints
+            .iter()
+            .all(|endpoint| self.released_private_tcp(&endpoint.id))
     }
 }
 
@@ -65,6 +77,9 @@ impl Manager {
             let receipt = receipt.clone();
             *self.inner.stopped_moves.lock().unwrap() = moves;
             return Ok(receipt);
+        }
+        if !hold.private_subnet_endpoints_settled() {
+            return Err(MError::MoveUnresolved);
         }
         let subnet = hold.subnet.as_ref().ok_or(MError::MoveUnresolved)?;
         if self.inner.range.subnet(subnet.index)?.cidr() != subnet.cidr {

@@ -180,6 +180,10 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
+            Self::with_selection(2).await
+        }
+
+        async fn with_selection(selected: usize) -> Self {
             let h = harness_config(|cfg| cfg.ingress.tcp_ports = "1-65535".into()).await;
             let host = HostMove {
                 format: Format::V1,
@@ -231,7 +235,7 @@ mod tests {
                 },
                 daemon: host.daemon.clone(),
                 reservations_sha256: hold.reservations_sha256().unwrap(),
-                endpoints: ["ep_a", "ep_b"].map(str::to_owned).into(),
+                endpoints: host.identity.endpoints[..selected].to_vec(),
             };
             hold.private_tcp_abort = Some(claim.clone());
             let s = &h.m.inner.store;
@@ -410,5 +414,78 @@ mod tests {
         f.h.m.stopped_move_subnets(&mut subnets);
         assert_eq!(subnets, [0]);
         ing.stop_accepting();
+    }
+
+    #[tokio::test]
+    async fn subnet_abort_waits_for_every_tcp_reservation_and_leaves_reused_ports_alone() {
+        let f = Fixture::with_selection(3).await;
+        let m = &f.h.m;
+        let s = &m.inner.store;
+        let ing = f.ingress(Arc::new(Listeners::none()));
+        let key = &f.host.identity.machine;
+        let mut hold = s
+            .get::<AddressHold>(STOPPED_MOVE_ADDRESS_HOLDS, key)
+            .unwrap()
+            .unwrap();
+        let claim = ConfirmPrivateSubnetAbort {
+            fleet: f.claim.fleet.clone(),
+            daemon: f.claim.daemon.clone(),
+            reservations_sha256: f.claim.reservations_sha256.clone(),
+        };
+        hold.private_subnet_abort = Some(claim.clone());
+        hold.private_tcp_abort.as_mut().unwrap().endpoints.pop();
+        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &hold)
+            .unwrap();
+        assert!(MoveReaders::load(s, &m.inner.host_id).is_err());
+        hold.private_tcp_abort = Some(f.claim.clone());
+        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &hold)
+            .unwrap();
+        m.load_records(true).unwrap();
+
+        let mut subnets = Vec::new();
+        m.stopped_move_subnets(&mut subnets);
+        assert_eq!(subnets, [0]);
+        assert!(m.confirm_private_subnet_abort(claim.clone()).await.is_err());
+        f.settle(&ing).await.unwrap();
+        assert!((0..3).all(|i| !f.held(i)));
+
+        let mut sentinel = f.ordinary("ep_sentinel", f.addrs[0].port());
+        sentinel.machine_id = "m_sentinel".into();
+        sentinel.namespace = "sentinel".into();
+        s.put_durable("endpoints", &sentinel.id, &sentinel).unwrap();
+        m.load_records(true).unwrap();
+        ing.add(sentinel.clone()).await.unwrap();
+        assert!(Listeners::hold_unbound_tcp(f.addrs[0]).is_err());
+        assert_eq!(
+            m.confirm_private_subnet_abort(claim.clone())
+                .await
+                .unwrap()
+                .claim,
+            claim
+        );
+        m.load_records(true).unwrap();
+        subnets.clear();
+        m.stopped_move_subnets(&mut subnets);
+        assert!(subnets.is_empty());
+        assert_eq!(m.endpoint(&sentinel.id), Some(sentinel));
+        assert!(Listeners::hold_unbound_tcp(f.addrs[0]).is_err());
+        assert!(m.check_move_endpoint("ep_a").is_err());
+        assert!(m.check_move_namespace("private_target").is_err());
+        assert_eq!(m.stopped_move_custody_report(), Some(true));
+        assert_eq!(
+            m.confirm_private_subnet_abort(claim).await.unwrap().host,
+            f.host
+        );
+        assert!(Listeners::hold_unbound_tcp(f.addrs[0]).is_err());
+        ing.stop_accepting();
+
+        let mut incomplete = s
+            .get::<AddressHold>(STOPPED_MOVE_ADDRESS_HOLDS, key)
+            .unwrap()
+            .unwrap();
+        incomplete.private_tcp_receipt = None;
+        s.put_durable(STOPPED_MOVE_ADDRESS_HOLDS, key, &incomplete)
+            .unwrap();
+        assert!(MoveReaders::load(s, &m.inner.host_id).is_err());
     }
 }
