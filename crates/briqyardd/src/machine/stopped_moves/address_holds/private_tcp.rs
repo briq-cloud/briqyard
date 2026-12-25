@@ -189,13 +189,15 @@ mod tests {
     /// forks a child that holds its copy until it execs, so a port can stay taken for an
     /// instant after its socket is dropped here.
     fn rebind(addr: std::net::SocketAddr) -> TcpListener {
+        try_rebind(addr).unwrap_or_else(|error| panic!("{addr} was not released: {error}"))
+    }
+
+    fn try_rebind(addr: std::net::SocketAddr) -> std::io::Result<TcpListener> {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             match Listeners::hold_unbound_tcp(addr) {
-                Ok(listener) => return listener,
-                Err(error) if std::time::Instant::now() >= deadline => {
-                    panic!("{addr} was not released: {error}")
-                }
+                Ok(listener) => return Ok(listener),
+                Err(error) if std::time::Instant::now() >= deadline => return Err(error),
                 Err(_) => std::thread::sleep(Duration::from_millis(5)),
             }
         }
@@ -378,9 +380,22 @@ mod tests {
 
         let busy = rebind(f.addrs[1]);
         let ing = f.ingress(Arc::new(Listeners::none()));
-        assert!(f.settle(&ing).await.is_err());
+        let refusal = f.settle(&ing).await.unwrap_err();
         assert!((0..3).all(|i| f.held(i)));
-        rebind(f.addrs[0]);
+        if let Err(error) = try_rebind(f.addrs[0]) {
+            let output = std::process::Command::new("ss")
+                .args(["-Htanpe", "sport", "=", &format!(":{}", f.addrs[0].port())])
+                .output();
+            let sockets = output
+                .as_ref()
+                .map(|out| String::from_utf8_lossy(&out.stdout))
+                .unwrap_or_default();
+            panic!(
+                "probe rebind {} failed: {error}; settle: {refusal:?}; test pid: {}; sockets:\n{sockets}",
+                f.addrs[0],
+                std::process::id()
+            );
+        }
         drop(busy);
         let changed_bind = Ingress::new(
             f.h.m.clone(),
