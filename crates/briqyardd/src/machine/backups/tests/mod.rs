@@ -1,6 +1,6 @@
 //! Tests of backups.
 
-use super::super::tests::{at, grow_to, harness_config, with_volume, Harness};
+use super::super::tests::{grow_to, harness_config, with_volume, Harness};
 use super::*;
 use tokio::task::JoinHandle;
 
