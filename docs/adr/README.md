@@ -205,6 +205,7 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0195: A right link is taken without waiting for udev's queue](0195-no-wait-for-udevs-queue.md)
 - [0196: Close endpoint connections when their machine goes](0196-close-endpoint-connections-on-machine-exit.md)
 - [0197: Bound concurrent DNS forwards](0197-bound-concurrent-dns-forwards.md)
+- [0198: A seed create makes its two disks side by side](0198-seed-disks-side-by-side.md)
 - [0199: An alert on a host's available memory](0199-alert-on-available-host-memory.md)
 - [0200: Image pulls are bounded in size and time](0200-bounded-image-pulls.md)
 - [0201: A pull connects to public addresses only](0201-pulls-connect-to-public-addresses.md)

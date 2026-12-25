@@ -31,9 +31,10 @@ if [ "$1" = destroy ] && [ -f "$DEV/hold-first-destroy" ]; then
   : > "$DEV/first-destroy-waiting"
   while [ ! -f "$DEV/release-first-destroy" ] && __PARENT__; do sleep 0.02; done
 fi
-# A send of one disk waits on `hold.<command>.<disk>` (root or data).
+# One disk's command waits on `hold.<command>.<disk>` (root or data) and fails on `fail.…`.
 d="${last%@*}"; d="${d##*/}"
-while [ -f "$DEV/hold.$1.$d" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.02; done
+while [ -f "$DEV/hold.$1.$d" ] && __PARENT__; do sleep 0.02; done
+[ -f "$DEV/fail.$1.$d" ] && { echo "cannot $1 '$last': out of space" >&2; exit 1; }
 missing() { echo "cannot open '$1': dataset does not exist" >&2; exit 1; }
 # Waits until $1 commands have arrived (one file each, named by their pid $2); gives up after 10 s.
 meet() {
