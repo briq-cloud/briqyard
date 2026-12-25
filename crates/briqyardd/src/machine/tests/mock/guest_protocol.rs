@@ -298,7 +298,12 @@ impl guestc::Guest for Mock {
         })
     }
 
-    async fn wait_awake(&self, vsock: &Path, timeout: Duration) -> Result<guest::Response> {
+    async fn wait_awake(
+        &self,
+        vsock: &Path,
+        timeout: Duration,
+        _: &str,
+    ) -> Result<guest::Response> {
         let version = self.wait_ready(vsock, timeout).await?;
         let (pid, _, _) = self.proc_at(vsock)?;
         self.record(format!("wait_awake {pid}"));
