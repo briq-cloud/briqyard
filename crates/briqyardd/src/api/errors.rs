@@ -15,6 +15,7 @@ pub struct AppError {
     pub(super) quota: Option<Box<api::NamespaceQuota>>,
     /// With `namespace_protected`: seconds until the protection ends, as `Retry-After`.
     pub(super) retry_after: Option<u64>,
+    pub(super) host_memory_refused: bool,
 }
 
 /// The status and code of each manager error. `boot_failed` is a 409 like the other
@@ -40,7 +41,9 @@ fn status_of(e: &MError) -> (StatusCode, &'static str) {
         MError::Gone { .. } => (StatusCode::GONE, "gone"),
         MError::KeyUnavailable(_) => (StatusCode::CONFLICT, "key_unavailable"),
         MError::KeyUnreachable(_) => (StatusCode::SERVICE_UNAVAILABLE, "key_unreachable"),
-        MError::Capacity(_) => (StatusCode::SERVICE_UNAVAILABLE, "capacity"),
+        MError::Capacity(_) | MError::HostMemoryRefused(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "capacity")
+        }
         MError::MoveUnresolved => (StatusCode::SERVICE_UNAVAILABLE, "move_unresolved"),
         MError::QuotaUnsynced(_) => (StatusCode::SERVICE_UNAVAILABLE, "quota_unsynced"),
         MError::Quota(_) => (StatusCode::FORBIDDEN, "quota"),
@@ -58,6 +61,7 @@ fn status_of(e: &MError) -> (StatusCode, &'static str) {
 impl From<MError> for AppError {
     fn from(e: MError) -> Self {
         let (status, code) = status_of(&e);
+        let host_memory_refused = matches!(e, MError::HostMemoryRefused(_));
         let error = match &e {
             MError::Other(err) => format!("{err:#}"),
             other => other.to_string(),
@@ -100,21 +104,32 @@ impl From<MError> for AppError {
             oldest,
             quota,
             retry_after,
+            host_memory_refused,
         }
     }
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        #[derive(serde::Serialize)]
+        struct Answer {
+            #[serde(flatten)]
+            error: api::ApiError,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            host_memory_refused: Option<bool>,
+        }
         let mut resp = (
             self.status,
-            Json(api::ApiError {
-                error: self.error,
-                code: self.code.into(),
-                request_id: String::new(),
-                machine: self.machine,
-                oldest: self.oldest,
-                quota: self.quota,
+            Json(Answer {
+                error: api::ApiError {
+                    error: self.error,
+                    code: self.code.into(),
+                    request_id: String::new(),
+                    machine: self.machine,
+                    oldest: self.oldest,
+                    quota: self.quota,
+                },
+                host_memory_refused: self.host_memory_refused.then_some(true),
             }),
         )
             .into_response();

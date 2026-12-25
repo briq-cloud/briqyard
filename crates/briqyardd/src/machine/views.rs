@@ -173,6 +173,15 @@ impl Manager {
     /// and the map is every request's. Nothing else moves the machine meanwhile: its own lock
     /// is held.
     pub(super) fn reserve(&self, e: &Entry, image: Option<image::Image>) -> Result<(), MError> {
+        self.reserve_with_refusal(e, image, false)
+    }
+
+    pub(super) fn reserve_with_refusal(
+        &self,
+        e: &Entry,
+        image: Option<image::Image>,
+        certify_memory_refusal: bool,
+    ) -> Result<(), MError> {
         let namespace = e.rec.lock().unwrap().namespace.clone();
         let mut applied = None;
         // A memory snapshot taken under another Firecracker or host kernel is not loaded
@@ -210,10 +219,11 @@ impl Manager {
                         size.cpu_millis(),
                     )?;
                     let used = used.memory_mb.saturating_sub(own_host);
-                    admit(
+                    admit_memory(
                         used,
                         self.capacity().memory_mb,
                         host_memory(size.memory_mb)?,
+                        certify_memory_refusal,
                     )?;
                     *e.memory_protection.lock().unwrap() = None;
                     e.set_state(state::STARTING, |r| {

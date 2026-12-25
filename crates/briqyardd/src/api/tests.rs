@@ -361,3 +361,23 @@ fn placement_lineages_are_in_the_openapi_schema() {
         Some("#/components/schemas/PlacementVolumeDecision")
     );
 }
+#[tokio::test]
+async fn only_a_certified_target_memory_refusal_marks_the_capacity_body() {
+    for (err, certified) in [
+        (MError::HostMemoryRefused("512 MB used of 512".into()), true),
+        (MError::Capacity("512 MB used of 512".into()), false),
+    ] {
+        let response = AppError::from(err).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 8 << 10)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "capacity");
+        assert_eq!(body.get("dispatched"), None);
+        assert_eq!(
+            body.get("host_memory_refused"),
+            certified.then_some(&serde_json::Value::Bool(true))
+        );
+    }
+}
