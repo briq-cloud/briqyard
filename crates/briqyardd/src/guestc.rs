@@ -45,7 +45,7 @@ pub trait Guest: Send + Sync {
     /// answer: setting the clock more precisely afterwards has a bound of its own.
     async fn ping_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response>;
     /// [`Self::wait_ready`] for such a guest, over [`Self::ping_awake`].
-    async fn wait_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response>;
+    async fn wait_awake(&self, vsock: &Path, timeout: Duration, machine: &str) -> Result<Response>;
     /// Bounded sync, including EOF proving the guest handler has closed.
     async fn fs_sync(&self, _vsock: &Path) -> Result<()> {
         Err(anyhow!("filesystem sync unavailable"))
@@ -220,12 +220,15 @@ impl Guest for Vsock {
         wait_ready(vsock, timeout).await
     }
     async fn ping_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response> {
-        let first = tokio::time::timeout(timeout, ping_with_clock(vsock)).await??;
-        Ok(refine_clock(vsock, first).await)
+        let first = tokio::time::timeout(timeout, ping_with_clock(vsock, "")).await??;
+        Ok(refine_clock(vsock, first, "").await)
     }
-    async fn wait_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response> {
-        let first = until_answered(timeout, || ping_with_clock(vsock)).await?;
-        Ok(refine_clock(vsock, first).await)
+    async fn wait_awake(&self, vsock: &Path, timeout: Duration, machine: &str) -> Result<Response> {
+        let waiting = crate::profile::span("wake_first_pong", machine);
+        let first = until_answered(timeout, machine, || ping_with_clock(vsock, machine)).await?;
+        drop(waiting);
+        let _refining = crate::profile::span("wake_clock_refine", machine);
+        Ok(refine_clock(vsock, first, machine).await)
     }
     async fn shutdown(&self, vsock: &Path, grace: Duration) -> Result<()> {
         shutdown(vsock, grace).await
@@ -312,11 +315,21 @@ pub struct Unreachable(pub String);
 /// flooding its disk can hold that loop in host writeback for several seconds. A new connection
 /// would queue behind the first in the same loop, so silence is waited out, not retried.
 pub async fn dial(uds: &Path) -> Result<UnixStream> {
+    dial_profiled(uds, "").await
+}
+
+async fn dial_profiled(uds: &Path, machine: &str) -> Result<UnixStream> {
     let mut attempt = 1;
     loop {
-        match handshake(uds).await {
+        let connecting =
+            (!machine.is_empty()).then(|| crate::profile::span("wake_vsock_connect", machine));
+        let answer = handshake(uds).await;
+        drop(connecting);
+        match answer {
             Err(Handshake::Reset(_)) if attempt < HANDSHAKE_ATTEMPTS => {
                 attempt += 1;
+                let _pause = (!machine.is_empty())
+                    .then(|| crate::profile::span("wake_vsock_retry", machine));
                 tokio::time::sleep(HANDSHAKE_PAUSE * attempt).await;
             }
             Err(Handshake::Reset(e)) => {
@@ -662,13 +675,17 @@ const SLOW_POLL: Duration = Duration::from_millis(100);
 
 /// Polls `ping` until the init answers or the timeout passes; the version its `pong` says.
 pub async fn wait_ready(uds: &Path, timeout: Duration) -> Result<String> {
-    until_answered(timeout, || ping(uds))
+    until_answered(timeout, "", || ping(uds))
         .await
         .map(|pong| pong.version)
 }
 
 /// Repeats an exchange until the init answers it or the timeout passes.
-async fn until_answered<T, F>(timeout: Duration, mut exchange: impl FnMut() -> F) -> Result<T>
+async fn until_answered<T, F>(
+    timeout: Duration,
+    machine: &str,
+    mut exchange: impl FnMut() -> F,
+) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>>,
 {
@@ -686,6 +703,8 @@ where
                 "guest init did not answer within {timeout:?} (last: {last})"
             ));
         }
+        let _pause =
+            (!machine.is_empty()).then(|| crate::profile::span("wake_ping_retry", machine));
         tokio::time::sleep(poll_interval(now - start)).await;
     }
 }
@@ -700,8 +719,10 @@ const CLOCK_REPEAT: Duration = Duration::from_millis(500);
 
 /// Pings with the host's wall clock, read once the connection is up: what is left on the way
 /// is the guest's own turn. The answer and how long that took.
-async fn ping_with_clock(uds: &Path) -> Result<(Response, Duration)> {
-    let mut conn = dial(uds).await?;
+async fn ping_with_clock(uds: &Path, machine: &str) -> Result<(Response, Duration)> {
+    let mut conn = dial_profiled(uds, machine).await?;
+    let _exchange =
+        (!machine.is_empty()).then(|| crate::profile::span("wake_clock_exchange", machine));
     let sent = std::time::Instant::now();
     let request = Request {
         op: "ping".into(),
@@ -718,13 +739,13 @@ async fn ping_with_clock(uds: &Path) -> Result<(Response, Duration)> {
 
 /// Repeats a slow exchange with a fresh time. The guest is ready whatever becomes of a repeat,
 /// so none fails the wake; an init older than the field is not asked again.
-async fn refine_clock(uds: &Path, first: (Response, Duration)) -> Response {
+async fn refine_clock(uds: &Path, first: (Response, Duration), machine: &str) -> Response {
     let (mut pong, mut took) = first;
     for _ in 1..CLOCK_EXCHANGES {
         if !pong.clock_set || took <= CLOCK_EXCHANGE {
             break;
         }
-        match tokio::time::timeout(CLOCK_REPEAT, ping_with_clock(uds)).await {
+        match tokio::time::timeout(CLOCK_REPEAT, ping_with_clock(uds, machine)).await {
             Ok(Ok(next)) => (pong, took) = next,
             _ => break,
         }
@@ -1511,7 +1532,9 @@ mod tests {
         let slow = Duration::from_millis(150);
         let (_dir, path) = socket();
         let server = serve_clock(&path, true, vec![slow, Duration::ZERO]);
-        let pong = Vsock.wait_awake(&path, Duration::from_secs(5)).await;
+        let pong = Vsock
+            .wait_awake(&path, Duration::from_secs(5), "m_000000000000")
+            .await;
         assert!(pong.unwrap().clock_set);
         // The slow answer left the clock behind; the time sent again was read then, not kept.
         let behind = server.await.unwrap();
@@ -1531,7 +1554,9 @@ mod tests {
         // Nobody answers the repeat: the guest had, so the wake goes on with that.
         let (_dir, path) = socket();
         let server = serve_clock(&path, true, vec![slow]);
-        let pong = Vsock.wait_awake(&path, Duration::from_secs(5)).await;
+        let pong = Vsock
+            .wait_awake(&path, Duration::from_secs(5), "m_000000000000")
+            .await;
         assert!(pong.unwrap().clock_set);
         assert_eq!(server.await.unwrap().len(), 1);
     }

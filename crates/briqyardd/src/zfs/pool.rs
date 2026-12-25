@@ -1,21 +1,13 @@
 use super::*;
 
 impl Zfs {
-    /// Build the send command without spawning it: the shared supervisor owns spawn,
-    /// transfer and positive exit settlement together.
-    pub(super) fn send_command(
-        &self,
-        name: &str,
-        snap: &str,
-        from: Option<&str>,
-    ) -> tokio::process::Command {
-        let mut command = self.tools.zfs.command();
-        command.arg("send").arg("-w");
+    pub(super) fn send_args(&self, name: &str, snap: &str, from: Option<&str>) -> Vec<String> {
+        let mut args = vec!["send".into(), "-w".into()];
         if let Some(base) = from {
-            command.arg("-i").arg(format!("@{base}"));
+            args.extend(["-i".into(), format!("@{base}")]);
         }
-        command.arg(format!("{}@{snap}", self.ds(name)));
-        command
+        args.push(format!("{}@{snap}", self.ds(name)));
+        args
     }
 
     /// What each filesystem and volume under `name` takes, in one call.
@@ -34,6 +26,19 @@ impl Zfs {
             ])
             .await?;
         space_lines(&out, &format!("{}/", self.pool))
+    }
+
+    pub async fn send_bytes(&self, name: &str, snap: &str, from: Option<&str>) -> Result<u64> {
+        let mut args = self.send_args(name, snap, from);
+        args.insert(1, "-nPv".into());
+        let out = self
+            .run(&args.iter().map(String::as_str).collect::<Vec<_>>())
+            .await?;
+        out.lines()
+            .find_map(|line| line.strip_prefix("size\t"))
+            .and_then(|bytes| bytes.parse().ok())
+            .filter(|&bytes| bytes > 0)
+            .ok_or_else(|| anyhow!("zfs send did not estimate the size of {name}@{snap}"))
     }
 
     /// What was written to a dataset since one of its snapshots (`written@<snap>`), in bytes.

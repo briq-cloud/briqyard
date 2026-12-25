@@ -205,6 +205,7 @@ impl Manager {
                     balloon: m.balloon.clone().filter(|_| resident),
                     memory_limit_bytes: (r.size.memory_mb as u64) << 20,
                     disk_used_bytes: m.disks.used + m.disks.snapshots,
+                    backup_consecutive_failures: r.backup.failures,
                     restarts: m.restarts,
                     boot_seconds: m.boot_seconds,
                     disk_read_bytes: e.disk_io.read_bytes.load(Relaxed),

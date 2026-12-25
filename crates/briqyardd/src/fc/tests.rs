@@ -377,7 +377,7 @@ async fn wait_api_gives_up_without_a_socket() {
     let (_dir, path) = socket();
     let t0 = std::time::Instant::now();
     let err = Client::new(&path)
-        .wait_api(Duration::from_millis(100))
+        .wait_api(Duration::from_millis(100), "m_000000000000")
         .await
         .unwrap_err();
     assert!(t0.elapsed() >= Duration::from_millis(100));
@@ -394,7 +394,7 @@ async fn wait_api_returns_once_the_api_answers() {
         vec!["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"],
     );
     Client::new(&path)
-        .wait_api(Duration::from_secs(5))
+        .wait_api(Duration::from_secs(5), "m_000000000000")
         .await
         .unwrap();
     server.await.unwrap();

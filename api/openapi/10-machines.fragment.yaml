@@ -302,7 +302,7 @@
         sleeps_at: { type: string, format: date-time, description: when it stops if nothing uses it }
         backup: { $ref: "#/components/schemas/BackupPolicy" }
         last_backup_at: { type: string, format: date-time, description: when its newest backup in the store was made }
-        next_backup_at: { type: string, format: date-time, description: "when the daemon backs it up next: `every` after the last backup, 15 minutes after a failed one; a machine with no process whose disks wrote nothing is not backed up again and its time moves on" }
+        next_backup_at: { type: string, format: date-time, description: "when the daemon backs it up next: `every` after the last backup, 15 minutes after a failed one, longer after several in a row; a machine with no process whose disks wrote nothing is not backed up again and its time moves on" }
         version: { type: integer, description: "the seq of the last event about it: every event moves it, a folded readiness flip too (ADR 0047), its last use does not; what `If-Match` compares" }
         pending: { $ref: "#/components/schemas/Pending" }
         pending_since: { type: string, format: date-time, description: "when the oldest change still pending was made" }

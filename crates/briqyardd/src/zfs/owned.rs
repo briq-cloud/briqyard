@@ -214,7 +214,7 @@ impl Zfs {
     /// diagnostic drain and running marker until positive wait, independently of its waiter.
     pub(super) async fn owned<T, F, Fut>(
         &self,
-        mut command: Command,
+        command: Command,
         what: String,
         io: bool,
         prepare: F,
@@ -224,8 +224,27 @@ impl Zfs {
         F: FnOnce(&mut Child) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
+        self.owned_at(command, what, io, Pace::waiting(), prepare)
+            .await
+    }
+
+    /// `owned`, the command's pace given: a transfer's pipe keeps it while it lasts, and what
+    /// is left of the command after it counts as waited on.
+    async fn owned_at<T, F, Fut>(
+        &self,
+        mut command: Command,
+        what: String,
+        io: bool,
+        pace: Pace,
+        prepare: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Child) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
         let registration = self.owners.register(io)?;
-        registration.mark(self.begin(&what));
+        registration.mark(self.begin(&what, pace.clone()));
         let (respond, result) = oneshot::channel();
         let (cancel, mut cancelled) = watch::channel(false);
         tokio::spawn(async move {
@@ -253,6 +272,7 @@ impl Zfs {
                 }
                 Err(_) => Err(anyhow!("ZFS transfer setup panicked")),
             }; // Transfer future and pipe owners drop before termination/wait.
+            pace.wait();
             if value.is_err() {
                 let _ = child.start_kill();
             }
@@ -310,23 +330,34 @@ impl Zfs {
     ) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(tokio::process::ChildStdout) -> Fut + Send + 'static,
+        F: FnOnce(Paced<tokio::process::ChildStdout>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
-        let mut command = self.send_command(name, snap, from);
-        command.stdin(Stdio::null()).stdout(Stdio::piped());
-        self.owned(
+        let mut command = self.tools.zfs.command();
+        command
+            .args(self.send_args(name, snap, from))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        let pace = Pace::moving();
+        let paced = pace.clone();
+        self.owned_at(
             command,
             format!("zfs send {}@{snap}", self.ds(name)),
             true,
-            move |child| send(child.stdout.take().expect("piped stdout")),
+            pace,
+            move |child| {
+                send(Paced {
+                    pipe: child.stdout.take().expect("piped stdout"),
+                    pace: paced,
+                })
+            },
         )
         .await
     }
     pub async fn receive_with<T, F, Fut>(&self, name: &str, receive: F) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(tokio::process::ChildStdin) -> Fut + Send + 'static,
+        F: FnOnce(Paced<tokio::process::ChildStdin>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
         self.receive_owned(name, true, receive).await
@@ -356,11 +387,19 @@ impl Zfs {
             .args(["-u", &self.ds(name)])
             .stdin(Stdio::piped())
             .stdout(Stdio::null());
-        self.owned(
+        let pace = Pace::moving();
+        let paced = pace.clone();
+        self.owned_at(
             command,
             format!("zfs receive {}", self.ds(name)),
             true,
-            move |child| receive(child.stdin.take().expect("piped stdin")),
+            pace,
+            move |child| {
+                receive(Paced {
+                    pipe: child.stdin.take().expect("piped stdin"),
+                    pace: paced,
+                })
+            },
         )
         .await
     }

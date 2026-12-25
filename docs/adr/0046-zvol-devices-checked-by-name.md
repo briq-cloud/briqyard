@@ -60,7 +60,8 @@ so the device cannot change between them. Rejected: scanning `/proc/*/fd` for ho
 every destroy for a case ZFS refuses already), keeping retired disks until the VMM restarts
 (more disk held, the wrong-device boot still possible).
 
-**`storage_stalled`, a third host condition.** The backend counts each `zfs` command it runs
+**`storage_stalled`, a third host condition** (amended by ADR 0203: a `send` or `receive` counts
+only while it makes no progress). The backend counts each `zfs` command it runs
 until it exits. A task apart from the tick (which a stuck command would hold too) looks every
 15 s: a command running for over 60 s makes `storage_stalled` true, its message the command and
 how long; it clears when no command is past that. It is in `/v1/status`, the heartbeat and

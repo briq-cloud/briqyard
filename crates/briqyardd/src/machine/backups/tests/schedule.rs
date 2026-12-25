@@ -197,3 +197,63 @@ async fn a_machine_with_no_process_is_backed_up_only_when_its_disks_changed() {
     assert_eq!(all.len(), 2, "written: backed up");
     assert!(all[1].incremental);
 }
+
+#[tokio::test]
+async fn failures_in_a_row_back_off_to_one_attempt_a_day() {
+    let h = harness(|_| {}).await;
+    let m = h.machine("hourly", every("1h", 2), true).await;
+    let e = h.m.own_entry(&m.id).unwrap();
+    let t = Utc::now();
+    let err = MError::Other(anyhow!("synthetic"));
+    let after = || (h.stored(&m.id).unwrap().backup.next_at.unwrap() - t).num_minutes();
+    for want in [15, 30, 60, 120, 240, 480, 960, 1440, 1440] {
+        h.m.backup_failed(&e, &err, t).await;
+        assert_eq!(after(), want);
+    }
+    assert_eq!(h.stored(&m.id).unwrap().backup.failures, 9);
+    assert!(h
+        .m
+        .metrics()
+        .contains("briqyard_machine_backup_consecutive_failures{"));
+    h.m.backup(&m.id).await.unwrap();
+    assert_eq!(h.stored(&m.id).unwrap().backup.failures, 0);
+    assert!(!h
+        .m
+        .metrics()
+        .contains("briqyard_machine_backup_consecutive_failures{"));
+    h.m.backup_failed(&e, &err, t).await;
+    assert_eq!(after(), 15);
+}
+
+#[tokio::test]
+async fn a_failed_backup_logs_its_cause() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let h = harness(|_| {}).await;
+    let m = h.machine("db", every("1d", 2), true).await;
+    let e = h.m.own_entry(&m.id).unwrap();
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .finish();
+    let err = MError::Other(anyhow!("part 1001 refused").context("backup data of the machine"));
+    {
+        let _logging = tracing::subscriber::set_default(subscriber);
+        h.m.backup_failed(&e, &err, Utc::now()).await;
+    }
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.contains("backup data of the machine: part 1001 refused"),
+        "{text}"
+    );
+}

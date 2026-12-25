@@ -102,14 +102,17 @@ pub fn disk(pool: Pool, t: &config::Conditions) -> (bool, String) {
     (under, msg)
 }
 
-/// `storage_stalled`: a `zfs` command has run past `zfs::STALL_AFTER` (ADR 0046), the oldest.
+/// `storage_stalled`: a `zfs` command has not made progress within `zfs::STALL_AFTER`.
 pub fn storage(stalled: Option<(std::time::Duration, String)>) -> (bool, String) {
     match stalled {
-        Some((ran, what)) => (true, format!("{what} running for {} s", ran.as_secs())),
+        Some((ran, what)) => (
+            true,
+            format!("{what} without progress for {} s", ran.as_secs()),
+        ),
         None => (
             false,
             format!(
-                "no zfs command running for over {} s",
+                "no zfs command without progress for over {} s",
                 crate::zfs::STALL_AFTER.as_secs()
             ),
         ),
@@ -320,12 +323,15 @@ mod tests {
             storage(Some((ran, "zfs snapshot byard/m/m_1/root@fork-x".into()))),
             (
                 true,
-                "zfs snapshot byard/m/m_1/root@fork-x running for 75 s".into()
+                "zfs snapshot byard/m/m_1/root@fork-x without progress for 75 s".into()
             )
         );
         assert_eq!(
             storage(None),
-            (false, "no zfs command running for over 60 s".into())
+            (
+                false,
+                "no zfs command without progress for over 60 s".into()
+            )
         );
     }
 

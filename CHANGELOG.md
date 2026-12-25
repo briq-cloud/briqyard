@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.2.36 — 2026-12-25
+
+### Upgrade notes
+
+- **The guest init is expected to be unchanged from v0.2.35.** The host binaries now use optimization level 3; the init still builds for size. Compare both architecture digests in `SHA256SUMS`. From v0.2.33, the init differs: follow the v0.2.34 seed and template reseal guidance below.
+- **Image pulls use public endpoints or operator-configured registry origins** (#391). Inventory image references that point to private network registries before upgrading. Image pulls and concurrent DNS forwards are now bounded (#390, #387).
+- **The append-only execution journal writer is off by default** (#376). Before enabling it, use the runtime's journal reader for inspections. This installer requires the compatible reader even for a rollback; v0.2.33 and v0.2.35 already have it.
+- **Stopped-machine move support in this release is the reader and recovery side** (#370), not activation for new moves. Older runtimes cannot safely read stopped-move custody. The installer refuses fallback to them when custody or a durable reader requirement exists. Do not set `stopped_move_floor_epoch` on an older fleet.
+- **The available-memory alert requires rerunning the monitoring installer** (#389). Upgrading the daemon alone does not install the alert.
+
+### Features
+
+- read and settle stopped-machine move custody (#370) ([ec45421d](https://github.com/briq-cloud/briqyard/commit/ec45421dd6e0bdab16f2cd95d7e90d663c8b448c))
+
+- alert when a host's available memory is under 8 GiB (#389) ([b86785ac](https://github.com/briq-cloud/briqyard/commit/b86785ac14d9abb665cb2dc8875f48ff7f1023ad))
+
+- certify a target memory refusal before start or fork (#392) ([7a8708f6](https://github.com/briq-cloud/briqyard/commit/7a8708f62410b3682fd92a402846f70e90b9bb7b))
+
+
+### Fixes
+
+- bound concurrent DNS forwards (#387) ([61655864](https://github.com/briq-cloud/briqyard/commit/616558647ac65f82ef745c260413e73dbecc3fce))
+
+- bound image pulls by size and time (#390) ([fb210810](https://github.com/briq-cloud/briqyard/commit/fb21081024b7c96aae0180044c293d53e332607a))
+
+- image pulls connect to public addresses only (#391) ([557c8143](https://github.com/briq-cloud/briqyard/commit/557c8143155d9aa3e1306c1f0cae9e7149b0c338))
+
+
+### Maintenance
+
+- wait for a spawned child's command line before identifying it (#388) ([0b38117d](https://github.com/briq-cloud/briqyard/commit/0b38117d5c6e4e55197d6ccff51618dcc7ea4161))
+
+
+### Performance
+
+- a host can switch the append-only journal log on (#376) ([e8a4a968](https://github.com/briq-cloud/briqyard/commit/e8a4a968a8b1e1e8365695e398333c86dde902c1))
+
+- build the host binaries at opt-level 3 (#379) ([908c8400](https://github.com/briq-cloud/briqyard/commit/908c84005241f437b6a4b236423164e3e8c6761c))
+
+- take a right device link without waiting for udev's queue (#384) ([a70691c9](https://github.com/briq-cloud/briqyard/commit/a70691c92cf642843e45cbac0cc62c9e9e2ae7a0))
+
+- make a seed create's root clone and data volume side by side (#386) ([86cb833f](https://github.com/briq-cloud/briqyard/commit/86cb833f447eaa7299acb23bedf504256f1628fb))
+
+- time a sandbox seed create step by step (#383) ([98c69476](https://github.com/briq-cloud/briqyard/commit/98c694765c28ec985f1bf15034f8f8ee1e470bb8))
+
 ## 0.2.35 — 2026-12-24
 
 ### Upgrade notes
