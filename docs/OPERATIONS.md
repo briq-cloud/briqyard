@@ -1124,6 +1124,7 @@ To verify delivery without an alert, `python3 hack/monitoring-webhook-check.py` 
 | Largest slot too small | a region's largest memory slot under `LARGEST_SLOT_MB` for 10 minutes |
 | Region memory over 35 % | warning: a region's `briqyard_memory_mb{kind="used"}` over its `kind="capacity"`, summed over its hosts, above 0.35 for 10 minutes: about where a two-host region's runtime roll starts being refused (ADR 0158) |
 | Region memory over 60 % | critical: the same ratio above 0.6 for 10 minutes: more than the other host of a two-host region holds at the fill ceiling |
+| Host memory low | a host's `briqyard_warm_memory_available_bytes` (MemAvailable, from a probe under 60 s old) below 8 GiB for 5 minutes: real memory, which committed memory does not show (ADR 0199). Stop or move machines off the host |
 
 **Creates refused: no room** covers memory, CPU time and disk placement refusals.
 CPU refusals also include hosts that do not report CPU-time capacity. Upgrade such a

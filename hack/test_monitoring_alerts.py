@@ -1,6 +1,8 @@
+import copy
 import importlib.util
 import unittest
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("alerts", Path(__file__).with_name("monitoring-alerts-check.py"))
 alerts = importlib.util.module_from_spec(spec)
@@ -19,6 +21,18 @@ class TestConfig(unittest.TestCase):
                     want["for"] = alerts.FOR_OVERRIDES[r["uid"]]
                 self.assertEqual(tr, want, r["uid"])
         self.assertEqual(test["contactPoints"], prod["contactPoints"])
+
+    def test_a_job_threshold_replaces_the_rules_own_and_nothing_else(self):
+        prod = alerts.production_rules()
+        with mock.patch.dict(alerts.THRESHOLDS, {"briqyard-host-memory": 123}):
+            test = alerts.test_overrides(prod)
+        rules = {r["uid"]: r for g in test["groups"] for r in g["rules"]}
+        for r in (r for g in prod["groups"] for r in g["rules"]):
+            want = copy.deepcopy(r)
+            want["for"] = alerts.FOR_OVERRIDES.get(r["uid"], r["for"])
+            if r["uid"] == "briqyard-host-memory":
+                next(d for d in want["data"] if d["refId"] == "C")["model"]["conditions"][0]["evaluator"]["params"] = [123]
+            self.assertEqual(rules[r["uid"]], want, r["uid"])
 
     def test_slack_message(self):
         doc = {"attachments": [{"title": "[FIRING:1] Not answering briqyard (local)", "text":
@@ -41,7 +55,7 @@ class TestConfig(unittest.TestCase):
 
     def test_every_rule_has_a_case_or_a_reason(self):
         covered = {"briqyard-not-answering", "briqyard-host-condition", "briqyard-crash-loop", "briqyard-backup-failed",
-                   "briqyard-out-of-room", "briqyard-host-pressure", "briqyard-slots-small"}
+                   "briqyard-out-of-room", "briqyard-host-pressure", "briqyard-slots-small", "briqyard-host-memory"}
         uncovered = {"briqyard-pool-full",  # ADR 0094: a pool over 80 % needs tens of GB of disk
                      "briqyard-registry-backup-stale",  # three hours of silence: no sandbox runner waits that long
                      "briqyard-registry-backup-failing",  # a store that refuses writes: the stale rule covers the same hours
