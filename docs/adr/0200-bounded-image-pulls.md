@@ -29,7 +29,7 @@ A host runs four pulls at once, and their scratch is on the pool with the daemon
 
 ## Measured
 
-35 images built under these bounds against a real pool, `root_disk_gb: 20`:
+35 images built against a real pool, `root_disk_gb: 20`, under these values (before a layer was also held to its declared size, which a digest requires anyway):
 
 | | Largest |
 |---|---|
