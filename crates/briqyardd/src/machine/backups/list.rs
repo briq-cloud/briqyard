@@ -21,6 +21,7 @@ impl Manager {
     /// The backups of a machine id in the store, oldest first; the machine may be gone, or
     /// on another host. A destroyed machine's holder here says when they go.
     pub async fn backups(&self, machine_id: &str) -> Result<Vec<api::Backup>, MError> {
+        self.check_move_machine(machine_id)?;
         if !api::valid_id(machine_id) {
             return Err(invalid("not a machine id"));
         }
@@ -96,6 +97,11 @@ impl Manager {
         }
         if machine.is_some_and(|m| !api::valid_id(m)) {
             return Err(invalid("machine: not a machine id"));
+        }
+        if let Some(id) = machine {
+            self.check_move_machine(id)?;
+        } else {
+            self.check_move_listing(namespace)?;
         }
         self.backup_store()?;
         let wanted = |t: &str, id: &str| {

@@ -50,7 +50,7 @@ pub(super) async fn status(State(st): S) -> Json<serde_json::Value> {
     }
     // The daemon's Status, plus what only a fleet knows.
     Json(serde_json::json!({
-        "version": briqyard_version::VERSION, "host_id": "fleet", "egress_siblings_v1": true, "gateway_policy_v1": true, "gateway_generation_v1": true, "quota_version_v1": true, "placement_admission_v1": true, "placement_spill_v1": true, "namespace_vacate_v1": true, "volume_lineage_v1": st.cfg.placement.volume_lineages, "policy_fork_v1": st.cfg.placement.policy_forks,
+        "version": briqyard_version::VERSION, "host_id": "fleet", "egress_siblings_v1": true, "gateway_policy_v1": true, "gateway_generation_v1": true, "quota_version_v1": true, "placement_admission_v1": true, "placement_spill_v1": true, "namespace_vacate_v1": true, "stopped_move_reader_v1": true, "volume_lineage_v1": st.cfg.placement.volume_lineages, "policy_fork_v1": st.cfg.placement.policy_forks,
         "prepared_upgrade_v1": st.cfg.bootstrap.script.as_os_str().is_empty(),
         "observation": st.observation,
         "capacity": cap, "used": used, "machines": machines, "running": machines,
@@ -260,6 +260,7 @@ where
         let id = the_host(&reg, &req.url, &headers, caller, "pool key")?
             .id
             .clone();
+        crate::peer_loss::guard_member(&reg, &id)?;
         let (key, made) = reg.pool_key(&id).expect("the record was just found");
         (id, key, made)
     };
@@ -300,6 +301,7 @@ where
     let response = {
         let reg = st.reg.lock().unwrap();
         let current = the_host(&reg, &req.url, &headers, caller, "pool key")?;
+        crate::peer_loss::guard_member(&reg, &current.id)?;
         if current.id != id || current.pool_key != key {
             return Err(err(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -332,6 +334,7 @@ pub(super) fn backup_key(
     let host = the_host(&reg, &req.url, headers, caller, "backup key")?
         .id
         .clone();
+    crate::peer_loss::guard_member(&reg, &host)?;
     let Some((owner, key)) = reg.key_by_id(key_id) else {
         return Err(err(
             StatusCode::NOT_FOUND,
@@ -458,12 +461,16 @@ pub(super) async fn register_host(
                 used: req.used,
                 memory_policy: req.memory_policy,
                 machines: req.machines,
+                stopped_move_custody: req.stopped_move_custody,
                 retirement_observation: Some(registry::RetirementObservation {
                     started: observed,
-                    empty: req.machines == 0 && req.namespaces.as_ref().is_some_and(Vec::is_empty),
+                    empty: req.machines == 0
+                        && req.stopped_move_custody != Some(true)
+                        && req.namespaces.as_ref().is_some_and(Vec::is_empty),
                 }),
                 namespaces: req.namespaces.unwrap_or_default(),
                 last_seen: now,
+                peer_replies: 0,
                 version: req.version,
                 disk_free_mb: req.disk_free_mb,
                 boots_at_once: req.boots_at_once,
@@ -483,8 +490,9 @@ pub(super) async fn register_host(
             },
             now,
         );
-        if let Some(note) = pinned_note {
-            if let Some(h) = reg.hosts.get_mut(&id) {
+        if let Some(h) = reg.hosts.get_mut(&id) {
+            h.peer_replies = h.peer_replies.wrapping_add(1);
+            if let Some(note) = pinned_note {
                 h.note = note;
             }
         }
@@ -516,6 +524,13 @@ pub(super) async fn set_host_state(
 ) -> Result<Response, Refusal> {
     {
         let mut reg = st.reg.lock().unwrap();
+        if reg.peer_loss_pending(id) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "loss_pending",
+                format!("host {id} has a pending permanent-loss claim"),
+            ));
+        }
         match reg.hosts.get_mut(id) {
             Some(h) if h.withdrawn() => return Err(enrollment::held()),
             Some(h) if h.state == "upgrading" || !from(&h.state) => {
@@ -558,6 +573,13 @@ pub(super) async fn add_host(
 
 pub(super) fn check_new_host(reg: &Registry, h: &HostRec) -> Result<(), Refusal> {
     retirement::allow_enrollment(reg, &h.id)?;
+    if reg.peer_loss_pending(&h.id) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "loss_pending",
+            format!("host {} has a pending permanent-loss claim", h.id),
+        ));
+    }
     if let Some(other) = reg.hosts.values().find(|o| {
         o.id == h.id
             || (!o.url.is_empty() && url_host(&o.url) == url_host(&h.url))
@@ -663,8 +685,10 @@ pub(super) fn new_added_host(
         capacity: Default::default(),
         used: Default::default(),
         machines: 0,
+        stopped_move_custody: None,
         namespaces: vec![],
         last_seen: now,
+        peer_replies: 0,
         retirement_observation: None,
         version: String::new(),
         disk_free_mb: None,
@@ -691,6 +715,7 @@ pub(super) fn new_added_host(
 pub(super) async fn retire_host(State(st): S, Path(id): Path<String>) -> Result<Response, Refusal> {
     let host = {
         let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::guard_host_release(&reg, &id)?;
         match reg.hosts.get_mut(&id) {
             Some(h) if h.withdrawn() => return Err(enrollment::held()),
             Some(h) if h.state == "upgrading" => {
@@ -724,7 +749,6 @@ pub(super) async fn retire_host(State(st): S, Path(id): Path<String>) -> Result<
 
 /// Forgets a retired host: `retired` in the answer.
 pub(super) async fn retired(st: &AppState, h: &HostRec) -> Result<api::Host> {
-    tracing::warn!(host = h.id, "host retired");
     {
         let mut reg = st.reg.lock().unwrap();
         anyhow::ensure!(
@@ -735,9 +759,11 @@ pub(super) async fn retired(st: &AppState, h: &HostRec) -> Result<api::Host> {
             !crate::create_replay::host_unresolved(&reg, &h.id),
             "host has an unresolved sandbox dispatch"
         );
+        crate::move_fence::guard_host_release(&reg, &h.id).map_err(|e| anyhow!(e.error))?;
         reg.forget(&h.id);
     }
     st.save().await?;
+    tracing::warn!(host = h.id, "host retired");
     let mut out = h.to_api();
     out.state = "retired".into();
     Ok(out)
@@ -763,6 +789,7 @@ pub(super) async fn forget_host(
 ) -> Result<Response, Refusal> {
     {
         let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::guard_host_release(&reg, &id)?;
         if reg.hosts.get(&id).is_some_and(HostRec::withdrawn) {
             return Err(enrollment::held());
         }
@@ -830,6 +857,7 @@ pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
     let Ok(reply) = r.send().await else {
         return Read::Silent;
     };
+    st.reg.lock().unwrap().record_peer_reply(h);
     if !reply.status().is_success() {
         return Read::Answered(None);
     }
@@ -863,13 +891,16 @@ pub(super) async fn poll_static_hosts_once(st: &AppState) -> bool {
     for h in hosts {
         let started = std::time::Instant::now();
         if let Some(s) = get_json::<api::Status>(st, &h, "/v1/status").await {
+            crate::move_fence::latch_host_custody(st, &h, s.stopped_move_custody).await;
             // The deprecated path, which every daemon serves (ADR 0055): a host not yet upgraded
             // has no /v1/namespaces. A host that does not answer keeps the namespaces it had,
             // since a heartbeat's list is the truth and an empty one would drop their pins.
             let (namespaces, empty): (Vec<String>, _) =
                 match get_json::<Vec<api::Namespace>>(st, &h, "/v1/tenants").await {
                     Some(list) => {
-                        let empty = s.machines == 0 && list.is_empty();
+                        let empty = s.machines == 0
+                            && s.stopped_move_custody != Some(true)
+                            && list.is_empty();
                         (list.into_iter().map(|t| t.id).collect(), empty)
                     }
                     None => {
@@ -895,6 +926,7 @@ pub(super) async fn poll_static_hosts_once(st: &AppState) -> bool {
             rec.used = s.used;
             rec.memory_policy = s.memory_policy;
             rec.machines = s.machines;
+            rec.stopped_move_custody = s.stopped_move_custody;
             rec.namespaces = namespaces;
             rec.version = s.version;
             rec.disk_free_mb = s.disk_free_mb;

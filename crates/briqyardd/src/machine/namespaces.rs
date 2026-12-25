@@ -14,6 +14,7 @@ impl Manager {
             .lock()
             .unwrap()
             .values()
+            .filter(|t| self.check_move_namespace(&t.rec.id).is_ok())
             .cloned()
             .collect();
         let mut out: Vec<api::Namespace> =
@@ -23,6 +24,7 @@ impl Manager {
     }
 
     pub fn namespace(&self, id: &str) -> Result<api::Namespace, MError> {
+        self.check_move_namespace(id)?;
         let t = self.namespace_of(id).ok_or(MError::NotFound)?;
         Ok(self.namespace_view(&t))
     }
@@ -70,6 +72,7 @@ impl Manager {
         check_namespace_id(id)?;
         // Admission cannot pass the empty check while asynchronous bridge teardown is in flight.
         let _deleting = self.inner.namespace_lifecycle.write().await;
+        self.check_move_namespace(id)?;
         self.refuse_unresolved_rename(id)?;
         let t = match self.namespace_of(id) {
             Some(t) => t,

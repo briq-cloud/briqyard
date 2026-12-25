@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 mod admission_holds;
+mod fence;
 mod shared;
 mod tokens;
 mod vacate;
+pub use fence::*;
 pub use shared::*;
 pub use tokens::*;
 
@@ -100,10 +102,14 @@ pub struct HostRec {
     pub memory_policy: Option<api::MemoryPolicy>,
     #[serde(default)]
     pub machines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_move_custody: Option<bool>,
     #[serde(default)]
     #[serde(alias = "tenants")]
     pub namespaces: Vec<String>,
     pub last_seen: DateTime<Utc>,
+    #[serde(skip)]
+    pub peer_replies: u64,
     #[serde(skip)]
     pub retirement_observation: Option<RetirementObservation>,
     #[serde(default)]
@@ -582,6 +588,8 @@ pub struct Registry {
     pub retired_keys: Vec<RetiredKey>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub retirements: HashMap<String, crate::retirement::Tombstone>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub peer_losses: HashMap<String, crate::peer_loss::LossIntent>,
     /// The join tokens (ADR 0059): their hashes, never a secret.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub join_tokens: Vec<JoinTokenRec>,
@@ -591,6 +599,16 @@ pub struct Registry {
     /// namespace → the host it was vacated from and may not be placed on again (ADR 0173).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub vacated: HashMap<String, Vacated>,
+    /// The moves of a stopped machine between hosts, by machine (ADR 0187). This version reads
+    /// them; none starts here.
+    #[serde(default, skip_serializing_if = "FencedMoves::is_empty")]
+    pub fenced_moves: FencedMoves,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::move_floor::deserialize_decisions"
+    )]
+    pub stopped_move_decisions: BTreeMap<String, crate::move_floor::NormalDecision>,
     /// Fields this fleet does not know, written back as they were.
     #[serde(flatten)]
     pub unknown: Unknown,
@@ -741,6 +759,9 @@ impl Registry {
         entry.boots_at_once = h.boots_at_once;
         entry.boot_queue = h.boot_queue;
         entry.machines = h.machines;
+        if h.stopped_move_custody == Some(true) {
+            entry.stopped_move_custody = Some(true);
+        }
         entry.namespaces = h.namespaces.clone();
         entry.version = h.version;
         entry.egress_siblings_v1 = h.egress_siblings_v1;
@@ -793,7 +814,10 @@ impl Registry {
             }
         }
         for t in &h.namespaces {
-            if !self.namespaces.contains_key(t) && !self.vacated_on(t, &id) {
+            if !self.namespaces.contains_key(t)
+                && !self.vacated_on(t, &id)
+                && self.learnable(t, &id)
+            {
                 self.namespaces.insert(t.clone(), id.clone());
                 self.note_namespace_create(t);
             }
@@ -810,6 +834,7 @@ impl Registry {
     /// that no unsettled request, move or admission names. Idempotent; the heartbeat runs it, and
     /// so does the start, on the registry as loaded.
     pub fn prune(&mut self, now: DateTime<Utc>) {
+        self.settle_fences();
         crate::sandbox_admissions::expire(self, now, REPLAY_WINDOW);
         self.expire_holds(now);
         crate::create_replay::prune(self, now, REPLAY_WINDOW);
@@ -878,6 +903,15 @@ impl Registry {
     /// Drops a host and everything indexed to it but its pool key, kept as a retired key: its
     /// backups stay readable (ADR 0035).
     pub fn forget(&mut self, id: &str) {
+        if self.holds_stopped_move_custody(id) || crate::create_replay::host_unresolved(self, id) {
+            return;
+        }
+        self.forget_peer_loss(id);
+    }
+
+    /// Drops a host only after explicit participant-loss settlement has already written its
+    /// move outcomes. The ordinary custody guard intentionally refuses this transition.
+    pub fn forget_peer_loss(&mut self, id: &str) {
         if crate::create_replay::host_unresolved(self, id) {
             return;
         }
@@ -910,7 +944,13 @@ impl Registry {
     pub fn retirable(&self) -> Vec<HostRec> {
         self.hosts
             .values()
-            .filter(|h| h.state == "retiring" && h.machines == 0 && h.namespaces.is_empty())
+            .filter(|h| {
+                h.state == "retiring"
+                    && h.machines == 0
+                    && h.namespaces.is_empty()
+                    && !self.peer_loss_pending(&h.id)
+                    && !self.holds_stopped_move_custody(&h.id)
+            })
             .cloned()
             .collect()
     }
@@ -919,6 +959,18 @@ impl Registry {
     /// prefer another host until it answers (ADR 0169).
     pub fn mark_suspect(&mut self, host: &str, cause: &'static str) {
         self.set_suspect(host, true, cause);
+    }
+
+    pub fn record_peer_reply(&mut self, request_host: &HostRec) {
+        if let Some(current) = self.hosts.get_mut(&request_host.id).filter(|current| {
+            current.url == request_host.url
+                && current.tls_fingerprint == request_host.tls_fingerprint
+                && current.token == request_host.token
+                && current.enrollment.as_ref().map(|e| e.id())
+                    == request_host.enrollment.as_ref().map(|e| e.id())
+        }) {
+            current.peer_replies = current.peer_replies.wrapping_add(1);
+        }
     }
 
     /// Notes that `host` answered the fleet (`cause`: `read`, `probe`, `forward` or `heartbeat`).
@@ -967,7 +1019,8 @@ impl Registry {
         let id = match self.namespaces.get(namespace) {
             Some(h) => {
                 let host = self.hosts.get(h)?;
-                if host.withdrawn() || host.memory_policy_unresolved() {
+                if self.peer_loss_pending(h) || host.withdrawn() || host.memory_policy_unresolved()
+                {
                     return None;
                 }
                 h.clone()
@@ -978,6 +1031,7 @@ impl Registry {
                     .values()
                     .filter(|h| {
                         !self.vacated_on(namespace, &h.id)
+                            && !self.peer_loss_pending(&h.id)
                             && h.takes_new_namespaces(policy)
                             && h.has_capabilities(policy)
                             && (region.is_empty() || h.region == region)
@@ -1013,6 +1067,9 @@ impl Registry {
         need_disk_mb: u64,
         need_cpu_millis: u32,
     ) -> u64 {
+        if self.peer_loss_pending(host) {
+            return 0;
+        }
         let Some(h) = self.hosts.get_mut(host) else {
             return 0;
         };
@@ -1074,7 +1131,10 @@ impl Registry {
     /// host without a placement (a move or a fork into a new one, ADR 0056). Kept at least as
     /// long as a placement's, until the host lists the namespace.
     pub fn pin(&mut self, namespace: &str, host: &str) {
-        if !self.namespaces.contains_key(namespace) && !self.vacated_on(namespace, host) {
+        if !self.namespaces.contains_key(namespace)
+            && !self.vacated_on(namespace, host)
+            && self.learnable(namespace, host)
+        {
             self.namespaces.insert(namespace.into(), host.into());
             self.note_namespace_create(namespace);
             self.pinned_at.insert(namespace.into(), Utc::now());
@@ -1084,7 +1144,9 @@ impl Registry {
     /// Releases a namespace from its host: its next machine is placed afresh. The host's next
     /// heartbeat pins it again if the namespace still has machines there.
     pub fn unpin(&mut self, namespace: &str) {
-        if crate::create_replay::namespace_unresolved(self, namespace) {
+        if !matches!(self.fence_namespace(namespace), Fence::Clear)
+            || crate::create_replay::namespace_unresolved(self, namespace)
+        {
             return;
         }
         if self.namespaces.remove(namespace).is_some() {
@@ -1108,9 +1170,14 @@ impl Registry {
             .unwrap_or(&self.namespace_version_floor)
     }
     pub fn host_of_namespace(&self, namespace: &str) -> Option<&HostRec> {
-        self.namespaces
-            .get(namespace)
-            .and_then(|id| self.hosts.get(id))
+        match self.fence_namespace(namespace) {
+            Fence::Clear => self
+                .namespaces
+                .get(namespace)
+                .and_then(|id| self.hosts.get(id)),
+            Fence::Owner(owner) => self.hosts.get(owner),
+            Fence::Unavailable(_) | Fence::Lost(_) => None,
+        }
     }
 
     /// A namespace's region: its host's. No second record of it, so the two cannot disagree.
@@ -1119,7 +1186,11 @@ impl Registry {
     }
 
     pub fn host_of_machine(&self, machine: &str) -> Option<&HostRec> {
-        self.machines.get(machine).and_then(|id| self.hosts.get(id))
+        match self.fence_machine(machine) {
+            Fence::Clear => self.machines.get(machine).and_then(|id| self.hosts.get(id)),
+            Fence::Owner(owner) => self.hosts.get(owner),
+            Fence::Unavailable(_) | Fence::Lost(_) => None,
+        }
     }
 
     /// Hosts that answer requests.
@@ -1216,7 +1287,7 @@ impl Registry {
         let mut out: BTreeMap<String, (api::Room, api::Room)> = BTreeMap::new();
         for h in self.hosts.values() {
             let (free, largest) = out.entry(h.region.clone()).or_default();
-            if !h.takes_new_namespaces(policy) {
+            if self.peer_loss_pending(&h.id) || !h.takes_new_namespaces(policy) {
                 continue;
             }
             let (memory, disk) = (h.free_memory_mb() as u64, h.disk_free_mb.unwrap_or(0));

@@ -394,6 +394,10 @@ impl Backup {
         self.store.describe()
     }
 
+    pub(super) fn floor_store(&self) -> &ObjectStore {
+        &self.store
+    }
+
     /// Snapshot after admission, then publish daily and LATEST as one owned transaction.
     /// Caller cancellation or timeout never drops the worker's PUT future or lease.
     pub async fn push(&self, reg: &RegLock) -> Result<bool> {

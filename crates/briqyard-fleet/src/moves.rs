@@ -23,6 +23,7 @@ pub(crate) async fn move_machine(
     }
     let fence = {
         let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::guard(&reg, &[&req.namespace], &[id], &[])?;
         if !reg.hosts.contains_key(&host.id) || reg.machines.get(id) != Some(&host.id) {
             return Err(err(
                 StatusCode::CONFLICT,

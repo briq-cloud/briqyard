@@ -31,6 +31,10 @@ pub(super) async fn status(State(st): S) -> Json<api::Status> {
         gateway_policy_v1: true,
         gateway_generation_v1: true,
         policy_fork_v1: st.mgr.policy_fork_v1(),
+        stopped_move_reader_v1: st.mgr.recovery_fault().is_none()
+            && st.mgr.started().at != api::DaemonStart::default().at,
+        stopped_move_custody: st.mgr.stopped_move_custody_report(),
+        stopped_move_address_holds: st.mgr.stopped_move_address_holds_report(),
         quota_version_v1: true,
         volume_lineage_v1: st.mgr.volume_lineage_v1(),
         named_memory_fork_v1: !st.mgr.named_memory_profiles().is_empty(),

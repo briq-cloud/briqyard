@@ -677,7 +677,7 @@ impl Manager {
         &self,
         e: &Arc<Entry>,
         how: Make,
-        _queued: Option<boot_queue::BootQueued>,
+        mut queued: Option<boot_queue::BootQueued>,
     ) -> Result<(), MError> {
         if matches!(how, Make::Existing) {
             return Ok(());
@@ -708,8 +708,22 @@ impl Manager {
                             .data(json!({ "image": reference })),
                     )
                 };
-                match self.inner.images.ensure_noting(&reference, pulling).await {
+                // A destroy ends this create's wait and gives back its place in the boot
+                // queue; the pull ends with it unless another caller wants the image.
+                let gone = async {
+                    e.left(state::CREATING).await;
+                    queued.take();
+                };
+                match self
+                    .inner
+                    .images
+                    .ensure_noting(&reference, pulling, gone)
+                    .await
+                {
                     Ok(im) => Some(im),
+                    Err(_) if e.snapshot().state != state::CREATING => {
+                        return Err(MError::NotFound)
+                    }
                     Err(err) => {
                         let why = format!("pull {reference}: {err:#}");
                         // The image's, or its registry's: not a person's to fix here.
@@ -723,7 +737,7 @@ impl Manager {
         let _guard = e.lock.lock().await;
         // Declared after the lock, so dropped before it: the place is given back while the
         // lock is held, never after a later boot of this machine has taken its own.
-        let _queued = _queued;
+        let _queued = queued;
         let id = e.snapshot().id;
         if !self.inner.machines.lock().unwrap().contains_key(&id)
             || e.snapshot().state != state::CREATING

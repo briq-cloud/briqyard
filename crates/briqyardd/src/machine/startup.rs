@@ -148,6 +148,7 @@ impl Manager {
             host_id,
             advertise,
             machines: Mutex::new(HashMap::new()),
+            stopped_moves: Default::default(),
             address_holds: Mutex::new(std::collections::HashSet::new()),
             launch_holds: Mutex::new(BTreeMap::new()),
             left_at_close: Mutex::new(BTreeMap::new()),
@@ -212,6 +213,7 @@ impl Manager {
             .lock()
             .unwrap()
             .values()
+            .filter(|t| m.check_move_namespace(&t.rec.id).is_ok())
             .cloned()
             .collect();
         let mut names: Vec<_> = namespaces.iter().map(|t| t.rec.id.clone()).collect();
@@ -280,10 +282,11 @@ impl Manager {
 
     // Shared by new and the fake-host startup tests; keep all durable backing recovery here.
     pub(super) async fn load_backing_at_start(&self) -> Result<()> {
+        crate::assignment_compatibility::stopped_move_floor_present(&self.inner.cfg.state_dir())?;
         let phase = std::time::Instant::now();
         self.load()?;
         startup_phase("load", phase);
-        let recovered: Vec<_> = self
+        let mut recovered: Vec<_> = self
             .inner
             .machines
             .lock()
@@ -297,9 +300,30 @@ impl Manager {
                 }
             })
             .collect();
+        let parked: Vec<_> = self
+            .inner
+            .stopped_moves
+            .lock()
+            .unwrap()
+            .keep_ids()
+            .cloned()
+            .collect();
+        recovered.extend(
+            parked
+                .iter()
+                .cloned()
+                .map(|id| fc::RecoveryMachine { id, pid: 0 }),
+        );
         let phase = std::time::Instant::now();
         if let Err(err) = self.inner.vmm.initialize_recovery(&recovered).await {
             self.recovery_failed("native recovery barrier", err);
+        } else {
+            for id in parked {
+                if let Err(err) = self.inner.vmm.recover_stopped(&id).await {
+                    self.recovery_failed("stopped move native quiescence", err);
+                    break;
+                }
+            }
         }
         startup_phase("initialize_recovery", phase);
         let unsupported = self.unsupported_policy_records();
@@ -350,6 +374,7 @@ impl Manager {
                 "startup phase"
             );
             let swept = self.sweep_orphans().await?;
+            self.reap_terminal_move_backing().await;
             self.inner.vmm.open_recovery()?;
             Ok::<_, anyhow::Error>((adopted, stopped, gone, swept))
         }
@@ -386,7 +411,17 @@ impl Manager {
 
     pub(super) fn load_records(&self, read_only: bool) -> Result<()> {
         let st = &self.inner.store;
-        for mut rec in st.list::<NamespaceRec>(crate::store::NAMESPACES)? {
+        let moves = stopped_moves::MoveReaders::load(st, &self.inner.host_id)?;
+        moves.check_address_range(&self.inner.range)?;
+        let namespaces = st.list::<NamespaceRec>(crate::store::NAMESPACES)?;
+        for rec in &namespaces {
+            moves.check_namespace_reservation(rec)?;
+        }
+        if !read_only && moves.has_custody() {
+            moves.check_at_load(&st.list("machines")?, &st.list("endpoints")?)?;
+        }
+        *self.inner.stopped_moves.lock().unwrap() = moves;
+        for mut rec in namespaces {
             if rec.quota_version == 0 && !read_only {
                 // A record from before quota versions: a reader can only hold a version
                 // above 0, so it gets one, written as any quota write is.
@@ -425,6 +460,22 @@ impl Manager {
             self.recover_launch_transitions()?;
         }
         let records = st.list::<Record>("machines")?;
+        let endpoints = st.list::<EndpointRec>("endpoints")?;
+        let records: Vec<_> = {
+            let moves = self.inner.stopped_moves.lock().unwrap();
+            moves.check_at_load(&records, &endpoints)?;
+            records
+                .into_iter()
+                .filter(|r| {
+                    if moves.hides_machine(&r.id) {
+                        self.inner.events.floor(r.version);
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect()
+        };
         let records = if read_only {
             records
         } else {
@@ -469,7 +520,7 @@ impl Manager {
         // hold it for `allowed_clients`: refused, like a namespace outside `network.range`.
         let spec = &self.inner.cfg.ingress.tcp_ports;
         let (lo, hi) = port_range(spec).map_err(|e| anyhow!("{e}"))?;
-        for ep in st.list::<EndpointRec>("endpoints")? {
+        for ep in endpoints {
             if let Some(p) = ep.host_port.filter(|p| !(lo..=hi).contains(p)) {
                 bail!(
                     "endpoint {} (machine {}) holds host port {p}, outside ingress.tcp_ports \
@@ -737,6 +788,7 @@ impl Manager {
             .keys()
             .cloned()
             .collect();
+        known.extend(self.inner.stopped_moves.lock().unwrap().keep_ids().cloned());
         // Read intents predate staging/load. Retain both sides on ambiguous recovery;
         // even a recordless VMM may still fault its private artifact mapping.
         match self.clone_readers() {

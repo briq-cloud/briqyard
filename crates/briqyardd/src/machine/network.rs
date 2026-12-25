@@ -16,7 +16,9 @@ impl Manager {
         &self,
         namespaces: &HashMap<String, Namespace>,
     ) -> Result<u32> {
+        self.require_known_source_subnet_holds(namespaces)?;
         let mut used: Vec<u32> = namespaces.values().map(|t| t.rec.subnet_index).collect();
+        self.stopped_move_subnets(&mut used);
         used.extend(
             self.inner
                 .launch_holds
@@ -56,6 +58,7 @@ impl Manager {
     /// Callers hold `namespace_lifecycle` shared, so a delete never runs over a namespace being made.
     pub(super) async fn ensure_namespace(&self, id: &str) -> Result<Namespace> {
         let _turn = self.inner.namespace_turns.take(id, "").await;
+        self.check_move_namespace(id)?;
         let (t, reserved) = {
             let _picking = self.inner.namespace_create.lock().await;
             self.refuse_unresolved_rename(id)?;

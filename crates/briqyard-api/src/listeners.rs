@@ -76,6 +76,20 @@ impl Listeners {
         Self::new(vec![], None)
     }
 
+    pub fn has_inherited(&self, name: &str) -> bool {
+        self.inherited.lock().unwrap().contains_key(name)
+    }
+
+    pub fn hold_unbound_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+        if addr.port() == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero TCP port"));
+        }
+        let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+        sock.bind(&addr.into())?;
+        sock.listen(1)?;
+        Ok(sock.into())
+    }
+
     /// A TCP listener on `addr` under `name`: the one the previous process stored, when it is
     /// on that address, else a new one, stored. A stored one on another address (the
     /// configuration changed) is closed and leaves the store.
@@ -127,16 +141,61 @@ impl Listeners {
         self.remove(name)
     }
 
+    /// Withdraws a retired TCP listener and holds its exact address without storing a new FD.
+    /// The caller must already have joined its accept loop and must serialize its reuse.
+    pub fn hold_released_tcp(&self, name: &str, addr: SocketAddr) -> io::Result<TcpListener> {
+        self.release_matching_tcp(name, addr)?;
+        Ok(bind(addr)?.into())
+    }
+
+    pub fn wait_released_tcp(&self, name: &str, addr: SocketAddr) -> io::Result<TcpListener> {
+        self.release_matching_tcp(name, addr)?;
+        Ok(bind_while_released(addr, STORE_RELEASE_WAIT)?.into())
+    }
+
+    fn release_matching_tcp(&self, name: &str, addr: SocketAddr) -> io::Result<()> {
+        if !crate::valid_id(name) || addr.port() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "listener withdrawal requires an exact name and nonzero port",
+            ));
+        }
+        {
+            let mut inherited = self.inherited.lock().unwrap();
+            for fd in inherited.get(name).into_iter().flatten() {
+                let sock = socket2::SockRef::from(fd);
+                if sock.local_addr()?.as_socket() != Some(addr) || sock.r#type()? != Type::STREAM {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "stored listener does not match the retired TCP address",
+                    ));
+                }
+            }
+            inherited.remove(name);
+        }
+        self.remove(name)
+    }
+
     /// What the previous process stored and this one did not take (an endpoint removed while
     /// no process ran, a listener turned off) leaves the store and is closed.
     pub fn release_unused(&self) -> io::Result<Vec<String>> {
-        let names: Vec<String> = self
-            .inherited
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(n, _)| n)
-            .collect();
+        self.release_unused_except(|_| false)
+    }
+
+    pub fn release_unused_except(&self, retain: impl Fn(&str) -> bool) -> io::Result<Vec<String>> {
+        let names: Vec<String> = {
+            let mut inherited = self.inherited.lock().unwrap();
+            let mut removed = Vec::new();
+            inherited.retain(|name, _| {
+                if retain(name) {
+                    true
+                } else {
+                    removed.push(name.clone());
+                    false
+                }
+            });
+            removed
+        };
         // Every name is removed even when one fails: a name left behind keeps its port bound by
         // PID 1. The first failure is the answer.
         let mut first = None;
@@ -483,6 +542,38 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_socket_is_kept_for_exact_withdrawal_not_generic_sweep() {
+        let n = Notify::new();
+        let held = bind(any_port()).unwrap();
+        let addr = held.local_addr().unwrap().as_socket().unwrap();
+        let unused = bind(any_port()).unwrap();
+        let listeners = Listeners::new(
+            vec![
+                ("ep_held".into(), held.into()),
+                ("ep_gone".into(), unused.into()),
+            ],
+            Some(n.path.clone()),
+        );
+        assert_eq!(
+            listeners
+                .release_unused_except(|name| name == "ep_held")
+                .unwrap(),
+            ["ep_gone"]
+        );
+        assert_eq!(bind(addr).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(
+            n.messages().into_iter().map(|(m, _)| m).collect::<Vec<_>>(),
+            ["FDSTOREREMOVE=1\nFDNAME=ep_gone\n"]
+        );
+        let probe = listeners.hold_released_tcp("ep_held", addr).unwrap();
+        assert_eq!(probe.local_addr().unwrap(), addr);
+        assert_eq!(
+            n.messages().into_iter().map(|(m, _)| m).collect::<Vec<_>>(),
+            ["FDSTOREREMOVE=1\nFDNAME=ep_held\n"]
+        );
+    }
+
+    #[test]
     fn without_systemd_a_listener_is_only_bound() {
         let l = Listeners::none();
         let ln = l.tcp("api", any_port()).unwrap();
@@ -504,5 +595,98 @@ mod tests {
         });
         bind_while_released(addr, std::time::Duration::from_secs(5)).unwrap();
         closer.join().unwrap();
+    }
+
+    #[test]
+    fn exact_withdrawal_waits_for_exclusive_reuse_and_does_not_store_the_probe() {
+        let n = Notify::new();
+        let original = bind(any_port()).unwrap();
+        let addr = original.local_addr().unwrap().as_socket().unwrap();
+        let retained = original.try_clone().unwrap();
+        let listeners = Listeners::new(
+            vec![("ep_old".into(), original.into())],
+            Some(n.path.clone()),
+        );
+        assert_eq!(
+            listeners
+                .hold_released_tcp("ep_old", any_port())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(n.messages().is_empty());
+        assert_eq!(
+            listeners
+                .hold_released_tcp("ep_old", addr)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        drop(retained);
+
+        let probe = listeners.hold_released_tcp("ep_old", addr).unwrap();
+        assert_eq!(probe.local_addr().unwrap(), addr);
+        assert_eq!(bind(addr).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        let mut queued = CloseProbe::new(addr);
+        drop(probe);
+        let _next = bind(addr).unwrap();
+        assert!(queued.closed());
+        let messages: Vec<_> = n.messages().into_iter().map(|(m, _)| m).collect();
+        assert_eq!(
+            messages,
+            [
+                "FDSTOREREMOVE=1\nFDNAME=ep_old\n",
+                "FDSTOREREMOVE=1\nFDNAME=ep_old\n"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unbound_port_probe_drops_queued_connections_before_reuse() {
+        let old = bind(any_port()).unwrap();
+        let addr = old.local_addr().unwrap().as_socket().unwrap();
+        assert_eq!(
+            Listeners::hold_unbound_tcp(addr).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        drop(old);
+        let probe = Listeners::hold_unbound_tcp(addr).unwrap();
+        let mut queued = CloseProbe::new(addr);
+        drop(probe);
+        let replacement = bind(addr).unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        assert_eq!(
+            replacement.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(queued.closed());
+    }
+
+    #[test]
+    fn withdrawal_does_not_remove_a_stored_listener_on_a_different_address() {
+        let n = Notify::new();
+        let old = bind(any_port()).unwrap();
+        let old_addr = old.local_addr().unwrap().as_socket().unwrap();
+        let other = bind(any_port()).unwrap();
+        let other_addr = other.local_addr().unwrap().as_socket().unwrap();
+        drop(other);
+        let listeners = Listeners::new(vec![("ep_old".into(), old.into())], Some(n.path.clone()));
+        assert_eq!(
+            listeners
+                .hold_released_tcp("ep_old", other_addr)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(n.messages().is_empty());
+        assert_eq!(bind(old_addr).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(
+            listeners
+                .tcp("ep_old", old_addr)
+                .unwrap()
+                .local_addr()
+                .unwrap(),
+            old_addr
+        );
     }
 }

@@ -11,7 +11,7 @@ on a disposable host (the native CI runner): it breaks the backup store, fills t
 memory with a machine, and stops the daemon, and puts everything back.
 
   monitoring-alerts-check.py rules      backup, capacity, host condition and pressure,
-                                        largest slot, crash loop
+                                        largest slot, crash loop, available memory
   monitoring-alerts-check.py host-down  not answering (stops the daemon, starts it)
 
 Needs GRAFANA_PASSWORD_FILE (root's, read with sudo), PROMETHEUS_URL, GRAFANA_URL, sudo,
@@ -22,6 +22,7 @@ import copy
 import json
 import os
 import re
+import select
 import string
 import subprocess
 import sys
@@ -44,14 +45,21 @@ PROMETHEUS = os.environ.get("PROMETHEUS_URL", "http://127.0.0.1:9090")
 STORE = "/var/lib/briqyard/backups"
 
 # What this job changes on top of the installed file, and nothing else. The rules' expressions,
-# labels, thresholds, states and annotations, and the Slack contact point, are the install's.
+# labels, thresholds (but the one below), states and annotations, and the Slack contact point, are
+# the install's.
 LARGEST_SLOT_MB = 8192  # given to the install (its knob, 16384 by default); the fixture holds 12288 MB
 RECEIVER_PORT = int(os.environ.get("ALERT_RECEIVER_PORT", "18199"))  # in alerting.env, written by the CI script
 NEW_RECEIVER_PORT = int(os.environ.get("ALERT_NEW_RECEIVER_PORT", "18198"))  # the webhook this script changes it to
 INSTALL_ENV = ("GRAFANA_PASSWORD_FILE=" + os.environ.get("GRAFANA_PASSWORD_FILE", ""), f"LARGEST_SLOT_MB={LARGEST_SLOT_MB}")
 EVALUATION_INTERVAL = "10s"  # the rules' 1m
 NOTIFY = {"group_wait": "5s", "group_interval": "10s"}  # the policy's 30s and 5m; repeat_interval stays
-FOR_OVERRIDES = {"briqyard-slots-small": "1m"}  # 10m
+FOR_OVERRIDES = {"briqyard-slots-small": "1m",  # 10m
+                 "briqyard-host-memory": "1m"}  # 5m
+# Under 8 GiB available would mean filling the runner to the brim: the job's threshold is this far
+# under what the runner has available at setup, and a process then takes the memory down past it.
+HOST_MEMORY_MARGIN = 4 << 30
+MEMORY_FLOOR = 2 << 30  # what that process leaves the runner, whatever the readings say
+THRESHOLDS = {}  # uid -> the job's threshold, read from the host at setup
 
 # The CLI asks the fleet, not the daemon: placement and its refusals are the fleet's.
 os.environ["BRIQYARD_URL"] = os.environ.get("FLEET_URL", "http://127.0.0.1:7430")
@@ -96,7 +104,7 @@ def production_rules():
 
 
 def test_overrides(installed):
-    """The installed file with the job's timings: nothing else."""
+    """The installed file with the job's timings and thresholds: nothing else."""
     c = copy.deepcopy(installed)
     for p in c["policies"]:
         p.update(NOTIFY)
@@ -105,6 +113,9 @@ def test_overrides(installed):
         for r in g["rules"]:
             if r["uid"] in FOR_OVERRIDES:
                 r["for"] = FOR_OVERRIDES[r["uid"]]
+            if r["uid"] in THRESHOLDS:
+                condition = next(d for d in r["data"] if d["refId"] == "C")["model"]["conditions"][0]
+                condition["evaluator"]["params"] = [THRESHOLDS[r["uid"]]]
     return c
 
 
@@ -426,8 +437,10 @@ def setup():
         "the contact point is Slack, its URL from SLACK_WEBHOOK_URL (alerting.env)")
     print("test-only changes on top of the installed alerting file:", flush=True)
     print(f"  group interval {EVALUATION_INTERVAL} (production 1m); policy {NOTIFY} (production group_wait 30s, group_interval 5m)", flush=True)
-    print(f"  for: {FOR_OVERRIDES} (production Largest slot too small 10m)", flush=True)
-    print(f"  the install ran with LARGEST_SLOT_MB={LARGEST_SLOT_MB} (default 16384) and SLACK_WEBHOOK_URL={rx.url}; every expression, label, threshold and the contact point is the file's", flush=True)
+    print(f"  for: {FOR_OVERRIDES} (production Largest slot too small 10m, Host memory low 5m)", flush=True)
+    THRESHOLDS["briqyard-host-memory"] = mem_available() - HOST_MEMORY_MARGIN
+    print(f"  Host memory low: below {THRESHOLDS['briqyard-host-memory']} bytes (production 8589934592)", flush=True)
+    print(f"  the install ran with LARGEST_SLOT_MB={LARGEST_SLOT_MB} (default 16384) and SLACK_WEBHOOK_URL={rx.url}; every expression, label, other threshold and the contact point is the file's", flush=True)
     tmp = Path("/tmp/briqyard-alerting-test.yaml")
     tmp.write_text(yaml.safe_dump(test_overrides(installed), sort_keys=False))
     sudo("install", "-m", "0644", str(tmp), str(PROVISIONED), check=True)
@@ -438,7 +451,7 @@ def setup():
     if not rules:
         bad("Grafana loaded every rule of the file")
         raise RuntimeError("rules not loaded")
-    verify(prod, rules)
+    verify(test_overrides(prod), rules)
     cps = grafana("/api/v1/provisioning/contact-points")
     (ok if [c["type"] for c in cps] == ["slack"] else bad)(f"Grafana's contact point is Slack ({[c['type'] for c in cps]})")
 
@@ -456,7 +469,7 @@ def verify(prod, loaded):
             for k in ("title", "condition", "noDataState", "execErrState", "labels", "annotations"):
                 if got.get(k) != r[k]:
                     wrong.append(f"{r['uid']}.{k}: file {r[k]!r}, Grafana {got.get(k)!r}")
-            want_for = seconds(FOR_OVERRIDES.get(r["uid"], r["for"]))
+            want_for = seconds(r["for"])
             if seconds(got.get("for", 0)) != want_for:
                 wrong.append(f"{r['uid']}.for: want {want_for}, Grafana {got.get('for')!r}")
             want_keep = seconds(r.get("keepFiringFor", 0))
@@ -504,6 +517,37 @@ def diagnostics():
 
 machines = []
 namespaces = []
+ballast = []
+
+
+def mem_available():
+    line = next(x for x in Path("/proc/meminfo").read_text().splitlines() if x.startswith("MemAvailable:"))
+    return int(line.split()[1]) * 1024
+
+
+def take_memory(size):
+    """A process holding `size` bytes of written memory until its stdin closes, so never past this one."""
+    available = mem_available()
+    if not 0 < size <= available - MEMORY_FLOOR:
+        raise RuntimeError(f"will not take {size} bytes of {available} available")
+    p = subprocess.Popen([sys.executable, "-c",
+                          "import sys; b = bytearray(b'x') * int(sys.argv[1]); print('held', flush=True); sys.stdin.read()",
+                          str(size)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    ballast.append(p)
+    if not select.select([p.stdout], [], [], 60)[0] or p.stdout.readline().strip() != "held":
+        raise RuntimeError(f"the memory holder of {size} bytes did not start")
+
+
+def give_memory_back():
+    while ballast:
+        p = ballast[-1]
+        p.stdin.close()
+        try:
+            p.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=60)
+        ballast.pop()
 
 
 def machine(ns, name, memory, *extra, cmd=("sleep", "3600"), detach=False):
@@ -527,6 +571,7 @@ def destroy(mid):
 
 
 def cleanup():
+    give_memory_back()
     for m in list(machines):
         destroy(m)
     for ns in set(namespaces):
@@ -627,6 +672,40 @@ def rules_set():
     destroy_big = Action("destroy the machine holding the host's memory", [cond, slot], lambda: destroy(big))
     cond.action = slot.action = destroy_big
     drive([crash, backup, room, room_none, room_other, cond, press, slot], [destroy_big], 1500)
+    host_memory()
+
+
+def host_memory():
+    """Last, alone: the memory it takes is real, and the other causes run without it."""
+    case = Case("Host memory low", "briqyard-host-memory", "Host memory low", {"host": "local"}, 240, 240)
+    threshold = THRESHOLDS[case.uid]
+
+    def reads(side):
+        """The rule's own query answers (its sample is fresh) and is on that side of the threshold:
+        a lost series would resolve the alert too."""
+        values = [float(r["value"][1]) for r in prom(EXPR[case.uid])]
+        return bool(values) and all(side(v) for v in values)
+
+    above, below = lambda v: v > threshold, lambda v: v < threshold
+    (ok if reads(above) and not case.seen("firing", 0) else bad)("available memory reads above the threshold, and nothing has fired")
+    size = mem_available() - threshold + (1 << 30)  # 1 GiB under the threshold
+    case.caused = time.time()
+    take_memory(size)
+    say(f"{size} bytes of the host's memory taken, {mem_available()} available")
+    (ok if wait_for("low memory", lambda: reads(below), 90, 2) else bad)("available memory reads below the threshold")
+    released = []  # when the holder was gone; an action's own time is when it starts
+
+    def release():
+        (ok if reads(below) and not case.seen("resolved", case.caused) else bad)(
+            "the memory is still low and nothing has resolved when it is given back")
+        give_memory_back()
+        released.append(time.time())
+
+    case.action = Action("give the memory back", [case], release)
+    drive([case], [case.action], 600)
+    (ok if case.resolved and released and case.resolved >= released[0] else bad)(
+        "Host memory low resolved after the memory was given back")
+    (ok if wait_for("memory back", lambda: reads(above), 90, 2) else bad)("available memory reads above the threshold again")
 
 
 def host_down_set():

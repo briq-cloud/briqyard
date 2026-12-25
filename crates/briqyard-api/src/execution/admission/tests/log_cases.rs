@@ -753,6 +753,52 @@ fn the_writers_frames_are_the_frozen_fixture() {
     }
 }
 
+/// An open retires the current fences. One that would end over a cap is refused before either
+/// mode writes anything: the next open would refuse the file (ADR 0193).
+#[test]
+fn an_open_that_would_pass_the_record_cap_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = private_directory(dir.path(), "journal");
+    let mut journal = Journal::open(&path, authority()).unwrap();
+    let next = fenced_beside_retired(&journal, MAX_RECORDS);
+    journal.persist(next).unwrap();
+    drop(journal);
+    let before = std::fs::read(path.join("journal.json")).unwrap();
+    assert!(matches!(
+        Journal::open_logged(&path, authority()),
+        Err(Error::Full)
+    ));
+    assert!(std::fs::read(path.join("journal.json")).unwrap() == before);
+    assert!(!path.join("journal.next").exists());
+    assert!(!path.join("journal.log").exists());
+}
+
+/// A release that only reads the log folds it without counting records, so a writer never
+/// leaves a fence that its retirement would take past the cap (ADR 0193).
+#[test]
+fn a_log_writer_leaves_room_to_retire_every_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = private_directory(dir.path(), "journal");
+    let mut journal = Journal::open_logged(&path, authority()).unwrap();
+    let next = fenced_beside_retired(&journal, MAX_RECORDS);
+    assert!(matches!(journal.persist(next), Err(Error::Full)));
+    let next = fenced_beside_retired(&journal, MAX_RECORDS - 1);
+    journal.persist(next).unwrap();
+    drop(journal);
+    drop(Journal::open(&path, authority()).unwrap());
+    Journal::open(&path, authority()).unwrap();
+}
+
+fn fenced_beside_retired(journal: &Journal, retired: usize) -> State {
+    let mut next = State::clone(&journal.state);
+    next.retired.insert(
+        "other".into(),
+        (0..retired).map(|n| format!("{n}")).collect(),
+    );
+    next.fences.insert("other".into(), "current".into());
+    next
+}
+
 #[test]
 #[ignore = "rewrites tests/fixtures/journal-log-v1; run it on purpose"]
 fn regenerate_the_journal_log_fixture() {

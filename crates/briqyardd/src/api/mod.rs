@@ -101,6 +101,26 @@ type S = State<Arc<AppState>>;
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
+        .route(
+            api::move_reader::SETTLE_PEER_LOSS_PATH,
+            post(settle_move_peer_loss),
+        )
+        .route(
+            api::move_reader::CONFIRM_UNRESERVED_ABORT_PATH,
+            post(confirm_unreserved_abort),
+        )
+        .route(
+            api::move_reader::CONFIRM_PRIVATE_SUBNET_ABORT_PATH,
+            post(confirm_private_subnet_abort),
+        )
+        .route(
+            api::move_reader::CONFIRM_PRIVATE_TCP_ABORT_PATH,
+            post(confirm_private_tcp_abort),
+        )
+        .route(
+            api::move_reader::INVENTORY_PATH,
+            get(stopped_move_inventory),
+        )
         .route("/v1/openapi.yaml", get(openapi))
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
@@ -196,6 +216,75 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(namespace_routes("/v1/tenants"))
         .layer(middleware::from_fn_with_state(state.clone(), auth_and_log))
         .with_state(state)
+}
+
+async fn settle_move_peer_loss(
+    State(st): S,
+    Json(claim): Json<api::move_reader::SettlePeerLoss>,
+) -> Result<Json<api::move_reader::HostMove>, AppError> {
+    if st.token.is_empty() {
+        return Err(MError::Unsupported(
+            "stopped-move settlement requires daemon authentication".into(),
+        )
+        .into());
+    }
+    Ok(Json(st.mgr.settle_move_peer_loss(claim).await?))
+}
+
+async fn confirm_unreserved_abort(
+    State(st): S,
+    Json(claim): Json<api::move_reader::ConfirmUnreservedAbort>,
+) -> Result<Json<api::move_reader::UnreservedAbortReceipt>, AppError> {
+    if st.token.is_empty() {
+        return Err(MError::Unsupported(
+            "stopped-move settlement requires daemon authentication".into(),
+        )
+        .into());
+    }
+    Ok(Json(st.mgr.confirm_unreserved_abort(claim).await?))
+}
+
+async fn confirm_private_subnet_abort(
+    State(st): S,
+    Json(claim): Json<api::move_reader::ConfirmPrivateSubnetAbort>,
+) -> Result<Json<api::move_reader::PrivateSubnetAbortReceipt>, AppError> {
+    if st.token.is_empty() {
+        return Err(MError::Unsupported(
+            "stopped-move settlement requires daemon authentication".into(),
+        )
+        .into());
+    }
+    Ok(Json(st.mgr.confirm_private_subnet_abort(claim).await?))
+}
+
+async fn confirm_private_tcp_abort(
+    State(st): S,
+    ingress: Option<axum::Extension<crate::ingress::Ingress>>,
+    Json(claim): Json<api::move_reader::ConfirmPrivateTcpAbort>,
+) -> Result<Json<api::move_reader::PrivateTcpAbortReceipt>, AppError> {
+    if st.token.is_empty() {
+        return Err(MError::Unsupported(
+            "stopped-move settlement requires daemon authentication".into(),
+        )
+        .into());
+    }
+    let axum::Extension(ingress) = ingress.ok_or(MError::MoveUnresolved)?;
+    Ok(Json(
+        st.mgr.confirm_private_tcp_abort(&ingress, claim).await?,
+    ))
+}
+
+async fn stopped_move_inventory(State(st): S) -> Result<impl IntoResponse, AppError> {
+    if st.token.is_empty() {
+        return Err(MError::Unsupported(
+            "stopped-move inventory requires daemon authentication".into(),
+        )
+        .into());
+    }
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(st.mgr.stopped_move_inventory().await?),
+    ))
 }
 
 /// The routes of a namespace, under `prefix`.
