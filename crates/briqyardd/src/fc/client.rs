@@ -292,10 +292,13 @@ impl Client {
         Ok(serde_json::from_str(&s)?)
     }
 
-    pub async fn wait_api(&self, timeout: Duration) -> Result<()> {
+    pub async fn wait_api(&self, timeout: Duration, machine: &str) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let last = match tokio::time::timeout(Duration::from_secs(1), self.info()).await {
+            let probe = crate::profile::span("vmm_api_probe", machine);
+            let reply = tokio::time::timeout(Duration::from_secs(1), self.info()).await;
+            drop(probe);
+            let last = match reply {
                 Ok(Ok(_)) => return Ok(()),
                 Ok(Err(e)) => e.to_string(),
                 Err(_) => "timeout".to_string(),
@@ -305,6 +308,7 @@ impl Client {
                     "firecracker API did not answer within {timeout:?}: {last}"
                 ));
             }
+            let _pause = crate::profile::span("vmm_api_retry", machine);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }

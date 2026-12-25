@@ -798,6 +798,14 @@ create took. `hack/profiling/create.py` creates from a sandbox seed, one at a ti
 once, and prints p50 and p95 per step. It creates and destroys machines: run it on a
 disposable host whose `templates.sandbox_recipes` list the image and size.
 
+The same target breaks down a suspended start. Within `process_start`, `vmm_api_probe`
+records each Firecracker API request and `vmm_api_retry` records each wait between probes.
+Within `ready`, `wake_first_pong` ends at the first valid answer and `wake_clock_refine`
+covers optional repeat exchanges. `wake_vsock_connect`, `wake_clock_exchange` and the
+retry spans show both stages' round trips and waits. These events contain a machine id
+and duration, not socket paths, payloads or clock values. Check for the `resumed` event
+before counting a start: a cold fallback is not a resume.
+
 ## Layout
 
 ```

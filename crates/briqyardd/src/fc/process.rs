@@ -489,7 +489,7 @@ impl Process {
             vmm_oom: super::VmmOom::default(),
             done: rx,
         };
-        if let Err(e) = p.client.wait_api(Duration::from_secs(10)).await {
+        if let Err(e) = p.client.wait_api(Duration::from_secs(10), id).await {
             p.abort(id);
             let _ = tokio::time::timeout(Duration::from_secs(10), p.wait()).await;
             return Err(e);

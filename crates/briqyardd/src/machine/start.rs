@@ -429,7 +429,11 @@ impl Manager {
             } else {
                 let timeout = Duration::from_secs(cfg.boot_timeout_sec.max(10));
                 if live.resumed {
-                    let pong = self.inner.guest.wait_awake(&live.vsock, timeout).await?;
+                    let pong = self
+                        .inner
+                        .guest
+                        .wait_awake(&live.vsock, timeout, &rec.id)
+                        .await?;
                     let _ = clock_set.set(pong.clock_set);
                     return Ok(pong.version);
                 }
