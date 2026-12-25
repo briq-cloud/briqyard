@@ -2,6 +2,7 @@
 
 use super::builds::{take, Turn};
 use super::gc::removed;
+use super::limits::Limits;
 use super::pull::{check_layers, parse_config, pulled};
 use super::*;
 use oci_client::manifest::OciImageManifest;
@@ -135,10 +136,10 @@ fn layers_are_checked_before_any_pull() {
 async fn a_dropped_build_frees_its_key_and_wakes_its_waiters() {
     use futures::FutureExt;
     let building: Builds = Mutex::new(HashMap::new());
-    let Turn::Build(slot) = take(&building, "k") else {
+    let Turn::Build(slot, _want) = take(&building, "k") else {
         panic!("the first taker builds");
     };
-    let Turn::Wait(mut rx) = take(&building, "k") else {
+    let Turn::Wait(mut rx, _waiting) = take(&building, "k") else {
         panic!("the second waits");
     };
     assert!(
@@ -148,13 +149,13 @@ async fn a_dropped_build_frees_its_key_and_wakes_its_waiters() {
     drop(slot);
     assert!(rx.changed().now_or_never().is_some(), "woken by the drop");
     assert!(building.lock().unwrap().is_empty());
-    assert!(matches!(take(&building, "k"), Turn::Build(_)));
+    assert!(matches!(take(&building, "k"), Turn::Build(..)));
     // A build that ended normally frees the key the same way.
-    let Turn::Build(slot) = take(&building, "k2") else {
+    let Turn::Build(slot, _want) = take(&building, "k2") else {
         panic!();
     };
     drop(slot);
-    assert!(matches!(take(&building, "k2"), Turn::Build(_)));
+    assert!(matches!(take(&building, "k2"), Turn::Build(..)));
 }
 
 /// A registry on loopback serving manifests by tag or digest and blobs by digest, and
@@ -163,6 +164,8 @@ async fn a_dropped_build_frees_its_key_and_wakes_its_waiters() {
 struct FakeRegistry {
     manifests: HashMap<String, (Vec<u8>, String)>,
     blobs: HashMap<String, Vec<u8>>,
+    /// Blobs whose answer begins and never ends.
+    stalled: Vec<String>,
     log: Mutex<Vec<String>>,
 }
 
@@ -220,6 +223,10 @@ impl FakeRegistry {
                     .lock()
                     .unwrap()
                     .push(format!("{method} {kind}/{name}"));
+                if kind == "blobs" && f.stalled.contains(&name) {
+                    let never = futures::stream::pending::<std::io::Result<Vec<u8>>>();
+                    return axum::body::Body::from_stream(never).into_response();
+                }
                 let found = match kind {
                     "manifests" => f.manifests.get(&name).map(|(b, d)| {
                         (
@@ -383,4 +390,235 @@ async fn a_mirror_that_fails_or_lies_leaves_the_pull_to_the_registry() {
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("127.0.0.1:9"), "{err:#}");
+}
+
+/// An image of these layers, each with the size its manifest declares. Its digest.
+fn add_image(f: &mut FakeRegistry, layers: &[(usize, Vec<u8>)], media_type: &str) -> String {
+    let config = br#"{"config":{"Cmd":["sh"]}}"#.to_vec();
+    let described: Vec<_> = layers
+        .iter()
+        .map(|(size, l)| {
+            serde_json::json!({"mediaType": media_type, "digest": sha(l), "size": size})
+        })
+        .collect();
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": oci_client::manifest::OCI_IMAGE_MEDIA_TYPE,
+        "config": {"mediaType": oci_client::manifest::IMAGE_CONFIG_MEDIA_TYPE,
+                   "digest": sha(&config), "size": config.len()},
+        "layers": described,
+    }))
+    .unwrap();
+    let digest = sha(&manifest);
+    f.blobs.insert(sha(&config), config);
+    for (_, l) in layers {
+        f.blobs.insert(sha(l), l.clone());
+    }
+    f.manifests
+        .insert(digest.clone(), (manifest, digest.clone()));
+    digest
+}
+
+/// A builder that pulls `digest` from `f` on loopback, with these limits, and the image's
+/// reference.
+async fn local(
+    dir: &Path,
+    f: FakeRegistry,
+    digest: &str,
+    limits: Limits,
+) -> (std::sync::Arc<Builder>, String) {
+    let (host, _) = f.serve().await;
+    let mut b = builder(dir, &host, "127.0.0.1:9").await;
+    let plain = vec![host.clone(), "127.0.0.1:9".into()];
+    b.client = Client::new(client_config(plain, std::time::Duration::from_secs(60)));
+    b.limits = limits;
+    (std::sync::Arc::new(b), format!("{host}/app@{digest}"))
+}
+
+fn small_limits() -> Limits {
+    Limits {
+        layer_bytes: 64 << 10,
+        total_bytes: 128 << 10,
+        deadline: std::time::Duration::from_secs(60),
+    }
+}
+
+/// Nothing of a refused or stopped build is left: no scratch, no key held, no turn taken.
+fn assert_nothing_left(b: &Builder, dir: &Path) {
+    let left: Vec<_> = std::fs::read_dir(dir.join("images"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n != "meta")
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(b.builds_under_way(), 0);
+    assert_eq!(b.pulls.available_permits(), PULLS_AT_ONCE);
+}
+
+async fn refused(b: &Builder, reference: &str) -> String {
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), b.ensure(reference))
+        .await
+        .expect("the pull ends")
+        .unwrap_err();
+    format!("{err:#}")
+}
+
+#[tokio::test]
+async fn a_layer_larger_than_its_cap_is_refused() {
+    let limits = small_limits();
+    // As its manifest says, and as written when the manifest says less.
+    for declared in [70_000, 10] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = FakeRegistry::default();
+        let digest = add_image(
+            &mut f,
+            &[(declared, vec![7; 70_000])],
+            oci_client::manifest::IMAGE_LAYER_MEDIA_TYPE,
+        );
+        let (b, reference) = local(dir.path(), f, &digest, limits).await;
+        let err = refused(&b, &reference).await;
+        assert!(
+            err.contains("is larger than 65536 bytes"),
+            "{declared}: {err}"
+        );
+        assert_nothing_left(&b, dir.path());
+    }
+}
+
+#[test]
+fn an_image_of_too_many_layers_is_refused() {
+    let layer = serde_json::json!({
+        "mediaType": oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE,
+        "digest": "sha256:a1",
+        "size": 1,
+    });
+    let of = |n: usize| -> OciImageManifest {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "config": {"mediaType": oci_client::manifest::IMAGE_CONFIG_MEDIA_TYPE,
+                       "digest": "sha256:c", "size": 2},
+            "layers": vec![layer.clone(); n],
+        }))
+        .unwrap()
+    };
+    check_layers(&of(512)).unwrap();
+    assert_eq!(
+        check_layers(&of(513)).unwrap_err().to_string(),
+        "image has 513 layers, more than 512"
+    );
+}
+
+/// The layer is small as downloaded and large once unpacked, in one layer or across two.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_image_that_unpacks_to_more_than_its_cap_is_refused() {
+    let gzipped = |name: &str, len: usize| -> (usize, Vec<u8>) {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let mut tar = tar::Builder::new(gz);
+        let mut h = tar::Header::new_gnu();
+        h.set_size(len as u64);
+        h.set_mode(0o644);
+        tar.append_data(&mut h, name, &vec![0u8; len][..]).unwrap();
+        let data = tar.into_inner().unwrap().finish().unwrap();
+        (data.len(), data)
+    };
+    for layers in [
+        vec![gzipped("a", 1 << 20)],
+        vec![gzipped("a", 80 << 10), gzipped("b", 80 << 10)],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = FakeRegistry::default();
+        let media = oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE;
+        let digest = add_image(&mut f, &layers, media);
+        let (b, reference) = local(dir.path(), f, &digest, small_limits()).await;
+        let err = refused(&b, &reference).await;
+        assert!(err.contains("unpacks to more than 131072 bytes"), "{err}");
+        assert_nothing_left(&b, dir.path());
+    }
+}
+
+/// A registry that sends a manifest and then nothing of the layer.
+fn stalling() -> (FakeRegistry, String) {
+    let mut f = FakeRegistry::default();
+    let layer = b"never sent".to_vec();
+    f.stalled.push(sha(&layer));
+    let digest = add_image(
+        &mut f,
+        &[(layer.len(), layer)],
+        oci_client::manifest::IMAGE_LAYER_MEDIA_TYPE,
+    );
+    (f, digest)
+}
+
+#[tokio::test]
+async fn a_pull_past_its_deadline_gives_its_turn_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, digest) = stalling();
+    let limits = Limits {
+        deadline: std::time::Duration::from_secs(1),
+        ..small_limits()
+    };
+    let (b, reference) = local(dir.path(), f, &digest, limits).await;
+    let err = refused(&b, &reference).await;
+    assert!(err.contains("did not end within 1 s"), "{err}");
+    assert_nothing_left(&b, dir.path());
+}
+
+/// A pull goes on while one caller wants its image, the one that started it gone or not, and
+/// ends with the last.
+#[tokio::test]
+async fn a_pull_ends_with_the_last_caller_that_wants_it() {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    for builder_leaves_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, digest) = stalling();
+        let (b, reference) = local(dir.path(), f, &digest, small_limits()).await;
+        let call = |leave: oneshot::Receiver<()>| {
+            let (b, reference) = (b.clone(), reference.clone());
+            tokio::spawn(async move {
+                let gone = async {
+                    let _ = leave.await;
+                };
+                b.ensure_noting(&reference, || {}, gone).await.map(drop)
+            })
+        };
+        let (leave_first, first_left) = oneshot::channel();
+        let first = call(first_left);
+        while b.builds_under_way() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (leave_second, second_left) = oneshot::channel();
+        let second = call(second_left);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let (leave, left, stay, stays) = if builder_leaves_first {
+            (leave_first, first, leave_second, second)
+        } else {
+            (leave_second, second, leave_first, first)
+        };
+        leave.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(b.builds_under_way(), 1, "another still wants the image");
+        assert!(!stays.is_finished());
+        // A waiter that left is done; a builder that left still pulls for the other.
+        assert_eq!(left.is_finished(), !builder_leaves_first);
+        stay.send(()).unwrap();
+        for call in [left, stays] {
+            let done = tokio::time::timeout(Duration::from_secs(10), call).await;
+            let err = done.expect("the pull ends").unwrap().unwrap_err();
+            assert!(err.to_string().contains("nothing waits for it"), "{err}");
+        }
+        assert_nothing_left(&b, dir.path());
+    }
+}
+
+#[tokio::test]
+async fn scratch_left_by_a_daemon_that_died_is_removed_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("images/extract-0123/root");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("file"), b"x").unwrap();
+    let b = builder(dir.path(), "a.test", "b.test").await;
+    assert_nothing_left(&b, dir.path());
 }

@@ -958,6 +958,19 @@ impl Entry {
         true
     }
 
+    /// Resolves once the machine is no longer in `state`.
+    async fn left(&self, state: &str) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.rec.lock().unwrap().state != state {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// Logs an event about the machine, which becomes its version. The caller writes the record.
     fn note(&self, ev: Ev) {
         let mut r = self.rec.lock().unwrap();

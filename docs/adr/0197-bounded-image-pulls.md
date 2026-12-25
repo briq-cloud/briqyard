@@ -1,0 +1,38 @@
+# ADR 0197: Image pulls are bounded in size and time
+
+Date: 2026-12-25 · Status: accepted; amends ADR 0048 (pull turns)
+
+## Context
+
+A host runs four pulls at once, and their scratch is on the pool with the daemon's records and every disk. Each pull is bounded in size and time, and lasts only while a caller wants its image.
+
+## Decisions
+
+| Bound | Value | Why |
+|---|---|---|
+| One layer's download | the root disk's size | a layer of a tree that fits the root is no larger |
+| All layers' downloads | twice the root disk | |
+| All layers unpacked, counted as written: the decompressed stream plus 4 KiB an entry and a directory | twice the root disk | an image that rewrites each of its files once (`chown -R`) still builds |
+| One entry's headers | 1 MiB | the archive reader holds long names in memory |
+| Image config | 8 MiB | held in memory |
+| Layers | 512 | Docker's builder stops at 127 |
+| From the turn to the last layer unpacked | 30 minutes | a mirror's first copy takes up to 10; the largest image measured took 4 minutes in all |
+
+- Declared sizes over a bound are refused before a layer is pulled. What is written is counted all the same.
+- The deadline asks the build to stop: the download is dropped, the extraction fails at its next read, and the build's own error path removes its scratch and dataset. `mkfs` and `zfs` commands run to their end, as a `zfs` command always does (ADR 0046).
+- A destroyed create stops waiting at once and gives back its boot-queue place. A build counts the callers that want it and stops when none does; one that is left goes on for the others.
+- A layer too large, or a write the host refused, does not fall back from a mirror to the registry.
+- The builder removes `extract-*` at start: a daemon that died mid-pull left them.
+
+## Measured
+
+35 images built under these bounds against a real pool, `root_disk_gb: 20`:
+
+| | Largest |
+|---|---|
+| Compressed | 2.7 GB |
+| One layer | 1.0 GB |
+| Layers | 32 |
+| Root disk used | 8.9 GB |
+| Scratch peak | 5.7 GB |
+| Pull and build | 249 s |

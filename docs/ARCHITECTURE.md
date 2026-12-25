@@ -35,7 +35,8 @@ machine is recorded, in `creating`: its name, an address, its namespace's quota 
 the host's memory taken (ADR 0048). Then, in a task of its own, the daemon:
 
 1. pulls the image and turns it into a root disk, once per image digest (`image` package; four
-   images at once, the creates of one image sharing its build);
+   images at once, the creates of one image sharing its build; a pull is bounded in size and
+   time, and ends when no caller wants it, [ADR 0197](adr/0197-bounded-image-pulls.md));
 2. clones that root disk for the machine (ZFS clone: instant, copy-on-write);
 3. makes the data volume (a ZFS zvol with an ext4 filesystem), when asked;
 4. gives the machine an address on its namespace's bridge and a TAP device;

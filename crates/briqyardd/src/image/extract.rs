@@ -5,25 +5,28 @@
 //! found, and the last name is never followed: a rewritten link replaces the link, not its
 //! target. Linux only (`openat2`, Linux 5.6).
 
+use super::limits::{Budget, Metered, ENTRY_BYTES};
 use anyhow::{anyhow, Context, Result};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{self, AtFlags, FileType, Gid, Mode, OFlags, ResolveFlags, Uid};
 use rustix::io::Errno;
+use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-/// The root a layer is written into, open as a path.
-struct Root(OwnedFd);
+/// The root a layer is written into, open as a path, and how many directories were made in
+/// it on the way to an entry.
+struct Root(OwnedFd, Cell<u64>);
 
 impl Root {
     fn open(path: &Path) -> Result<Self> {
         let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let fd = fs::open(path, flags, Mode::empty())
             .with_context(|| format!("open {}", path.display()))?;
-        let root = Self(fd);
+        let root = Self(fd, Cell::new(0));
         // A kernel without openat2 is said once, not as every entry's ENOSYS.
         match root.dir("") {
             Err(Errno::NOSYS) => Err(anyhow!("image extraction needs openat2 (Linux 5.6)")),
@@ -91,7 +94,10 @@ impl Root {
                 }
             }
             match fs::mkdirat(&dir, part.as_str(), Mode::from_raw_mode(0o755)) {
-                Ok(()) => (dir, walked) = (self.dir(&next)?, next),
+                Ok(()) => {
+                    self.1.set(self.1.get() + 1);
+                    (dir, walked) = (self.dir(&next)?, next);
+                }
                 // A link to a directory not made yet (`sbin -> usr/sbin` before `usr/sbin`):
                 // its target is walked instead, from the root when absolute.
                 Err(Errno::EXIST) => {
@@ -191,9 +197,29 @@ fn set_dir(d: &OwnedFd, mode: u32, uid: u32, gid: u32) -> rustix::io::Result<()>
     fs::chmodat(d, ".", Mode::from_raw_mode(mode), AtFlags::empty())
 }
 
-/// Applies one layer, read as it is decompressed: whiteouts remove, everything else is
-/// extracted inside `root`.
+#[cfg(test)]
 pub fn apply_layer<R: Read>(root: &Path, media_type: &str, layer: R) -> Result<usize> {
+    apply_layer_within(root, media_type, layer, &unbounded())
+}
+
+#[cfg(test)]
+pub fn extract<R: Read>(root: &Path, r: R) -> Result<usize> {
+    extract_within(root, r, &unbounded())
+}
+
+#[cfg(test)]
+fn unbounded() -> Budget {
+    Budget::new(u64::MAX, Default::default())
+}
+
+/// Applies one layer, read as it is decompressed: whiteouts remove, everything else is
+/// extracted inside `root`, until `budget` is spent.
+pub(super) fn apply_layer_within<R: Read>(
+    root: &Path,
+    media_type: &str,
+    layer: R,
+    budget: &Budget,
+) -> Result<usize> {
     let reader: Box<dyn Read + '_> = if media_type.ends_with("gzip") {
         Box::new(flate2::read::GzDecoder::new(layer))
     } else if media_type.ends_with("zstd") {
@@ -201,67 +227,30 @@ pub fn apply_layer<R: Read>(root: &Path, media_type: &str, layer: R) -> Result<u
     } else {
         Box::new(layer)
     };
-    extract(root, reader)
+    extract_within(root, reader, budget)
 }
 
 /// Writes a tar stream under `root`. Returns the number of entries written.
-pub fn extract<R: Read>(root: &Path, r: R) -> Result<usize> {
+fn extract_within<R: Read>(root: &Path, r: R, budget: &Budget) -> Result<usize> {
     let root = Root::open(root)?;
-    let mut archive = tar::Archive::new(r);
+    let mut archive = tar::Archive::new(Metered { inner: r, budget });
     let mut n = 0;
     // Hard links are made after every other entry, so their target exists; each is
     // resolved then, since a later entry may have replaced a directory of its path.
     let mut hardlinks: Vec<(String, String)> = Vec::new();
-    for entry in archive.entries()? {
+    let mut entries = archive.entries()?;
+    loop {
+        budget.reading_headers(true);
+        let entry = entries.next();
+        budget.reading_headers(false);
+        let Some(entry) = entry else { break };
         let mut entry = entry?;
-        let name = entry.path()?.to_string_lossy().into_owned();
-        let clean = name.trim_start_matches('/').trim_end_matches('/');
-        if clean.is_empty() || clean == "." {
-            continue;
-        }
-        let base = clean.rsplit('/').next().unwrap_or(clean);
-        if base == ".wh..wh..opq" {
-            let dir = clean.trim_end_matches(".wh..wh..opq");
-            if let Ok(d) = root.resolve(dir, OFlags::RDONLY | OFlags::DIRECTORY) {
-                let _ = clear(&d);
-            }
-            continue;
-        }
-        if let Some(victim) = base.strip_prefix(".wh.") {
-            let path = format!("{}{victim}", &clean[..clean.len() - base.len()]);
-            if let (dir, Some(name)) = split(&path) {
-                if let Ok(d) = root.dir(&dir) {
-                    let _ = remove(d.as_fd(), name.as_ref());
-                }
-            }
-            continue;
-        }
-        // The entry's own link name reads GNU long links and PAX `linkpath`; the header's
-        // stops at 100 bytes.
-        let link = entry
-            .link_name()?
-            .map(|p| p.into_owned())
-            .unwrap_or_default();
-        match entry.header().entry_type() {
-            tar::EntryType::Link => {
-                let target = link.to_string_lossy();
-                hardlinks.push((
-                    clean.to_string(),
-                    target.trim_start_matches('/').to_string(),
-                ));
-                continue;
-            }
-            tar::EntryType::Directory
-            | tar::EntryType::Regular
-            | tar::EntryType::Continuous
-            | tar::EntryType::Symlink => {}
-            _ => continue,
-        }
-        if write_entry(&root, clean, &link, &mut entry)
-            .with_context(|| format!("extract {clean}"))?
-        {
+        if apply_entry(&root, &mut entry, &mut hardlinks)? {
             n += 1;
         }
+        // What the entry did not use, so the next look reads headers alone.
+        std::io::copy(&mut entry, &mut std::io::sink())?;
+        budget.charge((1 + root.1.take()) * ENTRY_BYTES)?;
     }
     for (path, target) in hardlinks {
         let (dir, Some(name)) = root.parent(&path)? else {
@@ -280,6 +269,58 @@ pub fn extract<R: Read>(root: &Path, r: R) -> Result<usize> {
         }
     }
     Ok(n)
+}
+
+/// One entry of a layer; a hard link is kept for later. Whether something was written.
+fn apply_entry<R: Read>(
+    root: &Root,
+    entry: &mut tar::Entry<R>,
+    hardlinks: &mut Vec<(String, String)>,
+) -> Result<bool> {
+    let name = entry.path()?.to_string_lossy().into_owned();
+    let clean = name.trim_start_matches('/').trim_end_matches('/');
+    if clean.is_empty() || clean == "." {
+        return Ok(false);
+    }
+    let base = clean.rsplit('/').next().unwrap_or(clean);
+    if base == ".wh..wh..opq" {
+        let dir = clean.trim_end_matches(".wh..wh..opq");
+        if let Ok(d) = root.resolve(dir, OFlags::RDONLY | OFlags::DIRECTORY) {
+            let _ = clear(&d);
+        }
+        return Ok(false);
+    }
+    if let Some(victim) = base.strip_prefix(".wh.") {
+        let path = format!("{}{victim}", &clean[..clean.len() - base.len()]);
+        if let (dir, Some(name)) = split(&path) {
+            if let Ok(d) = root.dir(&dir) {
+                let _ = remove(d.as_fd(), name.as_ref());
+            }
+        }
+        return Ok(false);
+    }
+    // The entry's own link name reads GNU long links and PAX `linkpath`; the header's
+    // stops at 100 bytes.
+    let link = entry
+        .link_name()?
+        .map(|p| p.into_owned())
+        .unwrap_or_default();
+    match entry.header().entry_type() {
+        tar::EntryType::Link => {
+            let target = link.to_string_lossy();
+            hardlinks.push((
+                clean.to_string(),
+                target.trim_start_matches('/').to_string(),
+            ));
+            return Ok(false);
+        }
+        tar::EntryType::Directory
+        | tar::EntryType::Regular
+        | tar::EntryType::Continuous
+        | tar::EntryType::Symlink => {}
+        _ => return Ok(false),
+    }
+    write_entry(root, clean, &link, entry).with_context(|| format!("extract {clean}"))
 }
 
 /// Writes a directory, a regular file or a symlink at `clean`. `false`: nothing to write, a
