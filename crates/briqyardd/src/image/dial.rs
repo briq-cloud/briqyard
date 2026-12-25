@@ -9,8 +9,9 @@ use http::Method;
 use http_auth::ChallengeParser;
 use http_body_util::{BodyExt, Collected, LengthLimitError, Limited};
 use oci_client::errors::{OciDistributionError, OciErrorCode};
+use oci_client::secrets::RegistryAuth;
 use oci_client::transport::{Body, BoxError, EffectiveUrl, NoRedirect, Request, Response};
-use oci_client::Client;
+use oci_client::{Client, Reference};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -45,17 +46,29 @@ pub(super) struct Dialer {
 /// The login service a registry last named.
 type Named = Arc<Mutex<Option<Url>>>;
 
-/// The client of one source's requests in one pull. A registry may have its login on another
-/// origin (`gitlab.com` for `registry.gitlab.com`), where the client library sends none unless
-/// told: the one the registry's challenge names is kept, and `retrust` tells it.
+/// One source's requests in one pull. A registry may have its login on another origin
+/// (`gitlab.com` for `registry.gitlab.com`), where the client library sends none unless told: the
+/// one the registry's challenge names is kept, and `retrust` tells it.
 pub(super) struct Session {
-    pub client: Client,
+    /// For what the client library holds whole: every answer is bounded.
+    pub manifests: Client,
+    /// For blobs, which are streamed to a writer with its own bound.
+    blobs: Client,
     dialer: Dialer,
     named: Named,
     retrusted: bool,
 }
 
 impl Session {
+    /// The client that pulls a blob of `image`. It asks for no manifest, so it is told the
+    /// login here.
+    pub async fn blobs(&self, image: &Reference, auth: &RegistryAuth) -> &Client {
+        self.blobs
+            .store_auth_if_needed(image.resolve_registry(), auth)
+            .await;
+        &self.blobs
+    }
+
     /// Whether what `err` refused is worth asking again: the client now sends the login to the
     /// service the registry named. Once.
     pub fn retrust(&mut self, err: &OciDistributionError) -> bool {
@@ -66,11 +79,15 @@ impl Session {
         let Some(realm) = named.filter(|_| !self.retrusted) else {
             return false;
         };
-        let mut config = client_config(self.dialer.plain.to_vec());
-        config
-            .trusted_token_origins
-            .insert(registry.clone(), vec![realm]);
-        self.client = self.dialer.client(config, self.named.clone());
+        let config = || {
+            let mut config = client_config(self.dialer.plain.to_vec());
+            config
+                .trusted_token_origins
+                .insert(registry.clone(), vec![realm.clone()]);
+            config
+        };
+        self.manifests = self.dialer.client(config(), self.named.clone(), false);
+        self.blobs = self.dialer.client(config(), self.named.clone(), true);
         self.retrusted = true;
         true
     }
@@ -107,20 +124,28 @@ impl Dialer {
 
     pub fn session(&self) -> Session {
         let named = Named::default();
+        let config = || client_config(self.plain.to_vec());
         Session {
-            client: self.client(client_config(self.plain.to_vec()), named.clone()),
+            manifests: self.client(config(), named.clone(), false),
+            blobs: self.client(config(), named.clone(), true),
             dialer: self.clone(),
             named,
             retrusted: false,
         }
     }
 
-    /// A registry client whose every request is made here.
-    fn client(&self, config: oci_client::client::ClientConfig, named: Named) -> Client {
+    /// A registry client whose every request is made here; `streams` when what it asks for is
+    /// streamed.
+    fn client(
+        &self,
+        config: oci_client::client::ClientConfig,
+        named: Named,
+        streams: bool,
+    ) -> Client {
         let dialer = self.clone();
         let transport = tower::service_fn(move |request| {
             let (dialer, named) = (dialer.clone(), named.clone());
-            async move { dialer.send(request, &named).await }
+            async move { dialer.send(request, &named, streams).await }
         });
         Client::new_with_transport(config, transport)
     }
@@ -146,17 +171,23 @@ impl Dialer {
     }
 
     /// One request of a pull. Redirects are followed here, so that each is checked.
-    async fn send(&self, request: Request, named: &Named) -> Result<Response, BoxError> {
+    async fn send(
+        &self,
+        request: Request,
+        named: &Named,
+        streams: bool,
+    ) -> Result<Response, BoxError> {
         let follows = request.extensions().get::<NoRedirect>().is_none();
-        // A login and a manifest are held whole by the client library; a blob is streamed.
-        let held = !follows || request.uri().path().contains("/manifests/");
+        // A login is held whole, whatever asked for it.
+        let held = !streams || !follows;
         let method = request.method().clone();
         if method != Method::GET && method != Method::HEAD {
             return Err("a pull only reads".into());
         }
         let mut headers = request.headers().clone();
         let mut url = Url::parse(&request.uri().to_string())?;
-        for hop in 0..=MAX_REDIRECTS {
+        let asked = url.origin();
+        for _ in 0..=MAX_REDIRECTS {
             let response = self
                 .client_for(&url)?
                 .request(method.clone(), url.clone())
@@ -178,7 +209,8 @@ impl Dialer {
                     continue;
                 }
             }
-            if hop == 0 && status == 401 {
+            // The library answers a challenge of the origin it asked, redirected or not.
+            if status == 401 && url.origin() == asked {
                 if let Some(realm) = realm(response.headers()) {
                     *named.lock().unwrap() = Some(realm);
                 }
@@ -402,7 +434,14 @@ mod tests {
     }
 
     async fn send(dialer: &Dialer, url: &str) -> Result<Response, BoxError> {
-        dialer.send(get(url), &Named::default()).await
+        dialer.send(get(url), &Named::default(), false).await
+    }
+
+    async fn stream(dialer: &Dialer, url: &str) -> Response {
+        dialer
+            .send(get(url), &Named::default(), true)
+            .await
+            .unwrap()
     }
 
     /// What the client library holds whole is bounded; a blob is not held.
@@ -418,14 +457,10 @@ mod tests {
             .unwrap();
         let err = response.into_body().collect().await.unwrap_err();
         assert_eq!(failed(err.as_ref()), "it sent more than it may");
-        let response = send(&dialer, &format!("http://{ok}/v2/a/blobs/b"))
-            .await
-            .unwrap();
+        let response = stream(&dialer, &format!("http://{ok}/v2/a/blobs/b")).await;
         let blob = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(blob.len(), long.len());
-        let response = send(&dialer, &format!("http://{failing}/v2/a/blobs/b"))
-            .await
-            .unwrap();
+        let response = stream(&dialer, &format!("http://{failing}/v2/a/blobs/b")).await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let held = response.into_body().collect().await.unwrap().to_bytes();
         assert!(held.is_empty());

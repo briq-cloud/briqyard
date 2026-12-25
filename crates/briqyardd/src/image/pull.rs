@@ -209,9 +209,9 @@ impl Builder {
         auth: &RegistryAuth,
     ) -> Result<String, OciDistributionError> {
         let mut session = self.dialer.session();
-        match session.client.fetch_manifest_digest(r, auth).await {
+        match session.manifests.fetch_manifest_digest(r, auth).await {
             Err(err) if session.retrust(&err) => {
-                session.client.fetch_manifest_digest(r, auth).await
+                session.manifests.fetch_manifest_digest(r, auth).await
             }
             answer => answer,
         }
@@ -336,11 +336,12 @@ impl Builder {
     ) -> Result<(OciImageManifest, String)> {
         loop {
             let s = &sources[0];
-            let client = &s.session.client;
-            let (what, err) = match client.pull_image_manifest(&s.reference, &s.auth).await {
+            let manifests = &s.session.manifests;
+            let (what, err) = match manifests.pull_image_manifest(&s.reference, &s.auth).await {
                 Ok((manifest, _)) => {
                     let mut config = Capped::new(Vec::new(), MAX_CONFIG_BYTES);
-                    let got = client
+                    let blobs = s.session.blobs(&s.reference, &s.auth).await;
+                    let got = blobs
                         .pull_blob(&s.reference, &manifest.config, &mut config)
                         .await;
                     if config.over {
@@ -383,29 +384,21 @@ impl Builder {
             let _ = std::fs::remove_file(path);
             let file = tokio::fs::File::from_std(std::fs::File::create_new(path)?);
             let mut out = Capped::new(file, max);
-            let got = s
-                .session
-                .client
-                .pull_blob(&s.reference, layer, &mut out)
-                .await;
+            let blobs = s.session.blobs(&s.reference, &s.auth).await;
+            let got = blobs.pull_blob(&s.reference, layer, &mut out).await;
             if out.over {
-                let why = format!(
-                    "layer {} is larger than the {max} bytes its manifest declares",
-                    named(&layer.digest)
-                );
+                let why = format!("the layer is larger than the {max} bytes its manifest declares");
                 fall_back(sources, reference, &layer.digest, why)?;
                 continue;
             }
             match got {
                 Ok(()) => return Ok(out.inner.flush().await?),
                 Err(OciDistributionError::IoError(err)) => {
-                    return Err(err)
-                        .with_context(|| format!("write layer {}", named(&layer.digest)));
+                    return Err(err).context("write the layer");
                 }
                 Err(err) => {
                     if !sources[0].session.retrust(&err) {
-                        fall_back(sources, reference, &layer.digest, said(&err))
-                            .with_context(|| format!("pull layer {}", named(&layer.digest)))?;
+                        fall_back(sources, reference, &layer.digest, said(&err))?;
                     }
                 }
             }
@@ -417,12 +410,12 @@ impl Builder {
     fn check_declared_sizes(&self, manifest: &OciImageManifest) -> Result<()> {
         let (layer_max, total_max) = (self.limits.layer_bytes, self.limits.total_bytes);
         let mut total = 0u64;
-        for layer in &manifest.layers {
+        for (n, layer) in manifest.layers.iter().enumerate() {
             let size = u64::try_from(layer.size).unwrap_or(0);
             if size > layer_max {
                 return Err(anyhow!(
                     "layer {} is larger than {layer_max} bytes, the root disk's size",
-                    named(&layer.digest)
+                    n + 1
                 ));
             }
             total = total.saturating_add(size);
@@ -451,10 +444,11 @@ impl Builder {
         let layer_file = scratch.join("layer");
         let mut files = 0;
         let budget = std::sync::Arc::new(Budget::new(self.limits.total_bytes, stop.clone()));
-        for layer in &manifest.layers {
+        for (n, layer) in manifest.layers.iter().enumerate() {
             stop.run_until_cancelled(self.pull_layer(sources, &image.r#ref, layer, &layer_file))
                 .await
-                .context("the pull was stopped")??;
+                .context("the pull was stopped")?
+                .with_context(|| format!("layer {}", n + 1))?;
             let (root, path, media_type) =
                 (root.clone(), layer_file.clone(), layer.media_type.clone());
             let shared = budget.clone();
@@ -547,18 +541,6 @@ pub(super) fn pulled(
     .data(serde_json::json!({"image": reference, "digest": digest, "from": from, "seconds": secs}))
 }
 
-/// A digest or a media type out of a manifest, for an error: shown only if it can be nothing
-/// but a name.
-fn named(s: &str) -> &str {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "+-./:_".contains(c);
-    // The longest digest: `sha512:` and 128 digits.
-    if s.len() <= 135 && s.chars().all(plain) {
-        s
-    } else {
-        "(unreadable)"
-    }
-}
-
 /// Refuses an image with no layers or a layer kind the extractor cannot read, before any
 /// layer is pulled.
 pub(super) fn check_layers(manifest: &OciImageManifest) -> Result<()> {
@@ -571,13 +553,10 @@ pub(super) fn check_layers(manifest: &OciImageManifest) -> Result<()> {
             manifest.layers.len()
         ));
     }
-    for layer in &manifest.layers {
+    // By its number: nothing a manifest says is repeated.
+    for (n, layer) in manifest.layers.iter().enumerate() {
         if !LAYER_MEDIA_TYPES.contains(&layer.media_type.as_str()) {
-            return Err(anyhow!(
-                "layer {}: media type {:?} is not supported",
-                named(&layer.digest),
-                named(&layer.media_type)
-            ));
+            return Err(anyhow!("layer {}: its media type is not supported", n + 1));
         }
     }
     Ok(())

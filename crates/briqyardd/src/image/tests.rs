@@ -124,10 +124,7 @@ fn layers_are_checked_before_any_pull() {
     check_layers(&manifest(serde_json::json!([ok]))).unwrap();
     let odd = serde_json::json!({"mediaType": "application/vnd.oci.image.layer.v1.tar+xz", "digest": "sha256:b2", "size": 1});
     let err = check_layers(&manifest(serde_json::json!([ok, odd]))).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "layer sha256:b2: media type \"application/vnd.oci.image.layer.v1.tar+xz\" is not supported"
-    );
+    assert_eq!(err.to_string(), "layer 2: its media type is not supported");
 }
 
 /// A build whose future is dropped half way frees its key: a waiter wakes and the next
@@ -166,6 +163,8 @@ struct FakeRegistry {
     blobs: HashMap<String, Vec<u8>>,
     /// Blobs whose answer begins and never ends.
     stalled: Vec<String>,
+    /// Asks every request for a Basic login, any one.
+    login: bool,
     log: Mutex<Vec<String>>,
 }
 
@@ -206,56 +205,62 @@ impl FakeRegistry {
         use axum::response::IntoResponse;
         let me = std::sync::Arc::new(self);
         let state = me.clone();
-        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
-            let f = state.clone();
-            async move {
-                let path = uri.path().to_string();
-                if path == "/v2/" {
-                    return StatusCode::OK.into_response();
-                }
-                let (kind, name) =
-                    match (path.rsplit_once("/manifests/"), path.rsplit_once("/blobs/")) {
-                        (Some((_, r)), _) => ("manifests", r.to_string()),
-                        (_, Some((_, d))) => ("blobs", d.to_string()),
-                        _ => return StatusCode::NOT_FOUND.into_response(),
-                    };
-                f.log
-                    .lock()
-                    .unwrap()
-                    .push(format!("{method} {kind}/{name}"));
-                if kind == "blobs" && f.stalled.contains(&name) {
-                    let never = futures::stream::pending::<std::io::Result<Vec<u8>>>();
-                    return axum::body::Body::from_stream(never).into_response();
-                }
-                let found = match kind {
-                    "manifests" => f.manifests.get(&name).map(|(b, d)| {
-                        (
-                            oci_client::manifest::OCI_IMAGE_MEDIA_TYPE,
-                            b.clone(),
-                            d.clone(),
-                        )
-                    }),
-                    _ => f
-                        .blobs
-                        .get(&name)
-                        .map(|b| ("application/octet-stream", b.clone(), name.clone())),
-                };
-                match found {
-                    Some((media_type, body, digest)) => (
-                        [
-                            (header::CONTENT_TYPE, media_type.to_string()),
+        let app = axum::Router::new().fallback(
+            move |method: Method, uri: Uri, headers: axum::http::HeaderMap| {
+                let f = state.clone();
+                async move {
+                    if f.login && !headers.contains_key(header::AUTHORIZATION) {
+                        let ask = [(header::WWW_AUTHENTICATE, "Basic realm=\"r\"")];
+                        return (StatusCode::UNAUTHORIZED, ask).into_response();
+                    }
+                    let path = uri.path().to_string();
+                    if path == "/v2/" {
+                        return StatusCode::OK.into_response();
+                    }
+                    let (kind, name) =
+                        match (path.rsplit_once("/manifests/"), path.rsplit_once("/blobs/")) {
+                            (Some((_, r)), _) => ("manifests", r.to_string()),
+                            (_, Some((_, d))) => ("blobs", d.to_string()),
+                            _ => return StatusCode::NOT_FOUND.into_response(),
+                        };
+                    f.log
+                        .lock()
+                        .unwrap()
+                        .push(format!("{method} {kind}/{name}"));
+                    if kind == "blobs" && f.stalled.contains(&name) {
+                        let never = futures::stream::pending::<std::io::Result<Vec<u8>>>();
+                        return axum::body::Body::from_stream(never).into_response();
+                    }
+                    let found = match kind {
+                        "manifests" => f.manifests.get(&name).map(|(b, d)| {
                             (
-                                header::HeaderName::from_static("docker-content-digest"),
-                                digest,
-                            ),
-                        ],
-                        body,
-                    )
-                        .into_response(),
-                    None => StatusCode::NOT_FOUND.into_response(),
+                                oci_client::manifest::OCI_IMAGE_MEDIA_TYPE,
+                                b.clone(),
+                                d.clone(),
+                            )
+                        }),
+                        _ => f
+                            .blobs
+                            .get(&name)
+                            .map(|b| ("application/octet-stream", b.clone(), name.clone())),
+                    };
+                    match found {
+                        Some((media_type, body, digest)) => (
+                            [
+                                (header::CONTENT_TYPE, media_type.to_string()),
+                                (
+                                    header::HeaderName::from_static("docker-content-digest"),
+                                    digest,
+                                ),
+                            ],
+                            body,
+                        )
+                            .into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
                 }
-            }
-        });
+            },
+        );
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = l.local_addr().unwrap().to_string();
         tokio::spawn(async move { axum::serve(l, app).await });
@@ -502,6 +507,35 @@ async fn nothing_a_registry_sends_is_in_the_error() {
         assert!(err.contains("answered 500"), "{err}");
         assert!(!err.contains("inner"), "{err}");
     }
+}
+
+/// A layer the mirror does not have is asked of the registry with its login, though the
+/// registry was never asked for the manifest.
+#[tokio::test]
+async fn a_registry_is_logged_in_to_for_the_layer_a_mirror_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut origin = FakeRegistry {
+        login: true,
+        ..Default::default()
+    };
+    let want = origin.add("1", b"the layer");
+    let mut mirror = FakeRegistry::default();
+    mirror.add("1", b"the layer");
+    mirror.blobs.remove(&sha(b"the layer"));
+    let (origin_host, _origin) = origin.serve().await;
+    let (mirror_host, _mirror) = mirror.serve().await;
+    let mut b = builder(dir.path(), &origin_host, &mirror_host).await;
+    b.registries = vec![(origin_host.clone(), "u".into(), "p".into())];
+    let reference = format!("{origin_host}/app@{want}");
+    let r: Reference = reference.parse().unwrap();
+    let mut sources = b.sources(&r, &want);
+    let (manifest, _) = b.pull_manifest(&mut sources, &reference).await.unwrap();
+    let file = dir.path().join("layer");
+    b.pull_layer(&mut sources, &reference, &manifest.layers[0], &file)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"the layer");
+    assert_eq!(sources[0].mirror, None);
 }
 
 /// An image of these layers, each with the size its manifest declares. Its digest.
