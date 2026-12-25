@@ -22,6 +22,7 @@ import copy
 import json
 import os
 import re
+import select
 import string
 import subprocess
 import sys
@@ -57,6 +58,7 @@ FOR_OVERRIDES = {"briqyard-slots-small": "1m",  # 10m
 # Under 8 GiB available would mean filling the runner to the brim: the job's threshold is this far
 # under what the runner has available at setup, and a process then takes the memory down past it.
 HOST_MEMORY_MARGIN = 4 << 30
+MEMORY_FLOOR = 2 << 30  # what that process leaves the runner, whatever the readings say
 THRESHOLDS = {}  # uid -> the job's threshold, read from the host at setup
 
 # The CLI asks the fleet, not the daemon: placement and its refusals are the fleet's.
@@ -525,19 +527,27 @@ def mem_available():
 
 def take_memory(size):
     """A process holding `size` bytes of written memory until its stdin closes, so never past this one."""
+    available = mem_available()
+    if not 0 < size <= available - MEMORY_FLOOR:
+        raise RuntimeError(f"will not take {size} bytes of {available} available")
     p = subprocess.Popen([sys.executable, "-c",
                           "import sys; b = bytearray(b'x') * int(sys.argv[1]); print('held', flush=True); sys.stdin.read()",
                           str(size)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     ballast.append(p)
-    if p.stdout.readline().strip() != "held":
+    if not select.select([p.stdout], [], [], 60)[0] or p.stdout.readline().strip() != "held":
         raise RuntimeError(f"the memory holder of {size} bytes did not start")
 
 
 def give_memory_back():
     while ballast:
-        p = ballast.pop()
+        p = ballast[-1]
         p.stdin.close()
-        p.wait(timeout=60)
+        try:
+            p.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=60)
+        ballast.pop()
 
 
 def machine(ns, name, memory, *extra, cmd=("sleep", "3600"), detach=False):
@@ -668,13 +678,25 @@ def rules_set():
 def host_memory():
     """Last, alone: the memory it takes is real, and the other causes run without it."""
     case = Case("Host memory low", "briqyard-host-memory", "Host memory low", {"host": "local"}, 240, 240)
-    (ok if not case.seen("firing", 0) else bad)("no Host memory low before the memory is taken")
-    size = mem_available() - THRESHOLDS[case.uid] + (1 << 30)  # 1 GiB under the threshold
+    threshold = THRESHOLDS[case.uid]
+
+    def reads(side):
+        """The rule's own query answers (its sample is fresh) and is on that side of the threshold:
+        a lost series would resolve the alert too."""
+        values = [float(r["value"][1]) for r in prom(EXPR[case.uid])]
+        return bool(values) and all(side(v) for v in values)
+
+    above, below = lambda v: v > threshold, lambda v: v < threshold
+    (ok if reads(above) and not case.seen("firing", 0) else bad)("available memory reads above the threshold, and nothing has fired")
+    size = mem_available() - threshold + (1 << 30)  # 1 GiB under the threshold
     case.caused = time.time()
     take_memory(size)
     say(f"{size} bytes of the host's memory taken, {mem_available()} available")
+    (ok if wait_for("low memory", lambda: reads(below), 90, 2) else bad)("available memory reads below the threshold")
     case.action = Action("give the memory back", [case], give_memory_back)
     drive([case], [case.action], 600)
+    (ok if case.resolved and case.resolved >= case.action.at else bad)("Host memory low resolved after the memory was given back")
+    (ok if wait_for("memory back", lambda: reads(above), 90, 2) else bad)("available memory reads above the threshold again")
 
 
 def host_down_set():
