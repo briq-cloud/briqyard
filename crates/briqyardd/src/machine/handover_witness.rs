@@ -15,9 +15,25 @@ const FILE: &str = "handed-over-fence";
 /// A witness older than this was not written by the daemon that just handed over.
 const MAX_AGE: Duration = Duration::from_secs(300);
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WitnessVersion {
+    #[default]
+    Legacy,
+    InheritedPending,
+}
+
+impl WitnessVersion {
+    fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Witness {
+    #[serde(default, skip_serializing_if = "WitnessVersion::is_legacy")]
+    version: WitnessVersion,
     boot_id: String,
     /// SHA-256 of the fence's state.json, and of the idle receipts' files.
     fence_sha256: String,
@@ -98,7 +114,14 @@ fn write(
     if !qualified {
         return Err("the execution clock is not qualified".into());
     }
-    if !fence.handover_ready() || !idle.handover_ready() {
+    let version = if fence.handover_ready() {
+        WitnessVersion::Legacy
+    } else if fence.can_attest_inherited_pending() {
+        WitnessVersion::InheritedPending
+    } else {
+        return Err("the fence is poisoned or has a new pending ticket".into());
+    };
+    if !idle.handover_ready() {
         return Err("the fence is poisoned or has a pending ticket".into());
     }
     let (Some(protections), Some(receipts)) = (fence.monotonic_ends(), idle.monotonic_ends())
@@ -115,6 +138,7 @@ fn write(
             .collect()
     };
     let witness = Witness {
+        version,
         boot_id: env.boot_id.clone(),
         fence_sha256,
         receipts_sha256,
@@ -174,11 +198,19 @@ pub(super) async fn drain_at_start(
     store: &Store,
     fence: &mut ExecutionFence,
     idle: &mut Protection,
+    ownership_settled: bool,
 ) -> Result<()> {
-    consume(Env::read(), run_dir, store, fence, idle);
+    let env = if ownership_settled {
+        Env::read()
+    } else {
+        Err(anyhow!("startup ownership is unresolved"))
+    };
+    consume(env, run_dir, store, fence, idle);
     fence.drain_at_start(idle.recovery_millis()).await?;
-    fence.settle_drained();
-    idle.settle_drained();
+    if ownership_settled {
+        fence.settle_drained();
+        idle.settle_drained();
+    }
     Ok(())
 }
 
@@ -210,8 +242,8 @@ fn decide(
     if witness.receipts_sha256 != receipts_sha256 {
         return Err("the idle receipts changed since the witness".into());
     }
-    if !fence.handover_ready() {
-        return Err("the fence has a pending ticket".into());
+    if !fence.matches_handover_pending(!witness.version.is_legacy()) {
+        return Err("the fence pending tickets do not match the witness".into());
     }
     match env.now_ns.checked_sub(witness.written_at_ns) {
         Some(age) if Duration::from_nanos(age) <= MAX_AGE => {}
@@ -265,6 +297,9 @@ impl Manager {
         let qualified = api::execution::clock::ClockSample::read().is_some()
             && !api::execution::clock::ClockSample::refused_a_sample();
         let written = Env::read().map_err(|e| format!("{e:#}")).and_then(|env| {
+            if self.recovery_fault().is_some() {
+                return Err("startup recovery is unresolved".into());
+            }
             write(
                 &env,
                 qualified,
@@ -399,6 +434,7 @@ mod tests {
         fn witness_of_now(&self, after: Duration) -> Witness {
             let env = self.env(after);
             Witness {
+                version: WitnessVersion::Legacy,
                 boot_id: env.boot_id.clone(),
                 fence_sha256: ExecutionFence::state_sha256(&self.store).unwrap(),
                 receipts_sha256: self.idle.state_sha256(&self.store).unwrap(),
@@ -520,7 +556,108 @@ mod tests {
         persist(&f.run_dir, &witness).unwrap();
         f.reload();
         let env = f.env(secs(1));
-        assert_dropped(&mut f, &env, "pending ticket");
+        assert_dropped(&mut f, &env, "pending tickets");
+    }
+
+    #[test]
+    fn an_inherited_ticket_carries_only_time_on_each_successive_handover() {
+        let mut f = fixture();
+        f.fence
+            .begin_mutation(
+                &f.store,
+                &names(&["legacy"]),
+                execution_fence::MutationMode::Broaden,
+                11_000,
+            )
+            .unwrap();
+        assert!(f.write(Duration::ZERO).is_err());
+        f.reload();
+        let digest = ExecutionFence::state_sha256(&f.store).unwrap();
+        for hop in 1..=2 {
+            f.fence.settle_drained();
+            f.idle.settle_drained();
+            f.write(secs(100 * hop)).unwrap();
+            f.reload();
+            assert_eq!(
+                f.decide(&f.env(secs(100 * hop + 1))).unwrap(),
+                Duration::ZERO
+            );
+            assert_eq!(ExecutionFence::state_sha256(&f.store).unwrap(), digest);
+        }
+        assert!(f
+            .fence
+            .snapshot(&f.store, &names(&["legacy"]), 70_000)
+            .is_err());
+    }
+
+    #[test]
+    fn a_new_ticket_prevents_writing_until_it_finishes() {
+        let mut f = fixture();
+        let add = |f: &mut Fixture| {
+            f.fence
+                .begin_mutation(
+                    &f.store,
+                    &names(&["legacy"]),
+                    execution_fence::MutationMode::Broaden,
+                    11_000,
+                )
+                .unwrap()
+        };
+        add(&mut f);
+        f.reload();
+        f.fence.settle_drained();
+        f.idle.settle_drained();
+        let new = add(&mut f);
+        assert!(f.write(secs(100)).unwrap_err().contains("new pending"));
+        f.fence.finish_mutation(&f.store, &new).unwrap();
+        f.write(secs(100)).unwrap();
+        f.fence.poison();
+        assert!(f.write(secs(101)).unwrap_err().contains("poisoned"));
+    }
+
+    #[test]
+    fn the_old_witness_reader_refuses_an_inherited_pending_attestation() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LegacyWitness {
+            boot_id: String,
+            fence_sha256: String,
+            receipts_sha256: String,
+            written_at_ns: u64,
+            protections_end_ns: BTreeMap<String, u64>,
+            receipts_end_ns: BTreeMap<String, u64>,
+        }
+
+        let mut f = fixture();
+        f.write(Duration::ZERO).unwrap();
+        let original = std::fs::read(f.witness_path()).unwrap();
+        assert!(serde_json::from_slice::<LegacyWitness>(&original).is_ok());
+        f.fence
+            .begin_mutation(
+                &f.store,
+                &names(&["legacy"]),
+                execution_fence::MutationMode::Broaden,
+                11_000,
+            )
+            .unwrap();
+        f.reload();
+        f.fence.settle_drained();
+        f.idle.settle_drained();
+        f.write(secs(100)).unwrap();
+        let attested = std::fs::read(f.witness_path()).unwrap();
+        assert!(serde_json::from_slice::<LegacyWitness>(&attested).is_err());
+        f.fence
+            .begin_mutation(
+                &f.store,
+                &names(&["added"]),
+                execution_fence::MutationMode::Broaden,
+                11_000,
+            )
+            .unwrap();
+        f.reload();
+        let env = f.env(secs(101));
+        assert_dropped(&mut f, &env, "fence changed");
     }
 
     #[test]
@@ -646,7 +783,7 @@ mod tests {
         write(&env, true, &f.run_dir, &f.store, &f.fence, &f.idle).unwrap();
         f.reload();
         let start = tokio::time::Instant::now();
-        let drained = drain_at_start(&f.run_dir, &f.store, &mut f.fence, &mut f.idle).await;
+        let drained = drain_at_start(&f.run_dir, &f.store, &mut f.fence, &mut f.idle, true).await;
         let waited = tokio::time::Instant::now() - start;
         // The fixture's grant ended 30 s after it was made, and 5 s of margin follow.
         assert!(waited >= Duration::from_secs(29), "{waited:?}");
@@ -657,7 +794,7 @@ mod tests {
 
         f.reload();
         let start = tokio::time::Instant::now();
-        let drained = drain_at_start(&f.run_dir, &f.store, &mut f.fence, &mut f.idle).await;
+        let drained = drain_at_start(&f.run_dir, &f.store, &mut f.fence, &mut f.idle, true).await;
         let waited = tokio::time::Instant::now() - start;
         assert!(waited >= Duration::from_secs(60), "{waited:?}");
         assert_eq!(drained.is_ok(), f.carried());

@@ -729,6 +729,7 @@ async fn pending_cpu_size_is_admitted_at_start_without_losing_it_on_refusal() {
     ));
     assert_eq!(h.m.get(&a.id).unwrap().size.cpu_millis(), 250);
     assert!(h.m.get(&a.id).unwrap().pending.is_some());
+    assert!(h.m.inner.execution_fence.lock().unwrap().handover_ready());
     h.m.stop(&b.id, Duration::from_secs(1), false, None)
         .await
         .unwrap();

@@ -135,6 +135,7 @@ async fn quotas_hold_a_namespace_at_create_fork_and_start() {
         "namespace t1's quota: memory_mb 256 of 384 used, 256 more asked"
     );
     assert_eq!(h.m.get(&b.id).unwrap().state, state::CREATED);
+    assert!(h.m.inner.execution_fence.lock().unwrap().handover_ready());
     let ev = h.events_of(&b.id).pop().unwrap();
     assert_eq!(
         (ev.reason.as_str(), ev.kind.as_str()),

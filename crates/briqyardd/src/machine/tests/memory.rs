@@ -14,6 +14,13 @@ async fn stopped_start_and_disk_fork_refuse_before_reserving_a_run() {
     };
     refused(h.m.start(&stopped.id, None).await.unwrap_err());
     assert_eq!(h.m.get(&stopped.id).unwrap().state, state::CREATED);
+    assert!(h.m.inner.execution_fence.lock().unwrap().handover_ready());
+    assert!(matches!(
+        h.m.wake(&stopped.id, None).await,
+        Err(MError::Capacity(_))
+    ));
+    assert_eq!(h.m.get(&stopped.id).unwrap().state, state::CREATED);
+    assert!(h.m.inner.execution_fence.lock().unwrap().handover_ready());
     let mut fork = h.request("fork");
     fork.fork = Some(api::ForkSpec {
         machine_id: source.id.clone(),
