@@ -12,17 +12,18 @@ impl Manager {
         self.ordinary_operation(&e.snapshot())?;
         let _turns = e.lock_once_stopped(false).await;
         self.check_version(&e, at)?;
-        match e.snapshot() {
-            r if r.state == state::CREATING => return self.creating(&e),
-            r if r.state != state::RUNNING => {
+        let current = e.snapshot().state;
+        match current.as_str() {
+            state::CREATING => return self.creating(&e),
+            state::RUNNING => {}
+            other => {
                 self.start_entry_with_refusal(
                     &e,
                     true,
-                    matches!(r.state.as_str(), state::CREATED | state::STOPPED),
+                    matches!(other, state::CREATED | state::STOPPED),
                 )
                 .await?
             }
-            _ => {}
         }
         Ok(self.view(&e))
     }
@@ -106,8 +107,12 @@ impl Manager {
     /// one being destroyed is refused here, whoever asks (a start, a wake, a restart).
     /// `asked`: a caller asked for this run (a create, a start, a wake), not the restart
     /// policy; its startup probe failing is a failed boot (ADR 0022).
-    pub(super) async fn start_entry(&self, e: &Arc<Entry>, asked: bool) -> Result<(), MError> {
-        self.start_entry_with_refusal(e, asked, false).await
+    pub(super) fn start_entry<'a>(
+        &'a self,
+        e: &'a Arc<Entry>,
+        asked: bool,
+    ) -> impl std::future::Future<Output = Result<(), MError>> + Send + 'a {
+        self.start_entry_with_refusal(e, asked, false)
     }
 
     async fn start_entry_with_refusal(
