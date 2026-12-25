@@ -293,7 +293,8 @@ impl Client {
     }
 
     pub async fn wait_api(&self, timeout: Duration, machine: &str) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let started = tokio::time::Instant::now();
+        let deadline = started + timeout;
         loop {
             let probe = crate::profile::span("vmm_api_probe", machine);
             let reply = tokio::time::timeout(Duration::from_secs(1), self.info()).await;
@@ -303,13 +304,19 @@ impl Client {
                 Ok(Err(e)) => e.to_string(),
                 Err(_) => "timeout".to_string(),
             };
-            if tokio::time::Instant::now() > deadline {
+            let now = tokio::time::Instant::now();
+            if now > deadline {
                 return Err(anyhow!(
                     "firecracker API did not answer within {timeout:?}: {last}"
                 ));
             }
             let _pause = crate::profile::span("vmm_api_retry", machine);
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let retry = if now.duration_since(started) < Duration::from_millis(100) {
+                Duration::from_millis(5)
+            } else {
+                Duration::from_millis(20)
+            };
+            tokio::time::sleep(retry).await;
         }
     }
 }
