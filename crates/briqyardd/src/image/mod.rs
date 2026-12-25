@@ -13,12 +13,13 @@ use anyhow::{Context, Result};
 use builds::Builds;
 use chrono::{DateTime, Utc};
 use client::{client_config, READ_TIMEOUT};
+use limits::Limits;
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 mod builds;
@@ -26,6 +27,7 @@ mod client;
 #[cfg(target_os = "linux")]
 pub mod extract;
 mod gc;
+mod limits;
 mod mirror;
 mod pull;
 #[cfg(test)]
@@ -95,6 +97,8 @@ pub struct Builder {
     pub events: Option<Events>,
     /// Pulls run at once (`PULLS_AT_ONCE`, ADR 0048): an image already built takes no turn.
     pulls: tokio::sync::Semaphore,
+    /// What one pull may cost.
+    limits: Limits,
     #[cfg(test)]
     pub(crate) ensure_calls: std::sync::atomic::AtomicUsize,
 }
@@ -103,7 +107,31 @@ pub struct Builder {
 /// share one build.
 pub const PULLS_AT_ONCE: usize = 4;
 
+/// Removes the scratch a daemon that died mid-build left: no build runs before the builder
+/// is made.
+fn remove_scratch(dir: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with("extract-") {
+            std::fs::remove_dir_all(entry.path())
+                .with_context(|| format!("remove {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
 impl Builder {
+    #[cfg(test)]
+    pub(crate) fn builds_under_way(&self) -> usize {
+        self.building.lock().unwrap().len()
+    }
+
+    /// Takes every pull turn, so that a build waits for one.
+    #[cfg(test)]
+    pub(crate) async fn hold_turns(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.pulls.acquire_many(PULLS_AT_ONCE as u32).await.unwrap()
+    }
+
     pub fn init_sha256(&self) -> &str {
         &self.init_hash
     }
@@ -120,6 +148,7 @@ impl Builder {
         let init_hash = hex::encode(Sha256::digest(&data));
         private_dir(&dir)?;
         private_dir(&dir.join("meta"))?;
+        remove_scratch(&dir)?;
         // Only a mirror may be plain HTTP: what it serves is checked by digest.
         let plain: Vec<String> = mirrors
             .iter()
@@ -140,6 +169,7 @@ impl Builder {
             resolve_ttl: std::time::Duration::from_secs(600),
             events: None,
             pulls: tokio::sync::Semaphore::new(PULLS_AT_ONCE),
+            limits: Limits::for_root(root_gb),
             #[cfg(test)]
             ensure_calls: std::sync::atomic::AtomicUsize::new(0),
         })

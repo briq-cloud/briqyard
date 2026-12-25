@@ -1,5 +1,6 @@
 //! Tests of a machine's lifecycle: create, boot, start, stop, wake, destroy.
 
+use super::probing::eventually;
 use super::*;
 
 #[tokio::test]
@@ -916,4 +917,21 @@ async fn a_transition_that_panics_is_internal_and_frees_the_machine() {
         .unwrap()
         .unwrap();
     assert!(matches!(h.m.get("m_p"), Err(MError::NotFound)));
+}
+
+/// A destroy of a machine whose image is still to be pulled ends the create's wait, and the
+/// pull nothing else wants.
+#[tokio::test]
+async fn destroying_a_machine_waiting_for_its_image_ends_the_wait() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.namespace("t1");
+    let _turns = h.m.inner.images.hold_turns().await;
+    let mut req = h.request("web");
+    req.image = format!("registry.test/app@sha256:{}", "ab".repeat(32));
+    let made = h.m.create(req).await.unwrap();
+    eventually("waiting", || h.m.inner.images.builds_under_way() == 1).await;
+    assert_eq!(h.m.boot_queue(), 1);
+    h.m.destroy(&made.id, None).await.unwrap();
+    eventually("let go", || h.m.inner.images.builds_under_way() == 0).await;
+    assert_eq!(h.m.boot_queue(), 0);
 }
