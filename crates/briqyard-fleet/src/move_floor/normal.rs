@@ -1,6 +1,7 @@
 use super::*;
 use crate::{enrollment::Enrollment, peer_loss::survivors::Binding, registry::HostRec};
 use briqyard_api::move_reader::{FleetMove, HostLossPredecessor, HostMove, HostPhase};
+use briqyard_api::move_writer::Intent;
 use serde::de::{self, MapAccess, Visitor};
 use std::collections::BTreeMap;
 
@@ -32,8 +33,48 @@ pub(crate) struct NormalDecision {
 }
 
 impl NormalDecision {
+    pub(super) fn from_move_writer(
+        intent: &Intent,
+        source: HostMove,
+        target: HostMove,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            source.daemon == intent.source.daemon && target.daemon == intent.target.daemon,
+            "stopped-move receipts name other daemons"
+        );
+        let decision = Self {
+            source: Receipt {
+                predecessor: intent.source.registration.clone(),
+                host: source,
+            },
+            target: Receipt {
+                predecessor: intent.target.registration.clone(),
+                host: target,
+            },
+            verified: false,
+        };
+        decision.verify_entry(&FleetMove {
+            format: Format::V1,
+            identity: intent.identity.clone(),
+            phase: decision.phases()?.0,
+        })?;
+        Ok(decision)
+    }
+
+    pub(super) fn set_unverified(&mut self) {
+        self.verified = false;
+    }
+
+    pub(super) fn set_verified(&mut self) {
+        self.verified = true;
+    }
+
     pub(crate) fn verified(&self) -> bool {
         self.verified
+    }
+
+    pub(super) fn host_receipts(&self) -> [HostMove; 2] {
+        [self.source.host.clone(), self.target.host.clone()]
     }
 
     pub(crate) fn matches_member(&self, member: &HostRec) -> bool {

@@ -35,6 +35,7 @@ mod retirement;
 mod scoped_exec;
 mod sessions;
 mod siblings;
+mod stopped_move_start;
 mod stopped_update;
 mod tick;
 mod units;
@@ -323,6 +324,9 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             advertise: "127.0.0.1".into(),
             machines: Mutex::new(HashMap::new()),
             stopped_moves: Default::default(),
+            stopped_move_compute: Default::default(),
+            stopped_move_turns: Default::default(),
+            stopped_move_io: Default::default(),
             address_holds: Mutex::new(std::collections::HashSet::new()),
             launch_holds: Mutex::new(BTreeMap::new()),
             left_at_close: Mutex::new(BTreeMap::new()),

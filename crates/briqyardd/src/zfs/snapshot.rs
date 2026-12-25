@@ -71,6 +71,12 @@ impl Zfs {
         Ok(())
     }
 
+    pub async fn rename_tree(&self, name: &str, to: &str) -> Result<()> {
+        self.ensure_parent(to).await?;
+        self.run(&["rename", &self.ds(name), &self.ds(to)]).await?;
+        Ok(())
+    }
+
     /// Takes a dataset back to its newest snapshot: what was written since is freed.
     pub async fn rollback(&self, name: &str, snap: &str) -> Result<()> {
         self.run(&["rollback", &format!("{}@{snap}", self.ds(name))])

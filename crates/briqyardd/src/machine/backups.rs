@@ -312,6 +312,34 @@ impl Owner {
 }
 
 impl Manager {
+    pub(super) async fn require_empty_move_backups(&self, id: &str) -> Result<(), MError> {
+        if self.holder(id).is_some()
+            || self
+                .inner
+                .store
+                .read_journal::<attempts::Attempt>(attempts::ATTEMPTS)?
+                .values()
+                .any(|attempt| attempt.machine_id == id)
+        {
+            return Err(MError::Conflict(
+                "machine has unresolved backup ownership".into(),
+            ));
+        }
+        if let Some(store) = &self.inner.backups.store {
+            let prefix = format!("backups/{id}");
+            let listed =
+                tokio::time::timeout(Duration::from_secs(10), store.list_bounded(&prefix, 1))
+                    .await
+                    .map_err(|_| MError::MoveUnresolved)??;
+            if !listed.complete || !listed.objects.is_empty() {
+                return Err(MError::Conflict(
+                    "machine already has backup backing".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Stop new backup/expiry admission while already owned jobs continue to settlement.
     pub fn close_backup_admission(&self) {
         self.inner.backups.jobs.close();

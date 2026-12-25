@@ -299,3 +299,24 @@ pub(super) fn committed(machines: &HashMap<String, Arc<Entry>>) -> (api::Capacit
     }
     (used, up)
 }
+
+impl Manager {
+    pub(super) fn committed_with_moves(
+        &self,
+        machines: &HashMap<String, Arc<Entry>>,
+        consuming: Option<&str>,
+    ) -> (api::Capacity, usize) {
+        let (mut used, up) = committed(machines);
+        for (machine, size) in &*self.inner.stopped_move_compute.lock().unwrap() {
+            if consuming == Some(machine.as_str()) {
+                continue;
+            }
+            used.memory_mb = used
+                .memory_mb
+                .saturating_add(host_memory(size.memory_mb).unwrap_or(u32::MAX));
+            used.cpu_millis = Some(used.cpu_millis().saturating_add(size.cpu_millis()));
+            used.vcpus = used.vcpus.saturating_add(size.vcpus);
+        }
+        (used, up)
+    }
+}

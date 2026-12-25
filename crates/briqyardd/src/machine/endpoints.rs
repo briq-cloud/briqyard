@@ -97,6 +97,7 @@ impl Manager {
         let namespace = e.snapshot().namespace;
         let name = e.snapshot().name;
         let mut endpoints = self.inner.endpoints.lock().unwrap();
+        self.check_move_machine(machine_id)?;
         if let Some(ex) = endpoints
             .values()
             .find(|ex| ex.machine_id == machine_id && ex.port == req.port && ex.protocol == proto)
@@ -150,9 +151,9 @@ impl Manager {
     }
 
     pub fn delete_endpoint(&self, id: &str) -> Result<(), MError> {
+        let mut endpoints = self.inner.endpoints.lock().unwrap();
         self.check_move_endpoint(id)?;
-        let ep = self.inner.endpoints.lock().unwrap().remove(id);
-        if let Some(ep) = ep {
+        if let Some(ep) = endpoints.remove(id) {
             self.inner.store.delete("endpoints", id)?;
             let _ = self.inner.endpoint_events.send((ep, false));
         }

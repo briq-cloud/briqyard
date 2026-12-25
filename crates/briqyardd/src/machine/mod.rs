@@ -75,6 +75,8 @@ mod snapshots;
 mod start;
 mod startup;
 mod stopped_moves;
+pub use stopped_moves::StoppedMoveStartRefusal;
+pub use stopped_moves::{SourceManifest, SourceOffer};
 mod stopped_update;
 mod templates;
 #[cfg(test)]
@@ -1083,6 +1085,9 @@ struct Inner {
     advertise: String,
     machines: Mutex<HashMap<String, Arc<Entry>>>,
     stopped_moves: Mutex<stopped_moves::MoveReaders>,
+    stopped_move_compute: Mutex<HashMap<String, api::Size>>,
+    stopped_move_turns: Mutex<std::collections::HashSet<String>>,
+    stopped_move_io: Arc<tokio::sync::Mutex<()>>,
     /// Destination slots reserved by moves before their record commits. Allocated under machines.
     address_holds: Mutex<std::collections::HashSet<(u32, u8)>>,
     launch_holds: Mutex<BTreeMap<String, launch_identity::LaunchIdentity>>,

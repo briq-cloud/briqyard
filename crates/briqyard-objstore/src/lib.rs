@@ -247,25 +247,11 @@ impl ObjectStore {
             (1..=65536).contains(&data.len()),
             "invalid immutable object length"
         );
-        let path = Self::path(key)?;
-        match self
-            .inner
-            .put_opts(
-                &path,
-                bytes::Bytes::copy_from_slice(data).into(),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
-            Err(e) => return Err(self.failed("create", key, e)),
-        }
+        self.create_bytes_if_absent(key, bytes::Bytes::copy_from_slice(data))
+            .await?;
         let got = self
             .inner
-            .get(&path)
+            .get(&Self::path(key)?)
             .await
             .map_err(|e| self.failed("get", key, e))?;
         anyhow::ensure!(
@@ -275,6 +261,26 @@ impl ObjectStore {
         let stored = read_bounded(self.reader(got, key), data.len() as u64, data.len()).await?;
         anyhow::ensure!(stored == data, "immutable object differs");
         Ok(())
+    }
+
+    pub async fn create_bytes_if_absent(&self, key: &str, data: bytes::Bytes) -> Result<()> {
+        anyhow::ensure!(!data.is_empty(), "invalid immutable object length");
+        let path = Self::path(key)?;
+        match self
+            .inner
+            .put_opts(
+                &path,
+                data.into(),
+                PutOptions {
+                    mode: PutMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
+            Err(e) => Err(self.failed("create", key, e)),
+        }
     }
 
     pub async fn get_bytes(&self, key: &str) -> Result<Vec<u8>> {
@@ -298,6 +304,23 @@ impl ObjectStore {
     pub async fn get_bytes_if_present(&self, key: &str) -> Result<Option<Vec<u8>>> {
         match self.inner.get(&Self::path(key)?).await {
             Ok(got) => Ok(Some(read_all(self.reader(got, key)).await?)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(self.failed("get", key, e)),
+        }
+    }
+
+    pub async fn get_bytes_if_present_bounded(
+        &self,
+        key: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        match self.inner.get(&Self::path(key)?).await {
+            Ok(got) => {
+                let size = got.meta.size;
+                Ok(Some(
+                    read_bounded(self.reader(got, key), size, limit).await?,
+                ))
+            }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(self.failed("get", key, e)),
         }

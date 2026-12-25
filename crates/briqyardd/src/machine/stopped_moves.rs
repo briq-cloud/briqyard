@@ -7,6 +7,16 @@ mod address_holds;
 #[cfg(test)]
 mod http_holds_tests;
 mod loss;
+mod source;
+mod source_commit;
+mod start_admission;
+mod target;
+mod target_boot;
+mod target_publish;
+mod target_reserve;
+
+pub use source::{SourceManifest, SourceOffer};
+pub use start_admission::StoppedMoveStartRefusal;
 
 pub(super) const RECORDS: &str = "stopped-moves";
 use crate::store::STOPPED_MOVE_ADDRESS_HOLDS;
@@ -216,7 +226,54 @@ fn raw_held_endpoint<'a>(
     })
 }
 
+struct MoveTurn {
+    manager: Manager,
+    machine: String,
+}
+
+impl Drop for MoveTurn {
+    fn drop(&mut self) {
+        self.manager
+            .inner
+            .stopped_move_turns
+            .lock()
+            .unwrap()
+            .remove(&self.machine);
+    }
+}
+
 impl Manager {
+    pub fn stopped_move_writer_armed(&self) -> Result<bool, MError> {
+        Ok(self.started().at != api::DaemonStart::default().at
+            && crate::assignment_compatibility::stopped_move_floor_present(
+                &self.inner.cfg.state_dir(),
+            )?)
+    }
+
+    fn stopped_move_turn(&self, machine: &str) -> Result<MoveTurn, MError> {
+        if !self
+            .inner
+            .stopped_move_turns
+            .lock()
+            .unwrap()
+            .insert(machine.to_owned())
+        {
+            return Err(MError::MoveUnresolved);
+        }
+        Ok(MoveTurn {
+            manager: self.clone(),
+            machine: machine.to_owned(),
+        })
+    }
+
+    fn stopped_move_stream_turn(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, MError> {
+        self.inner
+            .stopped_move_io
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| MError::MoveUnresolved)
+    }
+
     pub fn stopped_move_listener_holds(&self) -> std::collections::HashSet<String> {
         self.inner.stopped_moves.lock().unwrap().endpoints.clone()
     }
@@ -344,6 +401,21 @@ impl Manager {
     pub(super) fn check_move_machine(&self, id: &str) -> Result<(), MError> {
         if self.inner.stopped_moves.lock().unwrap().hides_machine(id) {
             return Err(MError::MoveUnresolved);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_move_entry(&self, entry: &Entry) -> Result<(), MError> {
+        let id = entry.rec.lock().unwrap().id.clone();
+        let tracked = {
+            let moves = self.inner.stopped_moves.lock().unwrap();
+            if moves.hides_machine(&id) {
+                return Err(MError::MoveUnresolved);
+            }
+            moves.records.contains_key(&id)
+        };
+        if tracked && !self.holds(entry) {
+            return Err(MError::NotFound);
         }
         Ok(())
     }

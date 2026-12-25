@@ -233,6 +233,14 @@ pub(super) async fn by_machine(
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
     let own = format!("/v1/machines/{id}");
+    let relocation_start = method == Method::POST
+        && uri.path() == format!("{own}/start")
+        && headers.contains_key(api::move_writer::START_CLAIM_HEADER);
+    if relocation_start {
+        if let Some(result) = crate::move_floor::maybe_start(&st, &id, &headers).await? {
+            return Ok(result);
+        }
+    }
     let is_delete = method == Method::DELETE && uri.path() == own;
     // A destroyed machine is its backups alone (ADR 0023): reached on the host that holds
     // them, which a moved namespace left (ADR 0045).
@@ -321,12 +329,17 @@ pub(super) async fn by_machine(
     if follows {
         return Ok(forward_watch(&st, &host, &path, &headers).await);
     }
-    let resp = forward(&st, &host, method, &path, &headers, body).await;
+    let mut resp = forward(&st, &host, method, &path, &headers, body).await;
+    crate::move_fence::check_forwarded(&st.reg.lock().unwrap(), Indexed::Machine, &id, &host)?;
     if !resp.status().is_success() {
         return Ok(resp);
     }
     if is_delete {
-        st.reg.lock().unwrap().machines.remove(&id);
+        {
+            let mut reg = st.reg.lock().unwrap();
+            crate::move_fence::check_forwarded(&reg, Indexed::Machine, &id, &host)?;
+            reg.machines.remove(&id);
+        }
         st.save_after_host().await;
         // What the machine held is free now, not at the host's next heartbeat (ADR 0044).
         refresh(&st, &host).await;
@@ -341,14 +354,20 @@ pub(super) async fn by_machine(
     if adds_endpoint {
         let (parts, data) = read(resp).await;
         if let Ok(e) = serde_json::from_slice::<api::Endpoint>(&data) {
-            st.reg
-                .lock()
-                .unwrap()
-                .endpoints
-                .insert(e.id, host.id.clone());
+            {
+                let mut reg = st.reg.lock().unwrap();
+                crate::move_fence::check_forwarded(&reg, Indexed::Machine, &id, &host)?;
+                reg.endpoints.insert(e.id, host.id.clone());
+            }
             st.save_after_host().await;
         }
         return Ok(Response::from_parts(parts, Body::from(data)));
+    }
+    if relocation_start {
+        resp.headers_mut().insert(
+            api::move_writer::START_OUTCOME_HEADER,
+            axum::http::HeaderValue::from_static("ordinary_start"),
+        );
     }
     Ok(resp)
 }
@@ -374,8 +393,15 @@ pub(super) async fn by_endpoint(
         .unwrap_or_default();
     let is_delete = method == Method::DELETE;
     let resp = forward(&st, &host, method, &path, &headers, body).await;
-    if is_delete && resp.status().is_success() {
-        st.reg.lock().unwrap().endpoints.remove(&id);
+    let deleted = is_delete && resp.status().is_success();
+    {
+        let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::check_forwarded(&reg, Indexed::Endpoint, &id, &host)?;
+        if deleted {
+            reg.endpoints.remove(&id);
+        }
+    }
+    if deleted {
         st.save_after_host().await;
     }
     Ok(resp)

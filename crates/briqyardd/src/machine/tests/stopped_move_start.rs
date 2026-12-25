@@ -1,0 +1,382 @@
+use super::*;
+use crate::machine::egress::Attachment;
+use crate::store::NAMESPACES;
+use briqyard_api::move_reader::{Format, HostLossPredecessor, HostMove, HostPhase, MoveIdentity};
+use briqyard_api::move_writer::{DiskRole, Intent, Participant, TargetReady};
+use std::num::NonZeroU64;
+
+async fn source(memory_mb: u32, vcpus: u32) -> (Harness, Arc<Entry>, Arc<Entry>) {
+    let h = harness_config(|cfg| {
+        cfg.capacity.memory_mb = memory_mb;
+        cfg.capacity.vcpus = vcpus;
+    })
+    .await;
+    h.namespace("t1");
+    let other = h.namespace("t2");
+    let busy = h.add("m_busy", state::STOPPED, 512);
+    {
+        let mut record = busy.rec.lock().unwrap();
+        record.namespace = other.rec.id;
+        record.subnet_index = other.rec.subnet_index;
+    }
+    let e = h.add("m_source", state::STOPPED, 512);
+    e.rec.lock().unwrap().version = 42;
+    (h, e, busy)
+}
+
+#[tokio::test]
+async fn stopped_move_refusal_uses_real_cpu_and_memory_admission_without_writes() {
+    for (memory_mb, vcpus, expected) in [
+        (768, 1000, "768 MB used of 768"),
+        (4096, 1, "1000 CPU millis used of 1000, 1000 more asked"),
+    ] {
+        let (h, e, busy) = source(memory_mb, vcpus).await;
+        {
+            let mut record = e.rec.lock().unwrap();
+            record.suspended = true;
+            record.suspend_synced = true;
+        }
+        let before = serde_json::to_value(e.snapshot()).unwrap();
+        let store = &h.m.inner.store;
+        store.put_durable("machines", "m_source", &before).unwrap();
+        assert!(h
+            .m
+            .stopped_move_start_refusal("m_source", 42)
+            .unwrap()
+            .is_none());
+        h.m.reserve(&busy, None).unwrap();
+        let refusal =
+            h.m.stopped_move_start_refusal("m_source", 42)
+                .unwrap()
+                .unwrap();
+        assert_eq!(refusal.version, 42);
+        assert!(matches!(refusal.cause, MError::Capacity(message) if message == expected));
+        assert_eq!(h.m.boot_queue(), 0);
+        assert!(e.live.lock().unwrap().is_none());
+        assert_eq!(serde_json::to_value(e.snapshot()).unwrap(), before);
+        assert_eq!(store.get("machines", "m_source").unwrap(), Some(before));
+        h.m.inner
+            .execution_fence
+            .lock()
+            .unwrap()
+            .ensure_never_tracked("t1")
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ordinary_capacity_refusal_leaves_no_unsettled_execution_mutation() {
+    let (h, e, busy) = source(4096, 1).await;
+    h.disks(&e).await;
+    h.m.reserve(&busy, None).unwrap();
+
+    assert!(matches!(
+        h.m.start("m_source", Some(42)).await,
+        Err(MError::Capacity(message)) if message == "1000 CPU millis used of 1000, 1000 more asked"
+    ));
+    h.m.inner
+        .execution_fence
+        .lock()
+        .unwrap()
+        .ensure_never_tracked("t1")
+        .unwrap();
+    assert!(h
+        .m
+        .stopped_move_start_refusal("m_source", 42)
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn stopped_move_refusal_excludes_other_errors_and_unsettled_sources() {
+    let (h, e, busy) = source(768, 1000).await;
+    h.m.reserve(&busy, None).unwrap();
+    let attempt = || h.m.stopped_move_start_refusal("m_source", 42);
+    assert!(matches!(
+        h.m.stopped_move_start_refusal("m_source", 41),
+        Err(MError::Moved(_))
+    ));
+    *h.m.inner.memory_host.lock().unwrap() = Some(memory_host::CAPACITY_EXCEEDS_PHYSICAL);
+    assert!(
+        matches!(attempt(), Err(MError::Capacity(message)) if message.starts_with("host memory prerequisite:"))
+    );
+    *h.m.inner.memory_host.lock().unwrap() = None;
+    let turn = e.backup_turn.lock().await;
+    assert!(attempt().unwrap().is_none());
+    drop(turn);
+    let turn = e.lock.lock().await;
+    assert!(attempt().unwrap().is_none());
+    drop(turn);
+    e.stopped_update_unsynced.store(true, Relaxed);
+    assert!(attempt().unwrap().is_none());
+    assert!(e.stopped_update_unsynced.load(Relaxed));
+    e.stopped_update_unsynced.store(false, Relaxed);
+    *e.egress_attachment.lock().unwrap() = Attachment::Owned(42);
+    assert!(attempt().unwrap().is_none());
+    *e.egress_attachment.lock().unwrap() = Attachment::None;
+    e.rec.lock().unwrap().pending = Some(api::SpecChange::default());
+    assert!(attempt().unwrap().is_none());
+    e.rec.lock().unwrap().pending = None;
+    h.m.inner
+        .namespaces
+        .lock()
+        .unwrap()
+        .get_mut("t1")
+        .unwrap()
+        .rec
+        .quota
+        .machines = Some(1);
+    assert!(attempt().unwrap().is_none());
+    h.m.inner
+        .namespaces
+        .lock()
+        .unwrap()
+        .get_mut("t1")
+        .unwrap()
+        .rec
+        .quota
+        .machines = None;
+    h.add("m_sibling", state::STOPPED, 512);
+    assert!(attempt().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn stopped_move_refusal_excludes_namespaces_with_execution_history() {
+    let (h, _e, busy) = source(768, 1000).await;
+    h.m.reserve(&busy, None).unwrap();
+    {
+        let mut fence = h.m.inner.execution_fence.lock().unwrap();
+        let now = fence.last_observed_ms().max(1);
+        fence
+            .snapshot(&h.m.inner.store, &["t1".into()], now)
+            .unwrap();
+    }
+    assert!(h
+        .m
+        .stopped_move_start_refusal("m_source", 42)
+        .unwrap()
+        .is_none());
+}
+
+async fn source_hold_fixture() -> (Harness, Intent) {
+    let (h, e, busy) = source(768, 1000).await;
+    h.m.reserve(&busy, None).unwrap();
+    h.disks(&e).await;
+    let store = &h.m.inner.store;
+    store
+        .put_durable("machines", "m_source", &e.snapshot())
+        .unwrap();
+    let ns = h.m.namespace_of("t1").unwrap().rec;
+    store.put_durable(NAMESPACES, "t1", &ns).unwrap();
+    std::fs::write(
+        store.dir("meta").join("required-stopped-move-reader"),
+        format!("{}\n", briqyard_api::move_reader::ROLLBACK_CAPABILITY),
+    )
+    .unwrap();
+    h.m.inner.started.lock().unwrap().at = Utc::now();
+    let participant = |daemon: String, url: &str| Participant {
+        daemon,
+        url: url.into(),
+        registration: HostLossPredecessor {
+            tls_fingerprint: "a".repeat(64),
+            enrollment_id: None,
+        },
+    };
+    let intent = Intent {
+        epoch: "epoch_moves".into(),
+        caller_digest: "b".repeat(64),
+        identity: MoveIdentity {
+            operation: "mv_exact".into(),
+            machine: "m_source".into(),
+            namespace: "t1".into(),
+            stopped_version: 42,
+            source: "h_source".into(),
+            target: "h_target".into(),
+            endpoints: Vec::new(),
+        },
+        source: participant(h.m.host_id().into(), "https://source.invalid"),
+        target: participant("daemon_target".into(), "https://target.invalid"),
+    };
+    (h, intent)
+}
+
+#[tokio::test]
+async fn stopped_move_source_hold_is_fenced_and_replays_only_its_exact_intent() {
+    let (h, mut intent) = source_hold_fixture().await;
+    let held = h.m.hold_stopped_move_source(&intent).await.unwrap();
+    assert_eq!(held.phase, HostPhase::SourceHeld);
+    assert_eq!(h.m.hold_stopped_move_source(&intent).await.unwrap(), held);
+    assert!(matches!(
+        h.m.start("m_source", Some(42)).await,
+        Err(MError::MoveUnresolved)
+    ));
+    intent.caller_digest = "c".repeat(64);
+    assert!(matches!(
+        h.m.hold_stopped_move_source(&intent).await,
+        Err(MError::MoveUnresolved)
+    ));
+}
+
+#[tokio::test]
+async fn stopped_move_source_commit_refuses_mismatch_and_replays_after_withdrawal() {
+    let (h, intent) = source_hold_fixture().await;
+    h.m.hold_stopped_move_source(&intent).await.unwrap();
+    let manifest = h.m.snapshot_stopped_move_source(&intent).await.unwrap();
+    let mut ready = TargetReady {
+        intent: intent.clone(),
+        stage_parent_guid: NonZeroU64::new(7).unwrap(),
+        source_manifest_sha256: "0".repeat(64),
+    };
+    assert!(matches!(
+        h.m.commit_stopped_move_source(ready.clone()).await,
+        Err(MError::MoveUnresolved)
+    ));
+    assert!(h
+        .m
+        .inner
+        .zfs
+        .exists(&format!("m/{}", intent.identity.machine))
+        .await
+        .unwrap());
+    ready.source_manifest_sha256 = manifest.digest().unwrap();
+    let fenced = h.m.commit_stopped_move_source(ready.clone()).await.unwrap();
+    assert_eq!(fenced.phase, HostPhase::SourceFenced);
+    assert_eq!(
+        h.m.commit_stopped_move_source(ready.clone()).await.unwrap(),
+        fenced
+    );
+    assert!(matches!(
+        h.m.abort_stopped_move_source(&intent).await,
+        Err(MError::MoveUnresolved)
+    ));
+    assert!(h
+        .m
+        .inner
+        .store
+        .get::<Record>("machines", &intent.identity.machine)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        h.m.inner
+            .zfs
+            .guid(&format!("moves/source/{}", intent.identity.operation))
+            .await
+            .unwrap(),
+        manifest.parent_guid.get()
+    );
+    let published = HostMove {
+        format: Format::V1,
+        identity: intent.identity.clone(),
+        daemon: intent.target.daemon.clone(),
+        phase: HostPhase::TargetPublished,
+        cleanup_parent_guid: None,
+    };
+    let retired =
+        h.m.retire_stopped_move_source(ready.clone(), published.clone())
+            .await
+            .unwrap();
+    assert_eq!(retired.phase, HostPhase::SourceRetired);
+    assert_eq!(
+        h.m.retire_stopped_move_source(ready, published)
+            .await
+            .unwrap(),
+        retired
+    );
+    assert!(!h
+        .m
+        .inner
+        .zfs
+        .exists(&format!("moves/source/{}", intent.identity.operation))
+        .await
+        .unwrap());
+    assert!(matches!(
+        h.m.check_move_namespace(&intent.identity.namespace),
+        Err(MError::MoveUnresolved)
+    ));
+}
+
+#[tokio::test]
+async fn stopped_move_source_abort_rejects_old_entries_retained_by_queued_writers() {
+    let (h, intent) = source_hold_fixture().await;
+    let machine = &intent.identity.machine;
+    let namespace = h.m.namespace_of(&intent.identity.namespace).unwrap();
+    h.m.inner.dns.assume_listening(namespace.subnet.gateway());
+    let stale = h.m.own_entry(machine).unwrap();
+    h.m.hold_stopped_move_source(&intent).await.unwrap();
+    let aborted = h.m.abort_stopped_move_source(&intent).await.unwrap();
+    assert_eq!(aborted.phase, HostPhase::SourceAborted);
+    assert_eq!(
+        h.m.abort_stopped_move_source(&intent).await.unwrap(),
+        aborted
+    );
+    assert_eq!(h.m.own_entry(machine).unwrap().snapshot().version, 42);
+    assert!(matches!(
+        h.m.check_version(&stale, Some(42)),
+        Err(MError::NotFound)
+    ));
+    assert!(matches!(
+        h.m.start_entry(&stale, true).await,
+        Err(MError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn stopped_move_source_hold_keeps_an_uncertain_directory_sync_fenced() {
+    let (h, intent) = source_hold_fixture().await;
+    let store = &h.m.inner.store;
+    store.fail_sync_after.store(4, Relaxed);
+    store.fail_next_sync.store(true, Relaxed);
+    assert!(h.m.hold_stopped_move_source(&intent).await.is_err());
+    assert!(matches!(
+        h.m.check_move_machine("m_source"),
+        Err(MError::MoveUnresolved)
+    ));
+    assert_eq!(
+        h.m.hold_stopped_move_source(&intent).await.unwrap().phase,
+        HostPhase::SourceHeld
+    );
+}
+
+#[tokio::test]
+async fn stopped_move_source_snapshot_replays_both_exact_disks_and_refuses_lost_evidence() {
+    let (h, intent) = source_hold_fixture().await;
+    let machine = &intent.identity.machine;
+    let entry = h.m.own_entry(machine).unwrap();
+    entry.rec.lock().unwrap().volume = Some(api::VolumeSpec {
+        size_gb: 1,
+        mount: "/data".into(),
+        from: None,
+    });
+    h.disks(&entry).await;
+    h.m.inner
+        .store
+        .put_durable("machines", machine, &entry.snapshot())
+        .unwrap();
+    h.m.hold_stopped_move_source(&intent).await.unwrap();
+    assert!(matches!(
+        h.m.check_version(&entry, None),
+        Err(MError::MoveUnresolved)
+    ));
+    assert!(!h.m.inner.machines.lock().unwrap().contains_key(machine));
+    let manifest = h.m.snapshot_stopped_move_source(&intent).await.unwrap();
+    assert_eq!(
+        manifest
+            .disks
+            .iter()
+            .map(|disk| disk.role)
+            .collect::<Vec<_>>(),
+        [DiskRole::Root, DiskRole::Data]
+    );
+    let replay = h.m.snapshot_stopped_move_source(&intent).await.unwrap();
+    assert_eq!(replay.disks, manifest.disks);
+    assert_eq!(replay.parent_guid, manifest.parent_guid);
+    h.m.inner
+        .zfs
+        .destroy_snapshot(&entry.snapshot().data_dataset(), &intent.identity.operation)
+        .await
+        .unwrap();
+    assert!(matches!(
+        h.m.snapshot_stopped_move_source(&intent).await,
+        Err(MError::MoveUnresolved)
+    ));
+}

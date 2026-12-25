@@ -38,7 +38,7 @@ impl Manager {
                 e.note(x.event(format!("start refused: {x}")));
                 return Err(MError::Quota(x.to_string()));
             }
-            let (used, _) = committed(&machines);
+            let (used, _) = self.committed_with_moves(&machines, None);
             self.memory_admission(&machines)?;
             admit(
                 used.memory_mb,
@@ -100,6 +100,17 @@ impl Manager {
     /// `asked`: a caller asked for this run (a create, a start, a wake), not the restart
     /// policy; its startup probe failing is a failed boot (ADR 0022).
     pub(super) async fn start_entry(&self, e: &Arc<Entry>, asked: bool) -> Result<(), MError> {
+        self.check_first_move_boot(e)?;
+        Box::pin(self.start_entry_inner(e, asked, None)).await
+    }
+
+    pub(super) async fn start_entry_inner(
+        &self,
+        e: &Arc<Entry>,
+        asked: bool,
+        move_intent: Option<&api::move_writer::Intent>,
+    ) -> Result<(), MError> {
+        self.check_move_entry(e)?;
         self.check_gateway_isolation(e)?;
         // In the host's boot queue from here to the gate, a create's place included.
         let _queued = self.boot_queued(e);
@@ -160,7 +171,8 @@ impl Manager {
         Self::check_policy_fork_start(&rec)?;
         // Resolved before anything moves: a `via` whose machine is gone refuses the start.
         let policy = self.policy_for(&rec)?;
-        if e.egress_attachment.lock().unwrap().owned().is_some() {
+        let attachment = *e.egress_attachment.lock().unwrap();
+        if attachment.owned().is_some() {
             self.unplug(&rec.id, &rec.ip)
                 .await
                 .context("revoke previous start's network attachment")?;
@@ -187,7 +199,17 @@ impl Manager {
             }
             false => None,
         };
-        self.reserve(e, image)?;
+        match self.reserve_with_provenance(e, image) {
+            Err(views::ReserveError::Compute(cause))
+                if rec.state == state::STOPPED
+                    && attachment == egress::Attachment::None
+                    && gateway_turn.is_none() =>
+            {
+                self.finish_execution_mutation(&publication)?;
+                return Err(cause);
+            }
+            result => result.map_err(MError::from)?,
+        }
         drop(gateway_turn);
         let _ = self.save(e);
         // The host's fault (a network, disk or Firecracker error): the machine ends in
@@ -478,6 +500,13 @@ impl Manager {
                 None => json!({ "pid": pid }),
             }))
         });
+        if let Some(intent) = move_intent {
+            if live.resumed || live.pid == 0 || rec.boots.checked_add(1) != Some(e.snapshot().boots)
+            {
+                return Err(MError::MoveUnresolved);
+            }
+            self.record_stopped_move_boot(e, intent)?;
+        }
         if rec.template_birth.as_ref().is_none_or(|b| b.is_service()) {
             self.spawn_probes(e, &live, generation, asked);
         }

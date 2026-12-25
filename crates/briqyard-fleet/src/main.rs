@@ -159,6 +159,7 @@ struct AppState {
     /// The registry's backup, when `backup.store` is set (ADR 0032).
     backup: Option<backup::Backup>,
     peer_loss_turn: tokio::sync::Mutex<()>,
+    stopped_move_turn: tokio::sync::Mutex<()>,
     /// Key creation and local save/rollback take turns (ADR 0026). Publication
     /// waits release this gate; exact ACK and authenticated identity are rechecked.
     key_turn: tokio::sync::Mutex<()>,
@@ -617,6 +618,7 @@ async fn run(args: Args) -> Result<()> {
         upgrade: Default::default(),
         backup: published.map(|b| b.with_acks(acks_file)),
         peer_loss_turn: Default::default(),
+        stopped_move_turn: Default::default(),
         key_turn: Default::default(),
         list_timeout: LIST_TIMEOUT,
         answer_timeout: ANSWER_TIMEOUT,

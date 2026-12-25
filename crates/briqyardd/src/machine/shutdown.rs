@@ -796,10 +796,12 @@ impl Manager {
     ) -> Result<api::DestroyResult, MError> {
         let e = match self.entry(id) {
             Ok(e) => e,
-            Err(_) => return Ok(api::DestroyResult::default()),
+            Err(MError::NotFound) => return Ok(api::DestroyResult::default()),
+            Err(error) => return Err(error),
         };
         let (others, published) = {
             let _guard = e.lock.lock().await;
+            self.check_move_entry(&e)?;
             if !self.inner.machines.lock().unwrap().contains_key(id) {
                 // A destroy that held the lock before this one finished the job.
                 return Ok(api::DestroyResult::default());

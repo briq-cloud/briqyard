@@ -10,7 +10,9 @@ use std::io::Read;
 use std::path::Path;
 
 mod normal;
+mod writer;
 pub(crate) use normal::{deserialize_decisions, NormalDecision};
+pub(crate) use writer::start::maybe_start;
 
 const BYTES: usize = 4096;
 const LOCAL_FLOOR: &str = "required-stopped-move-epoch";
@@ -220,6 +222,7 @@ pub(super) async fn anchor_loss(
 pub(super) struct EpochEvidence {
     sealed_losses: HashSet<String>,
     normal: HashSet<String>,
+    writer_anchors: HashMap<(String, crate::backup::checkpoint::CheckpointPhase), String>,
 }
 
 pub(super) async fn verify(
@@ -453,6 +456,24 @@ async fn verify_epoch(
         );
         if anchor.fact == Fact::Intent && anchor.registration_digest.is_some() {
             bound_intents.insert(entry.identity.operation.as_str());
+            evidence.writer_anchors.insert(
+                (
+                    anchor.operation.clone(),
+                    crate::backup::checkpoint::CheckpointPhase::Intent,
+                ),
+                digest(&anchor)?,
+            );
+        }
+        if matches!(anchor.fact, Fact::Published | Fact::Aborted)
+            && anchor.decision_digest.is_some()
+        {
+            evidence.writer_anchors.insert(
+                (
+                    anchor.operation.clone(),
+                    crate::backup::checkpoint::CheckpointPhase::Decision,
+                ),
+                digest(&anchor)?,
+            );
         }
         anyhow::ensure!(
             seen.entry(&entry.identity.operation)

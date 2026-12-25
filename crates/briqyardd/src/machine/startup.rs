@@ -149,6 +149,9 @@ impl Manager {
             advertise,
             machines: Mutex::new(HashMap::new()),
             stopped_moves: Default::default(),
+            stopped_move_compute: Default::default(),
+            stopped_move_turns: Default::default(),
+            stopped_move_io: Default::default(),
             address_holds: Mutex::new(std::collections::HashSet::new()),
             launch_holds: Mutex::new(BTreeMap::new()),
             left_at_close: Mutex::new(BTreeMap::new()),
@@ -420,6 +423,7 @@ impl Manager {
         if !read_only && moves.has_custody() {
             moves.check_at_load(&st.list("machines")?, &st.list("endpoints")?)?;
         }
+        self.recover_move_compute(&moves)?;
         *self.inner.stopped_moves.lock().unwrap() = moves;
         for mut rec in namespaces {
             if rec.quota_version == 0 && !read_only {

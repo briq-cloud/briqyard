@@ -970,7 +970,7 @@ impl Manager {
         if rec.start {
             self.admit_warm_policy(&machines, &rec)?;
             self.memory_admission(&machines)?;
-            let (used, _) = committed(&machines);
+            let (used, _) = self.committed_with_moves(&machines, None);
             admit(
                 used.memory_mb,
                 self.capacity().memory_mb,
@@ -1065,6 +1065,7 @@ impl Manager {
             // the source's, and no other lock is taken under the source's.
             let src = src.unwrap();
             let src_lock = src.lock.lock().await;
+            self.check_move_entry(src)?;
             let s = src.snapshot();
             if s.state == state::DESTROYING {
                 return Err(anyhow!("fork source {} is being destroyed", s.id));
@@ -1215,6 +1216,7 @@ impl Manager {
     /// `If-Match` (ADR 0019): the version the caller read, compared under the machine's lock,
     /// so nothing moves it between the check and the change. None: no condition.
     pub(super) fn check_version(&self, e: &Entry, at: Option<u64>) -> Result<(), MError> {
+        self.check_move_entry(e)?;
         self.settle_stopped_update(e)?;
         match at {
             Some(v) if v != e.snapshot().version => Err(MError::Moved(Box::new(self.view(e)))),

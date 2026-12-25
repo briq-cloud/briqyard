@@ -151,14 +151,14 @@ impl Manager {
     }
 
     /// Whether the manager still holds this entry: a destroy removes it under its lock.
-    pub(super) fn holds(&self, e: &Arc<Entry>) -> bool {
+    pub(super) fn holds(&self, e: &Entry) -> bool {
         let id = e.snapshot().id;
         self.inner
             .machines
             .lock()
             .unwrap()
             .get(&id)
-            .is_some_and(|m| Arc::ptr_eq(m, e))
+            .is_some_and(|m| std::ptr::eq(m.as_ref(), e))
     }
 
     /// Preservation is deliberately weaker than ownership: incomplete or unreadable
