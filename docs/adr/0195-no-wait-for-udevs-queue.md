@@ -8,17 +8,16 @@ A disk's device was looked for only after `udevadm settle` (ADR 0046). `settle` 
 event udev holds: other machines' volumes and TAPs too. A seed create waits for a device twice per
 disk, so it paid that queue four times with a volume.
 
-Measured in a nested KVM guest (4 vCPU), 120 creates each, alternated in three rounds, sandbox
-seed of `python:3.12-slim`, create to first command, p50 / p95 ms:
+Measured in one nested KVM guest (4 vCPU), rotating the build order over four rounds,
+sandbox seed of `python:3.12-slim`, create to first command, p50 / p95 ms:
 
 | Shape | Before | After |
 |---|---:|---:|
-| 2 GB volume, one at a time | 612 / 813 | 549 / 900 |
-| 2 GB volume, 8 at once | 2427 / 2916 | 1539 / 1888 |
-| no volume, 8 at once | 1132 / 1480 | 957 / 1240 |
+| 2 GiB volume, one at a time (56 per build) | 576 / 853 | 618 / 820 |
+| 2 GiB volume, 8 at once (96 per build) | 2424 / 3146 | 1931 / 2499 |
 
-The waits for a device went from 83 to 22 ms per create one at a time, and from 744 to 64 ms
-8 at once (p50). Nested virtualization makes each step slower than on a server.
+Device waits fell from 82 to 25 ms per create one at a time, and from 754 to 90 ms
+at 8 at once (p50). The overall gain was at 8 at once; the serial median did not improve.
 
 ## Decisions
 
