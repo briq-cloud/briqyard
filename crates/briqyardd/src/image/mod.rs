@@ -12,12 +12,11 @@ use crate::zfs::Zfs;
 use anyhow::{Context, Result};
 use builds::Builds;
 use chrono::{DateTime, Utc};
-use client::{client_config, READ_TIMEOUT};
+use client::READ_TIMEOUT;
 use dial::Dialer;
 use limits::Limits;
-use oci_client::errors::OciDistributionError;
 use oci_client::secrets::RegistryAuth;
-use oci_client::{Client, Reference};
+use oci_client::Reference;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -90,11 +89,8 @@ pub struct Builder {
     /// Pull-through mirrors, at most one per registry (ADR 0036).
     mirrors: Vec<Mirror>,
     init_hash: String,
-    /// The registries spoken to over HTTP: mirrors the config says are.
-    plain: Vec<String>,
-    /// One registry client: its connection pool and TLS sessions serve every pull.
-    client: Client,
-    /// What the client's requests go through.
+    /// What every request of a pull goes through: its connection pools and TLS sessions serve
+    /// every pull.
     dialer: Dialer,
     /// The builds under way, by key (see `take`).
     building: Builds,
@@ -116,13 +112,9 @@ pub struct Builder {
 /// share one build.
 pub const PULLS_AT_ONCE: usize = 4;
 
-/// The registry client, and what it dials through. `configured` are the mirrors and
-/// registries of the config, dialled wherever they are; those in `plain` over HTTP.
-fn connect(
-    plain: &[String],
-    configured: &[String],
-    read_timeout: Duration,
-) -> Result<(Client, Dialer)> {
+/// What a pull dials through. `configured` are the mirrors and registries of the config,
+/// dialled wherever they are; those in `plain` over HTTP.
+fn connect(plain: &[String], configured: &[String], read_timeout: Duration) -> Result<Dialer> {
     let origins = configured
         .iter()
         .map(|host| {
@@ -134,8 +126,7 @@ fn connect(
             Url::parse(&format!("{scheme}://{host}")).with_context(|| format!("registry {host}"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let dialer = Dialer::new(&origins, read_timeout)?;
-    Ok((dialer.client(client_config(plain.to_vec())), dialer))
+    Ok(Dialer::new(plain, &origins, read_timeout)?)
 }
 
 /// Removes the scratch a daemon that died mid-build left: no build runs before the builder
@@ -187,7 +178,7 @@ impl Builder {
             .map(|m| m.host.clone())
             .collect();
         let hosts: Vec<String> = mirrors.iter().map(|m| m.host.clone()).collect();
-        let (client, dialer) = connect(&plain, &hosts, READ_TIMEOUT)?;
+        let dialer = connect(&plain, &hosts, READ_TIMEOUT)?;
         Ok(Self {
             zfs,
             dir,
@@ -196,8 +187,6 @@ impl Builder {
             registries: vec![],
             mirrors,
             init_hash,
-            plain,
-            client,
             dialer,
             building: Mutex::new(HashMap::new()),
             resolved: Mutex::new(HashMap::new()),
@@ -218,23 +207,9 @@ impl Builder {
             .map(|m| m.host.clone())
             .chain(registries.iter().map(|(host, _, _)| host.clone()))
             .collect();
-        (self.client, self.dialer) = connect(&self.plain, &hosts, READ_TIMEOUT)?;
+        self.dialer = connect(self.dialer.plain(), &hosts, READ_TIMEOUT)?;
         self.registries = registries;
         Ok(())
-    }
-
-    /// The client that may log in where `err` says it was refused: at the service the registry
-    /// itself named. Registries name services on other origins (gitlab.com for
-    /// registry.gitlab.com), which the client library sends no login to unless told.
-    fn trusting(&self, err: &OciDistributionError) -> Option<Client> {
-        let OciDistributionError::UntrustedTokenRealm { registry } = err else {
-            return None;
-        };
-        let mut config = client_config(self.plain.clone());
-        config
-            .trusted_token_origins
-            .insert(registry.clone(), vec![self.dialer.realm(registry)?]);
-        Some(self.dialer.client(config))
     }
 
     fn auth_for(&self, r: &Reference) -> RegistryAuth {

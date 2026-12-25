@@ -321,6 +321,8 @@ dependencies = [
  "hex",
  "hickory-proto",
  "http",
+ "http-auth",
+ "http-body-util",
  "httparse",
  "libc",
  "nix 0.29.0",

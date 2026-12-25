@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use oci_client::errors::OciDistributionError;
 use oci_client::manifest::OciImageManifest;
 use oci_client::secrets::RegistryAuth;
-use oci_client::{Client, Reference};
+use oci_client::Reference;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
 use super::builds::{take, Turn};
-use super::dial::said;
+use super::dial::{said, Session};
 #[cfg(target_os = "linux")]
 use super::extract::{apply_layer_within, prepare_root};
 use super::limits::{Budget, Capped, MAX_CONFIG_BYTES, MAX_LAYERS};
@@ -57,8 +57,7 @@ struct Resolution {
 /// registry. Both by the same digest, so either serves the same bytes or fails.
 pub(super) struct Source {
     reference: Reference,
-    /// The client for this source, when the shared one may not log in to it.
-    client: Option<Client>,
+    session: Session,
     auth: RegistryAuth,
     /// The mirror's host; None for the registry itself.
     pub(super) mirror: Option<String>,
@@ -209,20 +208,13 @@ impl Builder {
         r: &Reference,
         auth: &RegistryAuth,
     ) -> Result<String, OciDistributionError> {
-        let first = self.client.fetch_manifest_digest(r, auth).await;
-        match first.as_ref().err().and_then(|err| self.trusting(err)) {
-            Some(client) => client.fetch_manifest_digest(r, auth).await,
-            None => first,
+        let mut session = self.dialer.session();
+        match session.client.fetch_manifest_digest(r, auth).await {
+            Err(err) if session.retrust(&err) => {
+                session.client.fetch_manifest_digest(r, auth).await
+            }
+            answer => answer,
         }
-    }
-
-    /// Whether `source` has a client that may try again what `err` refused.
-    fn retrust(&self, source: &mut Source, err: &OciDistributionError) -> bool {
-        if source.client.is_some() {
-            return false;
-        }
-        source.client = self.trusting(err);
-        source.client.is_some()
     }
 
     async fn ensure_locked(
@@ -322,14 +314,14 @@ impl Builder {
                     r.repository().to_string(),
                     digest.to_string(),
                 ),
-                client: None,
+                session: self.dialer.session(),
                 auth: RegistryAuth::Anonymous,
                 mirror: Some(m.host.clone()),
             });
         }
         out.push(Source {
             reference: r.clone_with_digest(digest.to_string()),
-            client: None,
+            session: self.dialer.session(),
             auth: self.auth_for(r),
             mirror: None,
         });
@@ -344,7 +336,7 @@ impl Builder {
     ) -> Result<(OciImageManifest, String)> {
         loop {
             let s = &sources[0];
-            let client = s.client.as_ref().unwrap_or(&self.client);
+            let client = &s.session.client;
             let (what, err) = match client.pull_image_manifest(&s.reference, &s.auth).await {
                 Ok((manifest, _)) => {
                     let mut config = Capped::new(Vec::new(), MAX_CONFIG_BYTES);
@@ -366,7 +358,7 @@ impl Builder {
                 }
                 Err(err) => ("manifest", err),
             };
-            if !self.retrust(&mut sources[0], &err) {
+            if !sources[0].session.retrust(&err) {
                 fall_back(sources, reference, what, said(&err))?;
             }
         }
@@ -391,12 +383,15 @@ impl Builder {
             let _ = std::fs::remove_file(path);
             let file = tokio::fs::File::from_std(std::fs::File::create_new(path)?);
             let mut out = Capped::new(file, max);
-            let client = s.client.as_ref().unwrap_or(&self.client);
-            let got = client.pull_blob(&s.reference, layer, &mut out).await;
+            let got = s
+                .session
+                .client
+                .pull_blob(&s.reference, layer, &mut out)
+                .await;
             if out.over {
                 let why = format!(
                     "layer {} is larger than the {max} bytes its manifest declares",
-                    layer.digest
+                    named(&layer.digest)
                 );
                 fall_back(sources, reference, &layer.digest, why)?;
                 continue;
@@ -404,12 +399,13 @@ impl Builder {
             match got {
                 Ok(()) => return Ok(out.inner.flush().await?),
                 Err(OciDistributionError::IoError(err)) => {
-                    return Err(err).with_context(|| format!("write layer {}", layer.digest));
+                    return Err(err)
+                        .with_context(|| format!("write layer {}", named(&layer.digest)));
                 }
                 Err(err) => {
-                    if !self.retrust(&mut sources[0], &err) {
+                    if !sources[0].session.retrust(&err) {
                         fall_back(sources, reference, &layer.digest, said(&err))
-                            .with_context(|| format!("pull layer {}", layer.digest))?;
+                            .with_context(|| format!("pull layer {}", named(&layer.digest)))?;
                     }
                 }
             }
@@ -426,7 +422,7 @@ impl Builder {
             if size > layer_max {
                 return Err(anyhow!(
                     "layer {} is larger than {layer_max} bytes, the root disk's size",
-                    layer.digest
+                    named(&layer.digest)
                 ));
             }
             total = total.saturating_add(size);
@@ -551,6 +547,18 @@ pub(super) fn pulled(
     .data(serde_json::json!({"image": reference, "digest": digest, "from": from, "seconds": secs}))
 }
 
+/// A digest or a media type out of a manifest, for an error: shown only if it can be nothing
+/// but a name.
+fn named(s: &str) -> &str {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "+-./:_".contains(c);
+    // The longest digest: `sha512:` and 128 digits.
+    if s.len() <= 135 && s.chars().all(plain) {
+        s
+    } else {
+        "(unreadable)"
+    }
+}
+
 /// Refuses an image with no layers or a layer kind the extractor cannot read, before any
 /// layer is pulled.
 pub(super) fn check_layers(manifest: &OciImageManifest) -> Result<()> {
@@ -567,8 +575,8 @@ pub(super) fn check_layers(manifest: &OciImageManifest) -> Result<()> {
         if !LAYER_MEDIA_TYPES.contains(&layer.media_type.as_str()) {
             return Err(anyhow!(
                 "layer {}: media type {:?} is not supported",
-                layer.digest,
-                layer.media_type
+                named(&layer.digest),
+                named(&layer.media_type)
             ));
         }
     }

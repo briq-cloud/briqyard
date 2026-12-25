@@ -44,6 +44,8 @@ tokio-util = { workspace = true }
 url = { workspace = true }
 # The registry client's transport (ADR 0201).
 tower = { version = "0.5", features = ["util"] }
+http-auth = { workspace = true }
+http-body-util = { workspace = true }
 rcgen = { workspace = true }
 axum-server = { workspace = true }
 hickory-proto = { workspace = true }

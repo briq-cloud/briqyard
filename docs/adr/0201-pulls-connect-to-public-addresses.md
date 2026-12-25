@@ -15,6 +15,7 @@ A pull connects wherever the registry and its answers say. It is meant to read f
 - The transport follows redirects, ten at most, each checked. A login is not carried to another origin.
 - No proxy is taken from the environment: it would choose the address.
 - A login service on another origin than its registry is still used (`gitlab.com` for `registry.gitlab.com`): the one the registry itself names, over HTTPS. `oci-client` 0.20 refuses it unless told.
+- A manifest, a login or an error answer is held in memory up to 4 MiB; a blob is streamed (ADR 0200 bounds it).
 - A pull's error says the status and, of a registry's answer, its standard error codes only.
 
 ## Consequences

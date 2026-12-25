@@ -285,8 +285,7 @@ async fn builder(dir: &Path, origin: &str, mirror: &str) -> Builder {
 
 /// Gives `b` a client that takes these hosts for configured ones, over plain HTTP.
 fn dials(b: &mut Builder, hosts: &[String], read_timeout: std::time::Duration) {
-    (b.client, b.dialer) = connect(hosts, hosts, read_timeout).unwrap();
-    b.plain = hosts.to_vec();
+    b.dialer = connect(hosts, hosts, read_timeout).unwrap();
 }
 
 /// Resolves `reference` and pulls its manifest and layer as a build does: the layer's
@@ -468,22 +467,21 @@ pub(super) async fn trap() -> (String, std::sync::Arc<std::sync::atomic::AtomicU
 async fn the_login_service_a_registry_names_is_used_if_it_may_be_connected_to() {
     let dir = tempfile::tempdir().unwrap();
     let (login, hits) = trap().await;
-    let challenge = format!("Bearer realm=\"https://{login}/token\",service=\"x\"");
+    let challenge = format!("Bearer Realm=\"https://{login}/token\",service=\"x\"");
     let status = axum::http::StatusCode::UNAUTHORIZED;
     let name = axum::http::header::WWW_AUTHENTICATE;
     let registry = answering(status, name, &challenge, "").await;
     let mut b = builder(dir.path(), "a.test", "b.test").await;
-    b.plain = vec![registry.clone()];
     let reference = format!("{registry}/app:1");
 
     let only_registry = std::slice::from_ref(&registry);
-    (b.client, b.dialer) = connect(&b.plain, only_registry, READ_TIMEOUT).unwrap();
+    b.dialer = connect(only_registry, only_registry, READ_TIMEOUT).unwrap();
     let err = refused(&b, &reference).await;
     assert!(err.contains("an address that is not public"), "{err}");
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     let both = [registry.clone(), login.clone()];
-    (b.client, b.dialer) = connect(&b.plain, &both, READ_TIMEOUT).unwrap();
+    b.dialer = connect(only_registry, &both, READ_TIMEOUT).unwrap();
     refused(&b, &reference).await;
     assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 0);
 }

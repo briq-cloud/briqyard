@@ -3,24 +3,28 @@
 //! service and each redirect included, and an address is checked where it is connected to.
 //! Nothing a registry sends is repeated in an error.
 
-use anyhow::Result;
+use super::client::client_config;
 use http::header::{HeaderMap, AUTHORIZATION, COOKIE, HOST, LOCATION, WWW_AUTHENTICATE};
 use http::Method;
-use oci_client::client::ClientConfig;
+use http_auth::ChallengeParser;
+use http_body_util::{BodyExt, Collected, LengthLimitError, Limited};
 use oci_client::errors::{OciDistributionError, OciErrorCode};
 use oci_client::transport::{Body, BoxError, EffectiveUrl, NoRedirect, Request, Response};
 use oci_client::Client;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use url::{Origin, Position, Url};
+use url::{Origin, Url};
 
 /// A connect that does not complete within this fails that source.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MAX_REDIRECTS: usize = 10;
+
+/// The most of an answer that is held in memory whole: a manifest, a login, an error. A blob
+/// is streamed to a writer with its own bound.
+const HELD_BYTES: usize = 4 << 20;
 
 /// A request not made: it would have left the public internet.
 #[derive(Debug, thiserror::Error)]
@@ -34,14 +38,52 @@ pub(super) struct Dialer {
     /// Connects to the configured origins, whatever their addresses.
     configured: reqwest::Client,
     origins: Arc<[Origin]>,
-    /// The login service each registry named when it asked for one, by `host[:port]`.
-    realms: Arc<Mutex<HashMap<String, Url>>>,
+    /// The hosts spoken to over HTTP.
+    plain: Arc<[String]>,
+}
+
+/// The login service a registry last named.
+type Named = Arc<Mutex<Option<Url>>>;
+
+/// The client of one source's requests in one pull. A registry may have its login on another
+/// origin (`gitlab.com` for `registry.gitlab.com`), where the client library sends none unless
+/// told: the one the registry's challenge names is kept, and `retrust` tells it.
+pub(super) struct Session {
+    pub client: Client,
+    dialer: Dialer,
+    named: Named,
+    retrusted: bool,
+}
+
+impl Session {
+    /// Whether what `err` refused is worth asking again: the client now sends the login to the
+    /// service the registry named. Once.
+    pub fn retrust(&mut self, err: &OciDistributionError) -> bool {
+        let OciDistributionError::UntrustedTokenRealm { registry } = err else {
+            return false;
+        };
+        let named = self.named.lock().unwrap().clone();
+        let Some(realm) = named.filter(|_| !self.retrusted) else {
+            return false;
+        };
+        let mut config = client_config(self.dialer.plain.to_vec());
+        config
+            .trusted_token_origins
+            .insert(registry.clone(), vec![realm]);
+        self.client = self.dialer.client(config, self.named.clone());
+        self.retrusted = true;
+        true
+    }
 }
 
 impl Dialer {
-    /// `configured`: the mirrors and registries of the daemon's config. A connection silent for
-    /// `read_timeout` is given up.
-    pub fn new(configured: &[Url], read_timeout: Duration) -> reqwest::Result<Self> {
+    /// `configured`: the mirrors and registries of the daemon's config, those in `plain` spoken
+    /// to over HTTP. A connection silent for `read_timeout` is given up.
+    pub fn new(
+        plain: &[String],
+        configured: &[Url],
+        read_timeout: Duration,
+    ) -> reqwest::Result<Self> {
         let client = || {
             reqwest::Client::builder()
                 // A proxy would be the one to choose the address.
@@ -54,23 +96,33 @@ impl Dialer {
             public: client().dns_resolver(Arc::new(PublicNames)).build()?,
             configured: client().build()?,
             origins: configured.iter().map(Url::origin).collect(),
-            realms: Default::default(),
+            plain: plain.into(),
         })
     }
 
-    /// A registry client whose every request is made here.
-    pub fn client(&self, config: ClientConfig) -> Client {
-        let dialer = self.clone();
-        let transport = tower::service_fn(move |request| {
-            let dialer = dialer.clone();
-            async move { dialer.send(request).await }
-        });
-        Client::new_with_transport(config, transport)
+    /// The hosts spoken to over HTTP.
+    pub fn plain(&self) -> &[String] {
+        &self.plain
     }
 
-    /// The login service `registry` named, if it named one over HTTPS.
-    pub fn realm(&self, registry: &str) -> Option<Url> {
-        self.realms.lock().unwrap().get(registry).cloned()
+    pub fn session(&self) -> Session {
+        let named = Named::default();
+        Session {
+            client: self.client(client_config(self.plain.to_vec()), named.clone()),
+            dialer: self.clone(),
+            named,
+            retrusted: false,
+        }
+    }
+
+    /// A registry client whose every request is made here.
+    fn client(&self, config: oci_client::client::ClientConfig, named: Named) -> Client {
+        let dialer = self.clone();
+        let transport = tower::service_fn(move |request| {
+            let (dialer, named) = (dialer.clone(), named.clone());
+            async move { dialer.send(request, &named).await }
+        });
+        Client::new_with_transport(config, transport)
     }
 
     /// The client that may dial `url`.
@@ -94,8 +146,10 @@ impl Dialer {
     }
 
     /// One request of a pull. Redirects are followed here, so that each is checked.
-    async fn send(&self, request: Request) -> Result<Response, BoxError> {
+    async fn send(&self, request: Request, named: &Named) -> Result<Response, BoxError> {
         let follows = request.extensions().get::<NoRedirect>().is_none();
+        // A login and a manifest are held whole by the client library; a blob is streamed.
+        let held = !follows || request.uri().path().contains("/manifests/");
         let method = request.method().clone();
         if method != Method::GET && method != Method::HEAD {
             return Err("a pull only reads".into());
@@ -125,9 +179,21 @@ impl Dialer {
                 }
             }
             if hop == 0 && status == 401 {
-                self.note_realm(&url, response.headers());
+                if let Some(realm) = realm(response.headers()) {
+                    *named.lock().unwrap() = Some(realm);
+                }
             }
-            let mut response = http::Response::from(response).map(Body::wrap);
+            let (parts, body) = http::Response::from(response).into_parts();
+            let body = if !(200..300).contains(&status) {
+                // The status is what matters: an error too long to hold says nothing more.
+                let held = Limited::new(body, HELD_BYTES).collect().await;
+                Body::from_bytes(held.map(Collected::to_bytes).unwrap_or_default())
+            } else if held {
+                Body::wrap(Limited::new(body, HELD_BYTES))
+            } else {
+                Body::wrap(body)
+            };
+            let mut response = Response::from_parts(parts, body);
             response
                 .extensions_mut()
                 .insert(EffectiveUrl(url.as_str().parse()?));
@@ -135,21 +201,21 @@ impl Dialer {
         }
         Err("too many redirects".into())
     }
+}
 
-    fn note_realm(&self, url: &Url, headers: &HeaderMap) {
-        let realm = headers
-            .get(WWW_AUTHENTICATE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split_once("realm=\""))
-            .and_then(|(_, rest)| rest.split_once('"'))
-            .and_then(|(realm, _)| Url::parse(realm).ok())
-            .filter(|realm| realm.scheme() == "https")
-            .and_then(|realm| Url::parse(&realm.origin().ascii_serialization()).ok());
-        if let Some(realm) = realm {
-            let registry = url[Position::BeforeHost..Position::AfterPort].to_string();
-            self.realms.lock().unwrap().insert(registry, realm);
-        }
-    }
+/// The origin of the login service a challenge names over HTTPS, read as the client library
+/// reads it.
+fn realm(headers: &HeaderMap) -> Option<Url> {
+    let challenge = headers.get(WWW_AUTHENTICATE)?.to_str().ok()?;
+    let realm = ChallengeParser::new(challenge)
+        .map_while(std::result::Result::ok)
+        .filter(|c| c.scheme.eq_ignore_ascii_case("bearer"))
+        .flat_map(|c| c.params)
+        .find(|(name, _)| name.eq_ignore_ascii_case("realm"))?
+        .1
+        .to_unescaped();
+    let realm = Url::parse(&realm).ok().filter(|r| r.scheme() == "https")?;
+    Url::parse(&realm.origin().ascii_serialization()).ok()
 }
 
 /// Names resolved to their public addresses alone: what is connected to is what was checked.
@@ -251,6 +317,9 @@ fn failed(err: &(dyn std::error::Error + 'static)) -> &'static str {
         if e.is::<Refused>() {
             return "it led to an address that is not public";
         }
+        if e.is::<LengthLimitError>() {
+            return "it sent more than it may";
+        }
         if e.downcast_ref::<reqwest::Error>()
             .is_some_and(reqwest::Error::is_timeout)
         {
@@ -329,7 +398,37 @@ mod tests {
             .iter()
             .map(|h| Url::parse(&format!("http://{h}")).unwrap())
             .collect();
-        Dialer::new(&urls, TIMEOUT).unwrap()
+        Dialer::new(&[], &urls, TIMEOUT).unwrap()
+    }
+
+    async fn send(dialer: &Dialer, url: &str) -> Result<Response, BoxError> {
+        dialer.send(get(url), &Named::default()).await
+    }
+
+    /// What the client library holds whole is bounded; a blob is not held.
+    #[tokio::test]
+    async fn an_answer_held_in_memory_is_bounded() {
+        let long: &'static str = "x".repeat(HELD_BYTES + 1).leak();
+        let status = StatusCode::OK;
+        let ok = answering(status, HOST, "x", long).await;
+        let failing = answering(StatusCode::INTERNAL_SERVER_ERROR, HOST, "x", long).await;
+        let dialer = configured(&[&ok, &failing]);
+        let response = send(&dialer, &format!("http://{ok}/v2/a/manifests/1"))
+            .await
+            .unwrap();
+        let err = response.into_body().collect().await.unwrap_err();
+        assert_eq!(failed(err.as_ref()), "it sent more than it may");
+        let response = send(&dialer, &format!("http://{ok}/v2/a/blobs/b"))
+            .await
+            .unwrap();
+        let blob = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(blob.len(), long.len());
+        let response = send(&dialer, &format!("http://{failing}/v2/a/blobs/b"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let held = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(held.is_empty());
     }
 
     /// Asked for directly, by a name, in another spelling or through a redirect.
@@ -353,7 +452,7 @@ mod tests {
                 urls.push(target.clone());
             }
             for url in urls {
-                let err = dialer.send(get(&url)).await.unwrap_err();
+                let err = send(&dialer, &url).await.unwrap_err();
                 assert_eq!(
                     failed(err.as_ref()),
                     "it led to an address that is not public",
@@ -370,8 +469,7 @@ mod tests {
         let target = format!("http://{other}/blob");
         let registry = answering(StatusCode::TEMPORARY_REDIRECT, LOCATION, &target, "").await;
         let dialer = configured(&[&registry, &other]);
-        let response = dialer
-            .send(get(&format!("http://{registry}/v2/")))
+        let response = send(&dialer, &format!("http://{registry}/v2/"))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
