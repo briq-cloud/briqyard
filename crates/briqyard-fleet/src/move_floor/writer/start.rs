@@ -151,8 +151,7 @@ async fn run(
         else {
             return Ok(None);
         };
-        let offer_path = format!("{}/offer.json", job_path(&intent));
-        save_object(store, &offer_path, &offer).await?;
+        save_object(store, &offer_path(&intent)?, &offer).await?;
         intent
     };
     if existing.is_none()
@@ -243,8 +242,7 @@ async fn run(
             phase == FleetPhase::Preparing,
             "routed stopped move has no target-ready receipt"
         );
-        let offer_path = format!("{base}/offer.json");
-        let offer: serde_json::Value = read_object(store, &offer_path)
+        let offer: serde_json::Value = read_object(store, &offer_path(&intent)?)
             .await?
             .context("missing original stopped-move offer")?;
         let Some(staged) = admit_participant(
@@ -332,6 +330,16 @@ fn job_path(intent: &Intent) -> String {
         "fleet/stopped-move-writer-jobs/{}/{}",
         intent.epoch, intent.identity.operation
     )
+}
+
+/// Named by the identity it was made for: until the claim is bound, a replay of the same
+/// start may choose another target, or find the endpoints changed.
+fn offer_path(intent: &Intent) -> Result<String> {
+    Ok(format!(
+        "{}/offer-{}.json",
+        job_path(intent),
+        digest(&intent.identity)?
+    ))
 }
 
 fn aborted() -> Response {
