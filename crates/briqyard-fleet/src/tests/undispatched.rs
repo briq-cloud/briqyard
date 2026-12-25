@@ -161,3 +161,41 @@ async fn a_hosts_refusal_is_counted_whatever_the_caller_says() {
     assert_eq!(body.get("dispatched"), None, "{body}");
     assert_eq!(refused(&f), 1);
 }
+
+#[tokio::test]
+async fn only_a_proven_fork_memory_refusal_with_an_explicit_retry_promise_is_not_counted() {
+    let (f, ds) = fleet_with_daemons(1).await;
+    let source = ds[0].stub.add("t0", "big", 50_000);
+    poll_static_hosts_once(&f.st).await;
+    let mut request = create_body("t0", "fork", 20_000);
+    request["fork"] = serde_json::json!({"machine_id": source.id});
+    for (proof, promise, counted) in [(true, true, 0), (true, false, 1), (false, true, 2)] {
+        *ds[0].stub.create_answer.lock().unwrap() = Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"code": "capacity", "error": "full", "host_memory_refused": proof}),
+        ));
+        let mut headers = vec![("x-briqyard-will-retry", "true")];
+        if promise {
+            headers.push(("x-briqyard-will-retry-host-memory", "true"));
+        }
+        let (status, answer_headers, body) = call_with(
+            &f.st,
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            &headers,
+            "POST",
+            "/v1/machines",
+            &f.st.cfg.token,
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let body = json(&body);
+        assert_eq!(body["host_memory_refused"], proof);
+        assert_eq!(body.get("dispatched"), None);
+        assert_eq!(
+            answer_headers.get("x-briqyard-fork-memory-refusal"),
+            proof.then_some(&HeaderValue::from_static("true"))
+        );
+        assert_eq!(refused(&f), counted);
+    }
+}

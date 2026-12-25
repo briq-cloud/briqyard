@@ -224,6 +224,21 @@ async fn a_start_through_the_gateway_boots_it_first() {
     assert_eq!(calls[0], "wait_port 10.64.1.2:3128");
 }
 
+#[tokio::test]
+async fn a_start_does_not_certify_its_gateways_memory_refusal() {
+    let h = harness("10.64.0.0/22", 512).await;
+    h.with_gateway().await;
+    let mut req = h.consumer("stopped");
+    req.start = Some(false);
+    let target = h.m.create_made(req).await.unwrap();
+    h.m.create_made(h.request("fills-host")).await.unwrap();
+    assert!(matches!(
+        h.m.start(&target.id, None).await,
+        Err(MError::Capacity(_))
+    ));
+    assert_eq!(h.m.get(&target.id).unwrap().state, state::CREATED);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_starts_through_the_gateway_boot_it_once() {
     let h = harness("10.64.0.0/22", 4096).await;

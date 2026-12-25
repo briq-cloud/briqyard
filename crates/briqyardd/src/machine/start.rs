@@ -12,10 +12,18 @@ impl Manager {
         self.ordinary_operation(&e.snapshot())?;
         let _turns = e.lock_once_stopped(false).await;
         self.check_version(&e, at)?;
-        match e.snapshot() {
-            r if r.state == state::CREATING => return self.creating(&e),
-            r if r.state != state::RUNNING => self.start_entry(&e, true).await?,
-            _ => {}
+        let current = e.snapshot().state;
+        match current.as_str() {
+            state::CREATING => return self.creating(&e),
+            state::RUNNING => {}
+            other => {
+                self.start_entry_with_refusal(
+                    &e,
+                    true,
+                    matches!(other, state::CREATED | state::STOPPED),
+                )
+                .await?
+            }
         }
         Ok(self.view(&e))
     }
@@ -99,7 +107,20 @@ impl Manager {
     /// one being destroyed is refused here, whoever asks (a start, a wake, a restart).
     /// `asked`: a caller asked for this run (a create, a start, a wake), not the restart
     /// policy; its startup probe failing is a failed boot (ADR 0022).
-    pub(super) async fn start_entry(&self, e: &Arc<Entry>, asked: bool) -> Result<(), MError> {
+    pub(super) fn start_entry<'a>(
+        &'a self,
+        e: &'a Arc<Entry>,
+        asked: bool,
+    ) -> impl std::future::Future<Output = Result<(), MError>> + Send + 'a {
+        self.start_entry_with_refusal(e, asked, false)
+    }
+
+    async fn start_entry_with_refusal(
+        &self,
+        e: &Arc<Entry>,
+        asked: bool,
+        certify_memory_refusal: bool,
+    ) -> Result<(), MError> {
         self.check_gateway_isolation(e)?;
         // In the host's boot queue from here to the gate, a create's place included.
         let _queued = self.boot_queued(e);
@@ -188,7 +209,11 @@ impl Manager {
             false => None,
         };
         let reserving = crate::profile::span("reserve", &rec.id);
-        self.reserve(e, image)?;
+        if certify_memory_refusal {
+            self.reserve_with_refusal(e, image, true)?;
+        } else {
+            self.reserve(e, image)?;
+        }
         drop(gateway_turn);
         let _ = self.save(e);
         drop(reserving);

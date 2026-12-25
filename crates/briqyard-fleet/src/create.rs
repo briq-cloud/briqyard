@@ -567,7 +567,7 @@ async fn create(
     if let Some(f) = restoring {
         st.restores.close(f);
     }
-    let (parts, data) = read(resp).await;
+    let (mut parts, data) = read(resp).await;
     if parts.status.is_success() {
         let machine = serde_json::from_slice::<api::Machine>(&data);
         {
@@ -631,11 +631,34 @@ async fn create(
             st.save_after_host().await;
         }
     }
-    host_refused(&st, &host.id, &ask, &data);
+    let disk_fork = exact.is_none()
+        && req.sandbox_seed.is_none()
+        && req.fork.as_ref().is_some_and(|f| f.snapshot.is_none());
+    let certified = disk_fork
+        && parts.status == StatusCode::SERVICE_UNAVAILABLE
+        && error_code(&data) == "capacity"
+        && serde_json::from_slice::<serde_json::Value>(&data)
+            .is_ok_and(|v| v["host_memory_refused"] == true);
+    let retry_promised = certified
+        && headers
+            .get("x-briqyard-will-retry-host-memory")
+            .is_some_and(|v| v == "true");
+    if certified {
+        parts.headers.insert(
+            "x-briqyard-fork-memory-refusal",
+            HeaderValue::from_static("true"),
+        );
+    }
+    host_refused(&st, &host.id, &ask, &data, retry_promised);
     // A seed's namespace is made by the daemon before it admits the machine, so its pin stays
     // until the namespace's own cleanup (ADR 0181).
     let first = first && req.sandbox_seed.is_none();
     first_refused(&st, &req.namespace, first, &host.id, version, &data, None).await;
+    let data = if disk_fork {
+        data
+    } else {
+        without_field(data, "host_memory_refused")
+    };
     Ok(Response::from_parts(parts, Body::from(data)))
 }
 
@@ -916,16 +939,21 @@ pub(super) fn unschedulable(
 /// namespace's host is not checked for room before the forward, so this is the only place its
 /// full host is seen. A host that shows room (a quota, no address or port left) is not counted:
 /// that is not memory, cpu or disk.
-pub(super) fn host_refused(st: &AppState, host: &str, ask: &Ask, answer: &[u8]) {
+pub(super) fn host_refused(
+    st: &AppState,
+    host: &str,
+    ask: &Ask,
+    answer: &[u8],
+    retry_promised: bool,
+) {
     if error_code(answer) != "capacity" {
         return;
     }
     let reg = st.reg.lock().unwrap();
     if let Some(resource) = reg.host_shortage(host, ask.memory_mb, ask.disk_mb, ask.cpu_millis) {
         let region = reg.hosts.get(host).map_or("", |h| h.region.as_str());
-        // The host was asked: `dispatched: false` is not said, so no retry is promised.
         let ask = Ask {
-            will_retry: false,
+            will_retry: retry_promised,
             ..*ask
         };
         unschedulable(st, &reg, region, resource, &ask, Some(host));

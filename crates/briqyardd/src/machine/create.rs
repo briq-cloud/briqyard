@@ -548,7 +548,12 @@ impl Manager {
             if rec.egress.gateway_policy.is_some() {
                 self.check_egress(&rec.egress, &rec.namespace, &rec.id)?;
             }
-            self.add_machine(rec, &t)?
+            let disk_fork = req.sandbox_seed.is_none()
+                && req.fork.as_ref().is_some_and(|f| f.snapshot.is_none());
+            self.add_machine(rec, &t).map_err(|err| match err {
+                MError::HostMemoryRefused(detail) if !disk_fork => MError::Capacity(detail),
+                other => other,
+            })?
         };
         self.persist_sandbox_assignment(&e)?;
         if let Some(origin) = e.snapshot().clone_origin {
@@ -975,10 +980,11 @@ impl Manager {
             self.admit_warm_policy(&machines, &rec)?;
             self.memory_admission(&machines)?;
             let (used, _) = committed(&machines);
-            admit(
+            admit_memory(
                 used.memory_mb,
                 self.capacity().memory_mb,
                 host_memory(rec.size.memory_mb)?,
+                true,
             )?;
             admit_cpu(
                 used.cpu_millis(),
@@ -1101,13 +1107,31 @@ impl Manager {
                         .unwrap_or_default(),
                 });
                 drop(src_lock);
-                let started = std::time::Instant::now();
-                z.clone_snapshot(&s.root_dataset(), &origin.snapshot, &r.root_dataset())
-                    .await?;
-                crate::profile::stage("named_memory_clone", "disk_clone", &r.id, 0, started, true);
-                if origin.sandbox.is_none() && r.launch_identity.is_none() {
-                    return Ok(());
+                let (source, root_snapshot, root) =
+                    (s.root_dataset(), origin.snapshot.clone(), r.root_dataset());
+                let cloned = async {
+                    let started = std::time::Instant::now();
+                    z.clone_snapshot(&source, &root_snapshot, &root).await?;
+                    crate::profile::stage(
+                        "named_memory_clone",
+                        "disk_clone",
+                        &r.id,
+                        0,
+                        started,
+                        true,
+                    );
+                    anyhow::Ok(())
+                };
+                let sandbox = origin.sandbox.is_some() || r.launch_identity.is_some();
+                if !sandbox || r.volume.is_none() {
+                    return cloned.await;
                 }
+                // The two disks share only their parent dataset: it is made first, then both
+                // at once (ADR 0198). Both end before either's error is returned, so a failed
+                // create destroys nothing a command still works on.
+                z.create_parent(&root).await?;
+                let (cloned, volume) = tokio::join!(cloned, self.make_volume(&r));
+                return cloned.and(volume);
             } else {
                 if let Some(origin) = &r.policy_fork {
                     Self::recheck_policy_fork_source(origin, &s)?;
@@ -1146,13 +1170,20 @@ impl Manager {
             )
             .await?;
         }
+        self.make_volume(&r).await
+    }
+
+    /// The machine's `/work` volume, when it has one: cloned from its lineage, or made and
+    /// formatted.
+    async fn make_volume(&self, r: &Record) -> Result<()> {
+        let z = &self.inner.zfs;
         if let Some(v) = &r.volume {
             if let Some(generation) = r
                 .volume_from
                 .as_ref()
                 .and_then(|from| from.generation.as_deref())
             {
-                self.clone_lineage_volume(&r, generation).await?;
+                self.clone_lineage_volume(r, generation).await?;
                 return Ok(());
             }
             let dev = z
@@ -1162,7 +1193,7 @@ impl Manager {
                 .as_ref()
                 .is_some_and(|b| b.profile == guest::SANDBOX_READY_V1)
             {
-                self.check_sandbox_disk(&r, &dev)?;
+                self.check_sandbox_disk(r, &dev)?;
                 return Ok(());
             }
             let mut formatter = crate::host_process::command("mkfs.ext4");
@@ -1198,7 +1229,7 @@ impl Manager {
             {
                 let _span = crate::profile::span("data_sync", &r.id);
                 std::fs::File::open(&dev)?.sync_all()?;
-                self.check_sandbox_disk(&r, &dev)?;
+                self.check_sandbox_disk(r, &dev)?;
             }
         }
         Ok(())

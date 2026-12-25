@@ -4,8 +4,15 @@ use super::*;
 
 /// Whether `need` MB more fit next to `used` on a host of `cap`.
 pub(super) fn admit(used: u32, cap: u32, need: u32) -> Result<(), MError> {
+    admit_memory(used, cap, need, false)
+}
+
+pub(super) fn admit_memory(used: u32, cap: u32, need: u32, can_retry: bool) -> Result<(), MError> {
     match used.checked_add(need) {
         Some(total) if total <= cap => Ok(()),
+        _ if can_retry && need <= cap => Err(MError::HostMemoryRefused(format!(
+            "{used} MB used of {cap}"
+        ))),
         _ => Err(MError::Capacity(format!("{used} MB used of {cap}"))),
     }
 }

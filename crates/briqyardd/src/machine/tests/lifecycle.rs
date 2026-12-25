@@ -503,7 +503,7 @@ async fn two_starts_past_capacity_admit_one() {
     outcomes.sort_by_key(|r| r.is_err());
     assert_eq!(outcomes[0].as_ref().unwrap().state, state::RUNNING);
     match &outcomes[1] {
-        Err(MError::Capacity(why)) => assert_eq!(why, "768 MB used of 768"),
+        Err(MError::HostMemoryRefused(why)) => assert_eq!(why, "768 MB used of 768"),
         other => panic!("{other:?}"),
     }
     let (used, up, _) = h.m.usage();
