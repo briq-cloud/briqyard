@@ -153,7 +153,17 @@ mod tests {
         assert!(DomainLock::at(&p, uid()).is_err());
         let inode = lock.file.metadata().unwrap().ino();
         drop(lock);
-        let next = DomainLock::at(&p, uid()).unwrap();
+        // Another test's child, forked while the lock was open, holds it until it execs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let next = loop {
+            match DomainLock::at(&p, uid()) {
+                Ok(next) => break next,
+                Err(error) if std::time::Instant::now() >= deadline => {
+                    panic!("the dropped lock was not released: {error:#}")
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        };
         assert_eq!(inode, next.file.metadata().unwrap().ino());
     }
     #[test]
