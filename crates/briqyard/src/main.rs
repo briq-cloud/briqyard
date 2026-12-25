@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::time::Duration;
 
 mod client;
@@ -861,6 +862,26 @@ enum HostCmd {
     },
     /// Read a committed permanent retirement receipt without changing the fleet
     Retirement {
+        id: String,
+    },
+    /// Declare a permanent host loss after supplying the exact stopped-move identities
+    DeclareLost {
+        id: String,
+        /// A JSON file containing the complete exact MoveIdentity array
+        #[arg(long, value_name = "FILE")]
+        operations: PathBuf,
+        /// Expected canonical TLS pin; empty only with --expected-enrollment-id
+        #[arg(long, default_value = "")]
+        expected_tls_fingerprint: String,
+        /// Expected enrollment identity when the host was enrolled
+        #[arg(long, value_parser = enrollment_id_arg)]
+        expected_enrollment_id: Option<String>,
+        /// Explicitly acknowledge permanent loss and the irreversible ownerless outcome
+        #[arg(long, action = clap::ArgAction::SetTrue)]
+        acknowledge_permanent_loss: bool,
+    },
+    /// Read a committed permanent host-loss receipt without changing the fleet
+    LossReceipt {
         id: String,
     },
     /// Forget a host (its machines are not touched). A host with a pool key is refused unless

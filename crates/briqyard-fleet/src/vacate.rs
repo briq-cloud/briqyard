@@ -251,6 +251,7 @@ fn check(
     host: &str,
     window: Duration,
 ) -> Result<Vacatable, Refusal> {
+    crate::move_fence::guard_namespace_release(reg, namespace)?;
     reg.vacatable(namespace, host, Utc::now(), window)
         .map_err(|why| match why {
             VacateRefusal::NotVacatable => refuse(

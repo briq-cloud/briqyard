@@ -2,15 +2,17 @@
 //! on, and forwards everything else upstream as raw packets, but only for a source registered
 //! as open. A source whose egress policy keeps it inside gets internal answers only (ADR 0015),
 //! and one that is not registered gets none: it is dropped, so the resolver fails closed until
-//! the daemon has registered the machines. Packets are decoded and encoded by hickory-proto
-//! (ADR 0033); the names and the policy are ours.
+//! the daemon has registered the machines. Forwards in flight are bounded per machine, per gateway
+//! and in total; a query above a bound is dropped (ADR 0197). Packets are decoded and encoded by
+//! hickory-proto (ADR 0033); the names and the policy are ours.
 
 use anyhow::{Context, Result};
 use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::{rdata::A, RData, Record, RecordType};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 
@@ -23,6 +25,51 @@ pub enum Source {
     Inside,
 }
 
+/// The forwards allowed in flight at once. Each holds one socket.
+#[derive(Clone, Copy)]
+struct Limits {
+    source: usize,
+    gateway: usize,
+    total: usize,
+}
+
+const LIMITS: Limits = Limits {
+    source: 128,
+    gateway: 256,
+    total: 1024,
+};
+
+#[derive(Default)]
+struct InFlight {
+    sources: HashMap<Ipv4Addr, usize>,
+    gateways: HashMap<Ipv4Addr, usize>,
+    total: usize,
+}
+
+/// One forward's place among those in flight, given back when dropped.
+struct Slot {
+    in_flight: Arc<Mutex<InFlight>>,
+    gateway: Ipv4Addr,
+    source: Ipv4Addr,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        fn release(counts: &mut HashMap<Ipv4Addr, usize>, key: Ipv4Addr) {
+            if let Some(n) = counts.get_mut(&key) {
+                *n -= 1;
+                if *n == 0 {
+                    counts.remove(&key);
+                }
+            }
+        }
+        let mut f = self.in_flight.lock().unwrap();
+        release(&mut f.sources, self.source);
+        release(&mut f.gateways, self.gateway);
+        f.total -= 1;
+    }
+}
+
 #[derive(Clone)]
 pub struct Resolver {
     upstream: Arc<Vec<SocketAddr>>,
@@ -31,6 +78,9 @@ pub struct Resolver {
     /// gateway → the registered sources; one that is not here is dropped
     sources: Arc<RwLock<HashMap<Ipv4Addr, HashMap<Ipv4Addr, Source>>>>,
     listeners: Arc<RwLock<HashMap<Ipv4Addr, tokio::task::JoinHandle<()>>>>,
+    limits: Limits,
+    in_flight: Arc<Mutex<InFlight>>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl Resolver {
@@ -59,7 +109,15 @@ impl Resolver {
             names: Default::default(),
             sources: Default::default(),
             listeners: Default::default(),
+            limits: LIMITS,
+            in_flight: Default::default(),
+            dropped: Default::default(),
         }
+    }
+
+    /// The queries dropped at a forward limit since the resolver was made.
+    pub fn forwards_dropped(&self) -> u64 {
+        self.dropped.load(Relaxed)
     }
 
     /// Replaces the names served on a gateway.
@@ -156,7 +214,7 @@ impl Resolver {
     /// other codes such as refusal"), while NXDOMAIN is final for all three. It is forwarded
     /// for an open source only. A source that is not registered is dropped, with no answer, so
     /// that a machine the daemon has not registered yet (a start, an activation) retries
-    /// rather than caches a negative answer.
+    /// rather than caches a negative answer. A forward above a limit is dropped the same way.
     async fn answer(&self, gateway: Ipv4Addr, source: Ipv4Addr, q: &[u8]) -> Option<Vec<u8>> {
         let octets = source.octets();
         if octets[..3] != gateway.octets()[..3] || !(2..=254).contains(&octets[3]) {
@@ -177,7 +235,32 @@ impl Resolver {
         if how != Some(Source::Open) {
             return None;
         }
+        let _slot = self.admit(gateway, source)?;
         self.forward(q).await
+    }
+
+    /// A place for one more forward from `source` on `gateway`, or a counted drop.
+    fn admit(&self, gateway: Ipv4Addr, source: Ipv4Addr) -> Option<Slot> {
+        let mut f = self.in_flight.lock().unwrap();
+        if f.total >= self.limits.total
+            || f.sources
+                .get(&source)
+                .is_some_and(|n| *n >= self.limits.source)
+            || f.gateways
+                .get(&gateway)
+                .is_some_and(|n| *n >= self.limits.gateway)
+        {
+            self.dropped.fetch_add(1, Relaxed);
+            return None;
+        }
+        *f.sources.entry(source).or_default() += 1;
+        *f.gateways.entry(gateway).or_default() += 1;
+        f.total += 1;
+        Some(Slot {
+            in_flight: self.in_flight.clone(),
+            gateway,
+            source,
+        })
     }
 
     /// Sends the query to each upstream in turn and answers the first reply that is from that
@@ -264,6 +347,8 @@ pub fn build_answer(query: &Message, ip: Option<Ipv4Addr>) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
+    use tokio::task::JoinHandle;
 
     fn query(name: &str, qtype: u16) -> Vec<u8> {
         let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -575,6 +660,165 @@ mod tests {
             assert_eq!(&internal[internal.len() - 4..], &ip);
         }
         assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    /// The queries an upstream holds, each with where to answer it.
+    type Held = mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>;
+
+    /// An upstream that answers `example.com` at once and holds every other query for the test.
+    async fn holding_upstream() -> (Resolver, Arc<UdpSocket>, Held) {
+        let up = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let r = Resolver::new(&[up.local_addr().unwrap().to_string()]);
+        let (tx, held) = mpsc::unbounded_channel();
+        let sock = up.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                if query_name(&parse_query(&buf[..n]).unwrap()) == "example.com" {
+                    let _ = sock.send_to(&buf[..n], from).await;
+                } else {
+                    let _ = tx.send((buf[..n].to_vec(), from));
+                }
+            }
+        });
+        (r, up, held)
+    }
+
+    type Lookups = Vec<JoinHandle<Option<Vec<u8>>>>;
+
+    /// Starts `n` lookups from `source` of a name the upstream holds.
+    fn lookups(r: &Resolver, gateway: Ipv4Addr, source: Ipv4Addr, n: usize) -> Lookups {
+        r.source(gateway, source, Some(Source::Open));
+        (0..n)
+            .map(|_| {
+                let r = r.clone();
+                tokio::spawn(async move {
+                    r.answer(gateway, source, &query("held.example.com", 1))
+                        .await
+                })
+            })
+            .collect()
+    }
+
+    async fn arrived(held: &mut Held, n: usize) -> Vec<(Vec<u8>, SocketAddr)> {
+        let mut got = Vec::new();
+        for _ in 0..n {
+            let q = tokio::time::timeout(Duration::from_secs(3), held.recv())
+                .await
+                .expect("a forward reaches the upstream");
+            got.push(q.unwrap());
+        }
+        got
+    }
+
+    /// Puts a machine's whole limit in flight, a few at a time so that the upstream's receive
+    /// buffer loses none.
+    async fn fill(
+        r: &Resolver,
+        held: &mut Held,
+        source: Ipv4Addr,
+    ) -> (Lookups, Vec<(Vec<u8>, SocketAddr)>) {
+        let (mut started, mut queries) = (Vec::new(), Vec::new());
+        while started.len() < LIMITS.source {
+            let n = 32.min(LIMITS.source - started.len());
+            started.extend(lookups(r, GW, source, n));
+            queries.extend(arrived(held, n).await);
+        }
+        (started, queries)
+    }
+
+    /// The sockets this process holds connected to `upstream`, on loopback.
+    #[cfg(target_os = "linux")]
+    fn open_to(upstream: &UdpSocket) -> usize {
+        let remote = format!("0100007F:{:04X}", upstream.local_addr().unwrap().port());
+        std::fs::read_to_string("/proc/self/net/udp")
+            .unwrap()
+            .lines()
+            .filter(|l| l.split_whitespace().nth(2) == Some(remote.as_str()))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_machine_at_its_limit_does_not_stop_anothers_lookups() {
+        let (r, _upstream, mut held) = holding_upstream().await;
+        let busy = Ipv4Addr::new(10, 64, 1, 2);
+        let other = Ipv4Addr::new(10, 64, 1, 3);
+        let (waiting, _) = fill(&r, &mut held, busy).await;
+        for _ in 0..50 {
+            assert!(r.answer(GW, busy, &query("example.com", 1)).await.is_none());
+        }
+        assert_eq!(r.forwards_dropped(), 50);
+        r.source(GW, other, Some(Source::Open));
+        assert!(r
+            .answer(GW, other, &query("example.com", 1))
+            .await
+            .is_some());
+        assert_eq!(r.forwards_dropped(), 50);
+        waiting.iter().for_each(JoinHandle::abort);
+    }
+
+    /// With an upstream that never answers, each limit holds, so the open sockets do too, and
+    /// a forward that gives up makes room again.
+    #[tokio::test]
+    async fn forwards_and_their_sockets_stay_bounded() {
+        let (mut r, _upstream, mut held) = holding_upstream().await;
+        r.limits = Limits {
+            source: 2,
+            gateway: 3,
+            total: 4,
+        };
+        let first = Ipv4Addr::new(10, 64, 1, 2);
+        let second = Ipv4Addr::new(10, 64, 2, 1);
+        let mut waiting = lookups(&r, GW, first, 5);
+        arrived(&mut held, 2).await; // the machine's limit
+        waiting.extend(lookups(&r, GW, Ipv4Addr::new(10, 64, 1, 3), 5));
+        arrived(&mut held, 1).await; // the gateway's
+        waiting.extend(lookups(&r, second, Ipv4Addr::new(10, 64, 2, 2), 5));
+        arrived(&mut held, 1).await; // the total
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while r.forwards_dropped() < 11 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("what is above a limit is dropped");
+        assert_eq!(r.in_flight.lock().unwrap().total, 4);
+        #[cfg(target_os = "linux")]
+        assert_eq!(open_to(&_upstream), 4);
+        for lookup in waiting {
+            assert!(lookup.await.unwrap().is_none());
+        }
+        assert_eq!(r.forwards_dropped(), 11);
+        #[cfg(target_os = "linux")]
+        assert_eq!(open_to(&_upstream), 0);
+        {
+            let f = r.in_flight.lock().unwrap();
+            assert!(f.total == 0 && f.sources.is_empty() && f.gateways.is_empty());
+        }
+        assert!(r
+            .answer(GW, first, &query("example.com", 1))
+            .await
+            .is_some());
+    }
+
+    /// Two machines of a namespace, each with as many lookups in flight as its limit: the
+    /// upstream answers only once it holds them all, and every one gets its answer.
+    #[tokio::test]
+    async fn parallel_lookups_within_the_limits_lose_nothing() {
+        let (r, upstream, mut held) = holding_upstream().await;
+        let (mut waiting, mut queries) = (Vec::new(), Vec::new());
+        for host in [2, 3] {
+            let (w, q) = fill(&r, &mut held, Ipv4Addr::new(10, 64, 1, host)).await;
+            waiting.extend(w);
+            queries.extend(q);
+        }
+        for (q, from) in queries {
+            upstream.send_to(&q, from).await.unwrap();
+        }
+        for lookup in waiting {
+            assert!(lookup.await.unwrap().is_some());
+        }
+        assert_eq!(r.forwards_dropped(), 0);
     }
 
     /// A query that reached the socket under the old tables, from a source the new ones omit,

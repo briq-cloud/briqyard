@@ -1,34 +1,11 @@
 //! The writer of the journal log (ADR 0175): a frame appended per commit, a snapshot when the
 //! log would pass its bound, and the fold back to v1 when a service stops.
 //!
-//! Release N carries all of it and writes none of it: `Journal::open` and `open_guarded` leave
-//! `log` empty, and the only constructor that sets it is `Journal::open_logged`, compiled for
-//! this crate's tests alone. There is no switch, no environment variable and no config field.
-//! A later release turns it on by changing that constructor, after every reader reads logs.
-#![cfg_attr(not(test), allow(dead_code))]
+//! A service writes one when `LogMode` is on (ADR 0193); a guarded authority never does.
 use super::log::{self, Delta, Layout, Payload, LOG_SNAPSHOT_BYTES};
 use super::storage::write_atomic;
 use super::*;
 use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, time::Instant};
-
-/// Whether an open makes a journal that writes a log. `On` exists only in this crate's tests:
-/// no production code can name it, so none can ask for a log.
-#[derive(Clone, Copy)]
-pub(super) enum LogMode {
-    Off,
-    #[cfg(test)]
-    On,
-}
-
-impl LogMode {
-    pub(super) fn writes(self) -> bool {
-        match self {
-            Self::Off => false,
-            #[cfg(test)]
-            Self::On => true,
-        }
-    }
-}
 
 /// The open `journal.log` of a journal that writes one.
 pub(super) struct LogWriter {
@@ -100,7 +77,7 @@ pub(super) fn write_fold(
 }
 
 impl Journal {
-    /// Whether this journal appends frames to `journal.log`. No production journal does.
+    /// Whether this journal appends frames to `journal.log`.
     pub fn writes_log(&self) -> bool {
         self.log.is_some()
     }
@@ -118,13 +95,20 @@ impl Journal {
         }
     }
 
+    /// The v1 bytes of the state, refused past a cap: an open retires the current fences, and
+    /// a file over a cap is one the next open refuses.
+    fn within_caps(&self) -> Result<Vec<u8>, Error> {
+        let v1 = serialise(&self.state).map_err(|_| Error::Persistence)?;
+        if capacity_at(&self.state, v1.len()).1 {
+            return Err(Error::Full);
+        }
+        Ok(v1)
+    }
+
     /// Makes the journal a writer of `journal.log`: the log exists and is durable before
     /// the first v2 snapshot is renamed in, and the snapshot holds the opened state.
     pub(super) fn start_log(&mut self, layout: Layout) -> Result<(), Error> {
-        let v1 = serialise(&self.state).map_err(|_| Error::Persistence)?;
-        if v1.len() as u64 > MAX_BYTES {
-            return Err(Error::Full);
-        }
+        let v1 = self.within_caps()?;
         let started = Instant::now();
         let mut times = CommitStats::default();
         let opened = {
@@ -204,7 +188,7 @@ impl Journal {
         fail: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), Error> {
         self.ownership()?;
-        if over_records(&next) || size > MAX_BYTES {
+        if over_records(&next) || over_records_once_reopened(&next) || size > MAX_BYTES {
             return Err(Error::Full);
         }
         let started = Instant::now();
@@ -243,7 +227,10 @@ impl Journal {
                 self.hooks.append(&mut log.file, frame, log.bytes)?;
                 #[cfg(not(test))]
                 checkpoint("append")?;
-                log.file.write_all(frame)?;
+                // One write: a short one stops the writer, its rest is never sent (ADR 0175).
+                if log.file.write(frame)? != frame.len() {
+                    return Err(std::io::ErrorKind::WriteZero.into());
+                }
                 times.write = lap(&mut stage);
                 checkpoint("append_fdatasync")?;
                 log.file.sync_data()?;
@@ -372,10 +359,7 @@ impl Journal {
     }
 
     fn fold(&mut self) -> Result<(), Error> {
-        let v1 = serialise(&self.state).map_err(|_| Error::Persistence)?;
-        if v1.len() as u64 > MAX_BYTES {
-            return Err(Error::Full);
-        }
+        let v1 = self.within_caps()?;
         let started = Instant::now();
         let mut times = CommitStats::default();
         let written = {

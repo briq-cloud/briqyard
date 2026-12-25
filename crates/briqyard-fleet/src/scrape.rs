@@ -42,7 +42,10 @@ pub async fn host_metrics(State(st): State<Arc<AppState>>, Path(id): Path<String
         Err(refused) => return refused.into_response(),
     };
     match req.send().await {
-        Ok(resp) => relay(resp, &host).await,
+        Ok(resp) => {
+            st.reg.lock().unwrap().record_peer_reply(&host);
+            relay(resp, &host).await
+        }
         Err(e) => unreachable_host(&host, e),
     }
 }

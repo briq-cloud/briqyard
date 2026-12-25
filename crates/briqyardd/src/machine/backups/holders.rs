@@ -188,10 +188,11 @@ impl Manager {
 
     /// A holder whose time ran out: its backups are deleted, newest first, then the holder.
     pub(super) async fn expire(&self, h: &Arc<Holder>) {
-        let (Ok(store), id) = (
-            self.backup_store(),
-            h.rec.lock().unwrap().machine_id.clone(),
-        ) else {
+        let id = h.rec.lock().unwrap().machine_id.clone();
+        if self.check_move_machine(&id).is_err() {
+            return;
+        }
+        let Ok(store) = self.backup_store() else {
             return;
         };
         let all = match self.backups(&id).await {

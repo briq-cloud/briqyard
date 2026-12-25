@@ -2,8 +2,9 @@
 
 use super::*;
 
-pub(super) async fn list_namespaces(State(st): S) -> Json<Vec<api::Namespace>> {
-    Json(st.mgr.namespaces())
+pub(super) async fn list_namespaces(State(st): S) -> Result<Json<Vec<api::Namespace>>, AppError> {
+    st.mgr.check_move_listing(None)?;
+    Ok(Json(st.mgr.namespaces()))
 }
 
 pub(super) async fn get_namespace(

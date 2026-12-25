@@ -74,6 +74,7 @@ mod shutdown;
 mod snapshots;
 mod start;
 mod startup;
+mod stopped_moves;
 mod stopped_update;
 mod templates;
 #[cfg(test)]
@@ -106,6 +107,8 @@ pub enum MError {
     ExecStreamUnsupported,
     #[error("machine not found")]
     NotFound,
+    #[error("stopped move ownership is not available here")]
+    MoveUnresolved,
     #[error("backup {0} not found")]
     NoBackup(String),
     /// The key a backup is under is not held by the fleet or was refused (the backup's id).
@@ -210,6 +213,9 @@ impl From<UnresolvedRename> for MError {
 
 impl From<anyhow::Error> for MError {
     fn from(e: anyhow::Error) -> Self {
+        if matches!(e.downcast_ref::<MError>(), Some(MError::MoveUnresolved)) {
+            return MError::MoveUnresolved;
+        }
         let e = match e.downcast::<UnresolvedRename>() {
             Ok(fenced) => return fenced.into(),
             Err(e) => e,
@@ -681,7 +687,7 @@ impl Namespace {
 /// The gateway's name in its namespace: `gateway.internal`.
 const GATEWAY_NAME: &str = "gateway";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EndpointRec {
     pub id: String,
     pub machine_id: String,
@@ -958,6 +964,19 @@ impl Entry {
         true
     }
 
+    /// Resolves once the machine is no longer in `state`.
+    async fn left(&self, state: &str) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.rec.lock().unwrap().state != state {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// Logs an event about the machine, which becomes its version. The caller writes the record.
     fn note(&self, ev: Ev) {
         let mut r = self.rec.lock().unwrap();
@@ -1063,6 +1082,7 @@ struct Inner {
     /// The address TCP endpoints are reported at, resolved once.
     advertise: String,
     machines: Mutex<HashMap<String, Arc<Entry>>>,
+    stopped_moves: Mutex<stopped_moves::MoveReaders>,
     /// Destination slots reserved by moves before their record commits. Allocated under machines.
     address_holds: Mutex<std::collections::HashSet<(u32, u8)>>,
     launch_holds: Mutex<BTreeMap<String, launch_identity::LaunchIdentity>>,

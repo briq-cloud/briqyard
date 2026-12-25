@@ -19,8 +19,10 @@ TIMEOUT = 8
 
 
 def run(args, *, data=None, check=True):
-    return subprocess.run(args, input=data, text=True, capture_output=True,
-                          timeout=TIMEOUT, check=check)
+    result = subprocess.run(args, input=data, text=True, capture_output=True, timeout=TIMEOUT)
+    if check and result.returncode:
+        raise RuntimeError(f"{args}: exit {result.returncode}: {result.stderr}")
+    return result
 
 
 def ns(name, *args, **kwargs):
@@ -127,8 +129,8 @@ except TimeoutError:pass
     print(f"ok cached-neighbor one-way {source} -> {destination}")
 
 
-def established_revocation(script):
-    server = spawn("database", """
+def established_revocation(script, serving="database", calling="client", address="10.64.1.4"):
+    server = spawn(serving, """
 import socket,sys
 s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
 s.bind(('0.0.0.0',9001));s.listen();print('ready',flush=True)
@@ -136,13 +138,13 @@ c,_=s.accept();c.settimeout(2)
 assert c.recv(6)==b'before';c.sendall(b'before')
 assert sys.stdin.read(1)=='x';c.sendall(b'after');c.close();s.close()
 """, pipe=True)
-    client = spawn("client", """
+    client = spawn(calling, """
 import socket,sys
-s=socket.create_connection(('10.64.1.4',9001),2);s.settimeout(.5)
+s=socket.create_connection((sys.argv[1],9001),2);s.settimeout(.5)
 s.sendall(b'before');assert s.recv(6)==b'before';print('ready',flush=True)
 try:sys.exit(2 if s.recv(5)==b'after' else 0)
 except TimeoutError:sys.exit(0)
-""")
+""", address)
     # The server sends on an already established flow only after this transaction commits.
     nft(script)
     _, error = server.communicate(input="x", timeout=TIMEOUT)
@@ -263,6 +265,11 @@ def main():
     nft(fixture["database_remove"])  # Already absent: a complete revocation is idempotent.
     nft(fixture["database_add"])
     probe("client", "10.64.1.4", True)
+    # A flow a machine opened delivers nothing to it once it has no egress.
+    probe("database", "192.0.2.2", True)
+    established_revocation(fixture["database_none"], "outside", "database", "192.0.2.2")
+    probe("database", "192.0.2.2", False)
+    probe("host", "10.64.1.4", True)
     # A hostile source cannot borrow a peer's IP/MAC pin.
     ns("client", "ip", "address", "add", "10.64.1.6/24", "dev", "eth0")
     spoof = PROBE.replace("socket.create_connection((sys.argv[1],int(sys.argv[2])),.45)",

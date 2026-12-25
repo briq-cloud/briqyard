@@ -90,6 +90,7 @@ async fn create(
     mut exact: Option<crate::enrollment_dispatch::Exact>,
 ) -> Result<Response, Refusal> {
     let mut req = request::decode(&body)?;
+    crate::move_fence::guard_create(&st.reg.lock().unwrap(), &req)?;
     if let Some(exact) = &exact {
         exact.check(&st.reg.lock().unwrap(), &req)?;
     }
@@ -221,11 +222,19 @@ async fn create(
                 })?;
             let (status, data) =
                 read(source_read(&st, &host, "/v1/status", Some(exact)).await).await;
-            if !status.status.is_success()
-                || !serde_json::from_slice::<serde_json::Value>(&data)
-                    .ok()
-                    .is_some_and(|v| v["gateway_policy_v1"] == true)
-            {
+            let doc = status
+                .status
+                .is_success()
+                .then(|| serde_json::from_slice::<serde_json::Value>(&data).ok())
+                .flatten();
+            crate::move_fence::latch_host_custody(
+                &st,
+                &host,
+                doc.as_ref()
+                    .and_then(|s| s["stopped_move_custody"].as_bool()),
+            )
+            .await;
+            if !doc.is_some_and(|v| v["gateway_policy_v1"] == true) {
                 return Err(err(
                     StatusCode::CONFLICT,
                     "capability_unsupported",
@@ -271,6 +280,7 @@ async fn create(
     }
     let placement_result = {
         let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::guard_create(&reg, &req)?;
         let admission_id = if let Some(exact) = &exact {
             exact.check(&reg, &req)?;
             None
@@ -522,7 +532,7 @@ async fn create(
     let resp = match &exact {
         Some(exact) => {
             exact
-                .send(&host, Method::POST, "/v1/machines", &headers, body)
+                .send(&st, &host, Method::POST, "/v1/machines", &headers, body)
                 .await
         }
         None => {
@@ -1076,7 +1086,7 @@ async fn source_read(
     match exact {
         Some(exact) => {
             exact
-                .send(host, Method::GET, path, &HeaderMap::new(), Bytes::new())
+                .send(st, host, Method::GET, path, &HeaderMap::new(), Bytes::new())
                 .await
         }
         None => forward(st, host, Method::GET, path, &HeaderMap::new(), Bytes::new()).await,
@@ -1142,6 +1152,7 @@ async fn check_selector(
                 "sandbox source daemon identity unavailable",
             )
         })?;
+    crate::move_fence::latch_host_custody(st, &host, daemon.stopped_move_custody).await;
     let valid = snapshots.iter().any(|s| {
         s.id == seed.snapshot
             && s.clone_generation.as_deref() == Some(&seed.generation)

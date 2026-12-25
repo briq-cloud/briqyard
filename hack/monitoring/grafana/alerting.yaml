@@ -383,3 +383,29 @@ groups:
           severity: critical
         annotations:
           summary: "Region {{ .Labels.region }} has over 60 % of its hosts' memory committed to machines: more than the others hold at the fill ceiling when one host is out. Free memory or add a host now."
+      - uid: briqyard-host-memory
+        title: "Host memory low"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'min by (host) (briqyard_warm_memory_available_bytes and on(host) (briqyard_warm_probe_age_seconds < 60))'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: lt, params: [8589934592] }
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host {{ .Labels.host }} has had under 8 GiB of memory available for 5 minutes (what the kernel has left, not what is committed to machines). Stop or move machines off it before the kernel kills one."

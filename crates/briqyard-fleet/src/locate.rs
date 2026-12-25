@@ -29,12 +29,19 @@ impl Indexed {
 }
 
 /// Finds the host of a machine or an endpoint: from the index, else by asking every host.
-pub(super) async fn locate(st: &AppState, what: Indexed, id: &str) -> Option<HostRec> {
+pub(super) async fn locate(
+    st: &AppState,
+    what: Indexed,
+    id: &str,
+) -> Result<Option<HostRec>, Refusal> {
     let hosts = {
         let mut reg = st.reg.lock().unwrap();
+        if let Some(owner) = crate::move_fence::routed(&reg, what, id)? {
+            return Ok(Some(owner));
+        }
         let known = what.index(&mut reg).get(id).cloned();
         if let Some(h) = known.and_then(|hid| reg.hosts.get(&hid)) {
-            return Some(h.clone());
+            return Ok(Some(h.clone()));
         }
         reg.ready()
     };
@@ -49,20 +56,37 @@ pub(super) async fn locate(st: &AppState, what: Indexed, id: &str) -> Option<Hos
             Bytes::new(),
         )
         .await;
+        if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+            let (_, data) = read(resp).await;
+            if serde_json::from_slice::<api::ApiError>(&data)
+                .is_ok_and(|e| e.code == "move_unresolved")
+            {
+                return Err(err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "move_unresolved",
+                    "a host reports stopped move custody without a fleet owner",
+                ));
+            }
+            continue;
+        }
         if !resp.status().is_success() {
             continue;
         }
         // What a vacated namespace left on a host that came back is not learned (ADR 0173).
         let (_, data) = read(resp).await;
         let mut reg = st.reg.lock().unwrap();
+        // A move may have been recorded while the host answered: its owner decides, not the answer.
+        if let Some(owner) = crate::move_fence::routed(&reg, what, id)? {
+            return Ok(Some(owner));
+        }
         let answered: serde_json::Value = serde_json::from_slice(&data).unwrap_or_default();
         if reg.vacated_value(&h.id, &answered) {
             continue;
         }
         what.index(&mut reg).insert(id.to_string(), h.id.clone());
-        return Some(h);
+        return Ok(Some(h));
     }
-    None
+    Ok(None)
 }
 
 /// The backups of a machine id, from whichever host answers: the store is shared, and the
@@ -78,10 +102,15 @@ pub(super) async fn list_backups(
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
     let path = format!("/v1/machines/{id}/backups");
-    let known = st.reg.lock().unwrap().host_of_machine(&id).cloned();
-    let hosts: Vec<HostRec> = match known {
-        Some(h) => vec![h],
-        None => st.reg.lock().unwrap().ready(),
+    let hosts: Vec<HostRec> = {
+        let reg = st.reg.lock().unwrap();
+        if let Err(refused) = crate::move_fence::guard(&reg, &[], &[&id], &[]) {
+            return refused.into_response();
+        }
+        match reg.host_of_machine(&id) {
+            Some(h) => vec![h.clone()],
+            None => reg.ready(),
+        }
     };
     let mut last = err(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -167,6 +196,12 @@ pub(crate) async fn refresh_within(
     let Ok(Read::Answered(status)) = tokio::time::timeout(within, read).await else {
         return false;
     };
+    crate::move_fence::latch_host_custody(
+        st,
+        host,
+        status.as_ref().and_then(|s| s.stopped_move_custody),
+    )
+    .await;
     let mut reg = st.reg.lock().unwrap();
     if let Some(s) = status {
         if let Some(h) = reg.hosts.get_mut(&host.id) {
@@ -201,7 +236,7 @@ pub(super) async fn by_machine(
     let is_delete = method == Method::DELETE && uri.path() == own;
     // A destroyed machine is its backups alone (ADR 0023): reached on the host that holds
     // them, which a moved namespace left (ADR 0045).
-    let host = match locate(&st, Indexed::Machine, &id).await {
+    let host = match locate(&st, Indexed::Machine, &id).await? {
         Some(h) => h,
         None if uri
             .path()
@@ -227,6 +262,9 @@ pub(super) async fn by_machine(
                 ));
             }
             let reg = st.reg.lock().unwrap();
+            if let Some(ns) = namespace.as_deref() {
+                crate::move_fence::guard(&reg, &[ns], &[&id], &[])?;
+            }
             let host_id = namespace
                 .as_deref()
                 .and_then(|ns| reg.namespaces.get(ns))
@@ -323,7 +361,7 @@ pub(super) async fn by_endpoint(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refusal> {
-    let host = locate(&st, Indexed::Endpoint, &id).await.ok_or_else(|| {
+    let host = locate(&st, Indexed::Endpoint, &id).await?.ok_or_else(|| {
         err(
             StatusCode::NOT_FOUND,
             "not_found",

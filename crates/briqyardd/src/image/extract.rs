@@ -5,25 +5,28 @@
 //! found, and the last name is never followed: a rewritten link replaces the link, not its
 //! target. Linux only (`openat2`, Linux 5.6).
 
+use super::limits::{Budget, Metered, ENTRY_BYTES};
 use anyhow::{anyhow, Context, Result};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{self, AtFlags, FileType, Gid, Mode, OFlags, ResolveFlags, Uid};
 use rustix::io::Errno;
+use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-/// The root a layer is written into, open as a path.
-struct Root(OwnedFd);
+/// The root a layer is written into, open as a path, and how many directories were made in
+/// it on the way to an entry.
+struct Root(OwnedFd, Cell<u64>);
 
 impl Root {
     fn open(path: &Path) -> Result<Self> {
         let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let fd = fs::open(path, flags, Mode::empty())
             .with_context(|| format!("open {}", path.display()))?;
-        let root = Self(fd);
+        let root = Self(fd, Cell::new(0));
         // A kernel without openat2 is said once, not as every entry's ENOSYS.
         match root.dir("") {
             Err(Errno::NOSYS) => Err(anyhow!("image extraction needs openat2 (Linux 5.6)")),
@@ -91,7 +94,10 @@ impl Root {
                 }
             }
             match fs::mkdirat(&dir, part.as_str(), Mode::from_raw_mode(0o755)) {
-                Ok(()) => (dir, walked) = (self.dir(&next)?, next),
+                Ok(()) => {
+                    self.1.set(self.1.get() + 1);
+                    (dir, walked) = (self.dir(&next)?, next);
+                }
                 // A link to a directory not made yet (`sbin -> usr/sbin` before `usr/sbin`):
                 // its target is walked instead, from the root when absolute.
                 Err(Errno::EXIST) => {
@@ -191,9 +197,29 @@ fn set_dir(d: &OwnedFd, mode: u32, uid: u32, gid: u32) -> rustix::io::Result<()>
     fs::chmodat(d, ".", Mode::from_raw_mode(mode), AtFlags::empty())
 }
 
-/// Applies one layer, read as it is decompressed: whiteouts remove, everything else is
-/// extracted inside `root`.
+#[cfg(test)]
 pub fn apply_layer<R: Read>(root: &Path, media_type: &str, layer: R) -> Result<usize> {
+    apply_layer_within(root, media_type, layer, &unbounded())
+}
+
+/// Writes a tar stream under `root` with no limit on its total size: what the fuzz target
+/// drives.
+pub fn extract<R: Read>(root: &Path, r: R) -> Result<usize> {
+    extract_within(root, r, &unbounded())
+}
+
+fn unbounded() -> Budget {
+    Budget::new(u64::MAX, Default::default())
+}
+
+/// Applies one layer, read as it is decompressed: whiteouts remove, everything else is
+/// extracted inside `root`, until `budget` is spent.
+pub(super) fn apply_layer_within<R: Read>(
+    root: &Path,
+    media_type: &str,
+    layer: R,
+    budget: &Budget,
+) -> Result<usize> {
     let reader: Box<dyn Read + '_> = if media_type.ends_with("gzip") {
         Box::new(flate2::read::GzDecoder::new(layer))
     } else if media_type.ends_with("zstd") {
@@ -201,70 +227,44 @@ pub fn apply_layer<R: Read>(root: &Path, media_type: &str, layer: R) -> Result<u
     } else {
         Box::new(layer)
     };
-    extract(root, reader)
+    extract_within(root, reader, budget)
 }
 
 /// Writes a tar stream under `root`. Returns the number of entries written.
-pub fn extract<R: Read>(root: &Path, r: R) -> Result<usize> {
+fn extract_within<R: Read>(root: &Path, r: R, budget: &Budget) -> Result<usize> {
     let root = Root::open(root)?;
-    let mut archive = tar::Archive::new(r);
+    let mut archive = tar::Archive::new(Metered { inner: r, budget });
     let mut n = 0;
     // Hard links are made after every other entry, so their target exists; each is
     // resolved then, since a later entry may have replaced a directory of its path.
     let mut hardlinks: Vec<(String, String)> = Vec::new();
-    for entry in archive.entries()? {
+    let mut entries = archive.entries()?;
+    let mut skipped = 0;
+    loop {
+        budget.headers_begin(skipped);
+        let entry = entries.next();
+        budget.headers_end();
+        let Some(entry) = entry else { break };
         let mut entry = entry?;
-        let name = entry.path()?.to_string_lossy().into_owned();
-        let clean = name.trim_start_matches('/').trim_end_matches('/');
-        if clean.is_empty() || clean == "." {
-            continue;
-        }
-        let base = clean.rsplit('/').next().unwrap_or(clean);
-        if base == ".wh..wh..opq" {
-            let dir = clean.trim_end_matches(".wh..wh..opq");
-            if let Ok(d) = root.resolve(dir, OFlags::RDONLY | OFlags::DIRECTORY) {
-                let _ = clear(&d);
-            }
-            continue;
-        }
-        if let Some(victim) = base.strip_prefix(".wh.") {
-            let path = format!("{}{victim}", &clean[..clean.len() - base.len()]);
-            if let (dir, Some(name)) = split(&path) {
-                if let Ok(d) = root.dir(&dir) {
-                    let _ = remove(d.as_fd(), name.as_ref());
-                }
-            }
-            continue;
-        }
-        // The entry's own link name reads GNU long links and PAX `linkpath`; the header's
-        // stops at 100 bytes.
-        let link = entry
-            .link_name()?
-            .map(|p| p.into_owned())
-            .unwrap_or_default();
-        match entry.header().entry_type() {
-            tar::EntryType::Link => {
-                let target = link.to_string_lossy();
-                hardlinks.push((
-                    clean.to_string(),
-                    target.trim_start_matches('/').to_string(),
-                ));
-                continue;
-            }
-            tar::EntryType::Directory
-            | tar::EntryType::Regular
-            | tar::EntryType::Continuous
-            | tar::EntryType::Symlink => {}
-            _ => continue,
-        }
-        if write_entry(&root, clean, &link, &mut entry)
-            .with_context(|| format!("extract {clean}"))?
-        {
+        if apply_entry(&root, &mut entry, &mut hardlinks)? {
             n += 1;
         }
+        // What the entry did not use, so the next look reads headers alone. A sparse entry
+        // is not read: that would make up its holes, however large. The next look reads
+        // past its stored bytes.
+        skipped = 0;
+        if entry.header().entry_type().is_gnu_sparse() {
+            skipped = stored_size(&mut entry)?.next_multiple_of(512);
+        } else {
+            std::io::copy(&mut entry, &mut std::io::sink())?;
+        }
+        budget.charge((1 + root.1.take()) * ENTRY_BYTES)?;
     }
     for (path, target) in hardlinks {
-        let (dir, Some(name)) = root.parent(&path)? else {
+        let parent = root.parent(&path)?;
+        // The directories made for it, and the build's stop looked at.
+        budget.charge(root.1.take() * ENTRY_BYTES)?;
+        let (dir, Some(name)) = parent else {
             continue;
         };
         // A link to a symlink links the symlink, as link(2) does.
@@ -280,6 +280,71 @@ pub fn extract<R: Read>(root: &Path, r: R) -> Result<usize> {
         }
     }
     Ok(n)
+}
+
+/// The bytes a sparse entry holds in the stream: what its header says. A PAX record saying
+/// otherwise is refused, as the archive reader would follow the record.
+fn stored_size<R: Read>(entry: &mut tar::Entry<R>) -> Result<u64> {
+    let size = entry.header().entry_size()?;
+    let records = entry.pax_extensions()?.into_iter().flatten().flatten();
+    for record in records.filter(|r| r.key_bytes() == b"size") {
+        if record.value().ok().and_then(|v| v.parse().ok()) != Some(size) {
+            return Err(std::io::Error::other("a sparse entry has two sizes").into());
+        }
+    }
+    Ok(size)
+}
+
+/// One entry of a layer; a hard link is kept for later. Whether something was written.
+fn apply_entry<R: Read>(
+    root: &Root,
+    entry: &mut tar::Entry<R>,
+    hardlinks: &mut Vec<(String, String)>,
+) -> Result<bool> {
+    let name = entry.path()?.to_string_lossy().into_owned();
+    let clean = name.trim_start_matches('/').trim_end_matches('/');
+    if clean.is_empty() || clean == "." {
+        return Ok(false);
+    }
+    let base = clean.rsplit('/').next().unwrap_or(clean);
+    if base == ".wh..wh..opq" {
+        let dir = clean.trim_end_matches(".wh..wh..opq");
+        if let Ok(d) = root.resolve(dir, OFlags::RDONLY | OFlags::DIRECTORY) {
+            let _ = clear(&d);
+        }
+        return Ok(false);
+    }
+    if let Some(victim) = base.strip_prefix(".wh.") {
+        let path = format!("{}{victim}", &clean[..clean.len() - base.len()]);
+        if let (dir, Some(name)) = split(&path) {
+            if let Ok(d) = root.dir(&dir) {
+                let _ = remove(d.as_fd(), name.as_ref());
+            }
+        }
+        return Ok(false);
+    }
+    // The entry's own link name reads GNU long links and PAX `linkpath`; the header's
+    // stops at 100 bytes.
+    let link = entry
+        .link_name()?
+        .map(|p| p.into_owned())
+        .unwrap_or_default();
+    match entry.header().entry_type() {
+        tar::EntryType::Link => {
+            let target = link.to_string_lossy();
+            hardlinks.push((
+                clean.to_string(),
+                target.trim_start_matches('/').to_string(),
+            ));
+            return Ok(false);
+        }
+        tar::EntryType::Directory
+        | tar::EntryType::Regular
+        | tar::EntryType::Continuous
+        | tar::EntryType::Symlink => {}
+        _ => return Ok(false),
+    }
+    write_entry(root, clean, &link, entry).with_context(|| format!("extract {clean}"))
 }
 
 /// Writes a directory, a regular file or a symlink at `clean`. `false`: nothing to write, a
@@ -800,5 +865,83 @@ mod tests {
         }
         let err = format!("{:#}", r.parent("l0/x").unwrap_err());
         assert!(err.contains("too many links"), "{err}");
+    }
+
+    /// A sparse entry's holes are never made up: 160 GiB of them take no time, and the
+    /// entry after it is read.
+    #[test]
+    fn a_sparse_entry_is_passed_over_unread() {
+        let mut tar = tar::Builder::new(Vec::new());
+        for i in 0..20 {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::GNUSparse);
+            h.set_path(format!("hole{i}")).unwrap();
+            h.set_mode(0o644);
+            h.set_size(0);
+            let gnu = h.as_gnu_mut().unwrap();
+            // One empty segment at the end of a file of 8 GiB less one byte.
+            gnu.realsize.copy_from_slice(b"77777777777\0");
+            gnu.sparse[0].offset.copy_from_slice(b"77777777777\0");
+            gnu.sparse[0].numbytes.copy_from_slice(b"00000000000\0");
+            h.set_cksum();
+            tar.append(&h, &[][..]).unwrap();
+        }
+        let mut h = tar::Header::new_gnu();
+        h.set_size(2);
+        h.set_mode(0o644);
+        tar.append_data(&mut h, "after", &b"ok"[..]).unwrap();
+        let data = tar.into_inner().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let budget = Budget::new(1 << 20, Default::default());
+        let began = std::time::Instant::now();
+        extract_within(root.path(), &data[..], &budget).unwrap();
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(std::fs::read(root.path().join("after")).unwrap(), b"ok");
+    }
+
+    /// The archive reader goes by a PAX size over the header's, so what is read past a
+    /// sparse entry would not be what its header says: such an entry is refused.
+    #[test]
+    fn a_sparse_entry_with_two_sizes_is_refused() {
+        let mut tar = tar::Builder::new(Vec::new());
+        let record = b"9 size=0\n";
+        let mut x = tar::Header::new_gnu();
+        x.set_entry_type(tar::EntryType::XHeader);
+        x.set_size(record.len() as u64);
+        x.set_cksum();
+        tar.append(&x, &record[..]).unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::GNUSparse);
+        h.set_path("hole").unwrap();
+        h.set_size(1 << 30);
+        h.as_gnu_mut()
+            .unwrap()
+            .realsize
+            .copy_from_slice(b"00000000000\0");
+        h.set_cksum();
+        tar.append(&h, &[][..]).unwrap();
+        let data = tar.into_inner().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let budget = Budget::new(1 << 20, Default::default());
+        let err = extract_within(root.path(), &data[..], &budget).unwrap_err();
+        assert!(format!("{err:#}").contains("two sizes"), "{err:#}");
+    }
+
+    /// The directories a hard link's name asks for count against the budget, made after
+    /// every other entry as they are.
+    #[test]
+    fn a_hard_links_directories_are_charged() {
+        let names: Vec<String> = (0..20)
+            .map(|i| format!("{i}/{}l", "d/".repeat(40)))
+            .collect();
+        let links: Vec<_> = names
+            .iter()
+            .map(|n| (n.as_str(), tar::EntryType::Link, "nowhere", ""))
+            .collect();
+        let data = archive(&links);
+        let root = tempfile::tempdir().unwrap();
+        let budget = Budget::new(1 << 20, Default::default());
+        assert!(extract_within(root.path(), &data[..], &budget).is_err());
+        assert!(budget.exceeded());
     }
 }

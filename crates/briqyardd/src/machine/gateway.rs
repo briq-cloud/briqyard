@@ -38,6 +38,7 @@ impl Manager {
         generation: Option<u64>,
     ) -> Result<api::Namespace, MError> {
         check_namespace_id(namespace)?;
+        self.check_move_namespace(namespace)?;
         if spec.image.is_empty() || spec.port == 0 {
             return Err(invalid("a gateway needs an image and a port (1..65535)"));
         }
@@ -258,6 +259,7 @@ impl Manager {
     /// None is success.
     pub async fn delete_gateway(&self, namespace: &str) -> Result<(), MError> {
         check_namespace_id(namespace)?;
+        self.check_move_namespace(namespace)?;
         let _admission = self.inner.namespace_lifecycle.read().await;
         let _policy_turn = self
             .inner

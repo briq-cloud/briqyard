@@ -35,7 +35,8 @@ machine is recorded, in `creating`: its name, an address, its namespace's quota 
 the host's memory taken (ADR 0048). Then, in a task of its own, the daemon:
 
 1. pulls the image and turns it into a root disk, once per image digest (`image` package; four
-   images at once, the creates of one image sharing its build);
+   images at once, the creates of one image sharing its build; a pull is bounded in size and
+   time, and ends when no caller wants it, [ADR 0200](adr/0200-bounded-image-pulls.md));
 2. clones that root disk for the machine (ZFS clone: instant, copy-on-write);
 3. makes the data volume (a ZFS zvol with an ext4 filesystem), when asked;
 4. gives the machine an address on its namespace's bridge and a TAP device;
@@ -187,6 +188,8 @@ A tag is resolved by its registry (a `HEAD`, remembered 10 minutes, ADR 0009); t
 then pulled by that digest, from the registry's mirror first when `registry_mirrors` names one
 (Zot, one per region, ADR 0036) and from the registry when the mirror fails. Every manifest and
 blob is checked against its digest, so a mirror can fail a pull, never change what it runs.
+A pull connects to public addresses, and to the configured mirrors and registries, only
+([ADR 0201](adr/0201-pulls-connect-to-public-addresses.md)).
 
 ### Network
 
@@ -203,6 +206,9 @@ revokes them. A namespace changes no rule.
 The daemon answers DNS on every gateway: `<alias>.internal` follows the machine's alias (what a sibling's
 env holds), `<id>.vm.internal` is that exact machine; everything else is forwarded upstream.
 Packets are decoded and encoded by `hickory-proto` (ADR 0033); one that does not parse is dropped.
+Forwards in flight are bounded: 128 a machine, 256 a gateway, 1024 a host. A query above a bound
+is dropped and counted (`briqyard_dns_forwards_dropped_total`); the guest's resolver asks again
+(ADR 0197).
 The guest configures its interface from the config drive (`briqyard-init`), so the guest kernel
 needs no `ip=` support.
 
@@ -213,7 +219,8 @@ through the fleet, into a namespace pinned to another host, it is refused (not s
 A fork may name another namespace of its source's host.
 
 Each machine has an egress policy (`egress` on create and PATCH, ADR 0015): `open` (the
-default), `none` (its namespace, no internet: `egress_none` in the inet forward chain) or
+default), `none` (its namespace, no internet: `egress_none` in the inet forward chain, which drops
+both what it sends out and what flows it opened earlier would bring back) or
 `via: <machine>` (only that sibling, any port, and the gateway's DNS: `via_sources` and
 `via_allowed` in the bridge chain, IP and ARP, after source pins). `egress.siblings: true`, valid
 only with `via`, also admits current pinned members of that exact namespace (ADR 0064). False or

@@ -60,7 +60,7 @@ jobs:
       - name: Build static Firecracker and jailer with production seccomp
         run: python3 hack/firecracker/build_cli.py .validation/firecracker "$RUNNER_TEMP/checked-firecracker" "$RUNNER_TEMP/checked-firecracker-cli" --arch "${{ matrix.arch }}"
       - run: cargo build --release --locked --workspace --exclude briqyard-init
-      - run: cargo build --release --locked -p briqyard-init --target ${{ matrix.arch }}-unknown-linux-musl
+      - run: CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --release --locked -p briqyard-init --target ${{ matrix.arch }}-unknown-linux-musl
       - name: Name the binaries as bootstrap-host.sh expects them
         run: |
           mkdir -p dist

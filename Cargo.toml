@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.34"
+version = "0.2.35"
 edition = "2021"
 license = "AGPL-3.0-only"
 repository = "https://github.com/briq-cloud/briqyard"
@@ -58,7 +58,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 tower-http = { version = "0.6", features = ["trace"] }
 http = "1"
-oci-client = { version = "0.14", default-features = false, features = ["rustls-tls"] }
+oci-client = { version = "0.20", default-features = false }
 clap = { version = "4", features = ["derive", "env"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 tokio-util = { version = "0.7", features = ["io"] }
@@ -66,6 +66,8 @@ tokio-util = { version = "0.7", features = ["io"] }
 # aws-lc, is left out), signing with ring; and the local file system.
 object_store = { version = "0.14", default-features = false, features = ["aws-base", "fs", "ring"] }
 http-body-util = "0.1"
+# The registry's login challenge, read as oci-client reads it (ADR 0201).
+http-auth = { version = "0.1", default-features = false }
 url = "2"
 tokio-vsock = "0.6"
 humantime = "2"
@@ -87,8 +89,10 @@ httparse = "1.10"
 # The daemon's allocator, which gives freed memory back (ADR 0052).
 tikv-jemallocator = "0.6"
 
+# For the host binaries (ADR 0194). The guest init counts size and memory: every command that
+# builds it sets CARGO_PROFILE_RELEASE_OPT_LEVEL=s, which also keeps its digest (ADR 0101).
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true

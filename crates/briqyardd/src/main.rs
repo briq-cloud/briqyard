@@ -74,6 +74,10 @@ enum Cmd {
     AssignedUpdateCapabilities,
     /// Print policy fork support (ADR 0176) without opening host state.
     PolicyForkCapabilities,
+    /// Print stopped-move journal reader support without opening host state.
+    StoppedMoveCapabilities,
+    /// Print stopped-move rollback support without opening host state.
+    StoppedMoveRollbackCapability,
 }
 
 fn main() {
@@ -149,8 +153,9 @@ async fn run(args: Args) -> Result<()> {
     }
     if matches!(args.cmd, Some(Cmd::ExecutionJournalCapabilities)) {
         println!(
-            "{}",
-            briqyard_api::execution::admission::JOURNAL_LOG_CAPABILITY
+            "{}\n{}",
+            briqyard_api::execution::admission::JOURNAL_LOG_CAPABILITY,
+            briqyard_api::execution::admission::JOURNAL_LOG_WRITER_CAPABILITY
         );
         return Ok(());
     }
@@ -176,6 +181,14 @@ async fn run(args: Args) -> Result<()> {
     }
     if matches!(args.cmd, Some(Cmd::PolicyForkCapabilities)) {
         println!("policy-fork-v1");
+        return Ok(());
+    }
+    if matches!(args.cmd, Some(Cmd::StoppedMoveCapabilities)) {
+        println!("{}", briqyard_api::move_reader::CAPABILITY);
+        return Ok(());
+    }
+    if matches!(args.cmd, Some(Cmd::StoppedMoveRollbackCapability)) {
+        println!("{}", briqyard_api::move_reader::ROLLBACK_CAPABILITY);
         return Ok(());
     }
     // Capture before an installer replaces this path; /proc/self/exe later names old bytes.
@@ -261,11 +274,12 @@ async fn run(args: Args) -> Result<()> {
         cfg.mirrors()?,
     )?;
     images.resolve_ttl = std::time::Duration::from_secs(cfg.image_resolve_minutes as u64 * 60);
-    images.registries = cfg
-        .registries
-        .iter()
-        .map(|r| (r.host.clone(), r.username.clone(), r.password.clone()))
-        .collect();
+    images.set_registries(
+        cfg.registries
+            .iter()
+            .map(|r| (r.host.clone(), r.username.clone(), r.password.clone()))
+            .collect(),
+    )?;
     let dns = netw::dns::Resolver::new(&cfg.network.upstream_dns);
     let mgr =
         machine::Manager::new_with_startup(cfg.clone(), store, zfs, images, dns, startup).await?;
@@ -330,6 +344,7 @@ async fn run(args: Args) -> Result<()> {
             briqyardd::assignment_compatibility::Requirement::ScopedExecution,
         )?;
         journal_commit_path();
+        journal_log_mode();
         let journal = briqyard_api::execution::admission::Journal::open(
             &execution.journal,
             briqyard_api::execution::admission::Role::Host(mgr.host_id().into()),
@@ -354,7 +369,8 @@ async fn run(args: Args) -> Result<()> {
     } else {
         None
     };
-    match listeners.release_unused() {
+    let held_listener_names = mgr.stopped_move_listener_holds();
+    match listeners.release_unused_except(|name| held_listener_names.contains(name)) {
         Ok(gone) if !gone.is_empty() => tracing::info!(?gone, "listeners no longer used, closed"),
         Ok(_) => {}
         Err(e) => tracing::warn!(err = %e, "listeners no longer used left in the store"),
@@ -388,7 +404,9 @@ async fn run(args: Args) -> Result<()> {
         );
     }
     let handle = axum_server::Handle::new();
-    let app = api::router(state).into_make_service();
+    let app = api::router(state)
+        .layer(axum::Extension(ing.clone()))
+        .into_make_service();
     let mut server = {
         let handle = handle.clone();
         tokio::spawn(async move {
@@ -613,5 +631,21 @@ fn journal_commit_path() {
     tracing::info!(
         commit = briqyard_api::execution::admission::CommitPath::selected().as_str(),
         "execution host journal commit"
+    );
+}
+
+/// `BRIQYARD_JOURNAL_LOG`, read once before the journal opens: `off` (the default) or `on`,
+/// a journal that appends to `journal.log` (ADR 0193).
+fn journal_log_mode() {
+    use briqyard_api::execution::admission::LogMode;
+    if let Err(value) = LogMode::from_env() {
+        tracing::warn!(
+            value,
+            "unknown BRIQYARD_JOURNAL_LOG, not writing the journal log"
+        );
+    }
+    tracing::info!(
+        log = LogMode::selected().as_str(),
+        "execution host journal log"
     );
 }
