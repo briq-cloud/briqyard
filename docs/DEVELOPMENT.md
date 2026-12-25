@@ -791,6 +791,13 @@ TMPDIR=$HOME/fuzz-tmp $HOME/target-fuzz/$(rustc -vV | sed -n 's/^host: //p')/rel
 A crash leaves its input in the artifact directory; the binary given that file replays it.
 Every fix gets a unit test from that input. Last run in ADR 0033.
 
+## Where a seed create's time goes
+
+With `BRIQYARD_LOG=info,briqyardd::profile=debug`, the daemon logs how long each step of a
+create took. `hack/profiling/create.py` creates from a sandbox seed, one at a time or many at
+once, and prints p50 and p95 per step. It creates and destroys machines: run it on a
+disposable host whose `templates.sandbox_recipes` list the image and size.
+
 ## Layout
 
 ```

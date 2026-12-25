@@ -78,6 +78,7 @@ impl Zfs {
     /// which moves its links. Every zvol's event is replayed, once, when the link is still not
     /// right after that (the volume's own event was lost too) or at the end of the wait.
     pub(super) async fn wait_device(&self, name: &str) -> Result<PathBuf> {
+        let _span = crate::profile::span("device_wait", name);
         let until = Instant::now() + LINK_WAIT;
         if let Some(dev) = self.first_device(name, until).await? {
             return Ok(dev);
@@ -126,7 +127,10 @@ impl Zfs {
     /// looked for again until it ends; a wrong one waits for its end. `None`: settled, and the
     /// link was not right yet.
     async fn first_device(&self, name: &str, until: Instant) -> Result<Option<PathBuf>> {
-        let settle = self.settle(until);
+        let settle = async {
+            let _span = crate::profile::span("udev_settle", name);
+            self.settle(until).await
+        };
         tokio::pin!(settle);
         loop {
             let probe = until.min(Instant::now() + PROBE_WAIT);

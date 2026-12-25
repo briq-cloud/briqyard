@@ -208,6 +208,7 @@ impl Manager {
             }
             false => None,
         };
+        let reserving = crate::profile::span("reserve", &rec.id);
         if certify_memory_refusal {
             self.reserve_with_refusal(e, image, true)?;
         } else {
@@ -215,6 +216,7 @@ impl Manager {
         }
         drop(gateway_turn);
         let _ = self.save(e);
+        drop(reserving);
         // The host's fault (a network, disk or Firecracker error): the machine ends in
         // `error` and the caller gets a 500.
         let fail = |err: anyhow::Error| -> MError {
@@ -272,6 +274,7 @@ impl Manager {
         // A bound gateway is closed to the namespace's machines before its TAP exists and stays
         // so until a readback of the process this boot makes (ADR 0143).
         self.close_gateway_gate(e).await.map_err(fail)?;
+        let tapping = crate::profile::span("tap", &rec.id);
         let tap = if quarantined {
             self.inner
                 .net
@@ -281,6 +284,8 @@ impl Manager {
             self.attach_network(&rec, &t, policy).await
         }
         .map_err(fail)?;
+        drop(tapping);
+        let preparing = crate::profile::span("config_drive", &rec.id);
         let dir = cfg.run_dir().join(&rec.id);
         tokio::fs::create_dir_all(&dir)
             .await
@@ -288,6 +293,8 @@ impl Manager {
         let config_drive = dir.join("config.tar");
         self.write_config_drive(&config_drive, &rec, &t)
             .map_err(fail)?;
+        drop(preparing);
+        let devices = crate::profile::span("start_devices", &rec.id);
         let root_dev = self
             .inner
             .zfs
@@ -306,6 +313,7 @@ impl Manager {
             ),
             None => None,
         };
+        drop(devices);
         // Where this boot's lines start in the console (the writer rotates it by size).
         let console_offset = console::end(&dir).unwrap_or(0);
         e.rec.lock().unwrap().console_offset = console_offset;
@@ -352,6 +360,7 @@ impl Manager {
         if !boot.resume && boot.memory_clone.is_none() {
             boot.boot_identity = self.persist_cold_identity(e).map_err(fail)?;
         }
+        let booting = crate::profile::span("vmm_boot", &rec.id);
         let live = match self.boot_reserved(e, &boot).await {
             Ok(live) => live,
             Err(err)
@@ -375,6 +384,7 @@ impl Manager {
                 return Err(fail(err));
             }
         };
+        drop(booting);
         {
             e.identity_trusted
                 .store(live.incarnation.is_some(), Relaxed);
@@ -426,6 +436,7 @@ impl Manager {
                 self.inner.guest.wait_ready(&live.vsock, timeout).await
             }
         });
+        let readying = crate::profile::span("ready", &rec.id);
         let mut exited = live.exited.clone();
         let hook_failed = std::cell::Cell::new(false);
         let outcome = tokio::select! {
@@ -439,6 +450,7 @@ impl Manager {
             // `exited` is sent once the console is fully written, so the tail is complete.
             _ = exited.changed() => self.ran_before_ready(&live).await,
         };
+        drop(readying);
         if let Ok(init) = &outcome {
             e.rec.lock().unwrap().init_version = init.clone();
         }
@@ -483,6 +495,7 @@ impl Manager {
             self.finish_execution_mutation(&publication)?;
             return Ok(());
         }
+        let finishing = crate::profile::span("finalize", &rec.id);
         let (_, _, generation) = self.reset_probes(e);
         e.set_state(state::RUNNING, |r| {
             let now = Utc::now();
@@ -523,6 +536,7 @@ impl Manager {
             self.inner.stats.boots.fetch_add(1, Relaxed);
         }
         self.finish_execution_mutation(&publication)?;
+        drop(finishing);
         Ok(())
     }
 
