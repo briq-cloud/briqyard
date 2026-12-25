@@ -13,7 +13,9 @@ use anyhow::{Context, Result};
 use builds::Builds;
 use chrono::{DateTime, Utc};
 use client::{client_config, READ_TIMEOUT};
+use dial::Dialer;
 use limits::Limits;
+use oci_client::errors::OciDistributionError;
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference};
 use serde::{Deserialize, Serialize};
@@ -21,9 +23,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
+use url::Url;
 
 mod builds;
 mod client;
+mod dial;
 #[cfg(target_os = "linux")]
 pub mod extract;
 mod gc;
@@ -85,8 +90,12 @@ pub struct Builder {
     /// Pull-through mirrors, at most one per registry (ADR 0036).
     mirrors: Vec<Mirror>,
     init_hash: String,
+    /// The registries spoken to over HTTP: mirrors the config says are.
+    plain: Vec<String>,
     /// One registry client: its connection pool and TLS sessions serve every pull.
     client: Client,
+    /// What the client's requests go through.
+    dialer: Dialer,
     /// The builds under way, by key (see `take`).
     building: Builds,
     /// What a reference resolved to, and when: a tag is asked of the registry once per
@@ -106,6 +115,28 @@ pub struct Builder {
 /// Pulls and builds of different images at once on a host (ADR 0048); one image's creates
 /// share one build.
 pub const PULLS_AT_ONCE: usize = 4;
+
+/// The registry client, and what it dials through. `configured` are the mirrors and
+/// registries of the config, dialled wherever they are; those in `plain` over HTTP.
+fn connect(
+    plain: &[String],
+    configured: &[String],
+    read_timeout: Duration,
+) -> Result<(Client, Dialer)> {
+    let origins = configured
+        .iter()
+        .map(|host| {
+            let scheme = if plain.contains(host) {
+                "http"
+            } else {
+                "https"
+            };
+            Url::parse(&format!("{scheme}://{host}")).with_context(|| format!("registry {host}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let dialer = Dialer::new(&origins, read_timeout)?;
+    Ok((dialer.client(client_config(plain.to_vec())), dialer))
+}
 
 /// Removes the scratch a daemon that died mid-build left: no build runs before the builder
 /// is made.
@@ -155,6 +186,8 @@ impl Builder {
             .filter(|m| m.plain_http)
             .map(|m| m.host.clone())
             .collect();
+        let hosts: Vec<String> = mirrors.iter().map(|m| m.host.clone()).collect();
+        let (client, dialer) = connect(&plain, &hosts, READ_TIMEOUT)?;
         Ok(Self {
             zfs,
             dir,
@@ -163,7 +196,9 @@ impl Builder {
             registries: vec![],
             mirrors,
             init_hash,
-            client: Client::new(client_config(plain, READ_TIMEOUT)),
+            plain,
+            client,
+            dialer,
             building: Mutex::new(HashMap::new()),
             resolved: Mutex::new(HashMap::new()),
             resolve_ttl: std::time::Duration::from_secs(600),
@@ -175,11 +210,39 @@ impl Builder {
         })
     }
 
+    /// Credentials by registry host. Each of these hosts is also dialled wherever it is.
+    pub fn set_registries(&mut self, registries: Vec<(String, String, String)>) -> Result<()> {
+        let hosts: Vec<String> = self
+            .mirrors
+            .iter()
+            .map(|m| m.host.clone())
+            .chain(registries.iter().map(|(host, _, _)| host.clone()))
+            .collect();
+        (self.client, self.dialer) = connect(&self.plain, &hosts, READ_TIMEOUT)?;
+        self.registries = registries;
+        Ok(())
+    }
+
+    /// The client that may log in where `err` says it was refused: at the service the registry
+    /// itself named. Registries name services on other origins (gitlab.com for
+    /// registry.gitlab.com), which the client library sends no login to unless told.
+    fn trusting(&self, err: &OciDistributionError) -> Option<Client> {
+        let OciDistributionError::UntrustedTokenRealm { registry } = err else {
+            return None;
+        };
+        let mut config = client_config(self.plain.clone());
+        config
+            .trusted_token_origins
+            .insert(registry.clone(), vec![self.dialer.realm(registry)?]);
+        Some(self.dialer.client(config))
+    }
+
     fn auth_for(&self, r: &Reference) -> RegistryAuth {
         let host = r.registry();
         self.registries
             .iter()
-            .find(|(h, _, _)| h == host)
+            // One listed without a user is there to be connected to.
+            .find(|(h, user, _)| h == host && !user.is_empty())
             .map(|(_, u, p)| RegistryAuth::Basic(u.clone(), p.clone()))
             .unwrap_or(RegistryAuth::Anonymous)
     }

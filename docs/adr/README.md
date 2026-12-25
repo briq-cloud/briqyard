@@ -206,3 +206,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0197: Bound concurrent DNS forwards](0197-bound-concurrent-dns-forwards.md)
 - [0199: An alert on a host's available memory](0199-alert-on-available-host-memory.md)
 - [0200: Image pulls are bounded in size and time](0200-bounded-image-pulls.md)
+- [0201: A pull connects to public addresses only](0201-pulls-connect-to-public-addresses.md)

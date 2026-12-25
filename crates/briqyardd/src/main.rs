@@ -274,11 +274,12 @@ async fn run(args: Args) -> Result<()> {
         cfg.mirrors()?,
     )?;
     images.resolve_ttl = std::time::Duration::from_secs(cfg.image_resolve_minutes as u64 * 60);
-    images.registries = cfg
-        .registries
-        .iter()
-        .map(|r| (r.host.clone(), r.username.clone(), r.password.clone()))
-        .collect();
+    images.set_registries(
+        cfg.registries
+            .iter()
+            .map(|r| (r.host.clone(), r.username.clone(), r.password.clone()))
+            .collect(),
+    )?;
     let dns = netw::dns::Resolver::new(&cfg.network.upstream_dns);
     let mgr =
         machine::Manager::new_with_startup(cfg.clone(), store, zfs, images, dns, startup).await?;

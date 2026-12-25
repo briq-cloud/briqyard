@@ -272,6 +272,14 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
     f(&mut cfg);
     let zfs = fake.zfs.clone();
     let mut images = Builder::new(zfs.clone(), cfg.image_dir(), init, 8, vec![]).unwrap();
+    let registries = cfg.registries.iter();
+    images
+        .set_registries(
+            registries
+                .map(|r| (r.host.clone(), r.username.clone(), r.password.clone()))
+                .collect(),
+        )
+        .unwrap();
     let store = Store::open(&cfg.state_dir()).unwrap();
     let events = Events::open(&store.dir("events")).unwrap();
     images.events = Some(events.clone());

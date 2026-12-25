@@ -278,9 +278,15 @@ async fn builder(dir: &Path, origin: &str, mirror: &str) -> Builder {
         vec![mirror.clone()],
     )
     .unwrap();
-    let plain = vec![origin.to_string(), mirror.host.clone()];
-    b.client = Client::new(client_config(plain, std::time::Duration::from_secs(1)));
+    let plain = [origin.to_string(), mirror.host.clone()];
+    dials(&mut b, &plain, std::time::Duration::from_secs(1));
     b
+}
+
+/// Gives `b` a client that takes these hosts for configured ones, over plain HTTP.
+fn dials(b: &mut Builder, hosts: &[String], read_timeout: std::time::Duration) {
+    (b.client, b.dialer) = connect(hosts, hosts, read_timeout).unwrap();
+    b.plain = hosts.to_vec();
 }
 
 /// Resolves `reference` and pulls its manifest and layer as a build does: the layer's
@@ -416,6 +422,90 @@ async fn a_mirror_with_an_oversized_config_leaves_the_pull_to_the_registry() {
     );
 }
 
+/// A loopback server that gives every request this answer, and says in `x-had-login` whether
+/// the request carried one. Its `host:port`.
+pub(super) async fn answering(
+    status: axum::http::StatusCode,
+    name: axum::http::HeaderName,
+    value: &str,
+    body: &'static str,
+) -> String {
+    let value = value.to_string();
+    let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        let value = value.clone();
+        async move {
+            let had = headers.contains_key(axum::http::header::AUTHORIZATION);
+            let had = if had { "yes" } else { "no" };
+            (
+                status,
+                [(name, value), ("x-had-login".parse().unwrap(), had.into())],
+                body,
+            )
+        }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(l, app).await });
+    host
+}
+
+/// A loopback listener that counts who connects, and hangs up. Its `host:port`.
+pub(super) async fn trap() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = l.local_addr().unwrap().to_string();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((_s, _)) = l.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    (host, hits)
+}
+
+/// A registry may have its login on another origin: it is used, when it may be connected to.
+#[tokio::test]
+async fn the_login_service_a_registry_names_is_used_if_it_may_be_connected_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let (login, hits) = trap().await;
+    let challenge = format!("Bearer realm=\"https://{login}/token\",service=\"x\"");
+    let status = axum::http::StatusCode::UNAUTHORIZED;
+    let name = axum::http::header::WWW_AUTHENTICATE;
+    let registry = answering(status, name, &challenge, "").await;
+    let mut b = builder(dir.path(), "a.test", "b.test").await;
+    b.plain = vec![registry.clone()];
+    let reference = format!("{registry}/app:1");
+
+    let only_registry = std::slice::from_ref(&registry);
+    (b.client, b.dialer) = connect(&b.plain, only_registry, READ_TIMEOUT).unwrap();
+    let err = refused(&b, &reference).await;
+    assert!(err.contains("an address that is not public"), "{err}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let both = [registry.clone(), login.clone()];
+    (b.client, b.dialer) = connect(&b.plain, &both, READ_TIMEOUT).unwrap();
+    refused(&b, &reference).await;
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 0);
+}
+
+#[tokio::test]
+async fn nothing_a_registry_sends_is_in_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    let name = axum::http::header::SERVER;
+    let registry = answering(status, name, "inner", "the inner page").await;
+    let mut b = builder(dir.path(), "a.test", "b.test").await;
+    dials(&mut b, std::slice::from_ref(&registry), READ_TIMEOUT);
+    for reference in [
+        format!("{registry}/app:1"),
+        format!("{registry}/app@sha256:{}", "0".repeat(64)),
+    ] {
+        let err = refused(&b, &reference).await;
+        assert!(err.contains("answered 500"), "{err}");
+        assert!(!err.contains("inner"), "{err}");
+    }
+}
+
 /// An image of these layers, each with the size its manifest declares. Its digest.
 fn add_image(f: &mut FakeRegistry, layers: &[(usize, Vec<u8>)], media_type: &str) -> String {
     let config = br#"{"config":{"Cmd":["sh"]}}"#.to_vec();
@@ -453,8 +543,8 @@ async fn local(
 ) -> (std::sync::Arc<Builder>, String) {
     let (host, _) = f.serve().await;
     let mut b = builder(dir, &host, "127.0.0.1:9").await;
-    let plain = vec![host.clone(), "127.0.0.1:9".into()];
-    b.client = Client::new(client_config(plain, std::time::Duration::from_secs(60)));
+    let plain = [host.clone(), "127.0.0.1:9".into()];
+    dials(&mut b, &plain, std::time::Duration::from_secs(60));
     b.limits = limits;
     (std::sync::Arc::new(b), format!("{host}/app@{digest}"))
 }
@@ -650,10 +740,11 @@ async fn a_registry_that_never_names_a_tag_is_given_up_on() {
         }
     });
     let mut b = builder(dir.path(), &host, "127.0.0.1:9").await;
-    b.client = Client::new(client_config(
-        vec![host.clone()],
+    dials(
+        &mut b,
+        std::slice::from_ref(&host),
         std::time::Duration::from_secs(60),
-    ));
+    );
     b.limits.resolve = std::time::Duration::from_secs(1);
     let err = refused(&b, &format!("{host}/app:1")).await;
     assert!(err.contains("no answer within 1 s"), "{err}");

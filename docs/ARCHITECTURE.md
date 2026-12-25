@@ -188,6 +188,8 @@ A tag is resolved by its registry (a `HEAD`, remembered 10 minutes, ADR 0009); t
 then pulled by that digest, from the registry's mirror first when `registry_mirrors` names one
 (Zot, one per region, ADR 0036) and from the registry when the mirror fails. Every manifest and
 blob is checked against its digest, so a mirror can fail a pull, never change what it runs.
+A pull connects to public addresses, and to the configured mirrors and registries, only
+([ADR 0201](adr/0201-pulls-connect-to-public-addresses.md)).
 
 ### Network
 
