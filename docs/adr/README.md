@@ -202,6 +202,7 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0192: A sealed sandbox seed stops on request](0192-a-sealed-seed-stops-on-request.md)
 - [0193: A host switches the execution journal log on](0193-switching-the-journal-log-on.md)
 - [0194: The host binaries are built at opt-level 3](0194-host-binaries-at-opt-level-3.md)
+- [0195: A right link is taken without waiting for udev's queue](0195-no-wait-for-udevs-queue.md)
 - [0196: Close endpoint connections when their machine goes](0196-close-endpoint-connections-on-machine-exit.md)
 - [0197: Bound concurrent DNS forwards](0197-bound-concurrent-dns-forwards.md)
 - [0199: An alert on a host's available memory](0199-alert-on-available-host-memory.md)

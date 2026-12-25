@@ -134,7 +134,8 @@ over files. Hosts run without swap, and a Firecracker never dumps core.
 A disk's device is `/dev/zdN`, never udev's link: ZFS renames and removes devices after `zfs`
 returned and udev can drop the event that moves a link, so the daemon takes the device the link
 names only once `zvol_id` says it is that disk, and sends a change event for a device whose link
-is wrong. A rename waits for the kernel to rename the device, then for its link (ADR 0046).
+is wrong. It takes a right link as soon as it is there, without waiting for udev's queue to
+empty (ADR 0195). A rename waits for the kernel to rename the device, then for its link (ADR 0046).
 
 The root disk outlives restarts and stops. Boot files are rewritten at every cold
 start from the config drive, so an edit inside the machine lasts until then. The data volume is
