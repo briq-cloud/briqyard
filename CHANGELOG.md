@@ -5,7 +5,7 @@
 ### Upgrade notes
 
 - **The guest init is expected to be unchanged from v0.2.35.** The host binaries now use optimization level 3; the init still builds for size. Compare both architecture digests in `SHA256SUMS`. From v0.2.33, the init differs: follow the v0.2.34 seed and template reseal guidance below.
-- **Image pulls require publicly reachable registry endpoints** (#391). Inventory image references that point to private network registries before upgrading. Authenticated registries on public endpoints are still supported. Image pulls and concurrent DNS forwards are now bounded (#390, #387).
+- **Image pulls use public endpoints or operator-configured registry origins** (#391). Inventory image references that point to private network registries before upgrading. Image pulls and concurrent DNS forwards are now bounded (#390, #387).
 - **The append-only execution journal writer is off by default** (#376). Before enabling it, use the runtime's journal reader for inspections. This installer requires the compatible reader even for a rollback; v0.2.33 and v0.2.35 already have it.
 - **Stopped-machine move support in this release is the reader and recovery side** (#370), not activation for new moves. Older runtimes cannot safely read stopped-move custody. The installer refuses fallback to them when custody or a durable reader requirement exists. Do not set `stopped_move_floor_epoch` on an older fleet.
 - **The available-memory alert requires rerunning the monitoring installer** (#389). Upgrading the daemon alone does not install the alert.
