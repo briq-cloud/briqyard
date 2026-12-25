@@ -680,7 +680,8 @@ restore, which is how a machine moves off a dead host.
 A machine with `backup: {every, keep}` (`machine run --backup-every 6h --backup-keep 4`,
 `machine set-backup <id> --every 1d --keep 5`, or `--off`) is backed up by the daemon's tick,
 with or without the control plane: `every` after its last backup, 15 minutes after a failed one
-(`backup_failed`, a warning event), `backup.at_once` at a time. A machine with no process
+(`backup_failed`, a warning event), twice as long after each further failure in a row, up to
+`every` and a day (ADR 0203), `backup.at_once` at a time. A machine with no process
 (stopped, created) whose disks wrote nothing since its last backup is not backed up again.
 
 | Retention, `keep` 2 | sent | in the store |
@@ -944,7 +945,7 @@ registry backups, operator archives and local backing/reference scopes are exclu
 | An endpoint connects but the service refuses | The machine was waking: clients retry, as connection pools do. Postgres accepts TCP before it is ready |
 | `dataset is busy` | A zvol a Firecracker just released; the daemon retries for ten seconds |
 | `kernel_fault` (a host condition) | The kernel's taint flags (`cat /proc/sys/kernel/tainted`) have an oops (128), a machine check (16) or a bad page (32) since boot; the fleet places nothing new on the host. The flags clear only at a reboot: read `dmesg` and `journalctl -k -b` for the first `Oops`, `Hardware Error` or `EDAC` line, drain the host, reboot it, and keep the log. Machines already on it keep running until the drain |
-| `storage_stalled` (a host condition) | A `zfs` command has run for over a minute; the fleet places nothing new on the host. If `/proc/$(pgrep z_zvol)/stack` shows `zvol_remove_minors_impl`, a removed zvol's device is still open: find the `/dev/zdN` that `/usr/lib/udev/zvol_id` cannot name among the processes' open files (`ls -l /proc/*/fd`) and kill its holder (ADR 0046) |
+| `storage_stalled` (a host condition) | A `zfs` command has run for over a minute, or a `send` or `receive` has not moved for one (ADR 0203); the fleet places nothing new on the host. If `/proc/$(pgrep z_zvol)/stack` shows `zvol_remove_minors_impl`, a removed zvol's device is still open: find the `/dev/zdN` that `/usr/lib/udev/zvol_id` cannot name among the processes' open files (`ls -l /proc/*/fd`) and kill its holder (ADR 0046) |
 | `zvol device of byard/m/…: … after 15 s` | The disk's link never named its device, even after the change events the daemon sent: `udevadm settle`, `ls -l /dev/zvol/byard/m/<id>/`, `/usr/lib/udev/zvol_id /dev/zdN`, and `journalctl -u systemd-udevd` for `Failed to process device` |
 | A machine with `sleep` set never sleeps | A session is open on it (`session_opened` without its `exec session ended` line): it is in use until its client leaves |
 | `-t needs a terminal on stdin` | `machine exec -t` from a script or a pipe: use `-i` alone |

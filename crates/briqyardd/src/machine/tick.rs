@@ -260,7 +260,7 @@ impl Manager {
     }
 
     /// Every 15 s, apart from the tick, which a stuck `zfs` command holds too:
-    /// `storage_stalled` while one has run past `zfs::STALL_AFTER` (ADR 0046), and
+    /// `storage_stalled` while one has made no progress past `zfs::STALL_AFTER`, and
     /// `kernel_fault` once the kernel's taint flags record an oops (ADR 0179).
     pub(super) async fn storage_watch(self) {
         let mut tick = tokio::time::interval(Duration::from_secs(15));

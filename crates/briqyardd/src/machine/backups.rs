@@ -22,8 +22,10 @@ mod tests;
 use attempts::Attempt;
 use chain::*;
 
-/// A failed backup is tried again this long after.
-const RETRY_AFTER: chrono::Duration = chrono::Duration::minutes(15);
+/// A failed backup is tried again this long after, twice as long after each further failure in
+/// a row, up to the policy's `every` and a day (never under this).
+const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+const RETRY_MOST: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The local store's kind for holders.
 const HOLDERS: &str = "holders";
@@ -54,9 +56,25 @@ pub struct Schedule {
     /// When the tick backs it up next; none without a policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_at: Option<DateTime<Utc>>,
+    /// Backups that failed since the last one made or the last change of policy.
+    #[serde(default)]
+    pub failures: u32,
 }
 
 impl Schedule {
+    /// Counts a failed backup, and sets when a scheduled machine tries again.
+    fn failed(&mut self, now: DateTime<Utc>) {
+        self.failures = self.failures.saturating_add(1);
+        let Some(policy) = &self.policy else {
+            return;
+        };
+        let most = policy
+            .check()
+            .map_or(RETRY_AFTER, |every| every.clamp(RETRY_AFTER, RETRY_MOST));
+        let doubled = 1 << (self.failures - 1).min(16);
+        self.next_at = Some(after(now, (RETRY_AFTER * doubled).min(most)));
+    }
+
     /// Sets the policy at `now` (a create, a PATCH): the next backup is `every` after the last
     /// one, or after now when there is none. The same policy again changes nothing.
     fn set(&mut self, policy: Option<api::BackupPolicy>, now: DateTime<Utc>) -> Result<(), MError> {
@@ -68,6 +86,7 @@ impl Schedule {
             None => None,
         };
         self.policy = policy;
+        self.failures = 0;
         Ok(())
     }
 }

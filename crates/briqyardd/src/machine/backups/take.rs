@@ -98,7 +98,7 @@ impl Manager {
     /// One backup of a machine whose turn the caller holds, started `now`: sent, recorded and
     /// pruned to its policy's `keep`; what the store then holds, the next time (`every` after
     /// `now`) and the event go to its record (or, destroyed meanwhile, to its holder). A
-    /// failure is `backup_failed`, and a scheduled machine tries again `RETRY_AFTER` later.
+    /// failure is `backup_failed`, and a scheduled machine tries again later (`Schedule::failed`).
     pub(super) async fn backup_entry(
         &self,
         e: &Arc<Entry>,
@@ -180,6 +180,7 @@ impl Manager {
                 r.backup_bytes = bytes;
                 r.backup.last = Some(b.id.clone());
                 r.backup.last_at = Some(b.created_at);
+                r.backup.failures = 0;
                 r.backup.next_at = r
                     .backup
                     .policy
@@ -287,13 +288,14 @@ impl Manager {
                     }
                 };
 
+                let expected = z.send_bytes(&ds, &snap, base.as_deref()).await?;
                 let key = format!("backups/{}/{disk}/{bid}.zfs", rec.id);
                 let target = store.clone();
                 let object_key = key.clone();
                 sent.push(key.clone());
                 let bytes = z
                     .send_with(&ds, &snap, base.as_deref(), move |stdout| async move {
-                        target.put(&object_key, stdout).await
+                        target.put_sized(&object_key, stdout, expected).await
                     })
                     .await
                     .with_context(|| format!("backup {disk} of {}", rec.id))?;
@@ -403,7 +405,11 @@ impl Manager {
     pub(super) async fn backup_failed(&self, e: &Arc<Entry>, err: &MError, now: DateTime<Utc>) {
         let ev = Ev::warning(reason::BACKUP_FAILED, format!("backup failed: {err:#}"))
             .data(json!({ "error": format!("{err:#}") }));
-        tracing::warn!(machine = e.snapshot().id, err = %err, "backup failed");
+        tracing::warn!(
+            machine = e.snapshot().id,
+            err = format!("{err:#}"),
+            "backup failed"
+        );
         let _lock = e.lock.lock().await;
         if !self.holds(e) {
             let r = e.snapshot();
@@ -412,9 +418,7 @@ impl Manager {
         }
         {
             let mut r = e.rec.lock().unwrap();
-            if r.backup.policy.is_some() {
-                r.backup.next_at = Some(now + RETRY_AFTER);
-            }
+            r.backup.failed(now);
             e.note_locked(&mut r, ev);
         }
         if let Err(err) = self.save(e) {

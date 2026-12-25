@@ -83,7 +83,7 @@ impl Harness {
         std::fs::read_to_string(calls)
             .unwrap_or_default()
             .lines()
-            .filter(|c| c.starts_with("send "))
+            .filter(|c| c.starts_with("send -w "))
             .count()
     }
 }

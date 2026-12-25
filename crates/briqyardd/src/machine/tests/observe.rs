@@ -192,7 +192,7 @@ async fn a_stuck_zfs_command_is_storage_stalled_until_it_exits() {
     );
     assert!(
         c.message
-            .starts_with("zfs snapshot byard/m/x/root@fork-y running for "),
+            .starts_with("zfs snapshot byard/m/x/root@fork-y without progress for "),
         "{}",
         c.message
     );
@@ -205,7 +205,7 @@ async fn a_stuck_zfs_command_is_storage_stalled_until_it_exits() {
     h.m.assess_storage(Duration::ZERO, t1);
     let c = &h.m.conditions()[2];
     assert_eq!((c.status, c.since), (false, t1));
-    assert_eq!(c.message, "no zfs command running for over 60 s");
+    assert_eq!(c.message, "no zfs command without progress for over 60 s");
 }
 
 /// The kernel's taint flags (ADR 0179): `kernel_fault` once an oops is recorded, with the

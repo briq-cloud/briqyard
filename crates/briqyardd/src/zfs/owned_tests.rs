@@ -237,3 +237,103 @@ async fn new_transfers_cannot_spawn_after_closed_admission_has_drained() {
     );
     assert_eq!(fake.zfs.owners.pending(), 0);
 }
+
+/// Waits for `zfs` to be waited on, and returns what for.
+async fn stalled_on(z: &Zfs) -> String {
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Some((_, what)) = z.stalled(Duration::ZERO) {
+                return what;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// A send is stalled only while `zfs` produces nothing, not while it lasts or while what it
+/// produced is being stored (ADR 0203).
+#[tokio::test]
+async fn a_send_is_stalled_only_while_zfs_produces_nothing() {
+    let fake = Fake::open("byard").await.unwrap();
+    fake.zfs.create("m/x/root", 1 << 20).await.unwrap();
+    let (drained, is_drained) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let z = fake.zfs.clone();
+    let send = tokio::spawn(async move {
+        z.send_with("m/x/root", "s_1", None, |mut stdout| async move {
+            tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+            drained.send(()).unwrap();
+            released.await?;
+            Ok(())
+        })
+        .await
+    });
+    tokio::time::timeout(LIMIT, is_drained)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fake.zfs.stalled(Duration::ZERO), None);
+    release.send(()).unwrap();
+    send.await.unwrap().unwrap();
+
+    let hold = fake.dev().join("hold.send");
+    std::fs::write(&hold, "").unwrap();
+    let z = fake.zfs.clone();
+    let send = tokio::spawn(async move {
+        z.send_with("m/x/root", "s_1", None, |mut stdout| async move {
+            tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+            Ok(())
+        })
+        .await
+    });
+    assert_eq!(stalled_on(&fake.zfs).await, "zfs send byard/m/x/root@s_1");
+    std::fs::remove_file(&hold).unwrap();
+    send.await.unwrap().unwrap();
+    assert_eq!(fake.zfs.stalled(Duration::ZERO), None);
+}
+
+/// A receive is stalled only while `zfs` takes nothing.
+#[tokio::test]
+async fn a_receive_is_stalled_only_while_zfs_takes_nothing() {
+    use tokio::io::AsyncWriteExt;
+    let fake = Fake::open("byard").await.unwrap();
+    let (waiting, is_waiting) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let z = fake.zfs.clone();
+    let receive = tokio::spawn(async move {
+        z.receive_with("m/x/root", |mut stdin| async move {
+            // The source has nothing to give: that is not `zfs`'s doing.
+            waiting.send(()).unwrap();
+            released.await?;
+            stdin.write_all(b"stream s_1 - 7\n").await?;
+            Ok(())
+        })
+        .await
+    });
+    tokio::time::timeout(LIMIT, is_waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fake.zfs.stalled(Duration::ZERO), None);
+    release.send(()).unwrap();
+    receive.await.unwrap().unwrap();
+
+    let hold = fake.dev().join("hold.receive");
+    std::fs::write(&hold, "").unwrap();
+    let z = fake.zfs.clone();
+    let receive = tokio::spawn(async move {
+        z.receive_with("m/x/root", |mut stdin| async move {
+            // More than a pipe holds.
+            stdin.write_all(&vec![b'x'; 4 << 20]).await?;
+            Ok(())
+        })
+        .await
+    });
+    assert_eq!(stalled_on(&fake.zfs).await, "zfs receive byard/m/x/root");
+    std::fs::remove_file(&hold).unwrap();
+    // The stand-in takes one line and exits: what became of the rest does not matter here.
+    let _ = receive.await.unwrap();
+    assert_eq!(fake.zfs.stalled(Duration::ZERO), None);
+}

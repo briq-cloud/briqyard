@@ -21,11 +21,26 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-/// One part of a multipart upload (S3 wants at least 5 MB for every part but the last; 10,000
-/// parts at most, so 320 GB an object). A stream shorter than a part is a single PUT.
+/// The smallest part of a multipart upload. A stream shorter than its part is a single PUT.
 const PART: usize = 32 << 20;
-/// Parts in flight at once: a stream holds at most `PART × (UPLOADS + 1)` in memory, 160 MB.
+/// The largest part S3 takes.
+const PART_MAX: u64 = 5 << 30;
+/// The target number of parts for a stream of known size. Some S3 stores accept only 1,000
+/// parts; the 200 left cover an estimate that was short.
+const PARTS: u64 = 800;
+/// Parts in flight at once, fewer for large parts: a stream holds `part × (uploads + 1)` in
+/// memory, within `BUFFERED` up to parts of 320 MiB and two parts past it.
 const UPLOADS: usize = 4;
+const BUFFERED: usize = 640 << 20;
+
+/// The part size and the parts in flight for a stream expected to hold `bytes`.
+fn parts_for(bytes: u64) -> (usize, usize) {
+    let part = bytes
+        .div_ceil(PARTS)
+        .next_multiple_of(1 << 20)
+        .clamp(PART as u64, PART_MAX) as usize;
+    (part, (BUFFERED / part).saturating_sub(1).clamp(1, UPLOADS))
+}
 /// A request is given this long to send its body and get its answer's head, then this long
 /// between two pieces of its answer: a stalled connection fails, a long download does not.
 const STALL: Duration = Duration::from_secs(300);
@@ -202,8 +217,20 @@ impl ObjectStore {
     /// Writes an object from a stream; returns how many bytes it holds. A stream that fails
     /// midway leaves nothing: its upload is aborted.
     pub async fn put(&self, key: &str, reader: impl AsyncRead + Unpin + Send) -> Result<u64> {
-        let mut w = BufWriter::with_capacity(self.inner.clone(), Self::path(key)?, PART)
-            .with_max_concurrency(UPLOADS);
+        self.put_sized(key, reader, 0).await
+    }
+
+    /// `put` of a stream expected to hold about `bytes`, which sets its parts: a stream that
+    /// may pass 25 GiB needs this, or it runs out of parts.
+    pub async fn put_sized(
+        &self,
+        key: &str,
+        reader: impl AsyncRead + Unpin + Send,
+        bytes: u64,
+    ) -> Result<u64> {
+        let (part, uploads) = parts_for(bytes);
+        let mut w = BufWriter::with_capacity(self.inner.clone(), Self::path(key)?, part)
+            .with_max_concurrency(uploads);
         let mut reader = tokio::io::BufReader::with_capacity(1 << 20, reader);
         let n = match tokio::io::copy_buf(&mut reader, &mut w).await {
             Ok(n) => n,
@@ -569,6 +596,113 @@ mod tests {
         }
         let msg = format!("{:#}", s3(&endpoint).get_bytes("a").await.unwrap_err());
         assert!(msg.contains("InvalidAccessKeyId"), "{msg}");
+    }
+
+    /// Every size up to 4 TB fits in 800 parts of a size S3 takes, with bounded memory.
+    #[test]
+    fn parts_grow_with_the_stream() {
+        assert_eq!(parts_for(0), (PART, UPLOADS));
+        assert_eq!(parts_for(PART as u64 * PARTS), (PART, UPLOADS));
+        for bytes in [33_600_000_000, 50_200_000_000, 1 << 40, 4_000_000_000_000] {
+            let (part, uploads) = parts_for(bytes);
+            assert!(bytes.div_ceil(part as u64) <= PARTS, "{bytes}: {part}");
+            assert!(part as u64 <= PART_MAX);
+            assert!(part * (uploads + 1) <= BUFFERED.max(2 * part), "{bytes}");
+        }
+    }
+
+    /// A stand-in for a provider that takes `max` parts an upload: each request is read whole,
+    /// and a part past `max` gets an S3 error.
+    async fn s3_with_part_limit(max: usize) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use tokio::io::AsyncBufReadExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", l.local_addr().unwrap());
+        let parts = Arc::new(AtomicUsize::new(0));
+        let seen = parts.clone();
+        tokio::spawn(async move {
+            loop {
+                let (c, _) = l.accept().await.unwrap();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut c = tokio::io::BufReader::new(c);
+                    loop {
+                        let mut request = String::new();
+                        if c.read_line(&mut request).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            if c.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                            let line = line.to_ascii_lowercase();
+                            if let Some(v) = line.strip_prefix("content-length:") {
+                                length = v.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = (&mut c).take(length);
+                        tokio::io::copy(&mut body, &mut tokio::io::sink())
+                            .await
+                            .unwrap();
+                        let part = request
+                            .split_once("partNumber=")
+                            .and_then(|(_, rest)| rest.split(['&', ' ']).next())
+                            .and_then(|n| n.parse::<usize>().ok());
+                        let (status, answer) = match part {
+                            Some(n) if n > max => (
+                                "400 Bad Request",
+                                "<Error><Code>InvalidArgument</Code></Error>",
+                            ),
+                            Some(n) => {
+                                seen.fetch_max(n, Relaxed);
+                                ("200 OK", "")
+                            }
+                            None if request.contains("?uploads") => (
+                                "200 OK",
+                                "<InitiateMultipartUploadResult><Bucket>bucket</Bucket>\
+                                 <Key>k</Key><UploadId>u</UploadId>\
+                                 </InitiateMultipartUploadResult>",
+                            ),
+                            None => (
+                                "200 OK",
+                                "<CompleteMultipartUploadResult><ETag>\"e\"</ETag>\
+                                 </CompleteMultipartUploadResult>",
+                            ),
+                        };
+                        let answer = format!(
+                            "HTTP/1.1 {status}\r\nETag: \"e\"\r\nContent-Length: {}\r\n\r\n{answer}",
+                            answer.len()
+                        );
+                        c.get_mut().write_all(answer.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        (endpoint, parts)
+    }
+
+    /// A stream of a known size is cut into parts that fit the provider's limit; without its
+    /// size the same stream runs out of parts.
+    #[tokio::test]
+    async fn a_stream_past_the_smallest_parts_completes_within_the_part_limit() {
+        let bytes = 9 * PART as u64;
+        let stream = || tokio::io::repeat(7).take(bytes);
+        // Eight parts at most, so that nine of the smallest do not fit.
+        let (endpoint, parts) = s3_with_part_limit(8).await;
+        let store = s3(&endpoint);
+        let err = store.put("x.zfs", stream()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("400"), "{err:#}");
+        let n = store
+            .put_sized("x.zfs", stream(), 8 * PARTS * PART as u64 / 7)
+            .await
+            .unwrap();
+        assert_eq!(n, bytes);
+        assert_eq!(parts.load(std::sync::atomic::Ordering::Relaxed), 8);
     }
 
     #[test]
