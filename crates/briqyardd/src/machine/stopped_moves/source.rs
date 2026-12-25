@@ -282,8 +282,12 @@ impl Manager {
         let fence = self.inner.execution_fence.lock().unwrap();
         fence.ensure_never_tracked(&id.namespace)?;
         let store = &self.inner.store;
-        if store.get::<serde_json::Value>("machines", &id.machine)?
-            != Some(serde_json::to_value(&record).map_err(anyhow::Error::from)?)
+        if store
+            .get::<serde_json::Value>("machines", &id.machine)?
+            .map(without_last_use)
+            != Some(without_last_use(
+                serde_json::to_value(&record).map_err(anyhow::Error::from)?,
+            ))
         {
             return Err(MError::MoveUnresolved);
         }
@@ -473,6 +477,13 @@ impl Manager {
         }
         Ok(manifest)
     }
+}
+
+fn without_last_use(mut row: serde_json::Value) -> serde_json::Value {
+    if let Some(fields) = row.as_object_mut() {
+        fields.remove("last_used_at");
+    }
+    row
 }
 
 pub(super) async fn copy_move_disk(

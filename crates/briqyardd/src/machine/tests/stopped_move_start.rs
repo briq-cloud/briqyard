@@ -218,6 +218,21 @@ async fn stopped_move_source_hold_is_fenced_and_replays_only_its_exact_intent() 
 }
 
 #[tokio::test]
+async fn a_use_not_yet_written_does_not_keep_the_source_from_being_held() {
+    let (h, intent) = source_hold_fixture().await;
+    h.m.touch("m_source").unwrap();
+    let held = h.m.hold_stopped_move_source(&intent).await.unwrap();
+    assert_eq!(held.phase, HostPhase::SourceHeld);
+    let sealed = h.m.snapshot_stopped_move_source(&intent).await.unwrap();
+    h.m.tick().await;
+    let replayed = h.m.snapshot_stopped_move_source(&intent).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(replayed).unwrap(),
+        serde_json::to_value(sealed).unwrap()
+    );
+}
+
+#[tokio::test]
 async fn stopped_move_source_commit_refuses_mismatch_and_replays_after_withdrawal() {
     let (h, intent) = source_hold_fixture().await;
     h.m.hold_stopped_move_source(&intent).await.unwrap();
