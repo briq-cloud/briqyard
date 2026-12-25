@@ -128,7 +128,7 @@ impl Manager {
 
     fn source_endpoint_rows(&self, id: &MoveIdentity) -> Result<Vec<EndpointRec>, MError> {
         let store = &self.inner.store;
-        let mut endpoints = Vec::with_capacity(id.endpoints.len());
+        let mut endpoints = Vec::new();
         for endpoint in &id.endpoints {
             let row = store
                 .get::<EndpointRec>("endpoints", endpoint)?
