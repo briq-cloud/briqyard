@@ -240,7 +240,16 @@ impl Manager {
             }
             let limit = proof.stream_limit().ok_or(MError::MoveUnresolved)?;
             let disk = target_disk(&intent, proof.role);
-            if !zfs.exists(&disk).await? {
+            if zfs.exists(&disk).await? {
+                // A replay sends a received disk again: take the stream to its end, or the
+                // source still holds the machine when the next disk is asked for.
+                tokio::time::timeout(
+                    DISK_STREAM_DEADLINE,
+                    copy_move_disk(reader, tokio::io::sink(), limit),
+                )
+                .await
+                .map_err(anyhow::Error::from)??;
+            } else {
                 zfs.receive_new_with(&disk, move |writer| async move {
                     tokio::time::timeout(
                         DISK_STREAM_DEADLINE,
@@ -475,7 +484,7 @@ mod tests {
             manifest: SourceManifest {
                 intent: intent.clone(),
                 parent_guid: NonZeroU64::new(7).unwrap(),
-                source_key_id: "b".repeat(32),
+                source_key_id: api::poolkey::id(&"c".repeat(64)).unwrap(),
                 backup_scope: None,
                 disks,
                 record: machine,
@@ -512,6 +521,30 @@ mod tests {
         h.pool.answer("encryptionroot", "byard\n");
         let receipt = m.stopped_move_target_ready(&intent).await.unwrap();
         assert_eq!(m.stopped_move_target_ready(&intent).await.unwrap(), receipt);
+        // A replay sends a received disk again, and its source holds the machine until the
+        // stream is taken to its end.
+        let (mut source, target) = tokio::io::duplex(4096);
+        let sent = tokio::spawn(async move {
+            tokio::io::AsyncWriteExt::write_all(&mut source, &[1; 1 << 16]).await
+        });
+        let root = DiskProof {
+            role: DiskRole::Root,
+            snapshot_guid: NonZeroU64::new(
+                disk_zfs
+                    .guid(&format!(
+                        "{}@mv_ready",
+                        target_disk(&intent, DiskRole::Root)
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap(),
+            logical_bytes: NonZeroU64::new(1 << 20).unwrap(),
+        };
+        m.receive_stopped_move_disk(intent.clone(), root, "c".repeat(64), target)
+            .await
+            .unwrap();
+        sent.await.unwrap().expect("the whole stream is taken");
         disk_zfs
             .grow(&target_disk(&intent, DiskRole::Data), 2 << 20)
             .await
