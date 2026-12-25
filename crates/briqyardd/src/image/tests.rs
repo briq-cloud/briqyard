@@ -2,7 +2,7 @@
 
 use super::builds::{take, Turn};
 use super::gc::removed;
-use super::limits::Limits;
+use super::limits::{Limits, MAX_CONFIG_BYTES};
 use super::pull::{check_layers, parse_config, pulled};
 use super::*;
 use oci_client::manifest::OciImageManifest;
@@ -390,6 +390,30 @@ async fn a_mirror_that_fails_or_lies_leaves_the_pull_to_the_registry() {
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("127.0.0.1:9"), "{err:#}");
+}
+
+/// A config over its bound is more than any image's and cannot be checked against its
+/// digest: a mirror that sends one is left for the registry.
+#[tokio::test]
+async fn a_mirror_with_an_oversized_config_leaves_the_pull_to_the_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut origin = FakeRegistry::default();
+    let want = origin.add("1", b"the layer");
+    let mut mirror = FakeRegistry::default();
+    mirror.add("1", b"the layer");
+    let config = sha(br#"{"config":{"Cmd":["sh"]}}"#);
+    let bloated = vec![b' '; MAX_CONFIG_BYTES as usize + 1];
+    mirror.blobs.insert(config, bloated);
+    let (origin_host, _origin) = origin.serve().await;
+    let (mirror_host, _mirror) = mirror.serve().await;
+    let b = builder(dir.path(), &origin_host, &mirror_host).await;
+    let (digest, layer, from) = pull(&b, &format!("{origin_host}/app:1"), dir.path())
+        .await
+        .unwrap();
+    assert_eq!(
+        (digest.as_str(), layer.as_slice(), from),
+        (want.as_str(), &b"the layer"[..], None)
+    );
 }
 
 /// An image of these layers, each with the size its manifest declares. Its digest.

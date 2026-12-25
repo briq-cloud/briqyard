@@ -325,9 +325,9 @@ impl Builder {
                         .pull_blob(&s.reference, &manifest.config, &mut config)
                         .await;
                     if config.over {
-                        return Err(anyhow!(
-                            "image config is larger than {MAX_CONFIG_BYTES} bytes"
-                        ));
+                        let why = format!("image config is larger than {MAX_CONFIG_BYTES} bytes");
+                        too_much(sources, reference, "config", why)?;
+                        continue;
                     }
                     match got {
                         Ok(()) => {
@@ -359,7 +359,7 @@ impl Builder {
             // A new file for each try, made at once: a write or an open a dropped try left
             // behind never touches the next one's.
             let _ = std::fs::remove_file(path);
-            let file = tokio::fs::File::from_std(std::fs::File::create(path)?);
+            let file = tokio::fs::File::from_std(std::fs::File::create_new(path)?);
             let mut out = Capped::new(file, max);
             let got = self.client.pull_blob(&s.reference, layer, &mut out).await;
             if out.over {
@@ -367,9 +367,7 @@ impl Builder {
                     "layer {} is larger than the {max} bytes its manifest declares",
                     layer.digest
                 );
-                // Unverified bytes: a mirror that sends too many is left for the registry.
-                let err = OciDistributionError::GenericError(Some(why));
-                fall_back(sources, reference, &layer.digest, err)?;
+                too_much(sources, reference, &layer.digest, why)?;
                 continue;
             }
             match got {
@@ -503,6 +501,20 @@ fn fall_back(
         "mirror failed; pulling from the registry"
     );
     Ok(())
+}
+
+/// A source sent more than it may. The bytes are not verified yet, so a mirror is left for
+/// the registry; from the registry itself it is the pull's error.
+fn too_much(sources: &mut Vec<Source>, reference: &str, what: &str, why: String) -> Result<()> {
+    if sources.len() == 1 {
+        return Err(anyhow!(why));
+    }
+    fall_back(
+        sources,
+        reference,
+        what,
+        OciDistributionError::GenericError(Some(why)),
+    )
 }
 
 /// The event of a pull and build: which image, which digest, where its content came from

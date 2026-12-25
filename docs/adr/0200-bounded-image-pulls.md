@@ -22,8 +22,8 @@ A host runs four pulls at once, and their scratch is on the pool with the daemon
 - Declared sizes over a bound are refused before a layer is pulled. What is written is counted all the same.
 - The deadline asks the build to stop: the download is dropped, the extraction fails at its next read, and the build's own error path removes its scratch and dataset. `mkfs` and `zfs` commands run to their end, as a `zfs` command always does (ADR 0046).
 - A destroyed create stops waiting at once and gives back its boot-queue place. A build counts the callers that want it and stops when none does; one that is left goes on for the others.
-- A mirror that sends more than declared is left for the registry. A write the host refused is not tried again elsewhere.
-- A sparse entry is passed over without making up its holes; the directories a hard link asks for are counted.
+- A mirror that sends more than a layer declares, or a config over its bound, is left for the registry and not asked again in that pull: its one failed try adds at most one layer to the download. A write the host refused is not tried again elsewhere.
+- A sparse entry is passed over without making up its holes, and one whose PAX record gives another size than its header is refused; the directories a hard link asks for are counted.
 - An image whose record cannot be written leaves no disk.
 - The builder removes `extract-*` at start: a daemon that died mid-pull left them.
 

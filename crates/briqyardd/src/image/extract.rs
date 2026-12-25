@@ -202,12 +202,12 @@ pub fn apply_layer<R: Read>(root: &Path, media_type: &str, layer: R) -> Result<u
     apply_layer_within(root, media_type, layer, &unbounded())
 }
 
-#[cfg(test)]
+/// Writes a tar stream under `root` with no limit on its total size: what the fuzz target
+/// drives.
 pub fn extract<R: Read>(root: &Path, r: R) -> Result<usize> {
     extract_within(root, r, &unbounded())
 }
 
-#[cfg(test)]
 fn unbounded() -> Budget {
     Budget::new(u64::MAX, Default::default())
 }
@@ -254,7 +254,7 @@ fn extract_within<R: Read>(root: &Path, r: R, budget: &Budget) -> Result<usize> 
         // past its stored bytes.
         skipped = 0;
         if entry.header().entry_type().is_gnu_sparse() {
-            skipped = entry.header().entry_size()?.next_multiple_of(512);
+            skipped = stored_size(&mut entry)?.next_multiple_of(512);
         } else {
             std::io::copy(&mut entry, &mut std::io::sink())?;
         }
@@ -280,6 +280,19 @@ fn extract_within<R: Read>(root: &Path, r: R, budget: &Budget) -> Result<usize> 
         }
     }
     Ok(n)
+}
+
+/// The bytes a sparse entry holds in the stream: what its header says. A PAX record saying
+/// otherwise is refused, as the archive reader would follow the record.
+fn stored_size<R: Read>(entry: &mut tar::Entry<R>) -> Result<u64> {
+    let size = entry.header().entry_size()?;
+    let records = entry.pax_extensions()?.into_iter().flatten().flatten();
+    for record in records.filter(|r| r.key_bytes() == b"size") {
+        if record.value().ok().and_then(|v| v.parse().ok()) != Some(size) {
+            return Err(std::io::Error::other("a sparse entry has two sizes").into());
+        }
+    }
+    Ok(size)
 }
 
 /// One entry of a layer; a hard link is kept for later. Whether something was written.
@@ -884,6 +897,34 @@ mod tests {
         extract_within(root.path(), &data[..], &budget).unwrap();
         assert!(began.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(std::fs::read(root.path().join("after")).unwrap(), b"ok");
+    }
+
+    /// The archive reader goes by a PAX size over the header's, so what is read past a
+    /// sparse entry would not be what its header says: such an entry is refused.
+    #[test]
+    fn a_sparse_entry_with_two_sizes_is_refused() {
+        let mut tar = tar::Builder::new(Vec::new());
+        let record = b"9 size=0\n";
+        let mut x = tar::Header::new_gnu();
+        x.set_entry_type(tar::EntryType::XHeader);
+        x.set_size(record.len() as u64);
+        x.set_cksum();
+        tar.append(&x, &record[..]).unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::GNUSparse);
+        h.set_path("hole").unwrap();
+        h.set_size(1 << 30);
+        h.as_gnu_mut()
+            .unwrap()
+            .realsize
+            .copy_from_slice(b"00000000000\0");
+        h.set_cksum();
+        tar.append(&h, &[][..]).unwrap();
+        let data = tar.into_inner().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let budget = Budget::new(1 << 20, Default::default());
+        let err = extract_within(root.path(), &data[..], &budget).unwrap_err();
+        assert!(format!("{err:#}").contains("two sizes"), "{err:#}");
     }
 
     /// The directories a hard link's name asks for count against the budget, made after
