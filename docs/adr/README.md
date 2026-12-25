@@ -204,3 +204,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0194: The host binaries are built at opt-level 3](0194-host-binaries-at-opt-level-3.md)
 - [0196: Close endpoint connections when their machine goes](0196-close-endpoint-connections-on-machine-exit.md)
 - [0197: Bound concurrent DNS forwards](0197-bound-concurrent-dns-forwards.md)
+- [0199: An alert on a host's available memory](0199-alert-on-available-host-memory.md)

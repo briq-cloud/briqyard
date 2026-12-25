@@ -13,7 +13,9 @@ UIDS = {
     "briqyard-backup-failed": ("0s", {"type": "gt", "params": [0]}, "warning"),
     "briqyard-region-memory-warning": ("10m", {"type": "gt", "params": [0.35]}, "warning"),
     "briqyard-region-memory-critical": ("10m", {"type": "gt", "params": [0.6]}, "critical"),
+    "briqyard-host-memory": ("5m", {"type": "lt", "params": [8589934592]}, "warning"),
 }
+COMPARISONS = {"gt": ">", "lt": "<"}
 
 
 def check_binding(source, fixture):
@@ -34,7 +36,7 @@ def check_binding(source, fixture):
                 or rule["noDataState"] != "OK"
                 or rule["execErrState"] != "Error"):
             raise ValueError(f"review changed Grafana evaluation policy: {uid}")
-        expected = f'({data["A"]["expr"]}) > bool {evaluator["params"][0]}'
+        expected = f'({data["A"]["expr"]}) {COMPARISONS[evaluator["type"]]} bool {evaluator["params"][0]}'
         for query in test["promql_expr_test"]:
             if query["expr"] != expected:
                 raise ValueError(f"fixture expression/threshold differs from Grafana: {test['name']}")
