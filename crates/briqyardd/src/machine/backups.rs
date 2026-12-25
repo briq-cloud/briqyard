@@ -22,8 +22,7 @@ mod tests;
 use attempts::Attempt;
 use chain::*;
 
-/// A failed backup is tried again this long after, twice as long after each further failure in
-/// a row, up to the policy's `every` and a day (never under this).
+/// A failed backup is tried again this long after it fails, doubling up to a day.
 const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 const RETRY_MOST: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -65,14 +64,10 @@ impl Schedule {
     /// Counts a failed backup, and sets when a scheduled machine tries again.
     fn failed(&mut self, now: DateTime<Utc>) {
         self.failures = self.failures.saturating_add(1);
-        let Some(policy) = &self.policy else {
-            return;
-        };
-        let most = policy
-            .check()
-            .map_or(RETRY_AFTER, |every| every.clamp(RETRY_AFTER, RETRY_MOST));
-        let doubled = 1 << (self.failures - 1).min(16);
-        self.next_at = Some(after(now, (RETRY_AFTER * doubled).min(most)));
+        if self.policy.is_some() {
+            let doubled = 1 << (self.failures - 1).min(7);
+            self.next_at = Some(after(now, (RETRY_AFTER * doubled).min(RETRY_MOST)));
+        }
     }
 
     /// Sets the policy at `now` (a create, a PATCH): the next backup is `every` after the last

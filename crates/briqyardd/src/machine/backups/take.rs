@@ -137,7 +137,7 @@ impl Manager {
                 return Err(MError::BadState(state::DESTROYING.into()))
             }
             Err(err) => {
-                self.backup_failed(e, &err, now).await;
+                self.backup_failed(e, &err, now.max(Utc::now())).await;
                 return Err(err);
             }
         };
@@ -266,7 +266,7 @@ impl Manager {
         }
         let mut sent = Vec::new();
         let disks = async {
-            let mut disks = Vec::new();
+            let mut transfers = Vec::new();
             for (disk, ds) in [("root", rec.root_dataset()), ("data", rec.data_dataset())] {
                 if !snapped.contains(&ds) {
                     continue;
@@ -288,7 +288,17 @@ impl Manager {
                     }
                 };
 
-                let expected = z.send_bytes(&ds, &snap, base.as_deref()).await?;
+                let expected = z
+                    .send_bytes(&ds, &snap, base.as_deref())
+                    .await
+                    .with_context(|| format!("estimate backup {disk} of {}", rec.id))?;
+                store
+                    .check_upload_size(expected)
+                    .with_context(|| format!("backup {disk} of {}", rec.id))?;
+                transfers.push((disk, ds, base, expected));
+            }
+            let mut disks = Vec::new();
+            for (disk, ds, base, expected) in transfers {
                 let key = format!("backups/{}/{disk}/{bid}.zfs", rec.id);
                 let target = store.clone();
                 let object_key = key.clone();
@@ -400,8 +410,7 @@ impl Manager {
         clean
     }
 
-    /// A backup that did not reach the store: a warning, and a scheduled machine tries again
-    /// in `RETRY_AFTER`.
+    /// A backup that did not reach the store: a warning, and a scheduled machine backs off.
     pub(super) async fn backup_failed(&self, e: &Arc<Entry>, err: &MError, now: DateTime<Utc>) {
         let ev = Ev::warning(reason::BACKUP_FAILED, format!("backup failed: {err:#}"))
             .data(json!({ "error": format!("{err:#}") }));

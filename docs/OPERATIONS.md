@@ -679,9 +679,11 @@ restore, which is how a machine moves off a dead host.
 
 A machine with `backup: {every, keep}` (`machine run --backup-every 6h --backup-keep 4`,
 `machine set-backup <id> --every 1d --keep 5`, or `--off`) is backed up by the daemon's tick,
-with or without the control plane: `every` after its last backup, 15 minutes after a failed one
-(`backup_failed`, a warning event), twice as long after each further failure in a row, up to
-`every` and a day (ADR 0203), `backup.at_once` at a time. A machine with no process
+with or without the control plane: `every` after its last backup. Failures (`backup_failed`,
+a warning event) retry after 15 minutes, doubling after consecutive failures up to a day
+(ADR 0203). `briqyard_machine_backup_consecutive_failures` reports nonzero streaks.
+The tick admits `backup.at_once` jobs, with at most two uploads. For S3, a per-disk
+stream estimate over 125 GiB refuses the backup before any stream is sent. A machine with no process
 (stopped, created) whose disks wrote nothing since its last backup is not backed up again.
 
 | Retention, `keep` 2 | sent | in the store |

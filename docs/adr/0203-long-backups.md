@@ -17,26 +17,28 @@ A daily backup of a disk with 50 GB of new data failed at every attempt:
 
 ## Decisions
 
-**The stream's size sets its parts.** A backup asks `zfs send -nPv` to estimate the same raw
-send, with the same snapshots, and targets 800 parts, at least 32 MiB and at most
-5 GiB each. 800 leaves a fifth of 1,000 for an estimate that was short. Parts in flight go
-from 4 down to 1 as parts grow, so a stream holds at most 640 MiB of part data up to parts of 320 MiB,
-and two parts past that. Rejected: one large part size for every stream (memory on every backup),
-parts that grow along the stream (some providers want equal parts), a disk split over several
-objects (a new backup format an older daemon cannot restore).
+**The stream's size sets its parts.** Before sending any disk, estimate all raw streams with
+`zfs send -nPv` and reject estimates over 125 GiB (1,000 × 128 MiB). Target 800 parts, clamped
+to 32–128 MiB: 800 gives room for an underestimate, with less room near the ceiling.
+Concurrency shrinks as parts grow, to hold at most 256 MiB of part data per upload.
+The daemon shares one store and runs at most two uploads (including manual backups), even
+when `backup.at_once` is higher: 512 MiB in parts, plus two 1 MiB readers and SDK overhead.
+Two 128 MiB parts fit; one multi-GiB part would exceed the default 2 GiB host reserve.
+The backup format and local store's size limit are unchanged.
 
 **Stalled is no progress, not duration.** A `send` counts as waited on only while its pipe has
 nothing to read, a `receive` only while its pipe takes nothing: a transfer of any length, or one
 held back by the store, is not stalled. What is left of the command after the transfer, and every
 other command, counts from its start as before.
 
-**Failures back off.** 15 minutes, then twice as long after each failure in a row, up to the
-policy's `every` and a day. A backup made, or a change of policy, starts over.
+**Failures back off.** Wait 15 minutes from failure, then twice as long after each failure in
+a row, up to one attempt a day. A backup made, or a change of policy, starts over.
 
-**The log has the whole chain** of a failed backup, as its event did.
+**The log has the whole chain** of a failed backup, as its event did. The gauge
+`briqyard_machine_backup_consecutive_failures` reports nonzero streaks from the record.
 
 ## Consequences
 
-- Over 250 GiB of estimated data per disk, two parts can exceed 640 MiB per upload.
-- A send that outgrows its estimate by a quarter still runs out of parts; its error says so.
-- A store that hangs does not stall the host: a request has its own bound (`STALL`, 300 s).
+- A send that outgrows the available part count still fails and reports the store's error.
+- The store's request timeout remains 300 s. Very slow part uploads may time out, but
+  waiting on the store does not mark ZFS stalled.

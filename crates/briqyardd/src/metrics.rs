@@ -82,6 +82,7 @@ pub struct Machine {
     pub balloon: Option<api::BalloonStats>,
     pub memory_limit_bytes: u64,
     pub disk_used_bytes: u64,
+    pub backup_consecutive_failures: u32,
     pub restarts: u64,
     pub boot_seconds: Option<f64>,
     /// Its disks, from Firecracker's metrics (a line a minute), since the daemon started.
@@ -283,6 +284,12 @@ const MACHINE_SERIES: [Series; 31] = [
         "gauge",
         "What its disks, their snapshots and its memory snapshot take on the pool.",
         |m| Some(m.disk_used_bytes.to_string()),
+    ),
+    (
+        "briqyard_machine_backup_consecutive_failures",
+        "gauge",
+        "Backups failed in a row since the last success or change of policy.",
+        |m| (m.backup_consecutive_failures > 0).then(|| m.backup_consecutive_failures.to_string()),
     ),
     (
         "briqyard_machine_internet_in_bytes_total",
@@ -636,6 +643,7 @@ mod tests {
             balloon: None,
             memory_limit_bytes: 512 << 20,
             disk_used_bytes: 4096,
+            backup_consecutive_failures: 0,
             restarts: 1,
             boot_seconds: None,
             disk_read_bytes: 0,

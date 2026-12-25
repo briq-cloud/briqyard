@@ -199,26 +199,30 @@ async fn a_machine_with_no_process_is_backed_up_only_when_its_disks_changed() {
 }
 
 #[tokio::test]
-async fn failures_in_a_row_back_off_up_to_the_policys_every() {
+async fn failures_in_a_row_back_off_to_one_attempt_a_day() {
     let h = harness(|_| {}).await;
-    for (name, policy, minutes) in [
-        ("daily", "1d", [15, 30, 60, 120, 240, 480, 960, 1440, 1440]),
-        ("hourly", "1h", [15, 30, 60, 60, 60, 60, 60, 60, 60]),
-    ] {
-        let m = h.machine(name, every(policy, 2), true).await;
-        let e = h.m.own_entry(&m.id).unwrap();
-        let t = Utc::now();
-        let err = MError::Other(anyhow!("synthetic"));
-        let after = |id: &str| (h.stored(id).unwrap().backup.next_at.unwrap() - t).num_minutes();
-        for want in minutes {
-            h.m.backup_failed(&e, &err, t).await;
-            assert_eq!(after(&m.id), want, "{name}");
-        }
-        // One made starts over.
-        h.m.backup(&m.id).await.unwrap();
+    let m = h.machine("hourly", every("1h", 2), true).await;
+    let e = h.m.own_entry(&m.id).unwrap();
+    let t = Utc::now();
+    let err = MError::Other(anyhow!("synthetic"));
+    let after = || (h.stored(&m.id).unwrap().backup.next_at.unwrap() - t).num_minutes();
+    for want in [15, 30, 60, 120, 240, 480, 960, 1440, 1440] {
         h.m.backup_failed(&e, &err, t).await;
-        assert_eq!(after(&m.id), 15, "{name}");
+        assert_eq!(after(), want);
     }
+    assert_eq!(h.stored(&m.id).unwrap().backup.failures, 9);
+    assert!(h
+        .m
+        .metrics()
+        .contains("briqyard_machine_backup_consecutive_failures{"));
+    h.m.backup(&m.id).await.unwrap();
+    assert_eq!(h.stored(&m.id).unwrap().backup.failures, 0);
+    assert!(!h
+        .m
+        .metrics()
+        .contains("briqyard_machine_backup_consecutive_failures{"));
+    h.m.backup_failed(&e, &err, t).await;
+    assert_eq!(after(), 15);
 }
 
 #[tokio::test]

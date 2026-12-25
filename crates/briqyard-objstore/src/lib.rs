@@ -20,23 +20,22 @@ use object_store::{ClientOptions, ObjectStoreExt, PutMode, PutOptions, RetryConf
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 /// The smallest part of a multipart upload. A stream shorter than its part is a single PUT.
 const PART: usize = 32 << 20;
-/// The largest part S3 takes.
-const PART_MAX: u64 = 5 << 30;
-/// The target number of parts for a stream of known size. Some S3 stores accept only 1,000
-/// parts; the 200 left cover an estimate that was short.
-const PARTS: u64 = 800;
-/// Parts in flight at once, fewer for large parts: a stream holds `part × (uploads + 1)` in
-/// memory, within `BUFFERED` up to parts of 320 MiB and two parts past it.
+const PART_MAX: u64 = 128 << 20;
+const TARGET_PARTS: u64 = 800;
+const MAX_PARTS: u64 = 1_000;
+const MAX_STREAM: u64 = MAX_PARTS * PART_MAX;
 const UPLOADS: usize = 4;
-const BUFFERED: usize = 640 << 20;
+const BUFFERED: usize = 256 << 20;
+const STREAMS: usize = 2;
 
 /// The part size and the parts in flight for a stream expected to hold `bytes`.
 fn parts_for(bytes: u64) -> (usize, usize) {
     let part = bytes
-        .div_ceil(PARTS)
+        .div_ceil(TARGET_PARTS)
         .next_multiple_of(1 << 20)
         .clamp(PART as u64, PART_MAX) as usize;
     (part, (BUFFERED / part).saturating_sub(1).clamp(1, UPLOADS))
@@ -57,6 +56,7 @@ fn retry() -> RetryConfig {
 #[derive(Clone)]
 pub struct ObjectStore {
     inner: Arc<dyn object_store::ObjectStore>,
+    uploads: Arc<Semaphore>,
     /// `s3` or `file`, for errors.
     scheme: &'static str,
     url: String,
@@ -147,6 +147,7 @@ impl ObjectStore {
             let fs = local_filesystem(path)?;
             return Ok(Self {
                 inner: Arc::new(fs),
+                uploads: Arc::new(Semaphore::new(STREAMS)),
                 scheme: "file",
                 url: format!("file://{path}"),
             });
@@ -189,6 +190,7 @@ impl ObjectStore {
             };
             return Ok(Self {
                 inner,
+                uploads: Arc::new(Semaphore::new(STREAMS)),
                 scheme: "s3",
                 url: format!("s3://{name}/{prefix}"),
             });
@@ -220,15 +222,24 @@ impl ObjectStore {
         self.put_sized(key, reader, 0).await
     }
 
-    /// `put` of a stream expected to hold about `bytes`, which sets its parts: a stream that
-    /// may pass 25 GiB needs this, or it runs out of parts.
+    pub fn check_upload_size(&self, bytes: u64) -> Result<()> {
+        anyhow::ensure!(
+            self.scheme != "s3" || bytes <= MAX_STREAM,
+            "estimated stream of {bytes} bytes exceeds the S3 upload limit of {MAX_STREAM} bytes (125 GiB)"
+        );
+        Ok(())
+    }
+
+    /// `put` of a stream expected to hold about `bytes`, which sets its parts.
     pub async fn put_sized(
         &self,
         key: &str,
         reader: impl AsyncRead + Unpin + Send,
         bytes: u64,
     ) -> Result<u64> {
-        let (part, uploads) = parts_for(bytes);
+        self.check_upload_size(bytes)?;
+        let _slot = self.uploads.acquire().await?;
+        let (part, uploads) = parts_for(if self.scheme == "s3" { bytes } else { 0 });
         let mut w = BufWriter::with_capacity(self.inner.clone(), Self::path(key)?, part)
             .with_max_concurrency(uploads);
         let mut reader = tokio::io::BufReader::with_capacity(1 << 20, reader);
@@ -598,17 +609,32 @@ mod tests {
         assert!(msg.contains("InvalidAccessKeyId"), "{msg}");
     }
 
-    /// Every size up to 4 TB fits in 800 parts of a size S3 takes, with bounded memory.
     #[test]
     fn parts_grow_with_the_stream() {
         assert_eq!(parts_for(0), (PART, UPLOADS));
-        assert_eq!(parts_for(PART as u64 * PARTS), (PART, UPLOADS));
-        for bytes in [33_600_000_000, 50_200_000_000, 1 << 40, 4_000_000_000_000] {
+        assert_eq!(parts_for(PART as u64 * TARGET_PARTS), (PART, UPLOADS));
+        for bytes in [33_600_000_000, 50_200_000_000, 100 << 30, MAX_STREAM] {
             let (part, uploads) = parts_for(bytes);
-            assert!(bytes.div_ceil(part as u64) <= PARTS, "{bytes}: {part}");
+            assert!(bytes.div_ceil(part as u64) <= MAX_PARTS, "{bytes}: {part}");
             assert!(part as u64 <= PART_MAX);
-            assert!(part * (uploads + 1) <= BUFFERED.max(2 * part), "{bytes}");
+            assert!(part * (uploads + 1) <= BUFFERED, "{bytes}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_estimate_is_rejected_before_polling_the_stream() {
+        let store = s3("http://127.0.0.1:1");
+        store.check_upload_size(MAX_STREAM).unwrap();
+        let reader = tokio_util::io::StreamReader::new(futures::stream::poll_fn(
+            |_| -> std::task::Poll<Option<std::io::Result<bytes::Bytes>>> {
+                panic!("read from refused stream")
+            },
+        ));
+        let err = store
+            .put_sized("x.zfs", reader, MAX_STREAM + 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("125 GiB"), "{err:#}");
     }
 
     /// A stand-in for a provider that takes `max` parts an upload: each request is read whole,
@@ -698,7 +724,7 @@ mod tests {
         let err = store.put("x.zfs", stream()).await.unwrap_err();
         assert!(format!("{err:#}").contains("400"), "{err:#}");
         let n = store
-            .put_sized("x.zfs", stream(), 8 * PARTS * PART as u64 / 7)
+            .put_sized("x.zfs", stream(), 8 * TARGET_PARTS * PART as u64 / 7)
             .await
             .unwrap();
         assert_eq!(n, bytes);
@@ -922,6 +948,7 @@ mod tests {
             .unwrap();
         let store = ObjectStore {
             inner: Arc::new(inner),
+            uploads: Arc::new(Semaphore::new(STREAMS)),
             scheme: "s3",
             url: "s3://bucket".into(),
         };
