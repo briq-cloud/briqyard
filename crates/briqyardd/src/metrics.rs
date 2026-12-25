@@ -128,7 +128,7 @@ type Series = (
 );
 
 /// The per-machine series, but the state.
-const MACHINE_SERIES: [Series; 31] = [
+const MACHINE_SERIES: [Series; 32] = [
     (
         "briqyard_machine_internet_new_flows_total",
         "counter",
