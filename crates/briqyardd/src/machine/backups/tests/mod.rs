@@ -1,6 +1,6 @@
 //! Tests of backups.
 
-use super::super::tests::{at, grow_to, harness_config, with_volume, Harness};
+use super::super::tests::{grow_to, harness_config, with_volume, Harness};
 use super::*;
 use tokio::task::JoinHandle;
 
@@ -83,7 +83,7 @@ impl Harness {
         std::fs::read_to_string(calls)
             .unwrap_or_default()
             .lines()
-            .filter(|c| c.starts_with("send "))
+            .filter(|c| c.starts_with("send -w "))
             .count()
     }
 }

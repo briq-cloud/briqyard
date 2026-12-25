@@ -21,9 +21,11 @@ mod volume;
 
 pub use owned::IoScope;
 pub use pool::{Pool, Space};
+use run::Pace;
+pub use run::Paced;
 pub use snapshot::SnapshotOf;
 
-/// A `zfs` command that runs this long makes the host `storage_stalled` (ADR 0046).
+/// A `zfs` command that goes this long without progress makes the host `storage_stalled` (ADR 0046).
 pub const STALL_AFTER: Duration = Duration::from_secs(60);
 /// How long a volume's device link may take to be right (ADR 0046).
 const LINK_WAIT: Duration = Duration::from_secs(15);
@@ -99,11 +101,11 @@ pub struct Zfs {
     owners: Arc<owned::Owners>,
 }
 
-/// The `zfs` commands running, each with when it started and what it is.
+/// The `zfs` commands running, each with its pace and what it is.
 #[derive(Default)]
 struct Running {
     next: u64,
-    calls: HashMap<u64, (Instant, String)>,
+    calls: HashMap<u64, (run::Pace, String)>,
 }
 
 /// One running command's entry, removed when the command ends.

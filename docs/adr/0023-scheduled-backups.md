@@ -10,14 +10,14 @@ Backups (ADR 0008) are made on request only, and nothing is ever deleted from th
 
 **A policy per machine: `backup: { "every": "6h", "keep": 4 }`.** `every` is a duration (`30m`… `7d`, at least `1h`: below that, an incremental of a busy database can outlast its period), `keep` at least 1. Set on create (absent: the host's `backup.default_every` and `backup.default_keep`, none by default; `null`: none) and by PATCH (`null` removes it). The view shows `backup`, `last_backup_at` and `next_backup_at`. A restore or a fork takes the request's policy, not its source's.
 
-**The daemon's tick starts what is due, detached.** A machine's next backup is `every` after its last one (or after its creation, or after the PATCH that set the policy), and 15 minutes after one that failed. The tick starts each due machine's backup and goes on; `backup.at_once` (2) run at once (a semaphore). A machine has one backup at a time, the API's included: every backup takes the machine's turn, and the tick skips a machine whose turn is held. Nothing needs the control plane.
+**The daemon's tick starts what is due, detached.** A machine's next backup is `every` after its last one (or after its creation, or after the PATCH that set the policy), and 15 minutes after one that failed, longer after several in a row (ADR 0203). The tick starts each due machine's backup and goes on; `backup.at_once` (2) run at once (a semaphore). A machine has one backup at a time, the API's included: every backup takes the machine's turn, and the tick skips a machine whose turn is held. Nothing needs the control plane.
 
 | Case | What the tick does |
 |---|---|
 | running (or starting, stopping) | a backup, crash-consistent |
 | no process (`stopped`, `created`, `error`), each disk's `written@bk-<last>` is 0 | nothing: next time is `every` from now |
 | no process, a disk written, or no snapshot of its last backup on the host | a backup |
-| a backup that fails | `backup_failed` (warning, the error), next time in 15 minutes |
+| a backup that fails | `backup_failed` (warning, the error), next time in 15 minutes, doubling (ADR 0203) |
 
 **Every `keep`-th backup is whole; retention keeps the newest `keep` and what they continue from.** An incremental restores only with its chain back to a whole stream, and the store cannot merge streams. Keeping exactly `keep` restorable points with incrementals is impossible: the oldest kept would have to be whole after every backup, so every backup would be. So a backup is sent whole when the chain since the last whole one has `keep` backups, and after each backup every backup that is neither among the newest `keep` nor the base of one of them is deleted. Whole chains go: the store holds between `keep` and `2·keep − 1` backups, every one restorable.
 

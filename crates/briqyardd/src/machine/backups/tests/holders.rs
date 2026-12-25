@@ -7,7 +7,7 @@ async fn a_failed_backup_is_a_warning_and_is_tried_again_after_the_backoff() {
     let h = harness(|_| {}).await;
     // The fake's `zfs` refuses any name with "boom" in it.
     let e = h.add("m_boom", state::STOPPED, 256);
-    let t = at("2026-10-21T10:00:00Z");
+    let t = Utc::now();
     {
         let mut r = e.rec.lock().unwrap();
         r.backup.policy = every("1h", 3).flatten();
@@ -21,15 +21,13 @@ async fn a_failed_backup_is_a_warning_and_is_tried_again_after_the_backoff() {
         .as_str()
         .unwrap()
         .contains("permission denied"));
+    let retry = h.m.get("m_boom").unwrap().next_backup_at.unwrap();
+    assert!(retry >= t + RETRY_AFTER && retry <= Utc::now() + RETRY_AFTER);
     assert_eq!(
-        h.m.get("m_boom").unwrap().next_backup_at,
-        Some(t + RETRY_AFTER)
-    );
-    assert_eq!(
-        run(h.m.backup_step(t + chrono::Duration::minutes(14))).await,
+        run(h.m.backup_step(retry - chrono::Duration::seconds(1))).await,
         0
     );
-    assert_eq!(run(h.m.backup_step(t + RETRY_AFTER)).await, 1);
+    assert_eq!(run(h.m.backup_step(retry)).await, 1);
     let failed = h
         .reasons("m_boom")
         .iter()

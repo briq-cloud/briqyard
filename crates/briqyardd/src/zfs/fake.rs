@@ -24,6 +24,11 @@ const PARENT_RUNS: &str = r#"[ "$PPID" != 1 ] && kill -0 "$PPID" 2>/dev/null"#;
 const FAKE: &str = r#"#!/bin/sh
 DEV="__DEV__"
 printf '%s\n' "$*" >> "__LOG__"
+if [ "$1" = send ] && [ "$2" = "-nPv" ]; then
+  for a in "$@"; do last="$a"; done
+  [ -e "$DEV/$last" ] || { echo "cannot open '$last': dataset does not exist" >&2; exit 1; }
+  printf 'size\t128\n'; exit 0
+fi
 while [ -f "$DEV/hold.$1" ] && __PARENT__; do sleep 0.02; done
 for a in "$@"; do last="$a"; done
 if [ "$1" = destroy ] && [ -f "$DEV/hold-first-destroy" ]; then

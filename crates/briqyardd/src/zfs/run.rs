@@ -1,4 +1,7 @@
 use super::*;
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 impl Zfs {
     pub(super) async fn get(&self, name: &str, property: &str) -> Result<String> {
@@ -71,25 +74,104 @@ impl Zfs {
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
-    pub(super) fn begin(&self, what: &str) -> Call {
+    pub(super) fn begin(&self, what: &str, pace: Pace) -> Call {
         let mut r = self.running.lock().unwrap();
         r.next += 1;
         let id = r.next;
-        r.calls.insert(id, (Instant::now(), what.to_string()));
+        r.calls.insert(id, (pace, what.to_string()));
         Call(self.running.clone(), id)
     }
 
-    /// The oldest `zfs` command running for longer than `after`: how long, and what. Real time,
-    /// whatever clock a test pauses.
+    /// The `zfs` command longest without progress, when that is over `after`: how long, and
+    /// what. A command makes progress only as a transfer (`Pace`); any other counts from its
+    /// start. Real time, whatever clock a test pauses.
     pub fn stalled(&self, after: Duration) -> Option<(Duration, String)> {
         let r = self.running.lock().unwrap();
-        let (since, what) = r.calls.values().min_by_key(|(t, _)| *t)?;
+        let (since, what) = r
+            .calls
+            .values()
+            .filter_map(|(pace, what)| Some((pace.since()?, what)))
+            .min_by_key(|(t, _)| *t)?;
         let ran = since.elapsed();
         (ran > after).then(|| (ran, what.clone()))
     }
 
     pub(super) fn is_missing(err: &anyhow::Error) -> bool {
         err.to_string().contains("does not exist")
+    }
+}
+
+/// Since when a `zfs` command has been waited on. A transfer is waited on only while its pipe
+/// has nothing for us or no room: a `send` or `receive` of any length that keeps moving is not
+/// stalled, nor is one held back by the store (ADR 0203).
+#[derive(Clone)]
+pub(super) struct Pace(Arc<Mutex<Option<Instant>>>);
+
+impl Pace {
+    /// Waited on from now: a command, from its start.
+    pub(super) fn waiting() -> Self {
+        Self(Arc::new(Mutex::new(Some(Instant::now()))))
+    }
+
+    /// Not waited on: a transfer before its first read or write.
+    pub(super) fn moving() -> Self {
+        Self(Arc::default())
+    }
+
+    fn since(&self) -> Option<Instant> {
+        *self.0.lock().unwrap()
+    }
+
+    /// Waited on from now, unless it already was.
+    pub(super) fn wait(&self) {
+        self.0.lock().unwrap().get_or_insert_with(Instant::now);
+    }
+
+    fn observe<T>(&self, polled: Poll<T>) -> Poll<T> {
+        match polled {
+            Poll::Pending => self.wait(),
+            Poll::Ready(_) => *self.0.lock().unwrap() = None,
+        }
+        polled
+    }
+}
+
+/// A transfer's end of a `zfs` pipe, which keeps its command's pace.
+pub struct Paced<P> {
+    pub(super) pipe: P,
+    pub(super) pace: Pace,
+}
+
+impl<P: AsyncRead + Unpin> AsyncRead for Paced<P> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let polled = Pin::new(&mut self.pipe).poll_read(cx, buf);
+        self.pace.observe(polled)
+    }
+}
+
+impl<P: AsyncWrite + Unpin> AsyncWrite for Paced<P> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let polled = Pin::new(&mut self.pipe).poll_write(cx, buf);
+        self.pace.observe(polled)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_shutdown(cx)
     }
 }
 
