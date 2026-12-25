@@ -693,9 +693,18 @@ def host_memory():
     take_memory(size)
     say(f"{size} bytes of the host's memory taken, {mem_available()} available")
     (ok if wait_for("low memory", lambda: reads(below), 90, 2) else bad)("available memory reads below the threshold")
-    case.action = Action("give the memory back", [case], give_memory_back)
+    released = []  # when the holder was gone; an action's own time is when it starts
+
+    def release():
+        (ok if reads(below) and not case.seen("resolved", case.caused) else bad)(
+            "the memory is still low and nothing has resolved when it is given back")
+        give_memory_back()
+        released.append(time.time())
+
+    case.action = Action("give the memory back", [case], release)
     drive([case], [case.action], 600)
-    (ok if case.resolved and case.resolved >= case.action.at else bad)("Host memory low resolved after the memory was given back")
+    (ok if case.resolved and released and case.resolved >= released[0] else bad)(
+        "Host memory low resolved after the memory was given back")
     (ok if wait_for("memory back", lambda: reads(above), 90, 2) else bad)("available memory reads above the threshold again")
 
 
