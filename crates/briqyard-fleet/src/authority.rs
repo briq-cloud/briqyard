@@ -139,6 +139,7 @@ pub(super) fn provision(
         .transpose()
         .map_err(anyhow::Error::msg)?;
     journal_commit_path();
+    journal_log_mode();
     let journal = api::execution::admission::Journal::open(
         &channel.journal,
         api::execution::admission::Role::Authority(execution.authority.clone()),
@@ -243,6 +244,22 @@ pub(crate) fn journal_commit_path() {
     tracing::info!(
         commit = api::execution::admission::CommitPath::selected().as_str(),
         "execution authority journal commit"
+    );
+}
+
+/// `BRIQYARD_JOURNAL_LOG`, read once before the journal opens: `off` (the default) or `on`,
+/// a journal that appends to `journal.log` (ADR 0193). A guarded start never writes one.
+fn journal_log_mode() {
+    use api::execution::admission::LogMode;
+    if let Err(value) = LogMode::from_env() {
+        tracing::warn!(
+            value,
+            "unknown BRIQYARD_JOURNAL_LOG, not writing the journal log"
+        );
+    }
+    tracing::info!(
+        log = LogMode::selected().as_str(),
+        "execution authority journal log"
     );
 }
 

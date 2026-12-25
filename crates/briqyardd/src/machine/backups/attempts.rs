@@ -148,6 +148,9 @@ impl Manager {
             return;
         };
         for attempt in left {
+            if self.check_move_machine(&attempt.machine_id).is_err() {
+                continue;
+            }
             if !attempt.valid() {
                 tracing::warn!(
                     machine = attempt.machine_id,

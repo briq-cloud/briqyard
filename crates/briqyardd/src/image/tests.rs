@@ -2,6 +2,7 @@
 
 use super::builds::{take, Turn};
 use super::gc::removed;
+use super::limits::{Limits, MAX_CONFIG_BYTES};
 use super::pull::{check_layers, parse_config, pulled};
 use super::*;
 use oci_client::manifest::OciImageManifest;
@@ -123,10 +124,7 @@ fn layers_are_checked_before_any_pull() {
     check_layers(&manifest(serde_json::json!([ok]))).unwrap();
     let odd = serde_json::json!({"mediaType": "application/vnd.oci.image.layer.v1.tar+xz", "digest": "sha256:b2", "size": 1});
     let err = check_layers(&manifest(serde_json::json!([ok, odd]))).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "layer sha256:b2: media type \"application/vnd.oci.image.layer.v1.tar+xz\" is not supported"
-    );
+    assert_eq!(err.to_string(), "layer 2: its media type is not supported");
 }
 
 /// A build whose future is dropped half way frees its key: a waiter wakes and the next
@@ -135,10 +133,10 @@ fn layers_are_checked_before_any_pull() {
 async fn a_dropped_build_frees_its_key_and_wakes_its_waiters() {
     use futures::FutureExt;
     let building: Builds = Mutex::new(HashMap::new());
-    let Turn::Build(slot) = take(&building, "k") else {
+    let Turn::Build(slot, _want) = take(&building, "k") else {
         panic!("the first taker builds");
     };
-    let Turn::Wait(mut rx) = take(&building, "k") else {
+    let Turn::Wait(mut rx, _waiting) = take(&building, "k") else {
         panic!("the second waits");
     };
     assert!(
@@ -148,13 +146,13 @@ async fn a_dropped_build_frees_its_key_and_wakes_its_waiters() {
     drop(slot);
     assert!(rx.changed().now_or_never().is_some(), "woken by the drop");
     assert!(building.lock().unwrap().is_empty());
-    assert!(matches!(take(&building, "k"), Turn::Build(_)));
+    assert!(matches!(take(&building, "k"), Turn::Build(..)));
     // A build that ended normally frees the key the same way.
-    let Turn::Build(slot) = take(&building, "k2") else {
+    let Turn::Build(slot, _want) = take(&building, "k2") else {
         panic!();
     };
     drop(slot);
-    assert!(matches!(take(&building, "k2"), Turn::Build(_)));
+    assert!(matches!(take(&building, "k2"), Turn::Build(..)));
 }
 
 /// A registry on loopback serving manifests by tag or digest and blobs by digest, and
@@ -163,6 +161,10 @@ async fn a_dropped_build_frees_its_key_and_wakes_its_waiters() {
 struct FakeRegistry {
     manifests: HashMap<String, (Vec<u8>, String)>,
     blobs: HashMap<String, Vec<u8>>,
+    /// Blobs whose answer begins and never ends.
+    stalled: Vec<String>,
+    /// Asks every request for a Basic login, any one.
+    login: bool,
     log: Mutex<Vec<String>>,
 }
 
@@ -203,52 +205,62 @@ impl FakeRegistry {
         use axum::response::IntoResponse;
         let me = std::sync::Arc::new(self);
         let state = me.clone();
-        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
-            let f = state.clone();
-            async move {
-                let path = uri.path().to_string();
-                if path == "/v2/" {
-                    return StatusCode::OK.into_response();
-                }
-                let (kind, name) =
-                    match (path.rsplit_once("/manifests/"), path.rsplit_once("/blobs/")) {
-                        (Some((_, r)), _) => ("manifests", r.to_string()),
-                        (_, Some((_, d))) => ("blobs", d.to_string()),
-                        _ => return StatusCode::NOT_FOUND.into_response(),
-                    };
-                f.log
-                    .lock()
-                    .unwrap()
-                    .push(format!("{method} {kind}/{name}"));
-                let found = match kind {
-                    "manifests" => f.manifests.get(&name).map(|(b, d)| {
-                        (
-                            oci_client::manifest::OCI_IMAGE_MEDIA_TYPE,
-                            b.clone(),
-                            d.clone(),
-                        )
-                    }),
-                    _ => f
-                        .blobs
-                        .get(&name)
-                        .map(|b| ("application/octet-stream", b.clone(), name.clone())),
-                };
-                match found {
-                    Some((media_type, body, digest)) => (
-                        [
-                            (header::CONTENT_TYPE, media_type.to_string()),
+        let app = axum::Router::new().fallback(
+            move |method: Method, uri: Uri, headers: axum::http::HeaderMap| {
+                let f = state.clone();
+                async move {
+                    if f.login && !headers.contains_key(header::AUTHORIZATION) {
+                        let ask = [(header::WWW_AUTHENTICATE, "Basic realm=\"r\"")];
+                        return (StatusCode::UNAUTHORIZED, ask).into_response();
+                    }
+                    let path = uri.path().to_string();
+                    if path == "/v2/" {
+                        return StatusCode::OK.into_response();
+                    }
+                    let (kind, name) =
+                        match (path.rsplit_once("/manifests/"), path.rsplit_once("/blobs/")) {
+                            (Some((_, r)), _) => ("manifests", r.to_string()),
+                            (_, Some((_, d))) => ("blobs", d.to_string()),
+                            _ => return StatusCode::NOT_FOUND.into_response(),
+                        };
+                    f.log
+                        .lock()
+                        .unwrap()
+                        .push(format!("{method} {kind}/{name}"));
+                    if kind == "blobs" && f.stalled.contains(&name) {
+                        let never = futures::stream::pending::<std::io::Result<Vec<u8>>>();
+                        return axum::body::Body::from_stream(never).into_response();
+                    }
+                    let found = match kind {
+                        "manifests" => f.manifests.get(&name).map(|(b, d)| {
                             (
-                                header::HeaderName::from_static("docker-content-digest"),
-                                digest,
-                            ),
-                        ],
-                        body,
-                    )
-                        .into_response(),
-                    None => StatusCode::NOT_FOUND.into_response(),
+                                oci_client::manifest::OCI_IMAGE_MEDIA_TYPE,
+                                b.clone(),
+                                d.clone(),
+                            )
+                        }),
+                        _ => f
+                            .blobs
+                            .get(&name)
+                            .map(|b| ("application/octet-stream", b.clone(), name.clone())),
+                    };
+                    match found {
+                        Some((media_type, body, digest)) => (
+                            [
+                                (header::CONTENT_TYPE, media_type.to_string()),
+                                (
+                                    header::HeaderName::from_static("docker-content-digest"),
+                                    digest,
+                                ),
+                            ],
+                            body,
+                        )
+                            .into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
                 }
-            }
-        });
+            },
+        );
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = l.local_addr().unwrap().to_string();
         tokio::spawn(async move { axum::serve(l, app).await });
@@ -271,9 +283,14 @@ async fn builder(dir: &Path, origin: &str, mirror: &str) -> Builder {
         vec![mirror.clone()],
     )
     .unwrap();
-    let plain = vec![origin.to_string(), mirror.host.clone()];
-    b.client = Client::new(client_config(plain, std::time::Duration::from_secs(1)));
+    let plain = [origin.to_string(), mirror.host.clone()];
+    dials(&mut b, &plain, std::time::Duration::from_secs(1));
     b
+}
+
+/// Gives `b` a client that takes these hosts for configured ones, over plain HTTP.
+fn dials(b: &mut Builder, hosts: &[String], read_timeout: std::time::Duration) {
+    b.dialer = connect(hosts, hosts, read_timeout).unwrap();
 }
 
 /// Resolves `reference` and pulls its manifest and layer as a build does: the layer's
@@ -383,4 +400,395 @@ async fn a_mirror_that_fails_or_lies_leaves_the_pull_to_the_registry() {
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("127.0.0.1:9"), "{err:#}");
+}
+
+/// A config over its bound is more than any image's and cannot be checked against its
+/// digest: a mirror that sends one is left for the registry.
+#[tokio::test]
+async fn a_mirror_with_an_oversized_config_leaves_the_pull_to_the_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut origin = FakeRegistry::default();
+    let want = origin.add("1", b"the layer");
+    let mut mirror = FakeRegistry::default();
+    mirror.add("1", b"the layer");
+    let config = sha(br#"{"config":{"Cmd":["sh"]}}"#);
+    let bloated = vec![b' '; MAX_CONFIG_BYTES as usize + 1];
+    mirror.blobs.insert(config, bloated);
+    let (origin_host, _origin) = origin.serve().await;
+    let (mirror_host, _mirror) = mirror.serve().await;
+    let b = builder(dir.path(), &origin_host, &mirror_host).await;
+    let (digest, layer, from) = pull(&b, &format!("{origin_host}/app:1"), dir.path())
+        .await
+        .unwrap();
+    assert_eq!(
+        (digest.as_str(), layer.as_slice(), from),
+        (want.as_str(), &b"the layer"[..], None)
+    );
+}
+
+/// A loopback server that gives every request this answer, and says in `x-had-login` whether
+/// the request carried one. Its `host:port`.
+pub(super) async fn answering(
+    status: axum::http::StatusCode,
+    name: axum::http::HeaderName,
+    value: &str,
+    body: &'static str,
+) -> String {
+    let value = value.to_string();
+    let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        let value = value.clone();
+        async move {
+            let had = headers.contains_key(axum::http::header::AUTHORIZATION);
+            let had = if had { "yes" } else { "no" };
+            (
+                status,
+                [(name, value), ("x-had-login".parse().unwrap(), had.into())],
+                body,
+            )
+        }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(l, app).await });
+    host
+}
+
+/// A loopback listener that counts who connects, and hangs up. Its `host:port`.
+pub(super) async fn trap() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = l.local_addr().unwrap().to_string();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((_s, _)) = l.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    (host, hits)
+}
+
+/// A registry may have its login on another origin: it is used, when it may be connected to.
+#[tokio::test]
+async fn the_login_service_a_registry_names_is_used_if_it_may_be_connected_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let (login, hits) = trap().await;
+    let challenge = format!("Bearer Realm=\"https://{login}/token\",service=\"x\"");
+    let status = axum::http::StatusCode::UNAUTHORIZED;
+    let name = axum::http::header::WWW_AUTHENTICATE;
+    let registry = answering(status, name, &challenge, "").await;
+    let mut b = builder(dir.path(), "a.test", "b.test").await;
+    let reference = format!("{registry}/app:1");
+
+    let only_registry = std::slice::from_ref(&registry);
+    b.dialer = connect(only_registry, only_registry, READ_TIMEOUT).unwrap();
+    let err = refused(&b, &reference).await;
+    assert!(err.contains("an address that is not public"), "{err}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let both = [registry.clone(), login.clone()];
+    b.dialer = connect(only_registry, &both, READ_TIMEOUT).unwrap();
+    refused(&b, &reference).await;
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 0);
+}
+
+#[tokio::test]
+async fn nothing_a_registry_sends_is_in_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    let name = axum::http::header::SERVER;
+    let registry = answering(status, name, "inner", "the inner page").await;
+    let mut b = builder(dir.path(), "a.test", "b.test").await;
+    dials(&mut b, std::slice::from_ref(&registry), READ_TIMEOUT);
+    for reference in [
+        format!("{registry}/app:1"),
+        format!("{registry}/app@sha256:{}", "0".repeat(64)),
+    ] {
+        let err = refused(&b, &reference).await;
+        assert!(err.contains("answered 500"), "{err}");
+        assert!(!err.contains("inner"), "{err}");
+    }
+}
+
+/// A layer the mirror does not have is asked of the registry with its login, though the
+/// registry was never asked for the manifest.
+#[tokio::test]
+async fn a_registry_is_logged_in_to_for_the_layer_a_mirror_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut origin = FakeRegistry {
+        login: true,
+        ..Default::default()
+    };
+    let want = origin.add("1", b"the layer");
+    let mut mirror = FakeRegistry::default();
+    mirror.add("1", b"the layer");
+    mirror.blobs.remove(&sha(b"the layer"));
+    let (origin_host, _origin) = origin.serve().await;
+    let (mirror_host, _mirror) = mirror.serve().await;
+    let mut b = builder(dir.path(), &origin_host, &mirror_host).await;
+    b.registries = vec![(origin_host.clone(), "u".into(), "p".into())];
+    let reference = format!("{origin_host}/app@{want}");
+    let r: Reference = reference.parse().unwrap();
+    let mut sources = b.sources(&r, &want);
+    let (manifest, _) = b.pull_manifest(&mut sources, &reference).await.unwrap();
+    let file = dir.path().join("layer");
+    b.pull_layer(&mut sources, &reference, &manifest.layers[0], &file)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"the layer");
+    assert_eq!(sources[0].mirror, None);
+}
+
+/// An image of these layers, each with the size its manifest declares. Its digest.
+fn add_image(f: &mut FakeRegistry, layers: &[(usize, Vec<u8>)], media_type: &str) -> String {
+    let config = br#"{"config":{"Cmd":["sh"]}}"#.to_vec();
+    let described: Vec<_> = layers
+        .iter()
+        .map(|(size, l)| {
+            serde_json::json!({"mediaType": media_type, "digest": sha(l), "size": size})
+        })
+        .collect();
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": oci_client::manifest::OCI_IMAGE_MEDIA_TYPE,
+        "config": {"mediaType": oci_client::manifest::IMAGE_CONFIG_MEDIA_TYPE,
+                   "digest": sha(&config), "size": config.len()},
+        "layers": described,
+    }))
+    .unwrap();
+    let digest = sha(&manifest);
+    f.blobs.insert(sha(&config), config);
+    for (_, l) in layers {
+        f.blobs.insert(sha(l), l.clone());
+    }
+    f.manifests
+        .insert(digest.clone(), (manifest, digest.clone()));
+    digest
+}
+
+/// A builder that pulls `digest` from `f` on loopback, with these limits, and the image's
+/// reference.
+async fn local(
+    dir: &Path,
+    f: FakeRegistry,
+    digest: &str,
+    limits: Limits,
+) -> (std::sync::Arc<Builder>, String) {
+    let (host, _) = f.serve().await;
+    let mut b = builder(dir, &host, "127.0.0.1:9").await;
+    let plain = [host.clone(), "127.0.0.1:9".into()];
+    dials(&mut b, &plain, std::time::Duration::from_secs(60));
+    b.limits = limits;
+    (std::sync::Arc::new(b), format!("{host}/app@{digest}"))
+}
+
+fn small_limits() -> Limits {
+    Limits {
+        layer_bytes: 64 << 10,
+        total_bytes: 128 << 10,
+        deadline: std::time::Duration::from_secs(60),
+        resolve: std::time::Duration::from_secs(60),
+    }
+}
+
+/// Nothing of a refused or stopped build is left: no scratch, no key held, no turn taken.
+fn assert_nothing_left(b: &Builder, dir: &Path) {
+    let left: Vec<_> = std::fs::read_dir(dir.join("images"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n != "meta")
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(b.builds_under_way(), 0);
+    assert_eq!(b.pulls.available_permits(), PULLS_AT_ONCE);
+}
+
+async fn refused(b: &Builder, reference: &str) -> String {
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), b.ensure(reference))
+        .await
+        .expect("the pull ends")
+        .unwrap_err();
+    format!("{err:#}")
+}
+
+#[tokio::test]
+async fn a_layer_larger_than_its_cap_is_refused() {
+    let limits = small_limits();
+    // As its manifest says, and as written when the manifest says less.
+    for (declared, why) in [
+        (70_000, "is larger than 65536 bytes"),
+        (10, "is larger than the 10 bytes its manifest declares"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = FakeRegistry::default();
+        let digest = add_image(
+            &mut f,
+            &[(declared, vec![7; 70_000])],
+            oci_client::manifest::IMAGE_LAYER_MEDIA_TYPE,
+        );
+        let (b, reference) = local(dir.path(), f, &digest, limits).await;
+        let err = refused(&b, &reference).await;
+        assert!(err.contains(why), "{declared}: {err}");
+        assert_nothing_left(&b, dir.path());
+    }
+}
+
+#[test]
+fn an_image_of_too_many_layers_is_refused() {
+    let layer = serde_json::json!({
+        "mediaType": oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE,
+        "digest": "sha256:a1",
+        "size": 1,
+    });
+    let of = |n: usize| -> OciImageManifest {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "config": {"mediaType": oci_client::manifest::IMAGE_CONFIG_MEDIA_TYPE,
+                       "digest": "sha256:c", "size": 2},
+            "layers": vec![layer.clone(); n],
+        }))
+        .unwrap()
+    };
+    check_layers(&of(512)).unwrap();
+    assert_eq!(
+        check_layers(&of(513)).unwrap_err().to_string(),
+        "image has 513 layers, more than 512"
+    );
+}
+
+/// The layer is small as downloaded and large once unpacked, in one layer or across two.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_image_that_unpacks_to_more_than_its_cap_is_refused() {
+    let gzipped = |name: &str, len: usize| -> (usize, Vec<u8>) {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let mut tar = tar::Builder::new(gz);
+        let mut h = tar::Header::new_gnu();
+        h.set_size(len as u64);
+        h.set_mode(0o644);
+        tar.append_data(&mut h, name, &vec![0u8; len][..]).unwrap();
+        let data = tar.into_inner().unwrap().finish().unwrap();
+        (data.len(), data)
+    };
+    for layers in [
+        vec![gzipped("a", 1 << 20)],
+        vec![gzipped("a", 80 << 10), gzipped("b", 80 << 10)],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = FakeRegistry::default();
+        let media = oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE;
+        let digest = add_image(&mut f, &layers, media);
+        let (b, reference) = local(dir.path(), f, &digest, small_limits()).await;
+        let err = refused(&b, &reference).await;
+        assert!(err.contains("unpacks to more than 131072 bytes"), "{err}");
+        assert_nothing_left(&b, dir.path());
+    }
+}
+
+/// A registry that sends a manifest and then nothing of the layer.
+fn stalling() -> (FakeRegistry, String) {
+    let mut f = FakeRegistry::default();
+    let layer = b"never sent".to_vec();
+    f.stalled.push(sha(&layer));
+    let digest = add_image(
+        &mut f,
+        &[(layer.len(), layer)],
+        oci_client::manifest::IMAGE_LAYER_MEDIA_TYPE,
+    );
+    (f, digest)
+}
+
+#[tokio::test]
+async fn a_pull_past_its_deadline_gives_its_turn_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, digest) = stalling();
+    let limits = Limits {
+        deadline: std::time::Duration::from_secs(1),
+        ..small_limits()
+    };
+    let (b, reference) = local(dir.path(), f, &digest, limits).await;
+    let err = refused(&b, &reference).await;
+    assert!(err.contains("did not end within 1 s"), "{err}");
+    assert_nothing_left(&b, dir.path());
+}
+
+/// A pull goes on while one caller wants its image, the one that started it gone or not, and
+/// ends with the last.
+#[tokio::test]
+async fn a_pull_ends_with_the_last_caller_that_wants_it() {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    for builder_leaves_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, digest) = stalling();
+        let (b, reference) = local(dir.path(), f, &digest, small_limits()).await;
+        let call = |leave: oneshot::Receiver<()>| {
+            let (b, reference) = (b.clone(), reference.clone());
+            tokio::spawn(async move {
+                let gone = async {
+                    let _ = leave.await;
+                };
+                b.ensure_noting(&reference, || {}, gone).await.map(drop)
+            })
+        };
+        let (leave_first, first_left) = oneshot::channel();
+        let first = call(first_left);
+        while b.builds_under_way() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (leave_second, second_left) = oneshot::channel();
+        let second = call(second_left);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let (leave, left, stay, stays) = if builder_leaves_first {
+            (leave_first, first, leave_second, second)
+        } else {
+            (leave_second, second, leave_first, first)
+        };
+        leave.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(b.builds_under_way(), 1, "another still wants the image");
+        assert!(!stays.is_finished());
+        // A waiter that left is done; a builder that left still pulls for the other.
+        assert_eq!(left.is_finished(), !builder_leaves_first);
+        stay.send(()).unwrap();
+        for call in [left, stays] {
+            let done = tokio::time::timeout(Duration::from_secs(10), call).await;
+            let err = done.expect("the pull ends").unwrap().unwrap_err();
+            assert!(err.to_string().contains("nothing waits for it"), "{err}");
+        }
+        assert_nothing_left(&b, dir.path());
+    }
+}
+
+#[tokio::test]
+async fn a_registry_that_never_names_a_tag_is_given_up_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = silent.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = silent.accept().await {
+            held.push(s);
+        }
+    });
+    let mut b = builder(dir.path(), &host, "127.0.0.1:9").await;
+    dials(
+        &mut b,
+        std::slice::from_ref(&host),
+        std::time::Duration::from_secs(60),
+    );
+    b.limits.resolve = std::time::Duration::from_secs(1);
+    let err = refused(&b, &format!("{host}/app:1")).await;
+    assert!(err.contains("no answer within 1 s"), "{err}");
+    assert_nothing_left(&b, dir.path());
+}
+
+#[tokio::test]
+async fn scratch_left_by_a_daemon_that_died_is_removed_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("images/extract-0123/root");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("file"), b"x").unwrap();
+    let b = builder(dir.path(), "a.test", "b.test").await;
+    assert_nothing_left(&b, dir.path());
 }

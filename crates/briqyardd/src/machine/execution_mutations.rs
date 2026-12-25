@@ -10,6 +10,9 @@ impl Manager {
         namespaces: &[String],
         mode: MutationMode,
     ) -> Result<execution_fence::MutationTicket> {
+        for id in namespaces {
+            self.check_move_namespace(id)?;
+        }
         let mut fence = self.inner.execution_fence.lock().unwrap();
         let now = if mode == MutationMode::Invalidate {
             fence.last_observed_ms()
@@ -51,6 +54,7 @@ impl Manager {
         namespace: &str,
         effect: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
+        self.check_move_namespace(namespace)?;
         let ticket = match self
             .begin_execution_mutation(&[namespace.to_owned()], MutationMode::Invalidate)
         {
@@ -101,6 +105,9 @@ impl Manager {
             .collect::<Vec<_>>();
         namespaces.sort();
         namespaces.dedup();
+        for id in &namespaces {
+            self.check_move_namespace(id)?;
+        }
         self.inner
             .execution_fence
             .lock()

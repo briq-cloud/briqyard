@@ -406,6 +406,44 @@ async fn the_sum_of_the_requirements_decides_the_region() {
 }
 
 #[tokio::test]
+async fn pending_permanent_loss_blocks_a_new_admission_on_the_only_candidate() {
+    let (f, daemons) = fleet_in_regions(&["bhs"]).await;
+    let host = daemons[0].stub.id.clone();
+    let (status, response) = admit(&f, "before", "req_before", both(&["bhs"])).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        cancel(&f, "before", "req_before").await,
+        StatusCode::NO_CONTENT
+    );
+    {
+        let mut reg = f.st.reg.lock().unwrap();
+        reg.peer_losses.insert(
+            host.clone(),
+            serde_json::from_value(json!({
+                "claim": {
+                    "acknowledge_permanent_loss": true,
+                    "expected_predecessor": {"tls_fingerprint": "pin", "enrollment_id": null},
+                    "operations": [{
+                        "operation": "mv_pending", "machine": "m_pending", "namespace": "moved",
+                        "source": host, "target": "h_other", "stopped_version": 1, "endpoints": [],
+                    }],
+                },
+                "retirement_id": "0123456789abcdef0123456789abcdef",
+            }))
+            .unwrap(),
+        );
+    }
+    let (status, response) = admit(&f, "unrelated", "req_after", both(&["bhs"])).await;
+    assert!(!status.is_success(), "{response}");
+    let reg = f.st.reg.lock().unwrap();
+    assert!(!reg.namespaces.contains_key("unrelated"));
+    assert!(!reg
+        .sandbox_admissions
+        .values()
+        .any(|a| a.namespace == "unrelated"));
+}
+
+#[tokio::test]
 async fn dispatch_after_the_hold_expired_and_the_host_filled() {
     let (f, ds) = fleet_in_regions(&["bhs", "bhs", "gra", "gra"]).await;
     let (s, b) = admit(&f, "ns", "req_one", both(&["bhs", "gra"])).await;

@@ -272,6 +272,14 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
     f(&mut cfg);
     let zfs = fake.zfs.clone();
     let mut images = Builder::new(zfs.clone(), cfg.image_dir(), init, 8, vec![]).unwrap();
+    let registries = cfg.registries.iter();
+    images
+        .set_registries(
+            registries
+                .map(|r| (r.host.clone(), r.username.clone(), r.password.clone()))
+                .collect(),
+        )
+        .unwrap();
     let store = Store::open(&cfg.state_dir()).unwrap();
     let events = Events::open(&store.dir("events")).unwrap();
     images.events = Some(events.clone());
@@ -314,6 +322,7 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             host_id: "h_test".into(),
             advertise: "127.0.0.1".into(),
             machines: Mutex::new(HashMap::new()),
+            stopped_moves: Default::default(),
             address_holds: Mutex::new(std::collections::HashSet::new()),
             launch_holds: Mutex::new(BTreeMap::new()),
             left_at_close: Mutex::new(BTreeMap::new()),
@@ -590,6 +599,19 @@ impl Harness {
         } else {
             cgroups.remove(id);
         }
+    }
+
+    pub(super) fn set_bridge_present(&self, index: u32, present: bool) {
+        let mut bridges = self.host.bridge_inventory.lock().unwrap();
+        if present {
+            bridges.insert(index);
+        } else {
+            bridges.remove(&index);
+        }
+    }
+
+    pub(super) fn fail_bridge_inventory(&self, fail: bool) {
+        self.host.refuse_bridge_inventory.store(fail, Relaxed);
     }
 
     pub(super) fn host_calls(&self) -> Vec<String> {

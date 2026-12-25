@@ -346,6 +346,9 @@ pub struct RegisterHostRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_policy: Option<MemoryPolicy>,
     pub machines: usize,
+    /// Unsettled stopped-move custody, independent of the serving inventory (ADR 0184).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_move_custody: Option<bool>,
     #[serde(
         default,
         alias = "tenants",
@@ -431,6 +434,15 @@ pub struct Status {
     /// is false. Off by configuration until rollout.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
     pub policy_fork_v1: bool,
+    /// Reads the stopped-move journal (ADR 0184). Does not advertise an enabled writer.
+    #[serde(default, skip_serializing_if = "super::limits::is_false")]
+    pub stopped_move_reader_v1: bool,
+    /// Unsettled stopped-move custody, independent of the serving inventory (ADR 0184).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_move_custody: Option<bool>,
+    /// Daemon-local address reservations retained by stopped moves (ADR 0187).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_move_address_holds: Option<StoppedMoveAddressHolds>,
     /// Serves `PUT /v1/namespaces/{id}/quota/at/{version}` and returns a version with the quota
     /// (ADR 0161). Absent means unsupported; never infer support from the host version.
     #[serde(default, skip_serializing_if = "super::limits::is_false")]
@@ -479,6 +491,21 @@ pub struct Status {
     /// A fleet's only: the room in each region, what an external scaler reads (ADR 0042).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<RegionRoom>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StoppedMoveAddressHolds {
+    pub tcp_ports: StoppedMoveHoldBudget,
+    pub http_labels: StoppedMoveHoldBudget,
+    pub subnets: StoppedMoveHoldBudget,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StoppedMoveHoldBudget {
+    /// Distinct held addresses. Null when the daemon cannot account for all reservations.
+    pub held: Option<usize>,
+    /// Upper bound for admitting new source moves. Existing holds can exceed it.
+    pub limit: usize,
 }
 
 /// A region's room, as a fleet sees it (ADR 0042). Free space counts the hosts that take a new

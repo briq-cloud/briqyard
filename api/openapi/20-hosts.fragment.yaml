@@ -278,6 +278,19 @@
               region: { type: string }
               outcome: { type: string, enum: [placed, unconfirmed, full, ineligible, busy] }
               depth: { type: integer, minimum: 0, description: "with `busy`: the waves of queued boots seen in the region (ADR 0130); a client that does not know `busy` reads it as `full`" }
+    StoppedMoveHoldBudget:
+      type: object
+      required: [held, limit]
+      properties:
+        held: { type: [integer, "null"], minimum: 0, description: "distinct held addresses; null if the daemon cannot account for all reservations of this kind" }
+        limit: { type: integer, minimum: 0, maximum: 64, description: "limit for new source admission; existing holds can exceed it" }
+    StoppedMoveAddressHolds:
+      type: object
+      required: [tcp_ports, http_labels, subnets]
+      properties:
+        tcp_ports: { $ref: "#/components/schemas/StoppedMoveHoldBudget" }
+        http_labels: { $ref: "#/components/schemas/StoppedMoveHoldBudget" }
+        subnets: { $ref: "#/components/schemas/StoppedMoveHoldBudget" }
     Status:
       type: object
       properties:
@@ -287,6 +300,11 @@
         egress_siblings_v1: { type: boolean, default: false, description: "explicit support for via-mode sibling access; absent means unsupported, never inferred from version" }
         gateway_policy_v1: { type: boolean, default: false, description: "explicit support for gateway loaded-policy readback and the bound-machine fence (ADR 0143); absent means unsupported, never inferred from version. A daemon without it ignores the new fields, so a caller MUST require true before sending `policy` or `egress.gateway_policy`" }
         policy_fork_v1: { type: boolean, default: false, description: "admits disk forks of policy-bound machines on `fork.policy_proof`, and through a fleet places their gateway with `source_machine` (ADR 0176); off by configuration (`network.policy_forks`, the fleet's `placement.policy_forks`) until rollout. Absent means unsupported; a caller MUST require true before sending either" }
+        stopped_move_reader_v1: { type: boolean, default: false, description: "reads stopped-move custody (ADR 0187), without advertising an enabled writer. Absent means unsupported" }
+        stopped_move_custody: { type: boolean, description: "daemon: unresolved stopped-move custody, distinct from the serving inventory. A true report blocks retirement. False or absent is not a release receipt" }
+        stopped_move_address_holds:
+          allOf: [{ $ref: "#/components/schemas/StoppedMoveAddressHolds" }]
+          description: "daemon-local stopped-move reservations and limits (ADR 0187); absent on older daemons and on the fleet. Not admission or retirement authority"
         gateway_generation_v1: { type: boolean, default: false, description: "serves `PUT /v1/namespaces/{id}/gateway/at/{generation}` and returns the generation in `GatewayView` (ADR 0180); absent means unsupported, never inferred from version. The fleet refuses an ordered put to a host that does not say it, 409 `capability_unsupported`, without forwarding the write" }
         quota_version_v1: { type: boolean, default: false, description: "the host serves `PUT /v1/namespaces/{id}/quota/at/{version}` and returns a `version` with the quota (ADR 0161); absent means unsupported, never inferred from version. The fleet refuses a conditional write to a host that does not say it, 409 `capability_unsupported`, without forwarding the write" }
         prepared_upgrade_v1: { type: boolean, default: false, description: "fleet with embedded bootstrap only: upgrade prepares with unchanged admission, withdraws only at activation, honors stay_draining on success and checks require_ready at ownership (ADR 0136). Callers MUST require true before sending stay_draining; older fleets ignore unknown request fields" }
@@ -427,6 +445,99 @@
           required: [retirement_floor_version]
           properties:
             retirement_floor_version: { type: integer, enum: [1] }
+    MoveIdentity:
+      type: object
+      additionalProperties: false
+      required: [operation, machine, namespace, stopped_version, source, target, endpoints]
+      properties:
+        operation: { type: string, pattern: '^[a-z0-9_-]{1,64}$' }
+        machine: { type: string, pattern: '^[a-z0-9_-]{1,64}$' }
+        namespace: { type: string, pattern: '^[a-z0-9_-]{1,64}$' }
+        stopped_version: { type: integer, minimum: 0 }
+        source: { type: string, minLength: 1, maxLength: 255 }
+        target: { type: string, minLength: 1, maxLength: 255 }
+        endpoints:
+          type: array
+          maxItems: 4096
+          uniqueItems: true
+          items: { type: string, pattern: '^[a-z0-9_-]{1,64}$' }
+    HostLossPredecessor:
+      type: object
+      additionalProperties: false
+      required: [tls_fingerprint]
+      properties:
+        tls_fingerprint:
+          type: string
+          pattern: '^([0-9a-f]{64})?$'
+          description: "Expected canonical host API certificate pin. An empty pin requires an enrollment_id."
+        enrollment_id:
+          type: string
+          nullable: true
+          pattern: '^[0-9a-f]{32}$'
+          description: "Expected enrollment identity; absent or null means the host has no enrollment."
+    HostLossClaim:
+      type: object
+      additionalProperties: false
+      required: [acknowledge_permanent_loss, expected_predecessor, operations]
+      properties:
+        acknowledge_permanent_loss: { type: boolean, enum: [true], description: explicit acknowledgement of irreversible loss settlement }
+        expected_predecessor: { $ref: "#/components/schemas/HostLossPredecessor" }
+        operations:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items: { $ref: "#/components/schemas/MoveIdentity" }
+          description: "Complete exact affected operation identities, including each stopped generation. Sorted by operation ID for deterministic comparison."
+    HostMovePhase:
+      type: string
+      enum: [source_held, source_fenced, source_aborted, source_retired, target_staged, target_publishing, target_published, target_aborted, target_abandoned]
+    FleetMovePhase:
+      type: string
+      enum: [preparing, routed, published, aborted, lost]
+    HostMove:
+      type: object
+      additionalProperties: false
+      required: [format, identity, daemon, phase]
+      properties:
+        format: { type: string, enum: [v1] }
+        identity: { $ref: "#/components/schemas/MoveIdentity" }
+        daemon: { type: string, pattern: '^[a-z0-9_-]{1,64}$', description: "Intrinsic identity read from authenticated pinned /v1/status on the surviving host." }
+        phase: { $ref: "#/components/schemas/HostMovePhase" }
+        cleanup_parent_guid: { type: integer, minimum: 1 }
+    FleetMove:
+      type: object
+      additionalProperties: false
+      required: [format, identity, phase]
+      properties:
+        format: { type: string, enum: [v1] }
+        identity: { $ref: "#/components/schemas/MoveIdentity" }
+        phase: { $ref: "#/components/schemas/FleetMovePhase" }
+    HostLossOutcome:
+      type: object
+      additionalProperties: false
+      required: [survivor, fleet]
+      properties:
+        survivor: { $ref: "#/components/schemas/HostMove" }
+        fleet: { $ref: "#/components/schemas/FleetMove" }
+    HostLossReceipt:
+      type: object
+      additionalProperties: false
+      required: [host_id, retirement_id, operations, outcomes, member]
+      properties:
+        host_id: { type: string, pattern: '^[a-z0-9_-]{1,64}$' }
+        retirement_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        operations:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items: { $ref: "#/components/schemas/MoveIdentity" }
+        outcomes:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items: { $ref: "#/components/schemas/HostLossOutcome" }
+          description: "Same order and exact identities as operations. Each survivor proof is terminal; no pending state is a receipt."
+        member: { type: boolean, enum: [false], description: "The lost host ID is permanently tombstoned and not a fleet member." }
     AddHostRequest:
       type: object
       required: [ssh]
@@ -514,6 +625,7 @@
       type: object
       required: [id, url, capacity, used, machines]
       properties:
+        stopped_move_custody: { type: boolean, description: "unresolved stopped-move custody. True keeps the host registered even when its serving inventory is empty; a negative or absent report does not clear a prior hold" }
         egress_siblings_v1: { type: boolean, default: false, description: "explicit support for via-mode sibling access; absent means unsupported, never inferred from version" }
         named_memory_fork_v1: { type: boolean, default: false, description: "explicit availability of configured named memory cloning; supported profiles are listed separately; absent or stale reports are unsupported" }
         volume_lineage_v1: { type: boolean, default: false, description: "support for volume lineage clones, durable readers, publish-on-destroy, tidy, tombstones and lineage admission; absent or stale reports are unsupported" }

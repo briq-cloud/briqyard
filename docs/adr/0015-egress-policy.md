@@ -16,7 +16,7 @@ A credential gateway puts a placeholder in the sandbox and swaps the real value 
 | `via: <machine>` | only that machine of its tenant (any port) and the host gateway on 53; no sibling, no internet | internal names only; the proxy resolves the outside |
 | `none` | its tenant; no internet | internal names only |
 
-**Enforced where the host sees the port, never by the guest.** `via` and `none` are rendered into the bridge-family table beside the source pins (ADR 0012): a drop rule keyed on the pinned source address and the allowed destinations, before the accept. The guest's `HTTPS_PROXY` is a courtesy for compliant clients; a client that ignores it reaches nothing. `none` keeps the tenant network and drops the route out in the inet forward chain.
+**Enforced where the host sees the port, never by the guest.** `via` and `none` are rendered into the bridge-family table beside the source pins (ADR 0012): a drop rule keyed on the pinned source address and the allowed destinations, before the accept. The guest's `HTTPS_PROXY` is a courtesy for compliant clients; a client that ignores it reaches nothing. `none` keeps the tenant network and drops the route out in the inet forward chain. It drops routed packets both ways (amended 2026-12-24): while its policy is `none`, a machine receives nothing on a routed flow it opened earlier. Endpoints, probes, DNS and exec come from the host and do not cross that chain.
 
 **DNS follows the policy.** The tenant resolver keeps a set of addresses that get internal answers only; an outside name from them is answered NXDOMAIN, not forwarded. Not REFUSED: glibc and Go fail at once on it, musl ignores it and waits out its 5 s timeout (`res_msend.c`); NXDOMAIN is final for all three.
 

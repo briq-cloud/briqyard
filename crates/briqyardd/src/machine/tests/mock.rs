@@ -188,6 +188,8 @@ pub(super) struct Mock {
     pub(super) pause_bridge_delete: AtomicBool,
     /// Bridges that `ensure_bridge` refuses, by name.
     pub(super) refuse_bridge: Mutex<Vec<String>>,
+    pub(super) bridge_inventory: Mutex<std::collections::HashSet<u32>>,
+    pub(super) refuse_bridge_inventory: AtomicBool,
     pub(super) bridge_delete_started: tokio::sync::Notify,
     pub(super) bridge_delete_release: tokio::sync::Notify,
 }
@@ -290,6 +292,8 @@ impl Mock {
             refuse_balloon_stats: AtomicBool::new(false),
             pause_bridge_delete: AtomicBool::new(false),
             refuse_bridge: Mutex::new(Vec::new()),
+            bridge_inventory: Default::default(),
+            refuse_bridge_inventory: AtomicBool::new(false),
             bridge_delete_started: tokio::sync::Notify::new(),
             bridge_delete_release: tokio::sync::Notify::new(),
         })
@@ -1063,7 +1067,17 @@ impl host::Net for Mock {
         if self.refuse_bridge.lock().unwrap().contains(&name) {
             anyhow::bail!("synthetic bridge refusal");
         }
+        self.bridge_inventory.lock().unwrap().insert(s.index);
         Ok(name)
+    }
+
+    async fn bridge_absent(&self, index: u32) -> Result<bool> {
+        self.record(format!("bridge_inventory {index}"));
+        anyhow::ensure!(
+            !self.refuse_bridge_inventory.load(Relaxed),
+            "synthetic bridge inventory refusal"
+        );
+        Ok(!self.bridge_inventory.lock().unwrap().contains(&index))
     }
 
     async fn delete_bridge(&self, index: u32) -> Result<()> {
@@ -1075,6 +1089,7 @@ impl host::Net for Mock {
             self.bridge_delete_release.notified().await;
         }
         self.record(format!("delete_bridge {}", netw::bridge_name(index)));
+        self.bridge_inventory.lock().unwrap().remove(&index);
         Ok(())
     }
 

@@ -229,6 +229,11 @@ impl Manager {
         host.backup_census = self.backup_census_observation();
         host.counters = vec![
             (
+                "briqyard_dns_forwards_dropped_total",
+                "Guest DNS queries dropped at a forward limit.",
+                self.inner.dns.forwards_dropped(),
+            ),
+            (
                 "briqyard_boots_total",
                 "Cold boots since the daemon started.",
                 st.boots.load(Relaxed),

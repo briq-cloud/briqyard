@@ -79,6 +79,13 @@ pub async fn upgrade_host(
             .hosts
             .get(&id)
             .ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "host not found"))?;
+        if reg.peer_loss_pending(&id) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "loss_pending",
+                format!("host {id} has a pending permanent-loss claim"),
+            ));
+        }
         if req.require_ready && h.placement_state() != "ready" {
             return Err(err(
                 StatusCode::CONFLICT,

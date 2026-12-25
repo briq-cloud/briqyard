@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 /// The directory of the namespaces' records. It keeps its name from before namespaces were
 /// called tenants (ADR 0055): hosts already hold records there.
 pub const NAMESPACES: &str = "tenants";
+pub(crate) const STOPPED_MOVE_ADDRESS_HOLDS: &str = "stopped-move-address-holds";
 
 #[derive(Clone)]
 pub struct Store {
@@ -28,6 +29,8 @@ pub(crate) type ParkedSync = std::sync::Arc<
     std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<bool>)>>,
 >;
 
+const MAX_INSPECTED_RECORD_BYTES: usize = 32 * 1024 * 1024;
+
 /// A shared limit for a read-only inspection, not an I/O cancellation guarantee.
 pub(crate) struct InspectionBudget {
     entries: usize,
@@ -39,7 +42,7 @@ impl InspectionBudget {
     pub(crate) fn new(deadline: tokio::time::Instant) -> Self {
         Self {
             entries: 4096,
-            bytes: 32 * 1024 * 1024,
+            bytes: MAX_INSPECTED_RECORD_BYTES,
             deadline,
         }
     }
@@ -110,6 +113,8 @@ impl Store {
             "assigned-run-updates",
             "execution-idle-protection",
             "execution-namespace-fence",
+            "stopped-moves",
+            STOPPED_MOVE_ADDRESS_HOLDS,
         ] {
             private_dir(&root.join(d))?;
         }
@@ -287,8 +292,25 @@ impl Store {
         kind: &str,
         budget: &mut InspectionBudget,
     ) -> Result<std::collections::BTreeMap<String, T>> {
+        self.read_keyed(kind, Some(budget))
+    }
+
+    pub(crate) fn read_journal<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+    ) -> Result<std::collections::BTreeMap<String, T>> {
+        self.read_keyed(kind, None)
+    }
+
+    fn read_keyed<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+        mut budget: Option<&mut InspectionBudget>,
+    ) -> Result<std::collections::BTreeMap<String, T>> {
         use std::io::Read;
-        budget.check()?;
+        if let Some(budget) = budget.as_deref() {
+            budget.check()?;
+        }
         anyhow::ensure!(
             std::fs::symlink_metadata(self.dir(kind))?
                 .file_type()
@@ -297,11 +319,13 @@ impl Store {
         );
         let mut out = std::collections::BTreeMap::new();
         for entry in std::fs::read_dir(self.dir(kind))? {
-            budget.check()?;
-            budget.entries = budget
-                .entries
-                .checked_sub(1)
-                .context("state inspection entry limit")?;
+            if let Some(budget) = budget.as_deref_mut() {
+                budget.check()?;
+                budget.entries = budget
+                    .entries
+                    .checked_sub(1)
+                    .context("state inspection entry limit")?;
+            }
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_str().context("state inspection filename")?;
@@ -321,15 +345,20 @@ impl Store {
                 "state inspection requires regular files"
             );
             let mut data = Vec::new();
-            file.take(budget.bytes as u64 + 1).read_to_end(&mut data)?;
-            budget.bytes = budget
-                .bytes
-                .checked_sub(data.len())
-                .context("state inspection byte limit")?;
-            budget.check()?;
+            let limit = budget
+                .as_deref()
+                .map_or(MAX_INSPECTED_RECORD_BYTES, |b| b.bytes);
+            file.take(limit as u64 + 1).read_to_end(&mut data)?;
+            anyhow::ensure!(data.len() <= limit, "state inspection byte limit");
+            if let Some(budget) = budget.as_deref_mut() {
+                budget.bytes -= data.len();
+                budget.check()?;
+            }
             out.insert(key.into(), serde_json::from_slice(&data)?);
         }
-        budget.check()?;
+        if let Some(budget) = budget {
+            budget.check()?;
+        }
         Ok(out)
     }
 
@@ -434,6 +463,21 @@ mod tests {
         assert!(store.inspect::<Rec>("machines", &mut budget).is_err());
         let mut budget = InspectionBudget::new(tokio::time::Instant::now());
         assert!(store.inspect::<Rec>("warm-pools", &mut budget).is_err());
+    }
+
+    #[test]
+    fn full_journal_replay_reads_past_the_diagnostic_byte_budget() {
+        let (_dir, store) = open();
+        let payload = "x".repeat(MAX_INSPECTED_RECORD_BYTES / 2);
+        for key in ["m_a", "m_b", "m_c"] {
+            store.put("machines", key, &payload).unwrap();
+        }
+        let mut budget =
+            InspectionBudget::new(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+        assert!(store.inspect::<String>("machines", &mut budget).is_err());
+        assert_eq!(store.read_journal::<String>("machines").unwrap().len(), 3);
+        store.put("machines", "m_bad", &false).unwrap();
+        assert!(store.read_journal::<String>("machines").is_err());
     }
 
     #[test]

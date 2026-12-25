@@ -164,7 +164,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y musl-tools pkg-config libssl-dev
           cargo build --release --locked -p briqyardd -p briqyard -p briqyard-fleet
-          cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --release --locked -p briqyard-init --target x86_64-unknown-linux-musl
           # A release's names, its checked bundle and its sums, as hack/native-ci.sh makes them.
           R=native-release; mkdir -p "$R"
           for b in briqyardd briqyard briqyard-fleet; do cp "target/release/$b" "$R/$b-linux-x86_64"; done

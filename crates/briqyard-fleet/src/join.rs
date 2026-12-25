@@ -268,6 +268,13 @@ pub(super) async fn join_host(
             }
         };
         let id = host_id(asked, ip)?;
+        if reg.peer_loss_pending(&id) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "loss_pending",
+                format!("host {id} has a pending permanent-loss claim"),
+            ));
+        }
         retirement::allow_enrollment(&reg, &id)?;
         let url = bootstrap::host_url(&ip.to_string());
         // A host that joined and never heartbeated holds nothing but a token no daemon has (a
@@ -405,7 +412,8 @@ pub(super) async fn bootstrap_script(
     let caller = Caller::of(&st, info, &headers);
     {
         let reg = st.reg.lock().unwrap();
-        the_host(&reg, &q.url, &headers, caller, "bootstrap script")?;
+        let host = the_host(&reg, &q.url, &headers, caller, "bootstrap script")?;
+        crate::peer_loss::guard_member(&reg, &host.id)?;
     }
     let script = bootstrap::script(&st.cfg.bootstrap).map_err(|e| {
         err(
