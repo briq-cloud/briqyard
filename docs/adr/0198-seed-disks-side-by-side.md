@@ -6,7 +6,15 @@ Date: 2026-12-24 · Status: accepted
 
 A seed create with a `/work` volume cloned the root disk, waited for its device, then made the
 data volume and formatted it. Neither needs the other. In a nested KVM guest the clone and its
-wait took about 70 ms and the format about 55 ms of a 565 ms create.
+wait took 76 ms and the format 58 ms of a 576 ms create (medians).
+
+On the same guest (4 vCPU), with four rounds rotating the build order, for a
+`python:3.12-slim` seed with a 2 GiB `/work` volume, create to first command, p50 / p95 ms:
+
+| Shape | Before | After |
+|---|---:|---:|
+| One at a time (56 per build) | 576 / 853 | 566 / 691 |
+| 8 at once (96 per build) | 2424 / 3146 | 2140 / 2992 |
 
 ## Decisions
 
