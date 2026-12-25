@@ -242,11 +242,11 @@ impl Manager {
             let disk = target_disk(&intent, proof.role);
             if !zfs.exists(&disk).await? {
                 zfs.receive_new_with(&disk, move |writer| async move {
-                    Ok(tokio::time::timeout(
+                    tokio::time::timeout(
                         DISK_STREAM_DEADLINE,
                         copy_move_disk(reader, writer, limit),
                     )
-                    .await??)
+                    .await?
                 })
                 .await?;
             }

@@ -24,7 +24,7 @@ struct SourceManifestHead {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Advance {
     Commit(Box<TargetReady>),
-    Abort(Intent),
+    Abort(Box<Intent>),
 }
 
 pub(crate) async fn maybe_start(
@@ -203,7 +203,7 @@ async fn run(
         }
         Some(Advance::Abort(abort)) => {
             anyhow::ensure!(
-                abort == intent && phase == FleetPhase::Preparing,
+                *abort == intent && phase == FleetPhase::Preparing,
                 "abort disagrees with stopped-move commit evidence"
             );
             let hosts = participants(&st.reg.lock().unwrap(), &intent)?;
@@ -255,13 +255,23 @@ async fn run(
         )
         .await?
         else {
-            save_object(store, &advance_path, &Advance::Abort(intent.clone())).await?;
+            save_object(
+                store,
+                &advance_path,
+                &Advance::Abort(Box::new(intent.clone())),
+            )
+            .await?;
             abort_precommit(st, &hosts, &intent).await?;
             return Ok(Some(aborted()));
         };
         validate_receipt(&intent, &staged, &intent.target, HostPhase::TargetStaged)?;
         let Some(held) = admit_participant(st, source, "/hold", &intent).await? else {
-            save_object(store, &advance_path, &Advance::Abort(intent.clone())).await?;
+            save_object(
+                store,
+                &advance_path,
+                &Advance::Abort(Box::new(intent.clone())),
+            )
+            .await?;
             abort_precommit(st, &hosts, &intent).await?;
             return Ok(Some(aborted()));
         };

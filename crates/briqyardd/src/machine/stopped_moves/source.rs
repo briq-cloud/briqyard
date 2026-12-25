@@ -373,11 +373,11 @@ impl Manager {
                     &intent.identity.operation,
                     None,
                     move |reader| async move {
-                        Ok(tokio::time::timeout(
+                        tokio::time::timeout(
                             DISK_STREAM_DEADLINE,
                             copy_move_disk(reader, writer, limit),
                         )
-                        .await??)
+                        .await?
                     },
                 )
                 .await?;
@@ -475,21 +475,6 @@ impl Manager {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn stopped_move_disk_copy_refuses_empty_and_oversized_streams() {
-        let mut out = Vec::new();
-        assert!(copy_move_disk(&b""[..], &mut out, 3).await.is_err());
-        assert!(copy_move_disk(&b"four"[..], &mut out, 3).await.is_err());
-        assert!(out.is_empty());
-        assert_eq!(copy_move_disk(&b"abc"[..], &mut out, 3).await.unwrap(), 3);
-        assert_eq!(out, b"abc");
-    }
-}
-
 pub(super) async fn copy_move_disk(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
@@ -510,5 +495,20 @@ pub(super) async fn copy_move_disk(
         );
         writer.write_all(&buffer[..n]).await?;
         bytes += n as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stopped_move_disk_copy_refuses_empty_and_oversized_streams() {
+        let mut out = Vec::new();
+        assert!(copy_move_disk(&b""[..], &mut out, 3).await.is_err());
+        assert!(copy_move_disk(&b"four"[..], &mut out, 3).await.is_err());
+        assert!(out.is_empty());
+        assert_eq!(copy_move_disk(&b"abc"[..], &mut out, 3).await.unwrap(), 3);
+        assert_eq!(out, b"abc");
     }
 }
