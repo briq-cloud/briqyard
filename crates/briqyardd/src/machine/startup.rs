@@ -69,6 +69,7 @@ impl Manager {
             &store,
             &mut execution_fence,
             &mut idle_protection,
+            !unresolved,
         )
         .await?;
         let events = Events::open(&store.dir("events")).context("events")?;

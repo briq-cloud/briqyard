@@ -60,6 +60,7 @@ pub(super) struct ExecutionFence {
     monotonic: BTreeMap<String, std::time::Instant>,
     /// What an accepted hand-over witness leaves of the startup drain (ADR 0156).
     carried_wait: Option<Duration>,
+    inherited_pending: Option<BTreeMap<String, MutationTicket>>,
     poisoned: bool,
 }
 
@@ -149,12 +150,22 @@ impl ExecutionFence {
             record,
             monotonic: BTreeMap::new(),
             carried_wait: None,
+            inherited_pending: None,
             poisoned: false,
         })
     }
 
     pub(super) fn handover_ready(&self) -> bool {
         !self.poisoned && self.record.pending.is_empty()
+    }
+
+    pub(super) fn can_attest_inherited_pending(&self) -> bool {
+        self.matches_handover_pending(true)
+            && self.inherited_pending.as_ref() == Some(&self.record.pending)
+    }
+
+    pub(super) fn matches_handover_pending(&self, inherited: bool) -> bool {
+        !self.poisoned && self.record.pending.is_empty() != inherited
     }
 
     /// The retained protections' monotonic ends, when every one has an end.
@@ -191,6 +202,8 @@ impl ExecutionFence {
         for name in self.record.protected_until_ms.keys() {
             self.monotonic.entry(name.clone()).or_insert(now);
         }
+        self.inherited_pending
+            .get_or_insert_with(|| self.record.pending.clone());
     }
 
     /// Seed never-before-seen names durably. A later deletion cannot reset a name's generation.
@@ -331,6 +344,13 @@ impl ExecutionFence {
         );
         let mut next = self.record.clone();
         next.pending.remove(&ticket.id);
+        if self
+            .inherited_pending
+            .as_ref()
+            .is_some_and(|inherited| inherited.contains_key(&ticket.id))
+        {
+            self.inherited_pending = None;
+        }
         self.commit(store, next)
     }
 
@@ -580,6 +600,20 @@ mod tests {
         assert!(reopened.startup_delay(4_999).is_err());
         reopened.poison();
         assert!(reopened.startup_delay(45_001).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_ticket_without_protection_does_not_delay_startup_or_get_cleared() {
+        let (_dir, store) = open();
+        let mut fence = ExecutionFence::load(&store).unwrap();
+        let ticket = fence
+            .begin_mutation(&store, &names(&["old"]), MutationMode::Broaden, 10_000)
+            .unwrap();
+        let reopened = ExecutionFence::load(&store).unwrap();
+        let start = tokio::time::Instant::now();
+        reopened.drain_at_start(0).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(reopened.record.pending.get(&ticket.id), Some(&ticket));
     }
 
     #[tokio::test(start_paused = true)]

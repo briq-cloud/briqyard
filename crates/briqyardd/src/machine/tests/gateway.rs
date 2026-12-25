@@ -237,6 +237,7 @@ async fn a_start_does_not_certify_its_gateways_memory_refusal() {
         Err(MError::Capacity(_))
     ));
     assert_eq!(h.m.get(&target.id).unwrap().state, state::CREATED);
+    assert!(h.m.inner.execution_fence.lock().unwrap().handover_ready());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
