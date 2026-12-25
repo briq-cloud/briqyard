@@ -666,6 +666,7 @@
         code: { type: string, enum: [invalid, path_refused, pool_empty, not_found, conflict, not_running, not_ready, bad_state, boot_failed, capacity, quota, namespace_in_use, namespace_protected, gateway_in_use, gateway, other_host, gone, unauthorized, unknown_host, tls_mismatch, host_unreachable, host_down, registry, pool_key, backup, internal, timeout, capability_unsupported, quota_unsynced, vacated, not_vacatable, host_reachable, vacated_elsewhere] }
         request_id: { type: string }
         dispatched: { type: boolean, enum: [false], description: "fleet: with `capacity` from `POST /v1/machines`, the fleet refused without asking any host, so this call made nothing (it says nothing of an earlier call with the same request_id). Absent: a host may have been asked. Never taken from a host's answer (ADR 0190)" }
+        host_memory_refused: { type: boolean, enum: [true], description: "With HTTP 503 `capacity` from a disk fork or an explicit start of a stopped or created machine, the target's committed-memory reservation failed before this call recorded the child or started the target. This does not describe earlier calls or prerequisite work (ADR 0202)" }
         host: { type: string, description: "fleet: with `host_unreachable` and `host_down`, the host that did not answer (ADR 0173)" }
         machine:
           allOf: [{ $ref: "#/components/schemas/Machine" }]

@@ -207,3 +207,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0199: An alert on a host's available memory](0199-alert-on-available-host-memory.md)
 - [0200: Image pulls are bounded in size and time](0200-bounded-image-pulls.md)
 - [0201: A pull connects to public addresses only](0201-pulls-connect-to-public-addresses.md)
+- [0202: Certify a target's memory refusal](0202-certify-a-target-memory-refusal.md)

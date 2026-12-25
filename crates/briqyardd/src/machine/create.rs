@@ -546,7 +546,12 @@ impl Manager {
             if rec.egress.gateway_policy.is_some() {
                 self.check_egress(&rec.egress, &rec.namespace, &rec.id)?;
             }
-            self.add_machine(rec, &t)?
+            let disk_fork = req.sandbox_seed.is_none()
+                && req.fork.as_ref().is_some_and(|f| f.snapshot.is_none());
+            self.add_machine(rec, &t).map_err(|err| match err {
+                MError::HostMemoryRefused(detail) if !disk_fork => MError::Capacity(detail),
+                other => other,
+            })?
         };
         self.persist_sandbox_assignment(&e)?;
         if let Some(origin) = e.snapshot().clone_origin {
@@ -971,10 +976,11 @@ impl Manager {
             self.admit_warm_policy(&machines, &rec)?;
             self.memory_admission(&machines)?;
             let (used, _) = committed(&machines);
-            admit(
+            admit_memory(
                 used.memory_mb,
                 self.capacity().memory_mb,
                 host_memory(rec.size.memory_mb)?,
+                true,
             )?;
             admit_cpu(
                 used.cpu_millis(),
