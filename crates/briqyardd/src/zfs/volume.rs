@@ -235,7 +235,15 @@ impl Zfs {
         Ok(())
     }
 
+    /// An existing volume's device. A link that `zvol_id` says is this volume proves it exists,
+    /// so `zfs list` runs only for any other answer.
     pub async fn device(&self, name: &str) -> Result<PathBuf> {
+        {
+            let _span = crate::profile::span("device_wait", name);
+            if let Link::Right(dev) = self.link(name, Instant::now() + PROBE_WAIT).await {
+                return Ok(dev);
+            }
+        }
         if !self.exists(name).await? {
             return Err(anyhow!("volume {name} does not exist"));
         }
@@ -361,6 +369,15 @@ mod tests {
         f.zfs.create("m/x/root", 1 << 20).await.unwrap();
         let dev = f.zfs.device("m/x/root").await.unwrap();
         assert!(device_of(&dev, f.dev().join("byard/m/x/root")), "{dev:?}");
+    }
+
+    #[tokio::test]
+    async fn a_right_link_needs_no_zfs_list() {
+        let f = Fake::open("byard").await.unwrap();
+        let made = f.zfs.create("m/x/root", 1 << 20).await.unwrap();
+        f.calls();
+        assert_eq!(f.zfs.device("m/x/root").await.unwrap(), made);
+        assert_eq!(f.calls(), Vec::<String>::new());
     }
 
     /// A link that is right is answered at once, whatever else udev's queue holds (ADR 0195).
