@@ -6,6 +6,7 @@ impl Manager {
     // --- lookup and views ---
 
     pub(super) fn entry(&self, id: &str) -> Result<Arc<Entry>, MError> {
+        self.check_move_machine(id)?;
         self.inner
             .machines
             .lock()

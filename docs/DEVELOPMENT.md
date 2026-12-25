@@ -13,7 +13,8 @@ and durations; the `native-*-log` artifacts contain their complete output. These
 not required checks yet. Stress, monitoring, alerts, qualification, restore and scale run on separate runners in parallel. On a PR, `monitoring` and `alerts` run only when a path they read changed (`hack/native-suites.py` holds the list; a release PR and a dispatch run them, [ADR 0110](adr/0110-select-monitoring-suites-by-diff.md)). The qualification suite (`hack/qualify.sh`, [ADR 0095](adr/0095-qualification-batch.md)) kills the daemon, the fleet and the VMMs mid-operation, checks isolation and OOM containment against real attempts, and fills the pool. The alerts suite drives the production Grafana rules to firing and resolved against a local webhook, and the monitoring suite does so for Not answering ([ADR 0094](adr/0094-alerts-fire-and-resolve-in-ci.md)). Monitoring covers a
 ready daemon and an explicitly unreachable registered host (18 checks). The two-host job boots
 an independent Ubuntu 24.04 QEMU/KVM host (2 vCPUs, 6 GiB), provisions it through the shared
-bootstrap and development installer, and runs all 29 two-host and 10 restore checks.
+bootstrap and development installer, and runs all 29 two-host, 10 restore and 8 stopped-move
+reader checks.
 The parallel restore suite emits JSONL results for files, bytecode, both disks,
 Postgres, backup chains and interruption. After the existing two-host suites, the
 off-host qualification uses a fleet-held source key, destroys its source machine,
@@ -530,7 +531,7 @@ Every test and suite ends what it starts, however it ends (ADR 0049):
   into another namespace and a fork into one (ADR 0056: a rename with the address, the
   uptime marker and the disk kept; into a namespace that exists a new address, a boot and the
   neighbour reached by name; a `moved` event in each namespace; the fork on a network of its own
-  with its source's disk), runtime classes (ADR 0088: the status lists them, an unknown class is refused by name, the default class shown; where the daemon serves `nested`, 8 more: `/dev/kvm` and `vmx|svm` in the guest, its modules mounted read-only, a memory snapshot refused, a suspend a plain stop, a cold wake, a fork in the class). 315 checks when the first crash control detects loss (with `psql`, an active mirror, a directory store and a key file, without the `nested` class or the seals), up to 4 additional timed trials; 311 without host ports, 312 without `psql`; 5 fewer with a store that is not a directory (the raw-backups section
+  with its source's disk), runtime classes (ADR 0088: the status lists them, an unknown class is refused by name, the default class shown; where the daemon serves `nested`, 8 more: `/dev/kvm` and `vmx|svm` in the guest, its modules mounted read-only, a memory snapshot refused, a suspend a plain stop, a cold wake, a fork in the class). 316 checks when the first crash control detects loss (with `psql`, an active mirror, a directory store and a key file, without the `nested` class or the seals), up to 4 additional timed trials; 312 without host ports, 313 without `psql`; 5 fewer with a store that is not a directory (the raw-backups section
   reads the store's files), 3 fewer on a host keyed by the fleet (`storage.key: fleet`: the
   key file's checks).
   Against a real host: `BRIQYARD_URL`, `BRIQYARD_TOKEN`, `BRIQYARD_TLS_FINGERPRINT` (its curl
@@ -546,6 +547,24 @@ Every test and suite ends what it starts, however it ends (ADR 0049):
   against a real fleet: it drains only the dev fleet's host `local`, so it leaves real hosts
   alone (21 checks then: `/metrics` refused without a token over `https://`;
   `BRIQYARD_METRICS_TOKEN` when the fleet has a `metrics_token`).
+- `hack/native-ci-upgrade.sh`: after an unarmed rollback succeeds and the candidate returns,
+  three checks cover the candidate's stopped-move reader and, for a retained binary without one,
+  refusal before activation and continuity of an unrelated endpoint. The probe creates and
+  removes only its own reader marker. It does not start or settle a move.
+- `hack/native-stopped-move-reader.sh`: nine common checks on the disposable upgrade and two-host
+  runners, with one daemon enrolled during the fixture. A normal host-stopped machine starts
+  on recovery; the same generation with source custody cannot start. The reader preserves
+  source and recordless target root and data backing, reaps only exact private parents,
+  and leaves ordinary workloads usable after test-owned custody is removed. An upgrade
+  run reports `Stopped move native reader` after the fixture and its cleanup succeed.
+  The authenticated upgrade adds two checks: it refuses a subnet before its TCP receipts and
+  a TCP receipt while one port is busy, then settles both. After restart, exact replay leaves
+  the reissued subnet and both listening ports alone. `Stopped move private receipts` confirms
+  these checks and cleanup. A third upgrade-only check puts an ordinary TCP endpoint into
+  source custody before restart. The exact socket stays with PID 1 without serving traffic,
+  while a distinct unused socket leaves the store. `Stopped move held listener` confirms
+  that check and cleanup. These checks do not exercise held-listener withdrawal, relocation,
+  or a two-host survivor settlement.
 - `hack/native-mixed-authority.py`: after upgrade continuity checks and workload cleanup, the runner exercises the selected
   candidate standalone authority against the published source daemon, using the
   existing scoped driver. The safe receipt verifies running executable digests,
@@ -665,8 +684,9 @@ Every test and suite ends what it starts, however it ends (ADR 0049):
   Run it against the last release before the one that reads logs; the frozen fixture is rewritten
   only on purpose (`cargo test -p briqyard-api --features execution-admission --lib
   regenerate_the_journal_log_fixture -- --ignored`) and a new frame format is a new `f`. The
-  journal log's kill tests (a child aborted mid-append at a page boundary, a child killed at random)
-  are unit tests of `briqyard-api`: `cargo test -p briqyard-api --features execution-admission --lib log_kill`.
+  journal log's kill tests (a child aborted mid-append at a page boundary, a child killed at random;
+  a host admitting commands, killed or out of disk, which may admit none of them twice) are unit
+  tests of `briqyard-api`: `cargo test -p briqyard-api --features execution-admission --lib log_`.
 - `hack/stress.py` with `hack/stress-invariants.sh`: N namespaces through every feature in parallel,
   a daemon SIGKILL, then the races (a client that hangs up mid-create, a start and a
   snapshot's delete against a destroy, more starts at once than the host has memory for), host
@@ -728,11 +748,12 @@ Requires Python 3 and PyYAML (`python3-yaml` on the native host). This runs
 `promtool test rules hack/monitoring/alert-tests.yaml` after binding every fixture
 expression and threshold to the Grafana source. The tool has a 30-second execution
 timeout; a timeout is a failed check. No download or running service is needed.
-The 22 synthetic scenarios have 38 expectations: CPU, memory and disk refusals,
+The 25 synthetic scenarios have 43 expectations: CPU, memory and disk refusals,
 pressure excluded, zero/first-sample baselines, window expiration, the first backup
 failure and second unchanged sample, reset, stale/absent series and other event reasons,
 and a region's memory over 35 % and over 60 % (each boundary, the sum of hosts and not
-one loaded host, hosts of unequal size, regions apart, no series).
+one loaded host, hosts of unequal size, regions apart, no series), and a host's available
+memory under 8 GiB (fires and resolves, exactly 8 GiB, hosts apart, a stale probe).
 Only fixed synthetic labels are used. The CPU case must fail with the old
 `memory|disk` selector; the second backup observation must fail if `increase()` takes
 precedence over the no-baseline branch. `--check-source` checks binding alone (also in
@@ -790,7 +811,8 @@ docs/adr                 every technical decision; docs/research the numbers beh
 After building `cargo build -p briqyardd --example siblings-rules` on Linux, run
 `sudo python3 hack/network-siblings.py target/debug/examples/siblings-rules`. It uses disposable
 network namespaces and local endpoints; it needs iproute2, nftables and Python 3, changes no
-host nft table and removes its own namespaces/processes on every exit. Hold `hack/vm-lock.sh`
+host nft table and removes its own namespaces/processes on every exit. It also checks that a
+machine switched to `none` receives nothing on a routed flow it opened earlier. Hold `hack/vm-lock.sh`
 when running it in the shared development VM. The microVM suite also sources
 `hack/e2e-siblings.sh` (14 checks, plus adoption when the daemon's unit is available). Run both
 before pushing a network change. The normal workspace, fleet and stress gates still apply.

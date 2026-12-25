@@ -269,6 +269,7 @@ impl Ruleset {
         s.push_str("\t\tmeta nfproto ipv6 iifname \"by*\" drop\n");
         // Before the reply accept: a policy set while a connection is open ends it.
         s.push_str("\t\tip saddr @egress_none drop\n");
+        s.push_str("\t\tip daddr @egress_none drop\n");
         // The limits (ADR 0018), before the reply accept too, so a port blocked live ends its
         // connections and the cap holds on every byte. Each drop is counted on the way: the
         // lookup in a counter set comes last in its rule, so only what is dropped counts.

@@ -41,7 +41,10 @@ fn the_probe_answers_the_log_format_and_nothing_else() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"execution-journal-log-v1\n");
+    assert_eq!(
+        output.stdout,
+        b"execution-journal-log-v1\nexecution-journal-log-writer-v1\n"
+    );
     let unknown = Command::new(env!("CARGO_BIN_EXE_briqyard-fleet"))
         .arg("execution-journal-capabilities-v2")
         .output()

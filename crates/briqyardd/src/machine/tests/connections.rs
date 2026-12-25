@@ -191,6 +191,88 @@ async fn a_move_and_a_sleep_close_connections_and_the_next_one_reaches_the_machi
 }
 
 #[tokio::test]
+async fn published_endpoints_reconnect_after_a_move_and_a_rename() {
+    let h = harness_config(|c| {
+        c.network.range = RANGE.into();
+        c.ingress.tcp_ports = "24800-24849".into();
+        c.ingress.http = "127.0.0.1:24850".into();
+    })
+    .await;
+    h.ready().await;
+    h.namespace("t2");
+    let machine = h.m.create_made(h.request("a")).await.unwrap();
+    let (port, mut old_ends) = program(&machine.ip, 0).await;
+    let tcp = endpoint(&h, &machine.id, port, "tcp");
+    let web = endpoint(&h, &machine.id, port, "http");
+    let ing = ingress(&h).await;
+    let http = &h.m.inner.cfg.ingress.http;
+    let mut old = [open_tcp(&tcp).await, open_http(http, &web, "").await];
+
+    let moved = h.m.move_machine(&machine.id, "t2", None).await.unwrap();
+    assert!(moved.restarted);
+    assert_ne!(moved.machine.ip, machine.ip);
+    let (_, _ends) = program(&moved.machine.ip, port).await;
+    drop(open_tcp(&tcp).await);
+    drop(open_http(http, &web, "").await);
+    for conn in &mut old {
+        assert_closed(conn).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), old_ends.recv())
+                .await
+                .unwrap(),
+            Some(Some(ErrorKind::ConnectionReset))
+        );
+    }
+
+    let renamed = h.m.move_machine(&machine.id, "t3", None).await.unwrap();
+    assert!(!renamed.restarted);
+    assert_eq!(renamed.machine.ip, moved.machine.ip);
+    for ep in [&tcp, &web] {
+        assert_eq!(h.m.endpoint(&ep.id).unwrap().namespace, "t3");
+    }
+    drop(open_tcp(&tcp).await);
+    drop(open_http(http, &web, "").await);
+    for conn in &mut old {
+        assert_closed(conn).await;
+    }
+    ing.stop_accepting();
+}
+
+#[tokio::test]
+async fn a_dial_refuses_an_endpoint_withdrawn_while_its_machine_stays_running() {
+    let h = harness_config(|c| {
+        c.network.range = RANGE.into();
+        c.ingress.tcp_ports = "24750-24799".into();
+    })
+    .await;
+    h.ready().await;
+    let machine = h.m.create_made(h.request("a")).await.unwrap();
+    let tcp = endpoint(&h, &machine.id, 1, "tcp");
+    let captured = h.m.endpoint(&tcp.id).unwrap();
+    let ing = Ingress::new(
+        h.m.clone(),
+        "127.0.0.1",
+        "",
+        Duration::from_secs(5),
+        std::sync::Arc::new(briqyard_api::listeners::Listeners::none()),
+    );
+    let dial = tokio::spawn(async move { ing.dial(&captured).await });
+    let entry = h.m.entry(&machine.id).unwrap();
+    eventually("dialling", || entry.connections.receiver_count() == 1).await;
+    h.m.delete_endpoint(&tcp.id).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), dial)
+        .await
+        .expect("withdrawal did not end the pending dial")
+        .unwrap();
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "endpoint is no longer published"
+    );
+    assert_eq!(h.m.get(&machine.id).unwrap().state, state::RUNNING);
+    assert_eq!(entry.connections.receiver_count(), 0);
+}
+
+#[tokio::test]
 async fn a_connection_still_dialling_ends_with_the_move() {
     let h = harness_config(|c| {
         c.network.range = RANGE.into();

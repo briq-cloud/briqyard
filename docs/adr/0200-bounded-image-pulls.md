@@ -1,4 +1,4 @@
-# ADR 0197: Image pulls are bounded in size and time
+# ADR 0200: Image pulls are bounded in size and time
 
 Date: 2026-12-25 · Status: accepted; amends ADR 0048 (pull turns)
 

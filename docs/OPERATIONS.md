@@ -805,6 +805,7 @@ registry backups, operator archives and local backing/reference scopes are exclu
   | `briqyard_pool_bytes`, `briqyard_disk_free_mb` | `kind="size\|used\|free"` | the pool |
   | `briqyard_host_condition` | `condition` | 1 while true |
   | `briqyard_events_total` | `type`, `reason` | events since the daemon started, folded repeats included |
+  | `briqyard_dns_forwards_dropped_total` | | guest DNS queries dropped at a forward limit (ADR 0197) |
   | `briqyard_{boots,resumes,suspends,execs,starts_failed,backups}_total`, `briqyard_namespaces`, `briqyard_endpoints` | | counts (`execs`: exec sessions included) |
   | `briqyard_cgroup_leaves`, `_idle` | | VMM cgroup leaves on the host, and those no running VMM explains (0 when nothing leaks; ADR 0099) |
   | `briqyard_cgroup_leaves_{retired,retire_failed}_total` | | leaves removed after their VMM went, and removals the kernel refused (retried 15 s later) |
@@ -905,7 +906,7 @@ registry backups, operator archives and local backing/reference scopes are exclu
 | Symptom | Look at |
 |---|---|
 | A machine stays `creating` | Its image is being pulled (ADR 0048): `briqyard events --machine <id>` shows `pulling`; the host's `image_pulled` ends it. Pulls of four images run at once, the rest wait their turn; a registry silent for 15 minutes fails the pull |
-| A machine is `error (pull_failed)` | Its image could not be pulled: the reference, the registry's credentials (`registries:`), the registry or its mirror, or an image over a pull's bounds (its size against `root_disk_gb`, 512 layers, 30 minutes: [ADR 0197](adr/0197-bounded-image-pulls.md)). `error` says which; nothing is tried again: destroy it and create again |
+| A machine is `error (pull_failed)` | Its image could not be pulled: the reference, the registry's credentials (`registries:`), the registry or its mirror, or an image over a pull's bounds (its size against `root_disk_gb`, 512 layers, 30 minutes: [ADR 0200](adr/0200-bounded-image-pulls.md)). `error` says which; nothing is tried again: destroy it and create again |
 | A machine is `error (create_failed)` | Its disks could not be made (`zfs` in `error` and the log, at `error`), its create's start was refused (its quota, its `via`), or the daemon restarted during a fork's or a restore's create (one from an image is taken up again). No disks: destroy it and create again |
 | A start or a create's `/wait` answers 409 `boot_failed` | The image's fault: the machine is kept in `state: error`, `error` holds the init's reason (`start "/run.sh": …`) or else the last console lines. `briqyard machine logs --view runtime`, then destroy it |
 | A start after `machine set --image` answers 409 `boot_failed`, `error: image …` | The new image could not be pulled or built; the change is still `pending`. `machine set` another image (or the one it runs, which drops the change) and start again |
@@ -1123,6 +1124,7 @@ To verify delivery without an alert, `python3 hack/monitoring-webhook-check.py` 
 | Largest slot too small | a region's largest memory slot under `LARGEST_SLOT_MB` for 10 minutes |
 | Region memory over 35 % | warning: a region's `briqyard_memory_mb{kind="used"}` over its `kind="capacity"`, summed over its hosts, above 0.35 for 10 minutes: about where a two-host region's runtime roll starts being refused (ADR 0158) |
 | Region memory over 60 % | critical: the same ratio above 0.6 for 10 minutes: more than the other host of a two-host region holds at the fill ceiling |
+| Host memory low | a host's `briqyard_warm_memory_available_bytes` (MemAvailable, from a probe under 60 s old) below 8 GiB for 5 minutes: real memory, which committed memory does not show (ADR 0199). Stop or move machines off the host |
 
 **Creates refused: no room** covers memory, CPU time and disk placement refusals.
 CPU refusals also include hosts that do not report CPU-time capacity. Upgrade such a
@@ -1609,8 +1611,8 @@ The switch and the legacy path are removed once a release that carries the lean 
 ### Journal files, refused opens and rollbacks (ADR 0175)
 
 Each execution journal is a directory: `journal.json` (the snapshot), `journal.next` (only while a
-write is in progress or went wrong), `writer.lock`, and from the release that writes logs
-`journal.log`. The release carrying ADR 0175's reader reads a log and writes none: a journal it stops cleanly is today's v1
+write is in progress or went wrong), `writer.lock`, and `journal.log` while the journal
+[writes a log](#switching-the-journal-log-on). A journal stopped cleanly is one v1 `journal.json`
 file. A `journal.json` that starts `{"v":2,` is a v2 snapshot with a log beside it; every runtime
 older than that release refuses it.
 
@@ -1627,6 +1629,27 @@ runs, and none of it is guessed: **read the refusal first** (`journalctl -u briq
 | `a frame removes a key the journal does not hold` | A frame that cannot follow its snapshot: a log from another moment or a damaged disk | Do not repair and do not run `repair-tail` (it refuses). Keep the directory for the owner |
 | `journal.log is larger than a log may be (32 MiB)` | A log no writer of this format produces (a writer snapshots at 4 MiB): a file replaced or grown by hand, or a newer release that raised its threshold past this reader's bound | Do not repair; `journal fold` of this release refuses it too. Start the release that wrote it and stop it with SIGTERM, which folds, then roll back. Keep the directory for the owner |
 | `a guarded open needs a v1 journal.json with no log or an empty one` | A sealed start found a live log | Stop the predecessor with SIGTERM if it runs, or `journal fold` its directory, then start again |
+
+#### Switching the journal log on
+
+By default every commit rewrites `journal.json`. With the log on, a commit appends to
+`journal.log` and syncs it, so its cost no longer grows with the file
+([ADR 0193](adr/0193-switching-the-journal-log-on.md)). Set it per process; a restart applies it:
+
+| Journal | Unit | Where |
+| --- | --- | --- |
+| host | `briqyardd` | `BRIQYARD_JOURNAL_LOG=on` in `/etc/briqyard/briqyardd.env`, applied by a hand-over |
+| regional authority | `briq-execution-authority` | `Environment=BRIQYARD_JOURNAL_LOG=on` in a drop-in, or in the env file the unit loads |
+
+Each logs what it holds, `execution host journal log` or `execution authority journal log`, with
+`log = "on"` or `"off"`. The open converts a v1 journal; nothing runs by hand.
+
+- **Every script that reads a journal reads it through `journal read`** (below) before the log is
+  on: `journal.json` alone is then a stale snapshot.
+- **Off again:** remove the setting and restart. The open folds the log into a v1 file.
+- **Rollback** to v0.2.28 or later needs nothing: it reads the log and folds it.
+- **Disk full:** the failed write can leave an incomplete frame. Free space, then
+  [a torn tail](#a-torn-tail).
 
 #### A retained `journal.next`
 
@@ -1674,14 +1697,15 @@ and tokens included), `incomplete_tail`, and `state`, the folded v1 state with e
 allocation token of a delegation intent replaced by its digest. It never takes `writer.lock` and
 changes nothing, so it can run beside a running unit; there it can report `incomplete_tail: true`
 (a writer in the middle of an append) or fail with `journal_changed` (a snapshot replaced
-`journal.json` under the read: run it again). Run it as root or as the owner of the directory. Fail
+`journal.json` under the read: run it again). Rarely, a restart that empties the log under the read
+gives a damaged-frame refusal: run it again before believing it. Run it as root or as the owner of the directory. Fail
 closed on an incomplete tail of a stopped unit. `briqyard-fleet authority journal-project`
 accepts the directory as well as `journal.json`.
 
 #### Before a rollback below this release, and before a guarded open
 
-A rollback to a runtime older than the release carrying ADR 0175's reader is refused by the installer
-once a release writes them. By hand, fold first, with **both units stopped**:
+The installer refuses a runtime that cannot read a log (older than v0.2.28). To install one by
+hand, fold first, with **both units stopped**:
 
 ```sh
 sudo -u <owner> briqyard-fleet journal fold <journal-dir>   # each of the two journals
@@ -1689,9 +1713,10 @@ sudo -u <owner> briqyard-fleet journal fold <journal-dir>   # each of the two jo
 
 It writes the v2 journal back as v1 as a clean stop does, keeping its instance, and prints
 `{"folded":true}`; `false` means the journal was already v1. It refuses a torn tail
-([above](#a-torn-tail)) and a running unit. A journal stopped with SIGTERM is already folded.
-One stopped with SIGKILL, or after `TimeoutStopSec`, or killed by a crash, or left by a hand-over,
-is v2 plus a log until it opens or is folded.
+([above](#a-torn-tail)) and a running unit. A stop with SIGTERM folds, but the service exits
+successfully even when the fold failed (`… not folded at stop`, `… busy at stop`): run the command
+on each journal and read its answer. One stopped with SIGKILL, or after `TimeoutStopSec`, or killed
+by a crash, or left by a hand-over, is v2 plus a log until it opens or is folded.
 
 The sealed (guarded) authority start accepts only a v1 `journal.json` with no log, or an empty log (no frames). Stop its
 predecessor with SIGTERM, or fold its directory, before it.
@@ -1699,8 +1724,9 @@ predecessor with SIGTERM, or fold its directory, before it.
 #### Probe
 
 `briqyardd execution-journal-capabilities` and `briqyard-fleet execution-journal-capabilities`
-print `execution-journal-log-v1`. An older binary fails the command: that failure is how a caller
-tells a runtime that cannot read a log. `scoped-execution-capabilities` is unchanged.
+print `execution-journal-log-v1` (reads a log), then `execution-journal-log-writer-v1` (can write
+one; v0.2.28 to v0.2.35 print the first line only). An older binary fails the command: that failure
+is how a caller tells a runtime that cannot read a log. `scoped-execution-capabilities` is unchanged.
 
 Every operation of the regional authority listener that takes the issuer lock logs one INFO line, `diagnostic = "execution_authority_timing"`, to split queueing, holding, journal commits and host calls. It carries no grant, token, key, id or payload.
 

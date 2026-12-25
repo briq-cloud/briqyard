@@ -12,7 +12,7 @@ build: init
 ## init: the guest init, static (musl), for the guest's arch (the host's). Needs the target:
 ## rustup target add $(ARCH)-unknown-linux-musl
 init:
-	$(CARGO) build --release -p briqyard-init --target $(ARCH)-unknown-linux-musl
+	CARGO_PROFILE_RELEASE_OPT_LEVEL=s $(CARGO) build --release -p briqyard-init --target $(ARCH)-unknown-linux-musl
 
 ## check: what CI runs
 check: fmt-check clippy test

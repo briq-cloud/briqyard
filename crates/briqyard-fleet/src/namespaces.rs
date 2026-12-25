@@ -7,9 +7,13 @@ use super::*;
 /// once, each within `LIST_TIMEOUT`. A namespace whose host is down or does not answer stays
 /// listed with what the fleet knows (its host and region) and `host_state` saying why the rest
 /// is missing.
-pub(super) async fn list_namespaces(State(st): S, headers: HeaderMap) -> Json<Vec<api::Namespace>> {
+pub(super) async fn list_namespaces(
+    State(st): S,
+    headers: HeaderMap,
+) -> Result<Json<Vec<api::Namespace>>, Refusal> {
     let pins: Vec<(String, String)> = {
         let reg = st.reg.lock().unwrap();
+        crate::move_fence::listing(&reg, None, false)?;
         reg.namespaces
             .iter()
             .map(|(t, h)| (t.clone(), h.clone()))
@@ -69,7 +73,10 @@ pub(super) async fn list_namespaces(State(st): S, headers: HeaderMap) -> Json<Ve
         .flatten()
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    Json(out)
+    let reg = st.reg.lock().unwrap();
+    crate::move_fence::listing(&reg, None, false)?;
+    out.retain(|n| !reg.hidden_report(&n.host, &n.id, ""));
+    Ok(Json(out))
 }
 
 /// What a host lists as its namespaces, or why it cannot: `down` (the fleet marked it so and did
@@ -108,6 +115,7 @@ pub(super) async fn delete_namespace(
 ) -> Result<Response, Refusal> {
     let (host, version) = {
         let reg = st.reg.lock().unwrap();
+        crate::move_fence::guard_namespace_release(&reg, &id)?;
         if reg.namespace_inflight(&id) {
             return Err(err(
                 StatusCode::CONFLICT,
@@ -155,7 +163,7 @@ pub(super) async fn get_namespace(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let host = st.reg.lock().unwrap().host_of_namespace(&id).cloned();
+    let host = move_checked_namespace(&st, &id)?;
     let host =
         host.ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "namespace not found"))?;
     let path = format!("/v1/namespaces/{id}");
@@ -226,6 +234,12 @@ pub(super) async fn put_on_namespace(
     let gateway_at = matches!(body, Outgoing::GatewayAt(..));
     let (host, first, hold, version) = {
         let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::guard(
+            &reg,
+            &[id],
+            placement.source_machine.as_deref().as_slice(),
+            &[],
+        )?;
         if crate::create_replay::relocation_unresolved(
             &reg,
             id,
@@ -436,7 +450,11 @@ async fn put_gateway(
                 "source_machine places a policy fork's gateway: a spec with a policy, no placement_request_id",
             ));
         }
-        let host = st.reg.lock().unwrap().host_of_machine(source).cloned();
+        let host = {
+            let reg = st.reg.lock().unwrap();
+            crate::move_fence::guard(&reg, &[id], &[source], &[])?;
+            reg.host_of_machine(source).cloned()
+        };
         let host = host.ok_or_else(|| {
             err(
                 StatusCode::NOT_FOUND,
@@ -467,7 +485,7 @@ pub(super) async fn gateway_policy_status(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refusal> {
-    let host = st.reg.lock().unwrap().host_of_namespace(&id).cloned();
+    let host = move_checked_namespace(&st, &id)?;
     let host =
         host.ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "namespace not found"))?;
     let path = format!("/v1/namespaces/{id}/gateway/policy-status");
@@ -545,7 +563,7 @@ pub(super) async fn get_quota(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let host = st.reg.lock().unwrap().host_of_namespace(&id).cloned();
+    let host = move_checked_namespace(&st, &id)?;
     let host =
         host.ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "namespace not found"))?;
     let path = format!("/v1/namespaces/{id}/quota");
@@ -558,7 +576,7 @@ pub(super) async fn delete_gateway(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let host = st.reg.lock().unwrap().host_of_namespace(&id).cloned();
+    let host = move_checked_namespace(&st, &id)?;
     let Some(host) = host else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
@@ -575,6 +593,7 @@ pub(super) async fn unpin_namespace(
 ) -> Result<Response, Refusal> {
     {
         let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::guard_namespace_release(&reg, &id)?;
         if crate::create_replay::namespace_unresolved(&reg, &id) {
             return Err(err(
                 StatusCode::CONFLICT,
@@ -586,6 +605,12 @@ pub(super) async fn unpin_namespace(
     }
     st.save().await.map_err(registry_error)?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+fn move_checked_namespace(st: &AppState, id: &str) -> Result<Option<HostRec>, Refusal> {
+    let reg = st.reg.lock().unwrap();
+    crate::move_fence::guard(&reg, &[id], &[], &[])?;
+    Ok(reg.host_of_namespace(id).cloned())
 }
 
 /// A policy fork's source host takes its gateway only while it is ready: never withdrawn,

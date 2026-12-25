@@ -159,6 +159,12 @@ pub(super) async fn admit(
         .check()
         .map_err(|why| err(StatusCode::BAD_REQUEST, "invalid", why))?;
     let selector = &request.sandbox_seed;
+    crate::move_fence::guard(
+        &st.reg.lock().unwrap(),
+        &[&namespace],
+        &[&selector.machine_id],
+        &[],
+    )?;
     if !api::valid_id(&selector.machine_id)
         || !api::valid_id(&selector.snapshot)
         || !api::valid_id(&selector.generation)
@@ -185,6 +191,7 @@ pub(super) async fn admit(
     let validated_host = crate::create::check_sandbox_selector(&st, &seed, request.size).await?;
     let mode = {
         let mut reg = st.reg.lock().unwrap();
+        crate::move_fence::guard(&reg, &[&namespace], &[&selector.machine_id], &[])?;
         if let Some(mode) = replay(&reg, &namespace, &id, &fingerprint)? {
             mode
         } else {

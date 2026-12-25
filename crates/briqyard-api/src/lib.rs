@@ -11,6 +11,7 @@ pub mod kvm;
 #[cfg(feature = "listeners")]
 pub mod listeners;
 pub mod metrics;
+pub mod move_reader;
 mod openapi;
 #[cfg(feature = "tls")]
 pub mod poolkey;

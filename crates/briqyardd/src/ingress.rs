@@ -30,11 +30,36 @@ pub struct Ingress {
     wake_timeout: Duration,
     store: Arc<Listeners>,
     /// The accept loop of each listener, by its name in the store.
-    accepting: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    accepting: Arc<Mutex<HashMap<String, AcceptLoop>>>,
+    listener_changes: Arc<tokio::sync::Mutex<()>>,
     hosts: Arc<Mutex<HashMap<String, EndpointRec>>>,
     /// Set at a hand-over or a stop: no listener opens or accepts again.
     stopped: Arc<AtomicBool>,
     open: Arc<Open>,
+}
+
+struct AcceptLoop {
+    endpoint: Option<EndpointRec>,
+    task: JoinHandle<()>,
+}
+
+pub(crate) struct PrivateTcpTurn<'a> {
+    ingress: &'a Ingress,
+    _turn: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl PrivateTcpTurn<'_> {
+    pub(crate) fn hold(&self, name: &str, addr: SocketAddr) -> Result<std::net::TcpListener> {
+        let ingress = self.ingress;
+        anyhow::ensure!(
+            !ingress.stopped.load(SeqCst)
+                && ingress.tcp_addr(addr.port())? == addr
+                && !ingress.accepting.lock().unwrap().contains_key(name)
+                && !ingress.store.has_inherited(name),
+            "private TCP reservation conflicts with the live ingress"
+        );
+        Ok(Listeners::hold_unbound_tcp(addr)?)
+    }
 }
 
 /// The connections being served, and a wake for the drain when the last one ends.
@@ -78,6 +103,13 @@ impl Drop for Served {
 }
 
 impl Ingress {
+    pub(crate) async fn private_tcp_turn(&self) -> PrivateTcpTurn<'_> {
+        PrivateTcpTurn {
+            ingress: self,
+            _turn: self.listener_changes.lock().await,
+        }
+    }
+
     pub fn new(
         mgr: Manager,
         bind: &str,
@@ -94,6 +126,7 @@ impl Ingress {
             wake_timeout: boot_timeout + Duration::from_secs(30),
             store,
             accepting: Default::default(),
+            listener_changes: Default::default(),
             hosts: Default::default(),
             stopped: Default::default(),
             open: Default::default(),
@@ -121,7 +154,7 @@ impl Ingress {
                             tracing::error!(endpoint = ep.id, err = %e, "endpoint listener");
                         }
                     }
-                    Ok((ep, false)) => me.remove(&ep),
+                    Ok((ep, false)) => me.remove(&ep).await,
                     // Events were missed: the listeners are made to match the endpoints again,
                     // or a removed endpoint's would stay open, holding its port, for good.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -152,7 +185,13 @@ impl Ingress {
                     }
                 }
             });
-            self.accepting.lock().unwrap().insert("http".into(), h);
+            self.accepting.lock().unwrap().insert(
+                "http".into(),
+                AcceptLoop {
+                    endpoint: None,
+                    task: h,
+                },
+            );
         }
         Ok(())
     }
@@ -173,7 +212,7 @@ impl Ingress {
     pub fn stop_accepting(&self) {
         self.stopped.store(true, SeqCst);
         for (_, h) in self.accepting.lock().unwrap().drain() {
-            h.abort();
+            h.task.abort();
         }
     }
 
@@ -186,7 +225,22 @@ impl Ingress {
     /// manager's lock is let go, so a delete's can arrive before its create's: an endpoint
     /// already gone is not opened.
     pub(crate) async fn add(&self, ep: EndpointRec) -> Result<()> {
-        if self.mgr.endpoint(&ep.id).is_none() {
+        let _transition = self.listener_changes.lock().await;
+        self.install_endpoint(ep)
+    }
+
+    fn tcp_addr(&self, port: u16) -> Result<SocketAddr> {
+        Ok(format!("{}:{port}", self.bind).parse()?)
+    }
+
+    fn publishes(&self, ep: &EndpointRec) -> bool {
+        self.mgr
+            .endpoint(&ep.id)
+            .is_some_and(|current| same_delivery(&current, ep))
+    }
+
+    fn install_endpoint(&self, ep: EndpointRec) -> Result<()> {
+        if !self.publishes(&ep) {
             return Ok(());
         }
         match ep.protocol.as_str() {
@@ -194,7 +248,7 @@ impl Ingress {
                 self.hosts
                     .lock()
                     .unwrap()
-                    .insert(ep.host.to_lowercase(), ep);
+                    .insert(http_route_key(&ep.host), ep);
                 Ok(())
             }
             "tcp" => {
@@ -204,11 +258,12 @@ impl Ingress {
                 if self.stopped.load(SeqCst) || self.accepting.lock().unwrap().contains_key(&name) {
                     return Ok(());
                 }
-                let addr: SocketAddr =
-                    format!("{}:{}", self.bind, ep.host_port.unwrap_or(0)).parse()?;
+                let port = ep.host_port.context("TCP endpoint has no host port")?;
+                let addr = self.tcp_addr(port)?;
                 let ln = self.listen(&name, addr)?;
                 tracing::info!(endpoint = ep.id, machine = ep.machine_id, %addr, port = ep.port, "tcp endpoint listening");
                 let me = self.clone();
+                let endpoint = ep.clone();
                 let h = tokio::spawn(async move {
                     loop {
                         match ln.accept().await {
@@ -230,7 +285,13 @@ impl Ingress {
                 if self.stopped.load(SeqCst) {
                     h.abort();
                 } else {
-                    accepting.insert(name, h);
+                    accepting.insert(
+                        name,
+                        AcceptLoop {
+                            endpoint: Some(endpoint),
+                            task: h,
+                        },
+                    );
                 }
                 Ok(())
             }
@@ -246,26 +307,25 @@ impl Ingress {
             .into_iter()
             .map(|ep| (ep.id.clone(), ep))
             .collect();
-        let gone: Vec<String> = self
+        let gone: Vec<EndpointRec> = self
             .accepting
             .lock()
             .unwrap()
-            .keys()
-            .filter(|name| name.as_str() != "http" && !now.contains_key(*name))
+            .values()
+            .filter_map(|listener| listener.endpoint.as_ref())
+            .filter(|ep| {
+                !now.get(&ep.id)
+                    .is_some_and(|current| same_delivery(current, ep))
+            })
             .cloned()
             .collect();
-        for name in gone {
-            if let Some(h) = self.accepting.lock().unwrap().remove(&name) {
-                h.abort();
-                if let Err(e) = self.store.release(&name) {
-                    tracing::warn!(endpoint = name, err = %e, "endpoint listener left in the store");
-                }
-            }
+        for ep in gone {
+            self.remove_tcp_listener(&ep).await;
         }
-        self.hosts
-            .lock()
-            .unwrap()
-            .retain(|_, ep| now.contains_key(&ep.id));
+        self.hosts.lock().unwrap().retain(|_, ep| {
+            now.get(&ep.id)
+                .is_some_and(|current| same_delivery(current, ep))
+        });
         for ep in now.into_values() {
             if let Err(e) = self.add(ep.clone()).await {
                 tracing::error!(endpoint = ep.id, err = %e, "endpoint listener");
@@ -273,15 +333,60 @@ impl Ingress {
         }
     }
 
-    fn remove(&self, ep: &EndpointRec) {
-        let name = ep.id.clone();
-        if let Some(h) = self.accepting.lock().unwrap().remove(&name) {
-            h.abort();
-            if let Err(e) = self.store.release(&name) {
-                tracing::warn!(endpoint = ep.id, err = %e, "endpoint listener left in the store");
+    async fn remove_tcp_listener(&self, ep: &EndpointRec) {
+        let _transition = self.listener_changes.lock().await;
+        let name = &ep.id;
+        let listener = {
+            let mut accepting = self.accepting.lock().unwrap();
+            if !accepting
+                .get(name)
+                .and_then(|h| h.endpoint.as_ref())
+                .is_some_and(|installed| same_delivery(installed, ep))
+            {
+                return;
             }
+            accepting.remove(name)
+        };
+        let Some(h) = listener else {
+            return;
+        };
+        h.task.abort();
+        let _ = h.task.await;
+        if self.mgr.check_move_endpoint(name).is_err() {
+            return;
         }
-        self.hosts.lock().unwrap().remove(&ep.host.to_lowercase());
+        if let Err(e) = self.finish_tcp_withdrawal(ep).await {
+            tracing::warn!(endpoint = name, err = %e, "endpoint listener withdrawal failed");
+        }
+    }
+
+    async fn finish_tcp_withdrawal(&self, ep: &EndpointRec) -> Result<()> {
+        let port = ep
+            .host_port
+            .context("retired TCP endpoint has no host port")?;
+        let addr = self.tcp_addr(port)?;
+        let store = self.store.clone();
+        let name = ep.id.clone();
+        let probe =
+            tokio::task::spawn_blocking(move || store.wait_released_tcp(&name, addr)).await??;
+        drop(probe);
+        if let Some(replacement) = self.mgr.tcp_endpoint_on_port(port) {
+            self.install_endpoint(replacement)?;
+        }
+        Ok(())
+    }
+
+    async fn remove(&self, ep: &EndpointRec) {
+        match ep.protocol.as_str() {
+            "tcp" => self.remove_tcp_listener(ep).await,
+            "http" => remove_http_route(&mut self.hosts.lock().unwrap(), ep),
+            _ => {}
+        }
+    }
+
+    fn check_route(&self, ep: &EndpointRec) -> Result<()> {
+        anyhow::ensure!(self.publishes(ep), "endpoint is no longer published");
+        Ok(())
     }
 
     /// Connects to the machine's port, waking it, waiting for it to be ready (ADR 0022) and
@@ -293,6 +398,7 @@ impl Ingress {
         &self,
         ep: &EndpointRec,
     ) -> Result<(TcpStream, watch::Receiver<bool>)> {
+        self.check_route(ep)?;
         let _waiting = self.mgr.in_use(&ep.machine_id)?;
         let deadline = tokio::time::Instant::now() + self.wake_timeout;
         let ip = tokio::time::timeout(
@@ -309,26 +415,30 @@ impl Ingress {
         let connected = tokio::select! {
             biased;
             _ = held.changed() => Err(anyhow!("{addr}: the machine stopped")),
-            connected = self.connect(&ep.machine_id, addr, deadline) => connected,
+            connected = self.connect(ep, addr, deadline) => connected,
         };
         Ok((connected?, held))
     }
 
     async fn connect(
         &self,
-        machine: &str,
+        ep: &EndpointRec,
         addr: SocketAddr,
         deadline: tokio::time::Instant,
     ) -> Result<TcpStream> {
         loop {
+            self.check_route(ep)?;
             let tried =
                 tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await;
             let why = match tried {
-                Ok(Ok(c)) => return Ok(c),
+                Ok(Ok(c)) => {
+                    self.check_route(ep)?;
+                    return Ok(c);
+                }
                 Ok(Err(e)) => format!("{addr} did not answer: {e}"),
                 Err(_) => format!("{addr} did not answer"),
             };
-            if !self.mgr.is_running(machine) {
+            if !self.mgr.is_running(&ep.machine_id) {
                 return Err(anyhow!("{why}: the machine stopped"));
             }
             if tokio::time::Instant::now() > deadline {
@@ -446,6 +556,30 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.conn).poll_shutdown(cx)
+    }
+}
+
+pub(crate) fn http_route_key(host: &str) -> String {
+    host.to_lowercase()
+}
+
+fn same_delivery(a: &EndpointRec, b: &EndpointRec) -> bool {
+    a.id == b.id
+        && a.machine_id == b.machine_id
+        && a.port == b.port
+        && a.protocol == b.protocol
+        && a.host_port == b.host_port
+        && a.host == b.host
+        && a.created_at == b.created_at
+}
+
+fn remove_http_route(hosts: &mut HashMap<String, EndpointRec>, ep: &EndpointRec) {
+    let route = http_route_key(&ep.host);
+    if hosts
+        .get(&route)
+        .is_some_and(|installed| same_delivery(installed, ep))
+    {
+        hosts.remove(&route);
     }
 }
 
@@ -705,6 +839,31 @@ mod tests {
         }
         many.extend_from_slice(b"\r\n");
         assert_eq!(parse_head(&many), Head::Refused(TOO_LARGE));
+    }
+
+    #[test]
+    fn retiring_an_http_endpoint_cannot_withdraw_a_reused_label() {
+        let old = EndpointRec {
+            id: "ep_old".into(),
+            machine_id: "m_old".into(),
+            namespace: "old".into(),
+            port: 80,
+            protocol: "http".into(),
+            host_port: None,
+            host: "service.example".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let replacement = EndpointRec {
+            id: "ep_new".into(),
+            machine_id: "m_new".into(),
+            namespace: "new".into(),
+            ..old.clone()
+        };
+        let mut hosts = HashMap::from([(replacement.host.clone(), replacement.clone())]);
+        remove_http_route(&mut hosts, &old);
+        assert_eq!(hosts.get(&replacement.host), Some(&replacement));
+        remove_http_route(&mut hosts, &replacement);
+        assert!(hosts.is_empty());
     }
 
     /// A client that sends its head one byte at a time, `every` apart.

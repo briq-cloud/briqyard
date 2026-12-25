@@ -282,6 +282,8 @@ impl Manager {
             deadline,
         )
         .await?;
+        self.check_stopped_move_candidate(executable, deadline)
+            .await?;
         Ok(admission)
     }
 

@@ -351,3 +351,57 @@ tests:
   - expr: *critical
     eval_time: 1m
     exp_samples: []
+- name: 'briqyard-host-memory: fires under 8 GiB and resolves above it'
+  interval: 1m
+  input_series:
+  - series: briqyard_warm_memory_available_bytes{host="h-a"}
+    values: 9663676416 7516192768 9663676416
+  - series: briqyard_warm_probe_age_seconds{host="h-a"}
+    values: 1+0x2
+  promql_expr_test:
+  - expr: &host-memory >-
+      (min by (host) (briqyard_warm_memory_available_bytes and on(host) (briqyard_warm_probe_age_seconds < 60))) < bool 8589934592
+    eval_time: 0m
+    exp_samples:
+    - labels: '{host="h-a"}'
+      value: 0
+  - expr: *host-memory
+    eval_time: 1m
+    exp_samples:
+    - labels: '{host="h-a"}'
+      value: 1
+  - expr: *host-memory
+    eval_time: 2m
+    exp_samples:
+    - labels: '{host="h-a"}'
+      value: 0
+- name: 'briqyard-host-memory: each host by itself, and exactly 8 GiB does not fire'
+  interval: 1m
+  input_series:
+  - series: briqyard_warm_memory_available_bytes{host="h-a"}
+    values: 1073741824
+  - series: briqyard_warm_probe_age_seconds{host="h-a"}
+    values: 1
+  - series: briqyard_warm_memory_available_bytes{host="h-b"}
+    values: 8589934592
+  - series: briqyard_warm_probe_age_seconds{host="h-b"}
+    values: 1
+  promql_expr_test:
+  - expr: *host-memory
+    eval_time: 0m
+    exp_samples:
+    - labels: '{host="h-a"}'
+      value: 1
+    - labels: '{host="h-b"}'
+      value: 0
+- name: 'briqyard-host-memory: a probe 60 s old is not read'
+  interval: 1m
+  input_series:
+  - series: briqyard_warm_memory_available_bytes{host="h-a"}
+    values: 1073741824
+  - series: briqyard_warm_probe_age_seconds{host="h-a"}
+    values: 60
+  promql_expr_test:
+  - expr: *host-memory
+    eval_time: 0m
+    exp_samples: []

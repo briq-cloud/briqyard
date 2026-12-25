@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.34"
+version = "0.2.35"
 edition = "2021"
 license = "AGPL-3.0-only"
 repository = "https://github.com/briq-cloud/briqyard"
@@ -87,8 +87,10 @@ httparse = "1.10"
 # The daemon's allocator, which gives freed memory back (ADR 0052).
 tikv-jemallocator = "0.6"
 
+# For the host binaries (ADR 0194). The guest init counts size and memory: every command that
+# builds it sets CARGO_PROFILE_RELEASE_OPT_LEVEL=s, which also keeps its digest (ADR 0101).
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true

@@ -38,6 +38,7 @@ pub async fn run(cfg: FleetClient, api_token: String, tls_fingerprint: String, m
             capacity: mgr.capacity(),
             used,
             machines: total,
+            stopped_move_custody: mgr.stopped_move_custody_report(),
             namespaces: Some(mgr.namespaces().into_iter().map(|t| t.id).collect()),
             version: briqyard_version::VERSION.into(),
             disk_free_mb: mgr.disk_free_mb().await,
