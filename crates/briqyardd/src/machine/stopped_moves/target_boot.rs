@@ -177,7 +177,9 @@ impl Manager {
         }
         journal.attempted = true;
         store.put_durable(TARGET_BOOTS, id, &journal)?;
-        let started = self.start_entry_inner(&entry, true, Some(&intent)).await;
+        let started = self
+            .start_entry_inner(&entry, true, false, Some(&intent))
+            .await;
         if let Some(reply) = self.read_stopped_move_boot(&intent)? {
             return self.finish_stopped_move_boot(journal, reply);
         }

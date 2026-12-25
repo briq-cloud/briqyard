@@ -162,6 +162,8 @@ impl Store {
             kind != "meta" || key != "required-assignment-protocol",
             "permanent assignment floor cannot be overwritten"
         );
+        // Machine records only: other kinds are keyed by names their callers chose.
+        let _span = (kind == "machines").then(|| crate::profile::span("record_write", key));
         let path = self.path(kind, key)?;
         let bytes = serde_json::to_vec_pretty(v)?;
         let mut minimum = crate::assignment_compatibility::record_requirement(

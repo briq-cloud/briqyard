@@ -84,6 +84,7 @@ pub(super) async fn egress_signals(State(st): S) -> Result<Json<api::EgressSigna
             oldest: None,
             quota: None,
             retry_after: None,
+            host_memory_refused: false,
         })
 }
 

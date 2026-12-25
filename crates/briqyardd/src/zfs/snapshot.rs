@@ -396,7 +396,7 @@ mod tests {
             .clone_snapshot("images/abc", "base", "m/y/root")
             .await
             .unwrap();
-        assert_eq!(f.calls(), vec!["list -H -o name byard/m/y/root", SETTLE]);
+        assert_eq!(f.calls(), vec!["list -H -o name byard/m/y/root"]);
     }
 
     #[tokio::test]

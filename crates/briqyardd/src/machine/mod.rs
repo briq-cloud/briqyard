@@ -145,6 +145,8 @@ pub enum MError {
     Refused(String),
     #[error("the host is full: {0}")]
     Capacity(String),
+    #[error("the host is full: {0}")]
+    HostMemoryRefused(String),
     /// Past a limit of the namespace's quota (ADR 0025).
     #[error("{0}")]
     Quota(String),

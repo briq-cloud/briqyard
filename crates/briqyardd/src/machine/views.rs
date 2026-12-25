@@ -194,13 +194,15 @@ impl Manager {
     /// is held.
     #[cfg(test)]
     pub(super) fn reserve(&self, e: &Entry, image: Option<image::Image>) -> Result<(), MError> {
-        self.reserve_with_provenance(e, image).map_err(Into::into)
+        self.reserve_with_provenance(e, image, false)
+            .map_err(Into::into)
     }
 
     pub(super) fn start_admission(
         &self,
         machines: &HashMap<String, Arc<Entry>>,
         e: &Entry,
+        certify_memory_refusal: bool,
     ) -> Result<Option<quotas::Exceeded>, ReserveError> {
         let (id, namespace, size, own, own_host) = {
             let r = e.rec.lock().unwrap();
@@ -232,10 +234,11 @@ impl Manager {
             size.cpu_millis(),
         )
         .map_err(ReserveError::Compute)?;
-        admit(
+        admit_memory(
             used.memory_mb.saturating_sub(own_host),
             self.capacity().memory_mb,
             host_memory(size.memory_mb)?,
+            certify_memory_refusal,
         )
         .map_err(ReserveError::Compute)?;
         Ok(None)
@@ -245,6 +248,7 @@ impl Manager {
         &self,
         e: &Entry,
         image: Option<image::Image>,
+        certify_memory_refusal: bool,
     ) -> Result<(), ReserveError> {
         let mut applied = None;
         // A memory snapshot taken under another Firecracker or host kernel is not loaded
@@ -253,7 +257,7 @@ impl Manager {
         let mut dropped = None;
         let over = {
             let machines = self.inner.machines.lock().unwrap();
-            match self.start_admission(&machines, e)? {
+            match self.start_admission(&machines, e, certify_memory_refusal)? {
                 Some(x) => Some(x),
                 None => {
                     *e.memory_protection.lock().unwrap() = None;

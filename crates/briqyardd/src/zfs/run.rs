@@ -46,6 +46,16 @@ impl Zfs {
             .stdout(Stdio::piped());
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let what = format!("zfs {}", args.join(" "));
+        let _span = crate::profile::span(
+            match args.first().map(String::as_str) {
+                Some("clone") => "zfs_clone",
+                Some("create") => "zfs_create",
+                Some("list") => "zfs_list",
+                Some("get") => "zfs_get",
+                _ => "zfs_other",
+            },
+            args.last().map_or("", String::as_str),
+        );
         let out = self
             .owned(command, what.clone(), false, move |child| {
                 let stdin = child.stdin.take();

@@ -133,8 +133,11 @@ impl Zfs {
     /// which moves its links. Every zvol's event is replayed, once, when the link is still not
     /// right after that (the volume's own event was lost too) or at the end of the wait.
     pub(super) async fn wait_device(&self, name: &str) -> Result<PathBuf> {
+        let _span = crate::profile::span("device_wait", name);
         let until = Instant::now() + LINK_WAIT;
-        self.settle(until).await?;
+        if let Some(dev) = self.first_device(name, until).await? {
+            return Ok(dev);
+        }
         let deadline = tokio::time::Instant::now() + LINK_WAIT;
         let (mut mended, mut replayed) = (false, false);
         loop {
@@ -170,6 +173,32 @@ impl Zfs {
                 None => 100,
             };
             tokio::time::sleep(Duration::from_millis(pause)).await;
+        }
+    }
+
+    /// The volume's device as soon as its link names it, without waiting for the rest of udev's
+    /// queue, which holds every other volume's and TAP's event too (ADR 0195). `udevadm settle`
+    /// runs beside the look, and is left as soon as the link is right. A link that is missing is
+    /// looked for again until it ends; a wrong one waits for its end. `None`: settled, and the
+    /// link was not right yet.
+    async fn first_device(&self, name: &str, until: Instant) -> Result<Option<PathBuf>> {
+        let settle = async {
+            let _span = crate::profile::span("udev_settle", name);
+            self.settle(until).await
+        };
+        tokio::pin!(settle);
+        loop {
+            let probe = until.min(Instant::now() + PROBE_WAIT);
+            match self.link(name, probe).await {
+                Link::Right(dev) => return Ok(Some(dev)),
+                Link::Wrong(..) => return settle.await.map(|()| None),
+                Link::Missing => {}
+            }
+            // Real time, as in `bounded`: a sleep on tokio's clock would move a paused one.
+            tokio::select! {
+                settled = &mut settle => return settled.map(|()| None),
+                _ = tokio::task::spawn_blocking(|| std::thread::sleep(LINK_POLL)) => {}
+            }
         }
     }
 
@@ -333,10 +362,10 @@ mod tests {
                 SETTLE,
             ]
         );
-        // An existing volume is returned as is: no second create.
+        // An existing volume is returned as is: no second create, and no wait for udev.
         let again = f.zfs.create("m/x/data", 2 << 30).await.unwrap();
         assert_eq!(again, dev);
-        assert_eq!(f.calls(), vec!["list -H -o name byard/m/x/data", SETTLE]);
+        assert_eq!(f.calls(), vec!["list -H -o name byard/m/x/data"]);
     }
 
     #[tokio::test]
@@ -387,6 +416,61 @@ mod tests {
         f.zfs.create("m/x/root", 1 << 20).await.unwrap();
         let dev = f.zfs.device("m/x/root").await.unwrap();
         assert!(device_of(&dev, f.dev().join("byard/m/x/root")), "{dev:?}");
+    }
+
+    /// A link that is right is answered at once, whatever else udev's queue holds (ADR 0195).
+    #[tokio::test]
+    async fn a_right_link_does_not_wait_for_udev() {
+        let f = Fake::open("byard").await.unwrap();
+        let made = f.zfs.create("m/x/root", 1 << 20).await.unwrap();
+        std::fs::write(f.dev().join("hang.udevadm"), "").unwrap();
+        let t0 = Instant::now();
+        assert_eq!(f.zfs.device("m/x/root").await.unwrap(), made);
+        assert!(t0.elapsed() < SETTLE_WAIT, "{:?}", t0.elapsed());
+    }
+
+    /// The link appears while `udevadm settle` still runs: the device is answered at once.
+    #[tokio::test]
+    async fn a_link_that_appears_beside_settle_ends_the_wait() {
+        let f = Fake::open("byard").await.unwrap();
+        let made = f.zfs.create("m/x/root", 1 << 20).await.unwrap();
+        let link = f.links().join("byard/m/x/root");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(f.dev().join("hang.udevadm"), "").unwrap();
+        f.calls();
+        let zfs = f.zfs.clone();
+        let wait = tokio::spawn(async move { zfs.device("m/x/root").await });
+        tokio::time::timeout(LINK_WAIT, async {
+            while !f.seen().iter().any(|c| c == SETTLE) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("udevadm settle runs");
+        std::os::unix::fs::symlink(&made, &link).unwrap();
+        let t0 = Instant::now();
+        assert_eq!(wait.await.unwrap().unwrap(), made);
+        assert!(t0.elapsed() < SETTLE_WAIT / 2, "{:?}", t0.elapsed());
+    }
+
+    /// The link first names a device that never answers, then udev moves it: the look at the
+    /// stale device is cut short, and the wait has its time left.
+    #[tokio::test]
+    async fn a_stale_device_that_stalls_leaves_the_wait_its_time() {
+        let s = Scripts::new();
+        let (zvol_id, stale) = (s.zvol_id.clone(), s.dev.join("stale"));
+        let f = s.open("byard").await.unwrap();
+        let made = f.zfs.create("m/x/root", 1 << 20).await.unwrap();
+        std::fs::write(&stale, "").unwrap();
+        let link = f.links().join("byard/m/x/root");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&stale, &link).unwrap();
+        let script = std::fs::read_to_string(&zvol_id).unwrap();
+        let hang = format!("\n[ \"$1\" = \"{}\" ] && exec sleep 60\n", stale.display());
+        std::fs::write(&zvol_id, script.replacen('\n', &hang, 1)).unwrap();
+        let t0 = Instant::now();
+        assert_eq!(f.zfs.device("m/x/root").await.unwrap(), made);
+        assert!(t0.elapsed() < LINK_WAIT / 2, "{:?}", t0.elapsed());
     }
 
     /// A restore's swap (ADR 0046): udev dropped the events of both renames, so the link at the

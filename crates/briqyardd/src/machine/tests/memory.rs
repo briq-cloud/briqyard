@@ -2,6 +2,40 @@
 use super::*;
 
 #[tokio::test]
+async fn stopped_start_and_disk_fork_refuse_before_reserving_a_run() {
+    let h = harness("10.64.0.0/22", 512).await;
+    h.ready().await;
+    let source = h.m.create_made(h.request("source")).await.unwrap();
+    let mut stopped_req = h.request("stopped");
+    stopped_req.start = Some(false);
+    let stopped = h.m.create_made(stopped_req).await.unwrap();
+    let refused = |e: MError| {
+        assert!(matches!(e, MError::HostMemoryRefused(_)), "{e:?}");
+    };
+    refused(h.m.start(&stopped.id, None).await.unwrap_err());
+    assert_eq!(h.m.get(&stopped.id).unwrap().state, state::CREATED);
+    let mut fork = h.request("fork");
+    fork.fork = Some(api::ForkSpec {
+        machine_id: source.id.clone(),
+        snapshot: None,
+        policy_proof: None,
+        consistency: None,
+        copy: String::new(),
+    });
+    refused(h.m.create(fork.clone()).await.unwrap_err());
+    assert_eq!(h.m.list(Some("t1"), &[]).len(), 2);
+    assert_eq!(h.m.usage().0.memory_mb, 512);
+    assert!(matches!(
+        h.m.create(h.request("ordinary")).await,
+        Err(MError::Capacity(_))
+    ));
+    h.m.stop(&source.id, Duration::from_secs(1), false, None)
+        .await
+        .unwrap();
+    assert!(h.m.create_made(fork).await.is_ok());
+}
+
+#[tokio::test]
 async fn host_and_namespace_memory_are_different_domains() {
     let h = harness("10.64.0.0/22", 512).await;
     h.ready().await;

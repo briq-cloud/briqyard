@@ -12,10 +12,19 @@ impl Manager {
         self.ordinary_operation(&e.snapshot())?;
         let _turns = e.lock_once_stopped(false).await;
         self.check_version(&e, at)?;
-        match e.snapshot() {
-            r if r.state == state::CREATING => return self.creating(&e),
-            r if r.state != state::RUNNING => self.start_entry(&e, true).await?,
-            _ => {}
+        let current = e.snapshot().state;
+        match current.as_str() {
+            state::CREATING => return self.creating(&e),
+            state::RUNNING => {}
+            other => {
+                self.start_entry_inner(
+                    &e,
+                    true,
+                    matches!(other, state::CREATED | state::STOPPED),
+                    None,
+                )
+                .await?
+            }
         }
         Ok(self.view(&e))
     }
@@ -99,17 +108,24 @@ impl Manager {
     /// one being destroyed is refused here, whoever asks (a start, a wake, a restart).
     /// `asked`: a caller asked for this run (a create, a start, a wake), not the restart
     /// policy; its startup probe failing is a failed boot (ADR 0022).
-    pub(super) async fn start_entry(&self, e: &Arc<Entry>, asked: bool) -> Result<(), MError> {
-        self.check_first_move_boot(e)?;
-        Box::pin(self.start_entry_inner(e, asked, None)).await
+    pub(super) fn start_entry<'a>(
+        &'a self,
+        e: &'a Arc<Entry>,
+        asked: bool,
+    ) -> impl std::future::Future<Output = Result<(), MError>> + Send + 'a {
+        self.start_entry_inner(e, asked, false, None)
     }
 
     pub(super) async fn start_entry_inner(
         &self,
         e: &Arc<Entry>,
         asked: bool,
+        certify_memory_refusal: bool,
         move_intent: Option<&api::move_writer::Intent>,
     ) -> Result<(), MError> {
+        if move_intent.is_none() {
+            self.check_first_move_boot(e)?;
+        }
         self.check_move_entry(e)?;
         self.check_gateway_isolation(e)?;
         // In the host's boot queue from here to the gate, a create's place included.
@@ -199,7 +215,8 @@ impl Manager {
             }
             false => None,
         };
-        match self.reserve_with_provenance(e, image) {
+        let reserving = crate::profile::span("reserve", &rec.id);
+        match self.reserve_with_provenance(e, image, certify_memory_refusal) {
             Err(views::ReserveError::Compute(cause))
                 if rec.state == state::STOPPED
                     && attachment == egress::Attachment::None
@@ -212,6 +229,7 @@ impl Manager {
         }
         drop(gateway_turn);
         let _ = self.save(e);
+        drop(reserving);
         // The host's fault (a network, disk or Firecracker error): the machine ends in
         // `error` and the caller gets a 500.
         let fail = |err: anyhow::Error| -> MError {
@@ -269,6 +287,7 @@ impl Manager {
         // A bound gateway is closed to the namespace's machines before its TAP exists and stays
         // so until a readback of the process this boot makes (ADR 0143).
         self.close_gateway_gate(e).await.map_err(fail)?;
+        let tapping = crate::profile::span("tap", &rec.id);
         let tap = if quarantined {
             self.inner
                 .net
@@ -278,6 +297,8 @@ impl Manager {
             self.attach_network(&rec, &t, policy).await
         }
         .map_err(fail)?;
+        drop(tapping);
+        let preparing = crate::profile::span("config_drive", &rec.id);
         let dir = cfg.run_dir().join(&rec.id);
         tokio::fs::create_dir_all(&dir)
             .await
@@ -285,6 +306,8 @@ impl Manager {
         let config_drive = dir.join("config.tar");
         self.write_config_drive(&config_drive, &rec, &t)
             .map_err(fail)?;
+        drop(preparing);
+        let devices = crate::profile::span("start_devices", &rec.id);
         let root_dev = self
             .inner
             .zfs
@@ -303,6 +326,7 @@ impl Manager {
             ),
             None => None,
         };
+        drop(devices);
         // Where this boot's lines start in the console (the writer rotates it by size).
         let console_offset = console::end(&dir).unwrap_or(0);
         e.rec.lock().unwrap().console_offset = console_offset;
@@ -349,6 +373,7 @@ impl Manager {
         if !boot.resume && boot.memory_clone.is_none() {
             boot.boot_identity = self.persist_cold_identity(e).map_err(fail)?;
         }
+        let booting = crate::profile::span("vmm_boot", &rec.id);
         let live = match self.boot_reserved(e, &boot).await {
             Ok(live) => live,
             Err(err)
@@ -372,6 +397,7 @@ impl Manager {
                 return Err(fail(err));
             }
         };
+        drop(booting);
         {
             e.identity_trusted
                 .store(live.incarnation.is_some(), Relaxed);
@@ -423,6 +449,7 @@ impl Manager {
                 self.inner.guest.wait_ready(&live.vsock, timeout).await
             }
         });
+        let readying = crate::profile::span("ready", &rec.id);
         let mut exited = live.exited.clone();
         let hook_failed = std::cell::Cell::new(false);
         let outcome = tokio::select! {
@@ -436,6 +463,7 @@ impl Manager {
             // `exited` is sent once the console is fully written, so the tail is complete.
             _ = exited.changed() => self.ran_before_ready(&live).await,
         };
+        drop(readying);
         if let Ok(init) = &outcome {
             e.rec.lock().unwrap().init_version = init.clone();
         }
@@ -480,6 +508,7 @@ impl Manager {
             self.finish_execution_mutation(&publication)?;
             return Ok(());
         }
+        let finishing = crate::profile::span("finalize", &rec.id);
         let (_, _, generation) = self.reset_probes(e);
         e.set_state(state::RUNNING, |r| {
             let now = Utc::now();
@@ -527,6 +556,7 @@ impl Manager {
             self.inner.stats.boots.fetch_add(1, Relaxed);
         }
         self.finish_execution_mutation(&publication)?;
+        drop(finishing);
         Ok(())
     }
 

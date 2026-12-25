@@ -120,7 +120,7 @@ async fn start_reservation_separates_compute_refusal_from_host_prerequisites() {
         h.m.reserve(&active, None).unwrap();
         let before = serde_json::to_value(waiting.snapshot()).unwrap();
         assert!(matches!(
-            h.m.reserve_with_provenance(&waiting, None),
+            h.m.reserve_with_provenance(&waiting, None, false),
             Err(ReserveError::Compute(MError::Capacity(message))) if message == expected
         ));
         assert_eq!(serde_json::to_value(waiting.snapshot()).unwrap(), before);
@@ -128,7 +128,7 @@ async fn start_reservation_separates_compute_refusal_from_host_prerequisites() {
 
         *h.m.inner.memory_host.lock().unwrap() = Some(memory_host::CAPACITY_EXCEEDS_PHYSICAL);
         assert!(matches!(
-            h.m.reserve_with_provenance(&waiting, None),
+            h.m.reserve_with_provenance(&waiting, None, false),
             Err(ReserveError::Other(MError::Capacity(message)))
                 if message.starts_with("host memory prerequisite:")
         ));
@@ -537,7 +537,7 @@ async fn two_starts_past_capacity_admit_one() {
     outcomes.sort_by_key(|r| r.is_err());
     assert_eq!(outcomes[0].as_ref().unwrap().state, state::RUNNING);
     match &outcomes[1] {
-        Err(MError::Capacity(why)) => assert_eq!(why, "768 MB used of 768"),
+        Err(MError::HostMemoryRefused(why)) => assert_eq!(why, "768 MB used of 768"),
         other => panic!("{other:?}"),
     }
     let (used, up, _) = h.m.usage();
