@@ -20,7 +20,7 @@ on:
         required: false
         type: string
       suites:
-        description: Space-separated, any of e2e, fleet, flood, resuspend, snapshot-diff, resuspend-daemon, resuspend-interrupt, resuspend-rollback, resuspend-overhead, resuspend-clone
+        description: Space-separated, any of e2e, fleet, flood, resuspend, snapshot-diff, diff-chain, resuspend-daemon, resuspend-interrupt, resuspend-rollback, resuspend-overhead, resuspend-clone
         required: false
         default: 'e2e fleet flood'
         type: string
@@ -77,7 +77,7 @@ jobs:
           [[ "$BUNDLE_RUN" =~ ^[1-9][0-9]*$ ]] || { echo 'bundle_run must be a run ID' >&2; exit 1; }
           [[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo 'rounds must be a positive integer' >&2; exit 1; }
           [ -n "${SUITES//[[:space:]]/}" ] || { echo 'suites is empty' >&2; exit 1; }
-          for s in $SUITES; do case "$s" in e2e|fleet|flood|resuspend|snapshot-diff|resuspend-daemon|resuspend-interrupt|resuspend-rollback|resuspend-overhead|resuspend-clone) ;; *) echo "unknown suite $s" >&2; exit 1 ;; esac; done
+          for s in $SUITES; do case "$s" in e2e|fleet|flood|resuspend|snapshot-diff|diff-chain|resuspend-daemon|resuspend-interrupt|resuspend-rollback|resuspend-overhead|resuspend-clone) ;; *) echo "unknown suite $s" >&2; exit 1 ;; esac; done
           for q in $QUEUES; do [[ "$q" = off || "$q" =~ ^[1-9][0-9]*$ ]] || { echo "queues: $q is not off or a number" >&2; exit 1; }; done
           if [[ " $SUITES " == *" flood "* ]]; then [ -n "${QUEUES// /}" ] || { echo 'queues is empty' >&2; exit 1; }; fi
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUNDLE_RUN" > "$RUNNER_TEMP/bundle-run.json"
@@ -209,6 +209,16 @@ jobs:
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" python3 \
             .native-harness/hack/profiling/diff_snapshot.py --rounds "$ROUNDS" \
             --oracle "$RUNNER_TEMP/diff-guest" --out "$PWD/native-logs/diff-snapshot.jsonl" "${control[@]}"
+      - name: Check three tracked Diff generations
+        if: ${{ steps.install.outputs.ready == 'true' && contains(inputs.suites, 'diff-chain') }}
+        timeout-minutes: 5
+        run: |
+          mkdir -p native-logs
+          cc -static -std=c11 -O2 -Wall -Wextra -Werror \
+            .native-harness/hack/profiling/diff-chain-guest.c -o "$RUNNER_TEMP/diff-chain-guest"
+          sudo env BRIQYARD_DISPOSABLE_DIFF_CHAIN=1 python3 \
+            .native-harness/hack/profiling/diff_chain.py --oracle "$RUNNER_TEMP/diff-chain-guest" \
+            --out "$PWD/native-logs/diff-chain.jsonl"
       - name: Measure ordinary daemon resuspend with Diff enabled
         if: ${{ steps.install.outputs.ready == 'true' && contains(inputs.suites, 'resuspend-daemon') }}
         timeout-minutes: 20
