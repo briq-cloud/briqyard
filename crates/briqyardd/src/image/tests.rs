@@ -440,6 +440,7 @@ fn small_limits() -> Limits {
         layer_bytes: 64 << 10,
         total_bytes: 128 << 10,
         deadline: std::time::Duration::from_secs(60),
+        resolve: std::time::Duration::from_secs(60),
     }
 }
 
@@ -467,7 +468,10 @@ async fn refused(b: &Builder, reference: &str) -> String {
 async fn a_layer_larger_than_its_cap_is_refused() {
     let limits = small_limits();
     // As its manifest says, and as written when the manifest says less.
-    for declared in [70_000, 10] {
+    for (declared, why) in [
+        (70_000, "is larger than 65536 bytes"),
+        (10, "is larger than the 10 bytes its manifest declares"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let mut f = FakeRegistry::default();
         let digest = add_image(
@@ -477,10 +481,7 @@ async fn a_layer_larger_than_its_cap_is_refused() {
         );
         let (b, reference) = local(dir.path(), f, &digest, limits).await;
         let err = refused(&b, &reference).await;
-        assert!(
-            err.contains("is larger than 65536 bytes"),
-            "{declared}: {err}"
-        );
+        assert!(err.contains(why), "{declared}: {err}");
         assert_nothing_left(&b, dir.path());
     }
 }
@@ -611,6 +612,28 @@ async fn a_pull_ends_with_the_last_caller_that_wants_it() {
         }
         assert_nothing_left(&b, dir.path());
     }
+}
+
+#[tokio::test]
+async fn a_registry_that_never_names_a_tag_is_given_up_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = silent.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = silent.accept().await {
+            held.push(s);
+        }
+    });
+    let mut b = builder(dir.path(), &host, "127.0.0.1:9").await;
+    b.client = Client::new(client_config(
+        vec![host.clone()],
+        std::time::Duration::from_secs(60),
+    ));
+    b.limits.resolve = std::time::Duration::from_secs(1);
+    let err = refused(&b, &format!("{host}/app:1")).await;
+    assert!(err.contains("no answer within 1 s"), "{err}");
+    assert_nothing_left(&b, dir.path());
 }
 
 #[tokio::test]

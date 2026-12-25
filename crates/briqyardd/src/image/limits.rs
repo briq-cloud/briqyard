@@ -1,4 +1,4 @@
-//! What bounds one pull and build (ADR 0197): its bytes, its time, and whether anyone still
+//! What bounds one pull and build (ADR 0200): its bytes, its time, and whether anyone still
 //! waits for it.
 
 use std::io::{self, Read};
@@ -13,6 +13,8 @@ use tokio_util::sync::CancellationToken;
 /// pull copies the image before answering (up to 10 minutes), and the 20 minutes left hold
 /// several GiB on a slow link.
 const DEADLINE: Duration = Duration::from_secs(30 * 60);
+/// The most a registry may take to name a tag's digest, asked before the pull's turn.
+const RESOLVE_DEADLINE: Duration = Duration::from_secs(2 * 60);
 /// The most layers of an image; Docker's builder stops at 127.
 pub(super) const MAX_LAYERS: usize = 512;
 /// The most bytes of an image's config, which is held in memory.
@@ -31,6 +33,7 @@ pub(super) struct Limits {
     /// root disk, so that an image that rewrites each of its files once still builds.
     pub total_bytes: u64,
     pub deadline: Duration,
+    pub resolve: Duration,
 }
 
 impl Limits {
@@ -40,6 +43,7 @@ impl Limits {
             layer_bytes: root,
             total_bytes: 2 * root,
             deadline: DEADLINE,
+            resolve: RESOLVE_DEADLINE,
         }
     }
 }
@@ -87,10 +91,15 @@ impl Budget {
         self.limit
     }
 
-    /// Starts, or ends, the reading of one entry's headers.
-    pub fn reading_headers(&self, on: bool) {
-        let left = if on { HEADER_BYTES } else { u64::MAX };
+    /// Starts the reading of one entry's headers, after `skipped` bytes of the entry before
+    /// that are read past unused.
+    pub fn headers_begin(&self, skipped: u64) {
+        let left = HEADER_BYTES.saturating_add(skipped);
         self.headers.store(left, Ordering::Relaxed);
+    }
+
+    pub fn headers_end(&self) {
+        self.headers.store(u64::MAX, Ordering::Relaxed);
     }
 }
 

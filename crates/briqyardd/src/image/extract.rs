@@ -239,21 +239,32 @@ fn extract_within<R: Read>(root: &Path, r: R, budget: &Budget) -> Result<usize> 
     // resolved then, since a later entry may have replaced a directory of its path.
     let mut hardlinks: Vec<(String, String)> = Vec::new();
     let mut entries = archive.entries()?;
+    let mut skipped = 0;
     loop {
-        budget.reading_headers(true);
+        budget.headers_begin(skipped);
         let entry = entries.next();
-        budget.reading_headers(false);
+        budget.headers_end();
         let Some(entry) = entry else { break };
         let mut entry = entry?;
         if apply_entry(&root, &mut entry, &mut hardlinks)? {
             n += 1;
         }
-        // What the entry did not use, so the next look reads headers alone.
-        std::io::copy(&mut entry, &mut std::io::sink())?;
+        // What the entry did not use, so the next look reads headers alone. A sparse entry
+        // is not read: that would make up its holes, however large. The next look reads
+        // past its stored bytes.
+        skipped = 0;
+        if entry.header().entry_type().is_gnu_sparse() {
+            skipped = entry.header().entry_size()?.next_multiple_of(512);
+        } else {
+            std::io::copy(&mut entry, &mut std::io::sink())?;
+        }
         budget.charge((1 + root.1.take()) * ENTRY_BYTES)?;
     }
     for (path, target) in hardlinks {
-        let (dir, Some(name)) = root.parent(&path)? else {
+        let parent = root.parent(&path)?;
+        // The directories made for it, and the build's stop looked at.
+        budget.charge(root.1.take() * ENTRY_BYTES)?;
+        let (dir, Some(name)) = parent else {
             continue;
         };
         // A link to a symlink links the symlink, as link(2) does.
@@ -841,5 +852,55 @@ mod tests {
         }
         let err = format!("{:#}", r.parent("l0/x").unwrap_err());
         assert!(err.contains("too many links"), "{err}");
+    }
+
+    /// A sparse entry's holes are never made up: 160 GiB of them take no time, and the
+    /// entry after it is read.
+    #[test]
+    fn a_sparse_entry_is_passed_over_unread() {
+        let mut tar = tar::Builder::new(Vec::new());
+        for i in 0..20 {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::GNUSparse);
+            h.set_path(format!("hole{i}")).unwrap();
+            h.set_mode(0o644);
+            h.set_size(0);
+            let gnu = h.as_gnu_mut().unwrap();
+            // One empty segment at the end of a file of 8 GiB less one byte.
+            gnu.realsize.copy_from_slice(b"77777777777\0");
+            gnu.sparse[0].offset.copy_from_slice(b"77777777777\0");
+            gnu.sparse[0].numbytes.copy_from_slice(b"00000000000\0");
+            h.set_cksum();
+            tar.append(&h, &[][..]).unwrap();
+        }
+        let mut h = tar::Header::new_gnu();
+        h.set_size(2);
+        h.set_mode(0o644);
+        tar.append_data(&mut h, "after", &b"ok"[..]).unwrap();
+        let data = tar.into_inner().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let budget = Budget::new(1 << 20, Default::default());
+        let began = std::time::Instant::now();
+        extract_within(root.path(), &data[..], &budget).unwrap();
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(std::fs::read(root.path().join("after")).unwrap(), b"ok");
+    }
+
+    /// The directories a hard link's name asks for count against the budget, made after
+    /// every other entry as they are.
+    #[test]
+    fn a_hard_links_directories_are_charged() {
+        let names: Vec<String> = (0..20)
+            .map(|i| format!("{i}/{}l", "d/".repeat(40)))
+            .collect();
+        let links: Vec<_> = names
+            .iter()
+            .map(|n| (n.as_str(), tar::EntryType::Link, "nowhere", ""))
+            .collect();
+        let data = archive(&links);
+        let root = tempfile::tempdir().unwrap();
+        let budget = Budget::new(1 << 20, Default::default());
+        assert!(extract_within(root.path(), &data[..], &budget).is_err());
+        assert!(budget.exceeded());
     }
 }

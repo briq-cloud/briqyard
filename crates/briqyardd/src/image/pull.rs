@@ -157,7 +157,12 @@ impl Builder {
                 return Ok(d.clone());
             }
         }
-        match self.client.fetch_manifest_digest(r, auth).await {
+        let limit = self.limits.resolve;
+        let asked = tokio::time::timeout(limit, self.client.fetch_manifest_digest(r, auth))
+            .await
+            .map_err(|_| anyhow!("no answer within {} s", limit.as_secs()))
+            .and_then(|answer| answer.map_err(anyhow::Error::from));
+        match asked {
             Ok(digest) => {
                 self.resolved.lock().unwrap().insert(
                     reference.to_string(),
@@ -189,7 +194,7 @@ impl Builder {
                         );
                         Ok(rec.digest)
                     }
-                    _ => Err(anyhow!(err)).with_context(|| format!("pull {reference}")),
+                    _ => Err(err).with_context(|| format!("pull {reference}")),
                 }
             }
         }
@@ -263,12 +268,17 @@ impl Builder {
             size_gb: self.root_gb,
             built_at: Utc::now(),
         };
-        if let Err(e) = self.build(&mut sources, &manifest, &image, stop).await {
+        // The image's record is part of the build: a disk without one is never collected.
+        let mut built = self.build(&mut sources, &manifest, &image, stop).await;
+        if built.is_ok() {
+            let record = serde_json::to_vec_pretty(&image)?;
+            built = write_private(&self.meta_path(key), &record);
+        }
+        if let Err(e) = built {
             let _ = self.zfs.destroy(&image.dataset()).await;
             let _ = std::fs::remove_dir_all(self.dir.join(format!("extract-{}", image.key)));
             return Err(e);
         }
-        write_private(&self.meta_path(key), &serde_json::to_vec_pretty(&image)?)?;
         if let Some(ev) = &self.events {
             let from = sources[0].mirror.as_deref();
             ev.emit(pulled(reference, digest, from, started.elapsed()));
@@ -340,18 +350,27 @@ impl Builder {
         layer: &oci_client::manifest::OciDescriptor,
         path: &Path,
     ) -> Result<()> {
+        // What the manifest declares, so that the layers together stay under the total that
+        // was checked before the first.
+        let declared = u64::try_from(layer.size).unwrap_or(0);
+        let max = declared.min(self.limits.layer_bytes);
         loop {
             let s = &sources[0];
-            let max = self.limits.layer_bytes;
-            let mut out = Capped::new(tokio::fs::File::create(path).await?, max);
+            // A new file for each try, made at once: a write or an open a dropped try left
+            // behind never touches the next one's.
+            let _ = std::fs::remove_file(path);
+            let file = tokio::fs::File::from_std(std::fs::File::create(path)?);
+            let mut out = Capped::new(file, max);
             let got = self.client.pull_blob(&s.reference, layer, &mut out).await;
-            // Too large is the image's fault, and a failed write the host's: no other source
-            // would change either.
             if out.over {
-                return Err(anyhow!(
-                    "layer {} is larger than {max} bytes, the root disk's size",
+                let why = format!(
+                    "layer {} is larger than the {max} bytes its manifest declares",
                     layer.digest
-                ));
+                );
+                // Unverified bytes: a mirror that sends too many is left for the registry.
+                let err = OciDistributionError::GenericError(Some(why));
+                fall_back(sources, reference, &layer.digest, err)?;
+                continue;
             }
             match got {
                 Ok(()) => return Ok(out.inner.flush().await?),
@@ -402,19 +421,11 @@ impl Builder {
         // daemon's memory during a build is the decompressor's buffer, whatever the image.
         let layer_file = scratch.join("layer");
         let mut files = 0;
-        let mut downloaded = 0;
-        let total_max = self.limits.total_bytes;
-        let budget = std::sync::Arc::new(Budget::new(total_max, stop.clone()));
+        let budget = std::sync::Arc::new(Budget::new(self.limits.total_bytes, stop.clone()));
         for layer in &manifest.layers {
             stop.run_until_cancelled(self.pull_layer(sources, &image.r#ref, layer, &layer_file))
                 .await
                 .context("the pull was stopped")??;
-            downloaded += std::fs::metadata(&layer_file)?.len();
-            if downloaded > total_max {
-                return Err(anyhow!(
-                    "the image's layers are larger than {total_max} bytes, twice the root disk"
-                ));
-            }
             let (root, path, media_type) =
                 (root.clone(), layer_file.clone(), layer.media_type.clone());
             let shared = budget.clone();
