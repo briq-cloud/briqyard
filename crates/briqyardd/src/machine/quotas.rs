@@ -178,6 +178,7 @@ impl Manager {
     /// sync does, every answer about the namespace's quota is a retryable refusal, so a version
     /// a reader sees is one a crash cannot take back.
     fn settle_quota(&self, namespace: &str) -> Result<(), MError> {
+        self.check_move_namespace(namespace)?;
         if self
             .inner
             .rename_unresolved

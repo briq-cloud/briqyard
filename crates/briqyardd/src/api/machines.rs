@@ -26,6 +26,7 @@ pub(super) async fn list_machines(
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<api::Machine>>, AppError> {
     let (namespace, labels) = list_query(query.as_deref())?;
+    st.mgr.check_move_listing(namespace.as_deref())?;
     Ok(Json(st.mgr.list(namespace.as_deref(), &labels)))
 }
 

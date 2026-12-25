@@ -474,6 +474,34 @@ fn retirement_fleet() -> Fleet {
 }
 
 #[tokio::test]
+async fn permanent_retirement_refuses_a_host_with_hidden_move_custody() {
+    let f = retirement_fleet();
+    seed(&f.st, "h_a", 4096, 0, 0, &[]);
+    let pin = api::tls::fingerprint(b"host certificate");
+    {
+        let mut reg = f.st.reg.lock().unwrap();
+        let host = reg.hosts.get_mut("h_a").unwrap();
+        host.tls_fingerprint = pin.clone();
+        host.stopped_move_custody = Some(true);
+    }
+    for (path, body) in [
+        (RECEIPT, None),
+        (EXPECTED, Some(serde_json::json!({"tls_fingerprint": pin}))),
+    ] {
+        let (status, _, result) = call(&f.st, "POST", path, "api", body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{result}");
+        assert_eq!(json(&result)["code"], "move_custody");
+    }
+    {
+        let mut reg = f.st.reg.lock().unwrap();
+        assert!(reg.retirements.is_empty());
+        reg.hosts.get_mut("h_a").unwrap().stopped_move_custody = Some(false);
+    }
+    let (status, _, result) = call(&f.st, "POST", RECEIPT, "api", None).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+}
+
+#[tokio::test]
 async fn permanent_retirement_is_distinct_from_absence_and_revokes_the_old_credential() {
     let f = retirement_fleet();
     seed(&f.st, "h_a", 4096, 0, 0, &[]);

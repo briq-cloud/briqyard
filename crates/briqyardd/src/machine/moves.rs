@@ -496,6 +496,9 @@ impl Manager {
                 .push(t.rec.clone());
         }
         for (_, mut same) in by_subnet.into_iter().filter(|(_, v)| v.len() > 1) {
+            for t in &same {
+                self.check_move_namespace(&t.id)?;
+            }
             same.sort_by(|a, b| {
                 (!named.contains(&a.id), a.created_at, &a.id).cmp(&(
                     !named.contains(&b.id),

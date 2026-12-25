@@ -25,6 +25,7 @@ pub struct Config {
     pub metrics_token: String,
     pub state_dir: PathBuf,
     pub retirement_floor: Option<std::collections::BTreeMap<String, String>>,
+    pub stopped_move_floor_epoch: Option<String>,
     pub initially_withdrawn_hosts: bool,
     /// Hosts you manage yourself: polled, and expected to register with their token.
     pub hosts: Vec<StaticHost>,
@@ -360,6 +361,7 @@ impl Default for Config {
             metrics_token: String::new(),
             state_dir: "/var/lib/briqyard-fleet".into(),
             retirement_floor: None,
+            stopped_move_floor_epoch: None,
             initially_withdrawn_hosts: false,
             hosts: vec![],
             placement: Placement::default(),
@@ -391,6 +393,12 @@ impl Config {
                     "retirement_floor: invalid host or retirement ID for {host:?}"
                 );
             }
+        }
+        if let Some(epoch) = &self.stopped_move_floor_epoch {
+            anyhow::ensure!(
+                briqyard_api::valid_id(epoch) && !self.backup.store.is_empty() && !self.token.is_empty(),
+                "stopped_move_floor_epoch requires a valid epoch, backup.store and a fleet API token"
+            );
         }
         if let Some(execution) = &self.execution {
             execution

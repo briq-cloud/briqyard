@@ -74,6 +74,10 @@ enum Cmd {
     AssignedUpdateCapabilities,
     /// Print policy fork support (ADR 0176) without opening host state.
     PolicyForkCapabilities,
+    /// Print stopped-move journal reader support without opening host state.
+    StoppedMoveCapabilities,
+    /// Print stopped-move rollback support without opening host state.
+    StoppedMoveRollbackCapability,
 }
 
 fn main() {
@@ -177,6 +181,14 @@ async fn run(args: Args) -> Result<()> {
     }
     if matches!(args.cmd, Some(Cmd::PolicyForkCapabilities)) {
         println!("policy-fork-v1");
+        return Ok(());
+    }
+    if matches!(args.cmd, Some(Cmd::StoppedMoveCapabilities)) {
+        println!("{}", briqyard_api::move_reader::CAPABILITY);
+        return Ok(());
+    }
+    if matches!(args.cmd, Some(Cmd::StoppedMoveRollbackCapability)) {
+        println!("{}", briqyard_api::move_reader::ROLLBACK_CAPABILITY);
         return Ok(());
     }
     // Capture before an installer replaces this path; /proc/self/exe later names old bytes.
@@ -356,7 +368,8 @@ async fn run(args: Args) -> Result<()> {
     } else {
         None
     };
-    match listeners.release_unused() {
+    let held_listener_names = mgr.stopped_move_listener_holds();
+    match listeners.release_unused_except(|name| held_listener_names.contains(name)) {
         Ok(gone) if !gone.is_empty() => tracing::info!(?gone, "listeners no longer used, closed"),
         Ok(_) => {}
         Err(e) => tracing::warn!(err = %e, "listeners no longer used left in the store"),
@@ -390,7 +403,9 @@ async fn run(args: Args) -> Result<()> {
         );
     }
     let handle = axum_server::Handle::new();
-    let app = api::router(state).into_make_service();
+    let app = api::router(state)
+        .layer(axum::Extension(ing.clone()))
+        .into_make_service();
     let mut server = {
         let handle = handle.clone();
         tokio::spawn(async move {

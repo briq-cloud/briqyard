@@ -16,6 +16,7 @@ impl Manager {
             .lock()
             .unwrap()
             .values()
+            .filter(|e| self.move_endpoint_visible(e))
             .cloned()
             .collect();
         out.sort_by_key(|a| a.created_at);
@@ -23,7 +24,25 @@ impl Manager {
     }
 
     pub fn endpoint(&self, id: &str) -> Option<EndpointRec> {
-        self.inner.endpoints.lock().unwrap().get(id).cloned()
+        self.inner
+            .endpoints
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|e| self.move_endpoint_visible(e))
+            .cloned()
+    }
+
+    pub(crate) fn tcp_endpoint_on_port(&self, port: u16) -> Option<EndpointRec> {
+        self.inner
+            .endpoints
+            .lock()
+            .unwrap()
+            .values()
+            .find(|e| {
+                e.host_port == Some(port) && e.protocol == "tcp" && self.move_endpoint_visible(e)
+            })
+            .cloned()
     }
 
     pub fn endpoints_of(&self, machine_id: &str) -> Vec<api::Endpoint> {
@@ -84,6 +103,7 @@ impl Manager {
         {
             return Ok(self.endpoint_view(ex));
         }
+        self.require_known_source_endpoint_holds(&endpoints)?;
         let mut ep = EndpointRec {
             id: new_id("ep"),
             machine_id: machine_id.to_string(),
@@ -95,7 +115,8 @@ impl Manager {
             created_at: Utc::now(),
         };
         if proto == "tcp" {
-            let used: Vec<u16> = endpoints.values().filter_map(|x| x.host_port).collect();
+            let mut used: Vec<u16> = endpoints.values().filter_map(|x| x.host_port).collect();
+            self.stopped_move_tcp_ports(&mut used);
             ep.host_port = Some(free_tcp_port(&self.inner.cfg.ingress.tcp_ports, used)?);
         } else {
             if self.inner.cfg.ingress.http.is_empty() {
@@ -112,7 +133,12 @@ impl Manager {
                 return Err(invalid("host must be a DNS label"));
             }
             ep.host = format!("{label}.{}", self.inner.cfg.ingress.domain);
-            if endpoints.values().any(|x| x.host == ep.host) {
+            let route = crate::ingress::http_route_key(&ep.host);
+            if endpoints
+                .values()
+                .any(|x| !x.host.is_empty() && crate::ingress::http_route_key(&x.host) == route)
+                || self.stopped_move_http_label_held(&ep.host)
+            {
                 return Err(invalid(format!("host {} is taken", ep.host)));
             }
         }
@@ -124,6 +150,7 @@ impl Manager {
     }
 
     pub fn delete_endpoint(&self, id: &str) -> Result<(), MError> {
+        self.check_move_endpoint(id)?;
         let ep = self.inner.endpoints.lock().unwrap().remove(id);
         if let Some(ep) = ep {
             self.inner.store.delete("endpoints", id)?;

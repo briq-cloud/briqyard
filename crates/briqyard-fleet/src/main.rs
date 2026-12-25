@@ -28,9 +28,12 @@ mod join;
 mod journal;
 mod lists;
 mod locate;
+mod move_fence;
+mod move_floor;
 mod moves;
 mod namespaces;
 mod observation;
+mod peer_loss;
 mod registry;
 mod restores;
 mod retirement;
@@ -110,6 +113,11 @@ enum Cmd {
     },
     /// Print the journal log format this build reads; an older build does not know the command.
     ExecutionJournalCapabilities,
+    /// Print the stopped-move reader capability this build has; an older build does not know the
+    /// command.
+    StoppedMoveReaderCapability,
+    /// Print stopped-move rollback support without opening fleet state.
+    StoppedMoveRollbackCapability,
     /// Serve only the scoped authority listener, using a separate strict configuration.
     Authority {
         #[command(subcommand)]
@@ -150,6 +158,7 @@ struct AppState {
     upgrade: Arc<tokio::sync::Mutex<()>>,
     /// The registry's backup, when `backup.store` is set (ADR 0032).
     backup: Option<backup::Backup>,
+    peer_loss_turn: tokio::sync::Mutex<()>,
     /// Key creation and local save/rollback take turns (ADR 0026). Publication
     /// waits release this gate; exact ACK and authenticated identity are rechecked.
     key_turn: tokio::sync::Mutex<()>,
@@ -421,7 +430,12 @@ fn main() {
     if authority_projection(&args).is_some()
         || matches!(
             args.cmd,
-            Some(Cmd::Journal { .. } | Cmd::ExecutionJournalCapabilities)
+            Some(
+                Cmd::Journal { .. }
+                    | Cmd::ExecutionJournalCapabilities
+                    | Cmd::StoppedMoveReaderCapability
+                    | Cmd::StoppedMoveRollbackCapability
+            )
         )
     {
         diagnostics.with_writer(std::io::stderr).init();
@@ -462,9 +476,11 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         capacity: Default::default(),
         used: Default::default(),
         machines: 0,
+        stopped_move_custody: None,
         namespaces: vec![],
         last_seen: now,
         retirement_observation: None,
+        peer_replies: 0,
         version: String::new(),
         disk_free_mb: None,
         boots_at_once: None,
@@ -491,6 +507,14 @@ async fn run(args: Args) -> Result<()> {
             api::execution::admission::JOURNAL_LOG_CAPABILITY,
             api::execution::admission::JOURNAL_LOG_WRITER_CAPABILITY
         );
+        return Ok(());
+    }
+    if matches!(args.cmd, Some(Cmd::StoppedMoveReaderCapability)) {
+        println!("{}", api::move_reader::CAPABILITY);
+        return Ok(());
+    }
+    if matches!(args.cmd, Some(Cmd::StoppedMoveRollbackCapability)) {
+        println!("{}", api::move_reader::ROLLBACK_CAPABILITY);
         return Ok(());
     }
     if let Some(Cmd::Journal { command }) = &args.cmd {
@@ -522,7 +546,12 @@ async fn run(args: Args) -> Result<()> {
         Some(Cmd::Authority { .. }) => {
             unreachable!("authority dispatched before fleet configuration")
         }
-        Some(Cmd::Journal { .. } | Cmd::ExecutionJournalCapabilities) => {
+        Some(
+            Cmd::Journal { .. }
+            | Cmd::ExecutionJournalCapabilities
+            | Cmd::StoppedMoveReaderCapability
+            | Cmd::StoppedMoveRollbackCapability,
+        ) => {
             unreachable!("journal commands dispatched before fleet configuration")
         }
         None => {}
@@ -534,7 +563,24 @@ async fn run(args: Args) -> Result<()> {
         std::fs::set_permissions(&cfg.state_dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("mode of {}", cfg.state_dir.display()))?;
     }
-    let reg = load_registry(&cfg, &state_path)?;
+    let epoch = cfg.stopped_move_floor_epoch.as_deref();
+    move_floor::verify_local(&cfg.state_dir, epoch)?;
+    let mut raw = Registry::load(&state_path)?;
+    let published = backup::Backup::open(&cfg.backup)?;
+    retirement::verify_floor(&cfg, &raw)?;
+    enrollment::verify_config(&cfg, &raw)?;
+    move_floor::verify_startup(
+        epoch,
+        published.as_ref().map(backup::Backup::floor_store),
+        &mut raw,
+        |registry| {
+            write_registry(&state_path, &backup::encode(registry))
+                .context("save stopped-move decisions")
+        },
+    )
+    .await?;
+    let reg = initialize_registry(&cfg, raw)?;
+    move_floor::record_local(&cfg.state_dir, epoch)?;
     for id in &cfg.placement.second_choice_hosts {
         if !reg.hosts.contains_key(id) {
             tracing::warn!(host = id, "placement.second_choice_hosts names a host the registry does not have: no effect until it joins");
@@ -554,7 +600,6 @@ async fn run(args: Args) -> Result<()> {
         vacate_window: Duration::seconds(cfg.placement.vacate_window_sec as i64),
     };
     let acks_file = cfg.state_dir.join("published-keys.json");
-    let published = backup::Backup::open(&cfg.backup)?;
     if published.is_none() {
         backup::drop_acks(&acks_file);
     }
@@ -571,6 +616,7 @@ async fn run(args: Args) -> Result<()> {
         state_path,
         upgrade: Default::default(),
         backup: published.map(|b| b.with_acks(acks_file)),
+        peer_loss_turn: Default::default(),
         key_turn: Default::default(),
         list_timeout: LIST_TIMEOUT,
         answer_timeout: ANSWER_TIMEOUT,
@@ -731,8 +777,12 @@ fn provision_execution(
     )
 }
 
+#[cfg(test)]
 fn load_registry(cfg: &config::Config, path: &std::path::Path) -> Result<Registry> {
-    let mut reg = Registry::load(path)?;
+    initialize_registry(cfg, Registry::load(path)?)
+}
+
+fn initialize_registry(cfg: &config::Config, mut reg: Registry) -> Result<Registry> {
     retirement::verify_floor(cfg, &reg)?;
     enrollment::verify_config(cfg, &reg)?;
     let now = Utc::now();
@@ -763,11 +813,15 @@ async fn restore(
             state_path.display()
         ));
     }
+    let epoch = cfg.stopped_move_floor_epoch.as_deref();
+    move_floor::verify_local(&cfg.state_dir, epoch)?;
     let mut reg = b.fetch(from, &backup::identity(identity)?).await?;
+    move_floor::verify(epoch, Some(b.floor_store()), &reg).await?;
     retirement::verify_floor(cfg, &reg)?;
     enrollment::verify_config(cfg, &reg)?;
     reg.raise_floor_after_restore();
     std::fs::create_dir_all(&cfg.state_dir)?;
+    move_floor::record_local(&cfg.state_dir, epoch)?;
     write_registry(state_path, &backup::encode(&reg))
         .with_context(|| format!("write {}", state_path.display()))?;
     print!(
@@ -931,6 +985,10 @@ fn app(state: Arc<AppState>) -> Router {
             get(retirement::get_expected).post(retirement::post_expected),
         )
         .route("/v1/hosts/:id/retirement/floor", get(retirement::floor))
+        .route(
+            "/v1/hosts/:id/declare-lost",
+            get(peer_loss::receipt).post(peer_loss::declare),
+        )
         .route("/v1/hosts/:id/metrics", get(scrape::host_metrics))
         .route("/v1/hosts/:id", axum::routing::delete(forget_host))
         .route("/v1/machines", get(list_machines).post(create_machine))

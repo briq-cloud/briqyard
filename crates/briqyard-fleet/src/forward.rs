@@ -323,7 +323,10 @@ pub(super) fn note_reached(
     };
     let mut reg = st.reg.lock().unwrap();
     match reachable {
-        Some(true) => reg.mark_heard(&host.id, "forward"),
+        Some(true) => {
+            reg.record_peer_reply(host);
+            reg.mark_heard(&host.id, "forward");
+        }
         Some(false) => reg.mark_suspect(&host.id, "forward"),
         None => {}
     }
@@ -506,6 +509,7 @@ async fn require_status_flag(
     let Ok(resp) = asked else {
         return Err(unsupported());
     };
+    st.reg.lock().unwrap().record_peer_reply(host);
     if !resp.status().is_success() {
         return Err(unsupported());
     }
@@ -514,6 +518,14 @@ async fn require_status_flag(
         .await
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    crate::move_fence::latch_host_custody(
+        st,
+        host,
+        status
+            .as_ref()
+            .and_then(|s| s["stopped_move_custody"].as_bool()),
+    )
+    .await;
     match status.is_some_and(|doc| doc[flag] == true) {
         true => Ok(()),
         false => Err(unsupported()),
@@ -608,7 +620,7 @@ pub(super) async fn exec_session(
             )
         })?;
     let host = locate(&st, Indexed::Machine, &id)
-        .await
+        .await?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "machine not found"))?;
     if let Some(refused) = down(&host) {
         return Ok(refused);
@@ -768,7 +780,7 @@ pub(super) async fn file_stream(
 ) -> Result<Response, Refusal> {
     use briqyard_api::files as wire;
     let host = locate(&st, Indexed::Machine, &id)
-        .await
+        .await?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "machine not found"))?;
     if let Some(refused) = down(&host) {
         return Ok(refused);

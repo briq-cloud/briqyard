@@ -27,6 +27,7 @@ pub trait Net: Send + Sync {
         Err(anyhow!("quarantined TAP activation unavailable"))
     }
     async fn delete_bridge(&self, index: u32) -> Result<()>;
+    async fn bridge_absent(&self, index: u32) -> Result<bool>;
     /// Pin, policy and namespace membership become visible in one transaction.
     #[allow(clippy::too_many_arguments)]
     async fn attach(
@@ -108,6 +109,14 @@ impl HostNet {
 
 #[async_trait]
 impl Net for HostNet {
+    async fn bridge_absent(&self, index: u32) -> Result<bool> {
+        let name = bridge_name(index);
+        let exists = tokio::time::timeout(Duration::from_secs(5), listed_bridge(&name))
+            .await
+            .with_context(|| format!("bridge {name} absence check timed out"))??;
+        Ok(!exists)
+    }
+
     async fn quarantine(&self, machine: &str, owner: Option<TapOwner>) -> Result<String> {
         let _turn = self.update.lock().await;
         let name = tap_name(machine);
@@ -416,10 +425,59 @@ pub async fn ensure_bridge(s: &Subnet) -> Result<String> {
 /// Removes the namespace's bridge. Missing is success.
 pub async fn delete_bridge(index: u32) -> Result<()> {
     let name = bridge_name(index);
-    if link_exists(&name).await {
-        ip(&["link", "del", &name]).await?;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        if listed_bridge(&name).await? {
+            ip(&["link", "del", "dev", &name]).await?;
+            anyhow::ensure!(
+                !listed_bridge(&name).await?,
+                "bridge {name} remains after deletion"
+            );
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .with_context(|| format!("bridge {name} withdrawal timed out"))??;
     Ok(())
+}
+
+async fn listed_bridge(name: &str) -> Result<bool> {
+    let out = crate::host_process::command("ip")
+        .args(["-j", "-d", "link", "show"])
+        .output()
+        .await
+        .context("read ip link inventory")?;
+    anyhow::ensure!(
+        out.status.success() && out.stderr.is_empty(),
+        "could not read a complete ip link inventory for {name}"
+    );
+    bridge_in_link_dump(std::str::from_utf8(&out.stdout)?, name)
+}
+
+fn bridge_in_link_dump(output: &str, name: &str) -> Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct LinkInfo {
+        info_kind: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Link {
+        ifname: String,
+        linkinfo: Option<LinkInfo>,
+    }
+    let links: Vec<Link> = serde_json::from_str(output).context("decode ip link inventory")?;
+    let mut matches = links.iter().filter(|link| link.ifname == name);
+    let Some(link) = matches.next() else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        matches.next().is_none()
+            && link
+                .linkinfo
+                .as_ref()
+                .and_then(|info| info.info_kind.as_deref())
+                == Some("bridge"),
+        "{name} is not a unique bridge in the link inventory"
+    );
+    Ok(true)
 }
 
 /// Makes an unpinned, down TAP. Atomic attachment admits it before the link is raised.
@@ -512,6 +570,22 @@ mod attachment_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_absence_requires_a_decoded_link_inventory() {
+        let links = r#"[{"ifname":"lo"},{"ifname":"port0","linkinfo":{"info_slave_kind":"bridge"}},
+            {"ifname":"by0","linkinfo":{"info_kind":"bridge"}}]"#;
+        assert!(bridge_in_link_dump(links, "by0").unwrap());
+        assert!(!bridge_in_link_dump(links, "by1").unwrap());
+        assert!(bridge_in_link_dump(links, "port0").is_err());
+        assert!(bridge_in_link_dump("", "by0").is_err());
+        assert!(bridge_in_link_dump(r#"[{"ifindex":2}]"#, "by0").is_err());
+        assert!(bridge_in_link_dump(
+            r#"[{"ifname":"by0","linkinfo":{"info_kind":"bridge"}},{"ifname":"by0"}]"#,
+            "by0"
+        )
+        .is_err());
+    }
 
     #[test]
     fn a_tap_is_made_for_its_owner_when_it_has_one() {

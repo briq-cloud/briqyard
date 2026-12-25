@@ -889,6 +889,80 @@ class AssignmentCompatibility(unittest.TestCase):
         self.evidence("unbound-assignments/intent.json", []).write_text("invalid JSON")
         self.assertNotEqual(self.check().returncode, 0)
 
+    def test_stopped_move_floor_and_finished_journal_require_the_complete_reader(self):
+        partial = "stopped-move-capabilities) printf 'fenced-move-reader-v1\\n';;\n"
+        complete = "stopped-move-rollback-capability) printf 'stopped-move-rollback-v1\\n';;\n"
+        self.binary.write_text(FULL_DAEMON.replace("case $1 in\n", "case $1 in\n" + partial))
+        self.assertEqual(self.check().returncode, 0)
+        finished = self.evidence("stopped-moves/machine.json", {"phase": "source_retired"})
+        self.assertNotEqual(self.check().returncode, 0)
+        finished.unlink()
+        hold = self.evidence("stopped-move-address-holds/machine.json", {"disposition": "published"})
+        self.assertNotEqual(self.check().returncode, 0)
+        hold.unlink()
+        self.evidence("meta/required-stopped-move-reader", {}).write_text("stopped-move-rollback-v1\n")
+        self.assertNotEqual(self.check().returncode, 0)
+        self.binary.write_text(FULL_DAEMON.replace("case $1 in\n", "case $1 in\n" + complete))
+        self.assertEqual(self.check().returncode, 0)
+        shutil.move(self.data, self.root / "empty-new-root")
+        self.assertEqual(self.check().returncode, 0)
+        marker = self.root / "empty-new-root/state/meta/required-stopped-move-reader"
+        marker.write_text("unknown floor\n")
+        self.assertNotEqual(self.check().returncode, 0)
+        marker.unlink()
+        marker.symlink_to(self.root / "missing")
+        self.assertNotEqual(self.check().returncode, 0)
+
+    def test_rollback_does_not_replace_complete_stopped_move_reader_with_a_partial_reader(self):
+        rollback = self.root / "rollback"
+        rollback.mkdir()
+        shutil.copyfile(self.candidate, rollback / "config.yaml")
+        retained = rollback / "briqyardd"
+        retained.write_text(FULL_DAEMON)
+        retained.chmod(0o700)
+        binary_dir = self.root / "bin"
+        binary_dir.mkdir()
+        replacement = binary_dir / "briqyardd"
+        replacement.write_text("complete replacement")
+        self.evidence("meta/required-stopped-move-reader", {}).write_text("stopped-move-rollback-v1\n")
+        staging = self.root / "staging"
+        staging.mkdir()
+        script = HELPERS + '\nactivation_pending=1; rollback_ready=1; candidate=""; trap cleanup_runtime_install EXIT; false\n'
+        env = dict(os.environ, rollback=str(rollback), binary_dir=str(binary_dir),
+                   config_path=str(self.config), new=str(staging))
+        result = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(replacement.read_text(), "complete replacement")
+        self.assertIn("compatible replacement left installed", result.stderr)
+
+    def test_stopped_move_diagnostic_names_the_failed_reader_probe(self):
+        self.evidence("meta/required-stopped-move-reader", {}).write_text("stopped-move-rollback-v1\n")
+        self.binary.write_text(FULL_DAEMON)
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stopped move reader probe refused replacement", result.stderr)
+        self.binary.write_text(FULL_DAEMON.replace("scoped-execution-capabilities)", "unknown-capability)"))
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("stopped move reader probe refused replacement", result.stderr)
+
+    def test_stopped_move_and_execution_journal_probes_are_both_required(self):
+        self.evidence("meta/required-stopped-move-reader", {}).write_text("stopped-move-rollback-v1\n")
+        for move_reader, journal_reader in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(move_reader=move_reader, journal_reader=journal_reader):
+                daemon = FULL_DAEMON
+                if move_reader:
+                    daemon = daemon.replace(
+                        "case $1 in\n",
+                        "case $1 in\nstopped-move-rollback-capability) printf 'stopped-move-rollback-v1\\n';;\n",
+                    )
+                if not journal_reader:
+                    daemon = daemon.replace("execution-journal-capabilities)", "unknown-journal-capability)")
+                self.binary.write_text(daemon)
+                result = self.check()
+                self.assertEqual(result.returncode == 0, move_reader and journal_reader)
+                self.assertEqual("stopped move reader probe refused replacement" in result.stderr, not move_reader)
+
     def test_rollback_refuses_old_binary_after_assignment_appears(self):
         rollback = self.root / "rollback"
         rollback.mkdir()
