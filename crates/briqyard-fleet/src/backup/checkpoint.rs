@@ -50,6 +50,40 @@ impl Witness {
 }
 
 impl Backup {
+    /// The checkpoints whose registry passes the move floor, for a refused restore to name.
+    /// The operator selects one: nothing here picks, merges or writes.
+    pub(crate) async fn stopped_move_recovery_candidates(
+        &self,
+        epoch: &str,
+        identity: &age::x25519::Identity,
+    ) -> Result<Vec<String>> {
+        let store = self.floor_store();
+        let mut accepted = Vec::new();
+        for key in store
+            .list(&format!("fleet/stopped-move-checkpoints/{epoch}"))
+            .await?
+        {
+            if !key.ends_with(".json") {
+                continue;
+            }
+            let witness: Witness =
+                serde_json::from_slice(&store.get_small_bytes(&key, MAX_HEADER).await?)?;
+            let archive = witness.archive();
+            let Ok(registry) = self.fetch(&archive, identity).await else {
+                continue;
+            };
+            if crate::move_floor::verify(Some(epoch), Some(store), &registry)
+                .await
+                .is_ok()
+            {
+                accepted.push(archive);
+            }
+        }
+        accepted.sort();
+        accepted.dedup();
+        Ok(accepted)
+    }
+
     pub(crate) async fn verify_stopped_move_checkpoint_predecessors(
         &self,
         epoch: &str,

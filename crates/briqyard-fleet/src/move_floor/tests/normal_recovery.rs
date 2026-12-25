@@ -505,3 +505,76 @@ async fn unanchored_preparing_starts_without_a_move_or_an_external_write() {
         ["fleet/stopped-moves/epoch_1/epoch"]
     );
 }
+
+#[tokio::test]
+async fn a_refused_latest_names_the_checkpoints_a_restore_accepts() {
+    use crate::backup::{checkpoint::CheckpointPhase, Backup, LATEST};
+
+    let root = tempfile::tempdir().unwrap();
+    let identity = root.path().join("identity");
+    let cfg = crate::config::Config {
+        state_dir: root.path().join("state"),
+        stopped_move_floor_epoch: Some(EPOCH.into()),
+        backup: crate::config::Backup {
+            store: format!("file://{}/objects", root.path().display()),
+            recipient: crate::backup::keygen(&identity).unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let backup = Backup::open(&cfg.backup).unwrap().unwrap();
+    let store = backup.floor_store();
+    let routed = staged(false, false);
+    let mut preparing = routed.clone();
+    preparing.stopped_move_decisions.clear();
+    preparing.fenced_moves.get_mut("m_1").unwrap().phase =
+        briqyard_api::move_reader::FleetPhase::Preparing;
+    seed_intent(store, &routed).await;
+    let evidence = "a".repeat(64);
+    let checkpoint = |operation, phase, registry| {
+        backup.stopped_move_checkpoint(EPOCH, operation, phase, &evidence, registry)
+    };
+    let before_the_move = Registry::default();
+    let before = checkpoint("mv_0", CheckpointPhase::Intent, &before_the_move)
+        .await
+        .unwrap();
+    let intent = checkpoint("mv_1", CheckpointPhase::Intent, &preparing)
+        .await
+        .unwrap();
+    let decision = checkpoint("mv_1", CheckpointPhase::Decision, &routed)
+        .await
+        .unwrap();
+    let state = cfg.state_dir.join("registry.json");
+    let latest = |bytes: Vec<u8>| async move { store.put_bytes(LATEST, &bytes).await.unwrap() };
+    let refused = || async {
+        let error = crate::restore(&cfg, &state, &identity, LATEST)
+            .await
+            .unwrap_err();
+        assert!(!state.exists());
+        format!("{error:#}")
+    };
+
+    latest(store.get_bytes(&before).await.unwrap()).await;
+    let error = refused().await;
+    assert!(error.contains(&intent), "{error}");
+    assert!(!error.contains(&before), "{error}");
+
+    latest(store.get_bytes(&intent).await.unwrap()).await;
+    install_decision(store, &routed).await;
+    let error = refused().await;
+    assert!(error.contains(&decision), "{error}");
+    assert!(!error.contains(&intent), "{error}");
+    assert_eq!(
+        store.get_bytes(LATEST).await.unwrap(),
+        store.get_bytes(&intent).await.unwrap()
+    );
+
+    crate::restore(&cfg, &state, &identity, &decision)
+        .await
+        .unwrap();
+    let mut restored = Registry::load(&state).unwrap();
+    verify_startup(Some(EPOCH), Some(store), &mut restored, |_| Ok(()))
+        .await
+        .unwrap();
+    assert_single_owner(&restored, "h_b");
+}
