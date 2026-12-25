@@ -22,7 +22,7 @@ to act. A setting comes with a host that needs another number.
 
 The CI `alerts` suite fires and resolves it in the real Grafana with the threshold set 4 GiB under
 what the runner has available, so that a process can cross it. The 8 GiB itself is checked by the
-promtool fixtures. Read on the hosts before the rule shipped: the lowest 7-day minimum was 22.9 GiB.
+promtool fixtures.
 
 A host with under 8 GiB of memory to spare when idle would alert all the time. A host that stops
 reporting does not fire this rule: `Not answering` does.
