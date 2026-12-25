@@ -693,7 +693,7 @@ async fn a_create_takes_its_memory_when_recorded() {
     assert_eq!(h.m.boot_queue(), 1, "only the started create is a boot");
     assert!(matches!(
         h.m.start(&c.id, None).await,
-        Err(MError::HostMemoryRefused(_))
+        Err(MError::Capacity(_))
     ));
     assert_eq!(h.m.boot_queue(), 1, "a refused start is not a boot");
     h.m.destroy(&a.id, None).await.unwrap();

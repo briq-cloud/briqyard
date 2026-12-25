@@ -303,7 +303,10 @@ async fn a_new_size_is_reserved_at_the_start_and_refused_past_the_host() {
         .unwrap();
     // b holds 768: the next 1024-MiB physical reservation does not fit, and the change waits for a start that fits.
     let full = h.m.start(&a.id, None).await;
-    assert!(matches!(full, Err(MError::Capacity(_))), "{full:?}");
+    assert!(
+        matches!(full, Err(MError::HostMemoryRefused(_))),
+        "{full:?}"
+    );
     let still = h.m.get(&a.id).unwrap();
     assert_eq!(
         (still.state.as_str(), still.size.memory_mb),
