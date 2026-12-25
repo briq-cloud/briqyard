@@ -438,6 +438,10 @@ async fn new_intent(
         let Ok(target) = capability(st, &peer).await else {
             continue;
         };
+        // A host that already has the namespace can neither take the move nor abort it.
+        if !lacks_namespace(st, &peer, &view.namespace).await {
+            continue;
+        }
         let identity = MoveIdentity {
             operation: format!("mv_{}", &caller_digest[..32]),
             machine: machine.into(),
@@ -462,6 +466,22 @@ async fn new_intent(
         )));
     }
     Ok(None)
+}
+
+async fn lacks_namespace(st: &AppState, host: &HostRec, namespace: &str) -> bool {
+    let Ok(get) = request(
+        st,
+        host,
+        reqwest::Method::GET,
+        &format!("/v1/namespaces/{namespace}"),
+        Link::Control,
+    ) else {
+        return false;
+    };
+    get.timeout(RPC_BOUND)
+        .send()
+        .await
+        .is_ok_and(|response| response.status() == StatusCode::NOT_FOUND)
 }
 
 async fn capability(st: &AppState, host: &HostRec) -> Result<Participant> {
