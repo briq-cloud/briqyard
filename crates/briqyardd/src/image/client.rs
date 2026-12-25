@@ -1,16 +1,15 @@
 //! The registry client.
 
 use oci_client::client::{ClientConfig, ClientProtocol};
-use oci_client::manifest::{ImageIndexEntry, Platform};
+use oci_client::manifest::ImageIndexEntry;
 
 /// How long a registry or a mirror may stay silent on a connection (each read, so a slow blob
 /// is not cut). Above Zot's `syncTimeout` (10 minutes, `hack/mirror/zot.json`): a mirror's first
 /// pull of an image copies it before answering. A mirror silent past it is left for the registry.
 pub(super) const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-/// The registry client: HTTPS except to the `plain` hosts; a connect that does not complete
-/// within 10 s, or a connection silent for `read_timeout`, fails that source.
-pub(super) fn client_config(plain: Vec<String>, read_timeout: std::time::Duration) -> ClientConfig {
+/// The registry client's config: HTTPS except to the `plain` hosts.
+pub(super) fn client_config(plain: Vec<String>) -> ClientConfig {
     ClientConfig {
         platform_resolver: Some(Box::new(host_platform)),
         protocol: if plain.is_empty() {
@@ -18,8 +17,6 @@ pub(super) fn client_config(plain: Vec<String>, read_timeout: std::time::Duratio
         } else {
             ClientProtocol::HttpsExcept(plain)
         },
-        connect_timeout: Some(std::time::Duration::from_secs(10)),
-        read_timeout: Some(read_timeout),
         ..Default::default()
     }
 }
@@ -32,6 +29,10 @@ pub(super) fn host_platform(entries: &[ImageIndexEntry]) -> Option<String> {
     };
     entries
         .iter()
-        .find(|e| matches!(&e.platform, Some(Platform { os, architecture, .. }) if os == "linux" && architecture == arch))
+        .find(|e| {
+            e.platform
+                .as_ref()
+                .is_some_and(|p| p.os.to_string() == "linux" && p.architecture.to_string() == arch)
+        })
         .map(|e| e.digest.clone())
 }

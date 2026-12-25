@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
 use super::builds::{take, Turn};
+use super::dial::{said, Session};
 #[cfg(target_os = "linux")]
 use super::extract::{apply_layer_within, prepare_root};
 use super::limits::{Budget, Capped, MAX_CONFIG_BYTES, MAX_LAYERS};
@@ -56,6 +57,7 @@ struct Resolution {
 /// registry. Both by the same digest, so either serves the same bytes or fails.
 pub(super) struct Source {
     reference: Reference,
+    session: Session,
     auth: RegistryAuth,
     /// The mirror's host; None for the registry itself.
     pub(super) mirror: Option<String>,
@@ -158,10 +160,10 @@ impl Builder {
             }
         }
         let limit = self.limits.resolve;
-        let asked = tokio::time::timeout(limit, self.client.fetch_manifest_digest(r, auth))
+        let asked = tokio::time::timeout(limit, self.ask_digest(r, auth))
             .await
             .map_err(|_| anyhow!("no answer within {} s", limit.as_secs()))
-            .and_then(|answer| answer.map_err(anyhow::Error::from));
+            .and_then(|answer| answer.map_err(|err| anyhow!(said(&err))));
         match asked {
             Ok(digest) => {
                 self.resolved.lock().unwrap().insert(
@@ -197,6 +199,21 @@ impl Builder {
                     _ => Err(err).with_context(|| format!("pull {reference}")),
                 }
             }
+        }
+    }
+
+    /// The digest a tag names, asked of the registry.
+    async fn ask_digest(
+        &self,
+        r: &Reference,
+        auth: &RegistryAuth,
+    ) -> Result<String, OciDistributionError> {
+        let mut session = self.dialer.session();
+        match session.manifests.fetch_manifest_digest(r, auth).await {
+            Err(err) if session.retrust(&err) => {
+                session.manifests.fetch_manifest_digest(r, auth).await
+            }
+            answer => answer,
         }
     }
 
@@ -297,12 +314,14 @@ impl Builder {
                     r.repository().to_string(),
                     digest.to_string(),
                 ),
+                session: self.dialer.session(),
                 auth: RegistryAuth::Anonymous,
                 mirror: Some(m.host.clone()),
             });
         }
         out.push(Source {
             reference: r.clone_with_digest(digest.to_string()),
+            session: self.dialer.session(),
             auth: self.auth_for(r),
             mirror: None,
         });
@@ -317,16 +336,17 @@ impl Builder {
     ) -> Result<(OciImageManifest, String)> {
         loop {
             let s = &sources[0];
-            match self.client.pull_image_manifest(&s.reference, &s.auth).await {
+            let manifests = &s.session.manifests;
+            let (what, err) = match manifests.pull_image_manifest(&s.reference, &s.auth).await {
                 Ok((manifest, _)) => {
                     let mut config = Capped::new(Vec::new(), MAX_CONFIG_BYTES);
-                    let got = self
-                        .client
+                    let blobs = s.session.blobs(&s.reference, &s.auth).await;
+                    let got = blobs
                         .pull_blob(&s.reference, &manifest.config, &mut config)
                         .await;
                     if config.over {
                         let why = format!("image config is larger than {MAX_CONFIG_BYTES} bytes");
-                        too_much(sources, reference, "config", why)?;
+                        fall_back(sources, reference, "config", why)?;
                         continue;
                     }
                     match got {
@@ -334,10 +354,13 @@ impl Builder {
                             let config = String::from_utf8(config.inner).context("image config")?;
                             return Ok((manifest, config));
                         }
-                        Err(err) => fall_back(sources, reference, "config", err)?,
+                        Err(err) => ("config", err),
                     }
                 }
-                Err(err) => fall_back(sources, reference, "manifest", err)?,
+                Err(err) => ("manifest", err),
+            };
+            if !sources[0].session.retrust(&err) {
+                fall_back(sources, reference, what, said(&err))?;
             }
         }
     }
@@ -361,22 +384,23 @@ impl Builder {
             let _ = std::fs::remove_file(path);
             let file = tokio::fs::File::from_std(std::fs::File::create_new(path)?);
             let mut out = Capped::new(file, max);
-            let got = self.client.pull_blob(&s.reference, layer, &mut out).await;
+            let blobs = s.session.blobs(&s.reference, &s.auth).await;
+            let got = blobs.pull_blob(&s.reference, layer, &mut out).await;
             if out.over {
-                let why = format!(
-                    "layer {} is larger than the {max} bytes its manifest declares",
-                    layer.digest
-                );
-                too_much(sources, reference, &layer.digest, why)?;
+                let why = format!("the layer is larger than the {max} bytes its manifest declares");
+                fall_back(sources, reference, &layer.digest, why)?;
                 continue;
             }
             match got {
                 Ok(()) => return Ok(out.inner.flush().await?),
                 Err(OciDistributionError::IoError(err)) => {
-                    return Err(err).with_context(|| format!("write layer {}", layer.digest));
+                    return Err(err).context("write the layer");
                 }
-                Err(err) => fall_back(sources, reference, &layer.digest, err)
-                    .with_context(|| format!("pull layer {}", layer.digest))?,
+                Err(err) => {
+                    if !sources[0].session.retrust(&err) {
+                        fall_back(sources, reference, &layer.digest, said(&err))?;
+                    }
+                }
             }
         }
     }
@@ -386,12 +410,12 @@ impl Builder {
     fn check_declared_sizes(&self, manifest: &OciImageManifest) -> Result<()> {
         let (layer_max, total_max) = (self.limits.layer_bytes, self.limits.total_bytes);
         let mut total = 0u64;
-        for layer in &manifest.layers {
+        for (n, layer) in manifest.layers.iter().enumerate() {
             let size = u64::try_from(layer.size).unwrap_or(0);
             if size > layer_max {
                 return Err(anyhow!(
                     "layer {} is larger than {layer_max} bytes, the root disk's size",
-                    layer.digest
+                    n + 1
                 ));
             }
             total = total.saturating_add(size);
@@ -420,10 +444,11 @@ impl Builder {
         let layer_file = scratch.join("layer");
         let mut files = 0;
         let budget = std::sync::Arc::new(Budget::new(self.limits.total_bytes, stop.clone()));
-        for layer in &manifest.layers {
+        for (n, layer) in manifest.layers.iter().enumerate() {
             stop.run_until_cancelled(self.pull_layer(sources, &image.r#ref, layer, &layer_file))
                 .await
-                .context("the pull was stopped")??;
+                .context("the pull was stopped")?
+                .with_context(|| format!("layer {}", n + 1))?;
             let (root, path, media_type) =
                 (root.clone(), layer_file.clone(), layer.media_type.clone());
             let shared = budget.clone();
@@ -480,41 +505,22 @@ impl Builder {
     }
 }
 
-/// A source failed (the mirror is down, refused, or served bytes that are not the digest):
-/// it is dropped for the rest of the pull and the next one serves. The last one's failure is
-/// the pull's.
-fn fall_back(
-    sources: &mut Vec<Source>,
-    reference: &str,
-    what: &str,
-    err: OciDistributionError,
-) -> Result<()> {
+/// A source failed (the mirror is down, refused, sent too much or bytes that are not the
+/// digest): it is dropped for the rest of the pull and the next one serves. The last one's
+/// failure is the pull's.
+fn fall_back(sources: &mut Vec<Source>, reference: &str, what: &str, why: String) -> Result<()> {
     if sources.len() == 1 {
-        return Err(anyhow!(err));
+        return Err(anyhow!("{}: {why}", sources[0].reference.registry()));
     }
     let s = sources.remove(0);
     tracing::warn!(
         image = reference,
         mirror = s.mirror.as_deref().unwrap_or(""),
         what,
-        err = %err,
+        err = why,
         "mirror failed; pulling from the registry"
     );
     Ok(())
-}
-
-/// A source sent more than it may. The bytes are not verified yet, so a mirror is left for
-/// the registry; from the registry itself it is the pull's error.
-fn too_much(sources: &mut Vec<Source>, reference: &str, what: &str, why: String) -> Result<()> {
-    if sources.len() == 1 {
-        return Err(anyhow!(why));
-    }
-    fall_back(
-        sources,
-        reference,
-        what,
-        OciDistributionError::GenericError(Some(why)),
-    )
 }
 
 /// The event of a pull and build: which image, which digest, where its content came from
@@ -547,13 +553,10 @@ pub(super) fn check_layers(manifest: &OciImageManifest) -> Result<()> {
             manifest.layers.len()
         ));
     }
-    for layer in &manifest.layers {
+    // By its number: nothing a manifest says is repeated.
+    for (n, layer) in manifest.layers.iter().enumerate() {
         if !LAYER_MEDIA_TYPES.contains(&layer.media_type.as_str()) {
-            return Err(anyhow!(
-                "layer {}: media type {:?} is not supported",
-                layer.digest,
-                layer.media_type
-            ));
+            return Err(anyhow!("layer {}: its media type is not supported", n + 1));
         }
     }
     Ok(())

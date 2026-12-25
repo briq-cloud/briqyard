@@ -669,13 +669,13 @@ async fn a_create_answers_once_recorded_then_runs() {
 
 #[tokio::test]
 async fn a_create_takes_its_memory_when_recorded() {
-    let h = harness("10.64.0.0/22", 768).await;
+    let (addr, _held) = silent_registry().await;
+    let h = harness_pulling(768, &addr).await;
     h.ready().await;
     h.host.boots(Boots::Silent);
     let mut req = h.request("a");
     req.size.memory_mb = 384;
     // Its pull is under way: the host counts it, and refuses what no longer fits.
-    let (addr, _held) = silent_registry().await;
     req.image = image_at(&addr, 1);
     let a = h.m.create(req).await.unwrap();
     assert_eq!(a.state, state::CREATING);
@@ -712,6 +712,24 @@ async fn a_create_takes_its_memory_when_recorded() {
 
 /// A registry that takes connections and never answers: a pull from it waits until the
 /// task is aborted, which closes them and the listener.
+/// A harness that may pull from `registry`, a configured one, being on loopback.
+async fn harness_pulling(memory_mb: u32, registry: &str) -> Harness {
+    harness_config(|cfg| {
+        cfg.network.range = "10.64.0.0/22".into();
+        cfg.capacity = crate::config::Capacity {
+            memory_mb,
+            vcpus: 1000,
+            ..Default::default()
+        };
+        cfg.registries = vec![crate::config::Registry {
+            host: registry.into(),
+            username: "u".into(),
+            password: "p".into(),
+        }];
+    })
+    .await
+}
+
 async fn silent_registry() -> (String, tokio::task::JoinHandle<()>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
@@ -726,9 +744,9 @@ async fn silent_registry() -> (String, tokio::task::JoinHandle<()>) {
 
 #[tokio::test]
 async fn a_destroy_during_the_pull_does_not_wait_for_it() {
-    let h = harness("10.64.0.0/22", 4096).await;
-    h.ready().await;
     let (addr, held) = silent_registry().await;
+    let h = harness_pulling(4096, &addr).await;
+    h.ready().await;
     let mut req = h.request("slow");
     req.image = image_at(&addr, 3);
     let m = h.m.create(req.clone()).await.unwrap();
