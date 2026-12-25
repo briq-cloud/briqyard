@@ -331,6 +331,7 @@ async fn failed_boot_with_unproven_child_keeps_memory_and_blocks_admission_befor
         h.disks(&e).await;
         h.host.boots(Boots::UnsettledLaunch(reason));
         assert!(h.m.start("m_failed_launch", None).await.is_err());
+        assert!(!h.m.inner.execution_fence.lock().unwrap().handover_ready());
         assert_eq!(e.snapshot().state, state::ERROR);
         assert_eq!(e.snapshot().pid, 0);
         assert!(e.live.lock().unwrap().is_none());

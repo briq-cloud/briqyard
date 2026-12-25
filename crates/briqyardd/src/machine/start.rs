@@ -204,10 +204,15 @@ impl Manager {
         let gateway_turn = match self.uses_gateway(&rec.namespace, &rec.egress) {
             true => {
                 let required = rec.egress.gateway_policy.as_ref();
-                let turn = self
-                    .ensure_gateway(&rec.namespace, required)
-                    .await
-                    .map_err(|err| self.gateway_failed(e, err))?;
+                let turn = match self.ensure_gateway(&rec.namespace, required).await {
+                    Ok(turn) => turn,
+                    Err(err) => {
+                        if matches!(err, MError::Capacity(_) | MError::Quota(_)) {
+                            self.finish_execution_mutation(&publication)?;
+                        }
+                        return Err(self.gateway_failed(e, err));
+                    }
+                };
                 // The proof must still be of the process that runs now, as the machine is reserved.
                 self.gateway_still_verified(&rec.namespace, required)
                     .map_err(|err| self.gateway_failed(e, err))?;
@@ -216,16 +221,9 @@ impl Manager {
             false => None,
         };
         let reserving = crate::profile::span("reserve", &rec.id);
-        match self.reserve_with_provenance(e, image, certify_memory_refusal) {
-            Err(views::ReserveError::Compute(cause))
-                if rec.state == state::STOPPED
-                    && attachment == egress::Attachment::None
-                    && gateway_turn.is_none() =>
-            {
-                self.finish_execution_mutation(&publication)?;
-                return Err(cause);
-            }
-            result => result.map_err(MError::from)?,
+        if let Err(err) = self.reserve_with_provenance(e, image, certify_memory_refusal) {
+            self.finish_execution_mutation(&publication)?;
+            return Err(err.into());
         }
         drop(gateway_turn);
         let _ = self.save(e);

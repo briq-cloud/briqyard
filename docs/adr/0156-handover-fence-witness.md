@@ -14,6 +14,10 @@ The drain is also paid on every start whatever the age of the retained entries. 
 
 ## Decision
 
+The pending-ticket veto below has one extension: [ADR 0204](0204-carry-handover-time-with-inherited-tickets.md)
+allows a new witness version to attest unchanged inherited pending tickets
+without retiring them or changing admission.
+
 **A same-boot witness replaces the fixed sleep, and only the sleep.**
 
 1. **Grant time.** Each protection and receipt end is noted in memory as an `Instant` when it is granted: `protect` (its wall deadline minus the lower bound of the wall clock, from now), `accept` (the same end), `renew_until` (the operation deadline the command already runs under). A repeat keeps the latest end per namespace and per receipt. Nothing is added to a durable record: the fence's `Record` is `deny_unknown_fields` and keeps its permanent floor.
