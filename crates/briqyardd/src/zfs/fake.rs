@@ -380,7 +380,6 @@ impl Fake {
         self.dir.path().join("images").display().to_string()
     }
 
-    /// The calls so far, then forgets them.
     /// The calls so far, left in place: a call logged while the file is read is not lost.
     pub(crate) fn seen(&self) -> Vec<String> {
         let path = self.dir.path().join("calls");
@@ -388,6 +387,7 @@ impl Fake {
         text.lines().map(String::from).collect()
     }
 
+    /// The calls so far, then forgets them.
     pub(crate) fn calls(&self) -> Vec<String> {
         let path = self.dir.path().join("calls");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
