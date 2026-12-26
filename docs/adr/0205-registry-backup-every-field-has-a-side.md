@@ -27,7 +27,7 @@ machines too. Waiting ten minutes would widen that window; an archive without th
 it for any release that restores it. `restore` still drops them: an earlier release's archive
 holds them.
 
-**Every field is named.** `registry/digest.rs` takes `Registry` and `HostRec` apart without `..`,
+**Every field is named.** `registry/backup_view.rs` takes `Registry` and `HostRec` apart without `..`,
 so a new field does not build until it is put on a side: telemetry (an hour), churn (ten minutes),
 never written, or none of these (at once). A field a restored fleet cannot learn again, or be without for ten minutes,
 is written at once; one that creates and deletes move must not be.
