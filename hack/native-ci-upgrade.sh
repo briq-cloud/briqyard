@@ -283,6 +283,7 @@ bash "$HARNESS/native-mixed-two-host.sh" "$PREV" "$WORK/previous" "$HEAD_DIR" "$
   "$HANDOVER_QUALIFICATION" "$WEB" "$NS" || die "two-host mixed fleet contract failed"
 if [ "$HANDOVER_QUALIFICATION" = 1 ]; then
   echo 'result: disposable two-host handover qualification completed'
+  SUITE_DONE=1
   exit 0
 fi
 R=/var/lib/briqyard-fleet/release
