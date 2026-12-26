@@ -325,7 +325,9 @@ async fn bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zfs::fake::{device_of, Fake, Scripts, SETTLE};
+    use crate::zfs::fake::{device_of, Fake, Scripts, PARENT_RUNS, SETTLE};
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
 
     #[tokio::test]
     async fn exists_reads_the_missing_answer_only() {
@@ -416,6 +418,89 @@ mod tests {
         f.zfs.create("m/x/root", 1 << 20).await.unwrap();
         let dev = f.zfs.device("m/x/root").await.unwrap();
         assert!(device_of(&dev, f.dev().join("byard/m/x/root")), "{dev:?}");
+    }
+
+    /// A `settle` still at work from before a volume was made, killed (ADR 0195) or not, leaves
+    /// that volume's link: the fake swept it with its stale list, and the next wait for the
+    /// device ran out.
+    #[tokio::test]
+    async fn an_earlier_settle_leaves_a_newer_volumes_link() {
+        for killed in [false, true] {
+            let s = Scripts::new();
+            let (udevadm, dev) = (s.udevadm.clone(), s.dev.clone());
+            let f = s.open("byard").await.unwrap();
+            f.zfs.create("m/x/root", 1 << 20).await.unwrap();
+            // The first `settle` to list the volumes stops there until `hold` goes.
+            let (hold, held, resumed) = (dev.join("hold"), dev.join("held"), dev.join("resumed"));
+            let waiting = dev.join("waiting");
+            let script = std::fs::read_to_string(&udevadm).unwrap();
+            // The end of the kernel's part, the volumes listed.
+            let listed = "2>/dev/null; done < \"$DEVS.$$\"\n";
+            let wait = format!(
+                "{listed}if mkdir \"{}\" 2>/dev/null; then while [ -f \"{}\" ] && {PARENT_RUNS}; do sleep 0.01; done; touch \"{}\"; fi\n",
+                held.display(),
+                hold.display(),
+                resumed.display()
+            );
+            assert!(script.contains(listed));
+            // And one that waits for another's lock says so.
+            let waits = format!("do touch \"{}\"; [ -d \"$DEVS\" ]", waiting.display());
+            let script = script.replacen(listed, &wait, 1);
+            std::fs::write(&udevadm, script.replace("do [ -d \"$DEVS\" ]", &waits)).unwrap();
+            std::fs::write(&hold, "").unwrap();
+            // Run here, not by `Zfs::settle`, which gives up on it after 5 s.
+            let settle = || {
+                crate::host_process::command("sh")
+                    .arg(&udevadm)
+                    .arg("settle")
+                    .stdout(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap()
+            };
+            let mut earlier = settle();
+            tokio::time::timeout(LINK_WAIT, async {
+                while !held.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the earlier settle lists the volumes");
+            // What waited for the settles before it is not what this looks for.
+            let _ = std::fs::remove_file(&waiting);
+            if killed {
+                earlier.kill().await.unwrap();
+            }
+            f.zfs
+                .run(&["create", "-s", "-V", "1048576", "byard/m/x/data"])
+                .await
+                .unwrap();
+            let mut later = settle();
+            // Released once the later one waits, or has ended: run beside the earlier one, it
+            // has by then linked the volume the earlier one is about to sweep.
+            tokio::time::timeout(LINK_WAIT, async {
+                while !waiting.exists() && later.try_wait().unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the later settle waits or ends");
+            std::fs::remove_file(&hold).unwrap();
+            // The earlier one's output ends with the last of its commands, killed or not.
+            let mut out = earlier.stdout.take().unwrap();
+            tokio::time::timeout(LINK_WAIT, out.read_to_end(&mut Vec::new()))
+                .await
+                .expect("the earlier settle ends")
+                .unwrap();
+            assert!(resumed.exists(), "killed: {killed}");
+            if !killed {
+                assert!(earlier.wait().await.unwrap().success());
+            }
+            let later = tokio::time::timeout(LINK_WAIT, later.wait()).await;
+            assert!(later.expect("the later settle ends").unwrap().success());
+            let link = std::fs::canonicalize(f.links().join("byard/m/x/data")).expect("linked");
+            assert!(device_of(&link, dev.join("byard/m/x/data")), "{link:?}");
+        }
     }
 
     /// A link that is right is answered at once, whatever else udev's queue holds (ADR 0195).

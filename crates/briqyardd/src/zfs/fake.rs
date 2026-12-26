@@ -19,7 +19,7 @@ use super::*;
 /// The shell test the fakes' waits share: the parent that started them still runs. `$PPID` is
 /// read when the shell starts, so a parent that exited by then left it 1 (init, launchd): a
 /// pid that never ends (a root `kill -0 1` succeeds), which would hold the fake forever.
-const PARENT_RUNS: &str = r#"[ "$PPID" != 1 ] && kill -0 "$PPID" 2>/dev/null"#;
+pub(super) const PARENT_RUNS: &str = r#"[ "$PPID" != 1 ] && kill -0 "$PPID" 2>/dev/null"#;
 
 const FAKE: &str = r#"#!/bin/sh
 DEV="__DEV__"
@@ -234,15 +234,21 @@ exit 0
 /// or all of them, dropped or not. A device whose volume is gone loses its links and goes.
 /// Each waits while `hang.udevadm` (`hang.zvol_id`) is in the state, a udevd wedged, and
 /// its test process runs.
+///
+/// One works at a time, so none works from a list another made stale. It works in a subshell,
+/// which a kill of the `udevadm` started does not end: a `settle` killed once its link is right
+/// (ADR 0195) finishes before the next lists the volumes, and undoes nothing made since.
 const FAKE_UDEVADM: &str = r#"#!/bin/sh
 DEV="__DEV__"; LINKS="__LINKS__"; DEVS="__DEVS__"
 printf 'udevadm %s\n' "$*" >> "__LOG__"
 while [ -f "$DEV/hang.udevadm" ] && __PARENT__; do sleep 0.1; done
 for a in "$@"; do last="$a"; done
+(
+until mkdir "$DEVS.lock" 2>/dev/null; do [ -d "$DEVS" ] && __PARENT__ || exit 0; sleep 0.01; done
+trap 'rm -f "$DEVS.$$"; rmdir "$DEVS.lock"' EXIT
 # Each volume's inode and name; the kernel's part: a device for each volume that has none.
 find "$DEV" -mindepth 2 -type f ! -name '*@*' ! -name '*.origin' -exec ls -i {} + |
   awk -v d="$DEV/" '{ sub(d, "", $2); print $1, $2 }' > "$DEVS.$$"
-trap 'rm -f "$DEVS.$$"' EXIT
 while read -r i n; do [ -e "$DEVS/zd$i" ] || ln "$DEV/$n" "$DEVS/zd$i" 2>/dev/null; done < "$DEVS.$$"
 name_of() { awk -v i="${1##*/zd}" '$1 == i { print $2; exit }' "$DEVS.$$"; }
 # udev's part for one device: linked at its volume's name only, or gone with its volume.
@@ -270,6 +276,8 @@ case "$last" in
   *) link "$last";;
 esac;;
 esac
+) &
+wait $!
 exit 0
 "#;
 
