@@ -418,6 +418,41 @@ mod tests {
         assert!(device_of(&dev, f.dev().join("byard/m/x/root")), "{dev:?}");
     }
 
+    /// A `settle` still at work from before a volume was made leaves that volume's link: the
+    /// fake's stale list removed it, and the next wait for the device ran out.
+    #[tokio::test]
+    async fn an_earlier_settle_leaves_a_newer_volumes_link() {
+        let s = Scripts::new();
+        let (udevadm, hold, held) = (s.udevadm.clone(), s.dev.join("hold"), s.dev.join("held"));
+        let f = s.open("byard").await.unwrap();
+        f.zfs.create("m/x/root", 1 << 20).await.unwrap();
+        // The first `settle` to list the volumes stops there until `hold` goes.
+        let script = std::fs::read_to_string(&udevadm).unwrap();
+        let listed = "trap 'rm -f \"$DEVS.$$\"' EXIT\n";
+        let wait = format!(
+            "{listed}if mkdir \"{}\" 2>/dev/null; then while [ -f \"{}\" ]; do sleep 0.01; done; fi\n",
+            held.display(),
+            hold.display()
+        );
+        assert!(script.contains(listed));
+        std::fs::write(&udevadm, script.replacen(listed, &wait, 1)).unwrap();
+        std::fs::write(&hold, "").unwrap();
+        let zfs = f.zfs.clone();
+        let earlier = tokio::spawn(async move { zfs.settle(Instant::now() + LINK_WAIT).await });
+        tokio::time::timeout(LINK_WAIT, async {
+            while !held.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the earlier settle lists the volumes");
+        let made = f.zfs.create("m/x/data", 1 << 20).await.unwrap();
+        std::fs::remove_file(&hold).unwrap();
+        earlier.await.unwrap().unwrap();
+        let link = std::fs::canonicalize(f.links().join("byard/m/x/data")).unwrap();
+        assert_eq!(link, made);
+    }
+
     /// A link that is right is answered at once, whatever else udev's queue holds (ADR 0195).
     #[tokio::test]
     async fn a_right_link_does_not_wait_for_udev() {

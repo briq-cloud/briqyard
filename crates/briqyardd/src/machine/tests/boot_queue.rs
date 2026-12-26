@@ -13,6 +13,13 @@ async fn until(mut done: impl FnMut() -> bool) {
     panic!("the condition never held");
 }
 
+/// Waits for a create's boot to end, however slow the run: the machine has left `creating`, and
+/// its make has given the lock back, its place in the queue with it.
+async fn made(e: &Entry) {
+    e.left(state::CREATING).await;
+    drop(e.lock.lock().await);
+}
+
 /// Takes every turn at the gate, so a boot waits.
 async fn hold_gate(h: &Harness) -> u32 {
     let size = h.m.boots_at_once();
@@ -38,7 +45,9 @@ async fn the_queue_counts_creates_waiting_at_the_gate_from_the_record() {
     assert_eq!(h.m.boot_queue(), 2);
     h.m.inner.boot_gate.add_permits(size as usize);
     let (a, b) = (h.m.entry(&a.id).unwrap(), h.m.entry(&b.id).unwrap());
-    until(|| h.m.boot_queue() == 0).await;
+    made(&a).await;
+    made(&b).await;
+    assert_eq!(h.m.boot_queue(), 0);
     assert_eq!(a.snapshot().state, state::RUNNING);
     assert_eq!(b.snapshot().state, state::RUNNING);
 }
@@ -51,8 +60,10 @@ async fn the_queue_counts_a_boot_that_holds_a_turn() {
     let m = h.m.create(h.request("slow")).await.unwrap();
     until(|| h.m.inner.boot_gate.available_permits() == 1).await;
     assert_eq!(h.m.boot_queue(), 1);
-    until(|| h.m.boot_queue() == 0).await;
-    assert_eq!(h.m.entry(&m.id).unwrap().snapshot().state, state::RUNNING);
+    let e = h.m.entry(&m.id).unwrap();
+    made(&e).await;
+    assert_eq!(h.m.boot_queue(), 0);
+    assert_eq!(e.snapshot().state, state::RUNNING);
 }
 
 #[tokio::test]

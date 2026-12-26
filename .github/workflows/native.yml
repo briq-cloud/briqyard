@@ -73,7 +73,8 @@ jobs:
           else
             suites=$all
           fi
-          if ! jq -e 'type == "array" and length > 0' <<<"$suites" > /dev/null; then
+          # --argjson, not stdin: jq 1.6 exits 0 on an empty input, so it would take an empty selection.
+          if ! jq -en --argjson s "$suites" '$s | type == "array" and length > 0' > /dev/null; then
             echo "No suite selected: $suites" >&2
             exit 1
           fi
