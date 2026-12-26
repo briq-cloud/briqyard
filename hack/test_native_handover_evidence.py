@@ -167,6 +167,32 @@ class HandoverEvidenceTests(unittest.TestCase):
                 evidence.check_hop(samples, marks, "local", "first", 80_000, 120_000,
                                    daemon_start_ns=100_000_000, startup_min_ms=80_000)
 
+    def test_uninterrupted_short_hop_has_a_sampling_bound_not_a_zero_claim(self):
+        with tempfile.TemporaryDirectory() as directory:
+            samples = Path(directory) / "samples.jsonl"
+            marks = Path(directory) / "marks.jsonl"
+            records = [
+                {"host": "fc2", "startedNs": t, "endedNs": t + 100_000_000, "ok": True}
+                for t in (0, 1_000_000_000, 2_000_000_000, 3_000_000_000)
+            ]
+            samples.write_text("\n".join(json.dumps(sample) for sample in records) + "\n")
+            marks.write_text("\n".join(json.dumps(mark) for mark in [
+                {"host": "fc2", "hop": "first", "event": "start", "monotonicNs": 200_000_000},
+                {"host": "fc2", "hop": "first", "event": "end", "monotonicNs": 2_700_000_000},
+            ]) + "\n")
+            result = evidence.check_hop(samples, marks, "fc2", "first", 0, 6000)
+            self.assertEqual(result["failedProbeCount"], 0)
+            self.assertEqual(result["execOutageUpperBoundMs"], 1100)
+            with self.assertRaisesRegex(ValueError, "no failed exec probe"):
+                evidence.check_hop(samples, marks, "fc2", "first", 80_000, 120_000)
+            with self.assertRaisesRegex(ValueError, "timing_out_of_bounds"):
+                evidence.check_hop(samples, marks, "fc2", "first", 0, 1000)
+            records[-1]["startedNs"] += 5_000_000_000
+            records[-1]["endedNs"] += 5_000_000_000
+            samples.write_text("\n".join(json.dumps(sample) for sample in records) + "\n")
+            with self.assertRaisesRegex(ValueError, "cadence gap"):
+                evidence.check_hop(samples, marks, "fc2", "first", 0, 6000)
+
     def test_monitor_cli_accepts_option_like_command_arguments(self):
         args = evidence.build_parser().parse_args([
             "monitor", "samples.jsonl", "stop",

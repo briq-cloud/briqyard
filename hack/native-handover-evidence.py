@@ -59,7 +59,8 @@ def summarize_diagnostics(data):
         except (ValueError, TypeError):
             continue
     return {"scannedBytes": len(raw), "truncated": len(data) > len(raw),
-            "categories": [label for phrase, label in DIAGNOSTICS.items() if phrase in text],
+            "categories": [label for phrase, label in DIAGNOSTICS.items()
+                           if phrase in text or b"native handover evidence: " + label.encode() in text],
             "observations": summaries[:8]}
 
 
@@ -125,7 +126,42 @@ def check_hop(samples_path, marks_path, host, hop, lower_ms, upper_ms,
          if sample.get("startedNs", 0) >= started and sample.get("ok") is False),
         None,
     )
-    if first_failure_index is None or first_failure_index == 0:
+    first_success_after = next(
+        (index for index, sample in enumerate(host_samples)
+         if sample["startedNs"] >= ended and sample["ok"] is True),
+        None,
+    )
+    if first_success_after is None:
+        raise ValueError("no successful exec following the handover")
+    if first_failure_index is None or first_failure_index > first_success_after:
+        if lower_ms or startup_min_ms:
+            raise ValueError("no failed exec probe was observed during the handover")
+        before_start = next(
+            (index for index in range(first_success_after - 1, -1, -1)
+             if host_samples[index]["endedNs"] <= started),
+            None,
+        )
+        if before_start is None:
+            raise ValueError("no completed exec probe before the handover")
+        bracket = host_samples[before_start:first_success_after + 1]
+        if any(sample["ok"] is not True for sample in bracket):
+            raise ValueError("unsampled-refusal bracket contains a failed exec")
+        if any(right["startedNs"] - left["startedNs"] > MAX_SAMPLE_GAP_NS
+               for left, right in zip(bracket, bracket[1:])):
+            raise ValueError("exec probes have a cadence gap around the refusal interval")
+        outage_upper_ms = max(
+            (right["endedNs"] - left["startedNs"]) / 1_000_000
+            for left, right in zip(bracket, bracket[1:])
+        )
+        if outage_upper_ms >= upper_ms:
+            raise EvidenceRefusal("timing_out_of_bounds", lowerMs=0.0,
+                                  upperMs=round(outage_upper_ms, 3), minimumMs=lower_ms,
+                                  maximumMs=upper_ms)
+        return {
+            "host": host, "hop": hop, "failedProbeCount": 0, "execOutageLowerBoundMs": 0.0,
+            "execOutageUpperBoundMs": round(outage_upper_ms, 3), "daemonStartupElapsedMs": None,
+        }
+    if first_failure_index == 0:
         raise ValueError("no failed exec probe was observed during the handover")
     first_failure = host_samples[first_failure_index]
     if first_failure.get("startedNs", 0) > ended:
