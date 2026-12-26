@@ -581,7 +581,9 @@ impl Manager {
             .class_boot_identity(&rec.runtime_class, false);
         match (&rec.boot_identity, host) {
             (Some(saved), Some(host)) => {
-                rec.vmm_version == self.inner.vmm.version() && saved.compatible(&host)
+                let previous = self.inner.vmm.previous_cpu_config(&rec.runtime_class);
+                rec.vmm_version == self.inner.vmm.version()
+                    && saved.resumes(&host, previous.as_deref())
             }
             (Some(_), None) => false,
             // Memory written before boot identities existed carries the CPUID it was taken

@@ -924,7 +924,7 @@ async fn snapshot_keeps_its_durability_choice_and_resumes_after_failure() {
                 version: String::new(),
                 identity: BootIdentity::ambiguous(LEGACY_PROFILE),
                 classes: Default::default(),
-                cpu_template: None,
+                cpu_templates: None,
             };
             assert_eq!(vmm.snapshot(&vm, durable).await.is_err(), failed);
             let seen = server.await.unwrap();

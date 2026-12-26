@@ -391,7 +391,10 @@ cold start) until they are sealed again.
 A release that changes the boot identity (ADR 0087: the CPU template) makes every seed sealed
 before it refused by name. With a control plane that names seeds in its creates: it stops naming
 them first (its creates boot cold), then the hosts upgrade and the seeds are sealed and qualified
-again, then it names the new ones.
+again, then it names the new ones. ADR 0206 changes the template too: a machine suspended before
+the upgrade keeps its memory. After a rollback, one suspended by the newer daemon boots cold,
+unless it still had the older template. A running or resumed machine takes the new template at its
+next cold boot.
 
 What one upgrade does (`POST /v1/hosts/{id}/upgrade`; the call answers when it is done):
 

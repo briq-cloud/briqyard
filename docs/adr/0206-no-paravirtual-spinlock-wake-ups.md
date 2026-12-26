@@ -1,0 +1,59 @@
+# ADR 0206: No paravirtual spinlock wake-ups in guests
+
+Date: 2026-12-26 · Status: accepted
+
+## Context
+
+A Linux guest that sees `KVM_FEATURE_PV_UNHALT` (CPUID leaf `0x40000001`, EAX bit 7) halts a vCPU
+that waits for a contended spinlock, with interrupts off, and wakes it with a hypercall. KVM can
+lose that wake-up. The vCPU then sleeps for ever and the guest hangs.
+
+| | Fact | Source |
+|---|---|---|
+| 1 | KVM keeps a pending wake-up in `pv_unhalted` | `arch/x86/kvm/x86.c` |
+| 2 | Since Linux 6.15, a page that arrives from disk for a vCPU clears it (`kvm_arch_async_page_present` calls `kvm_set_mp_state`). Page arrivals are most frequent just after a restore | Linux `e9cb61055fee`; the same in 7.0 and in Ubuntu's 7.0.0-43 and 7.0.0-48 |
+| 3 | A snapshot does not hold a wake-up that is pending for a vCPU not yet halted | `KVM_GET_MP_STATE`; Firecracker 1.19.0 saves nothing else for it |
+| 4 | Firecracker restores the CPUID saved in a snapshot, and applies no template on a load | Firecracker `arch/x86_64/vcpu.rs` |
+
+Guests with one vCPU are not concerned. The hang was found by reading. It did not reproduce here:
+0 of 512 restores as shipped and 0 of 528 with the bit hidden (2 vCPUs, memory from a file). That
+load had few page arrivals per guest, so it is weak evidence.
+
+Throughput with the bit hidden, against the bit shown (guests of 4 vCPUs on 4 CPUs, nested KVM,
+median of 3):
+
+| | 1 guest | 4 guests |
+|---|---:|---:|
+| Contended lock | 1.09 | 1.10 |
+| Create and delete files | 1.11 | 1.07 |
+| Map and unmap memory (noisy) | 0.99 | 0.96 |
+| Pipe ring | 0.97 | 1.00 |
+
+Guests of 8 vCPUs were not measured.
+
+## Decisions
+
+**Every x86_64 cold boot clears the bit**, in the CPU template of ADR 0087. A `nested` class (ADR
+0088), which had no template, gets one with this bit only. aarch64 has no such feature.
+
+**Not `nopvspin`.** That kernel argument makes the guest use fair queued locks, which stall when the
+next waiter is not running: 0.02 of the throughput on the contended lock with 4 guests. Without the
+bit alone, the kernel falls back to a lock that any running vCPU may take.
+
+**A machine's own memory outlives the change.** The template is part of the boot identity, so the
+change alone would boot every suspended machine cold. A suspended machine, or its own memory
+snapshot, also resumes when its identity differs only by having the template of the release
+before (`BootIdentity::resumes`). Fact 4 makes it safe: the guest keeps the CPUID it was started
+with. Its record keeps the older digest, through any number of suspends, until a cold boot. A test
+pins that digest.
+
+**Seeds, warm slots and other shared memory stay strict** (`BootIdentity::compatible`). They are made
+again after the upgrade, as in ADR 0087: accepting them would start new machines with the bit.
+
+## Consequences
+
+- A machine that runs or resumes with the older template can still hang until it boots cold.
+- After a rollback, a machine suspended with the new template boots cold: files kept, memory lost.
+- A release that also changes the host kernel, the guest kernel or Firecracker still boots
+  suspended machines cold.
+- Only one older template is accepted. The next change of the template replaces it.
