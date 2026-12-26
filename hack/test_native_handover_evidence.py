@@ -13,6 +13,21 @@ SPEC.loader.exec_module(evidence)
 
 
 class HandoverEvidenceTests(unittest.TestCase):
+    def test_failure_receipt_keeps_bounded_counts_but_no_input_text(self):
+        data = (
+            b"capacity: test-private-fixture-data\n"
+            b'native handover evidence: {"code":"ticket_delta","before":0,"after":2,'
+            b'"added":2,"removed":0,"unexpected":"test-private-fixture-data"}\n'
+            b'native handover evidence: {"code":"test-private-fixture-data"}\n'
+        )
+        result = evidence.summarize_diagnostics(data)
+        self.assertEqual(result["observations"], [
+            {"code": "ticket_delta", "before": 0, "after": 2, "added": 2, "removed": 0},
+        ])
+        self.assertEqual(result["categories"], ["capacity"])
+        self.assertNotIn("test-private-fixture-data", json.dumps(result))
+        self.assertTrue(evidence.summarize_diagnostics(b"x" * 65537)["truncated"])
+
     def test_ticket_comparison_requires_one_new_exact_retained_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             before = Path(directory) / "before.json"

@@ -14,6 +14,53 @@ from pathlib import Path
 
 TICKET_ID = re.compile(r"[a-fA-F0-9]{32}\Z")
 MAX_SAMPLE_GAP_NS = 4_000_000_000
+MAX_DIAGNOSTIC_BYTES = 64 * 1024
+DIAGNOSTICS = {
+    b"capacity": "capacity",
+    b"qualified execution clock unavailable": "clock_unavailable",
+    b"not enough space": "disk_space",
+    b"connection refused": "connection_refused",
+    b"unauthorized": "unauthorized",
+    b"permission denied": "permission_denied",
+    b"boot failed": "boot_failed",
+    b"no such file or directory": "file_missing",
+    b"no failed exec probe was observed": "timing_no_refusal",
+    b"measured exec refusal is outside": "timing_out_of_bounds",
+    b"pending ticket state changed": "ticket_delta",
+    b"pending ticket identity is invalid": "ticket_identity",
+    b"probe namespace has": "probe_fence",
+    b"probe machine or namespace has": "probe_receipt",
+    b"invalid or incomplete bounded receipt": "receipt_invalid",
+}
+
+
+class EvidenceRefusal(ValueError):
+    def __init__(self, message, **numbers):
+        super().__init__(message)
+        self.numbers = numbers
+
+
+def summarize_diagnostics(data):
+    raw = data[:MAX_DIAGNOSTIC_BYTES]
+    text = raw.lower()
+    summaries = []
+    for line in raw.splitlines():
+        prefix = b"native handover evidence: "
+        if not line.startswith(prefix):
+            continue
+        try:
+            item = json.loads(line[len(prefix):])
+            if not isinstance(item, dict) or item.get("code") not in ("ticket_delta", "timing_out_of_bounds"):
+                continue
+            known = ("before", "after", "added", "removed") if item["code"] == "ticket_delta" else (
+                "lowerMs", "upperMs", "minimumMs", "maximumMs")
+            if all(type(item.get(key)) in (int, float) and 0 <= item[key] <= 1_000_000 for key in known):
+                summaries.append({"code": item["code"], **{key: item[key] for key in known}})
+        except (ValueError, TypeError):
+            continue
+    return {"scannedBytes": len(raw), "truncated": len(data) > len(raw),
+            "categories": [label for phrase, label in DIAGNOSTICS.items() if phrase in text],
+            "observations": summaries[:8]}
 
 
 def read_tickets(path):
@@ -55,7 +102,8 @@ def compare_tickets(before, after, expected_new, expected_removed):
     added = sorted(set(after_ids) - set(before_ids))
     removed = sorted(set(before_ids) - set(after_ids))
     if len(added) != expected_new or len(removed) != expected_removed:
-        raise ValueError("pending ticket state changed outside the expected handover")
+        raise EvidenceRefusal("ticket_delta", before=len(before_ids), after=len(after_ids),
+                              added=len(added), removed=len(removed))
     return {"before": before_ids, "after": after_ids, "added": added, "removed": removed}
 
 
@@ -107,7 +155,8 @@ def check_hop(samples_path, marks_path, host, hop, lower_ms, upper_ms,
     )
     outage_upper_ms = (later["endedNs"] - prior["startedNs"]) / 1_000_000
     if failure_lower_ms < lower_ms or outage_upper_ms >= upper_ms:
-        raise ValueError("measured exec refusal is outside the qualification bounds")
+        raise EvidenceRefusal("timing_out_of_bounds", lowerMs=round(failure_lower_ms, 3),
+                              upperMs=round(outage_upper_ms, 3), minimumMs=lower_ms, maximumMs=upper_ms)
     startup_elapsed_ms = None
     if startup_min_ms:
         if not isinstance(daemon_start_ns, int) or daemon_start_ns <= 0:
@@ -375,6 +424,7 @@ def build_parser():
     clean.add_argument("receipt_dir")
     empty = commands.add_parser("empty-receipts")
     empty.add_argument("receipt_dir")
+    commands.add_parser("diagnostic")
     return parser
 
 
@@ -408,8 +458,20 @@ def main(argv=None):
             print(json.dumps(check_clean_state(args.fence_state, args.receipt_dir), sort_keys=True))
         elif args.command == "empty-receipts":
             print(json.dumps(check_empty_receipt_dir(args.receipt_dir), sort_keys=True))
+        elif args.command == "diagnostic":
+            print(json.dumps(summarize_diagnostics(sys.stdin.buffer.read(MAX_DIAGNOSTIC_BYTES + 1)),
+                             sort_keys=True))
         else:
             mark(args.path, args.host, args.hop, args.event)
+    except EvidenceRefusal as exc:
+        print("native handover evidence: " + json.dumps({"code": str(exc), **exc.numbers}),
+              file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        label = next((value for phrase, value in DIAGNOSTICS.items()
+                      if str(exc).startswith(phrase.decode())), "receipt_invalid")
+        print("native handover evidence: " + label, file=sys.stderr)
+        return 1
     except Exception:
         print("native handover evidence: invalid or incomplete bounded receipt", file=sys.stderr)
         return 1

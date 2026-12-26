@@ -65,6 +65,28 @@ cleanup() {
   local rc=$?
   trap - EXIT
   set +e
+  if [ "$rc" != 0 ]; then
+    local helper=$HARNESS/native-handover-evidence.py
+    python3 "$helper" diagnostic < "$WORK/step.stderr" > "$WORK/step-diagnostic.json"
+    sudo timeout 10 journalctl -u briqyardd -n 128 --no-pager -o cat 2>/dev/null |
+      python3 "$helper" diagnostic > "$WORK/local-journal.json"
+    timeout 10 "$SECOND" journalctl -u briqyardd -n 128 --no-pager -o cat 2>/dev/null |
+      python3 "$helper" diagnostic > "$WORK/fc2-journal.json"
+    python3 - "$WORK" "$PHASE" "$rc" <<'PY' > native-logs/handover-failure.json
+import json,sys
+from pathlib import Path
+root=Path(sys.argv[1])
+def diagnostic(name):
+    try:
+        return json.loads((root/name).read_bytes())
+    except (OSError,ValueError):
+        return None
+print(json.dumps({'schema':1,'phase':sys.argv[2],'exitCode':int(sys.argv[3]),
+                  'step':diagnostic('step-diagnostic.json'),
+                  'journals':{'local':diagnostic('local-journal.json'),
+                              'fc2':diagnostic('fc2-journal.json')}},sort_keys=True))
+PY
+  fi
   if [ -n "$MONITOR_PID" ]; then
     touch "$OUT/stop" || rc=1
     wait "$MONITOR_PID" || rc=1
@@ -101,7 +123,7 @@ PY
     fi
   fi
   if [ "$rc" != 0 ]; then
-    echo "native handover qualification: cleanup failed after phase=$PHASE" >&2
+    echo "native handover qualification: failed at phase=$PHASE" >&3
   elif [ "$QUALIFICATION_PASSED" = 1 ]; then
     echo 'native handover qualification: exact artifacts, real refused-start tickets, renewable receipt, timing and verified cleanup passed'
   fi
@@ -109,6 +131,7 @@ PY
 }
 trap cleanup EXIT
 trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+exec 3>&2 2>"$WORK/step.stderr"
 
 ticket_path_local=/var/lib/briqyard/state/execution-namespace-fence/state.json
 ticket_path_remote=/var/lib/briqyard/state/execution-namespace-fence/state.json
@@ -211,21 +234,31 @@ REMOTE_PROBE=$(remote_cli machine run --namespace "$REMOTE_PROBE_NS" --name prob
   --memory 128 --sleep never -- /bin/sleep 3600 | jq -er .id)
 unprotected_probe local "$LOCAL_PROBE" "$LOCAL_PROBE_NS" "$WORK/local.probe-unprotected-before.json"
 unprotected_probe fc2 "$REMOTE_PROBE" "$REMOTE_PROBE_NS" "$WORK/fc2.probe-unprotected-before.json"
-PHASE=ordinary-refused-starts
+PHASE=old-local-blocker-create
 LOCAL_BLOCKER=$(briqyard machine run --namespace "$LOCAL_NS" --name blocker --image alpine:3.20 \
   --vcpus 8 --memory 8192 --sleep never -- /bin/sleep 3600 | jq -er .id)
+PHASE=old-local-refused-create
 LOCAL_REFUSED=$(briqyard machine run --namespace "$LOCAL_NS" --name refused --image alpine:3.20 \
   --vcpus 4 --memory 4096 --sleep never --no-start -- /bin/sleep 3600 | jq -er .id)
+PHASE=old-local-start-refusal
 refused_start briqyard machine start "$LOCAL_REFUSED"
+PHASE=old-fc2-blocker-create
 REMOTE_BLOCKER=$(remote_cli machine run --namespace "$REMOTE_NS" --name blocker --image alpine:3.20 \
   --vcpus 3 --memory 3072 --sleep never -- /bin/sleep 3600 | jq -er .id)
+PHASE=old-fc2-refused-create
 REMOTE_REFUSED=$(remote_cli machine run --namespace "$REMOTE_NS" --name refused --image alpine:3.20 \
   --vcpus 1 --memory 1024 --sleep never --no-start -- /bin/sleep 3600 | jq -er .id)
+PHASE=old-fc2-start-refusal
 refused_start remote_cli machine start "$REMOTE_REFUSED"
+PHASE=old-local-ticket-snapshot
 ticket_snapshot local "$ticket_path_local" "$WORK/local.ticketed.json"
+PHASE=old-fc2-ticket-snapshot
 ticket_snapshot fc2 "$ticket_path_remote" "$WORK/fc2.ticketed.json"
+PHASE=old-local-ticket-delta
 python3 "$HARNESS/native-handover-evidence.py" compare "$WORK/local.before.json" "$WORK/local.ticketed.json" --new 1 > "$WORK/local-ticket-delta.json"
+PHASE=old-fc2-ticket-delta
 python3 "$HARNESS/native-handover-evidence.py" compare "$WORK/fc2.before.json" "$WORK/fc2.ticketed.json" --new 1 > "$WORK/fc2-ticket-delta.json"
+PHASE=old-ticketed-probes-unprotected
 unprotected_probe local "$LOCAL_PROBE" "$LOCAL_PROBE_NS" "$WORK/local.probe-unprotected-ticketed.json"
 unprotected_probe fc2 "$REMOTE_PROBE" "$REMOTE_PROBE_NS" "$WORK/fc2.probe-unprotected-ticketed.json"
 
@@ -305,7 +338,9 @@ upgrade() {
 PHASE=first-candidate-handover
 upgrade fc2 first "$candidate_remote"
 upgrade local first "$candidate_local"
+PHASE=fc2-first-exec-bound
 python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" fc2 first --min-ms 0 --max-ms 6000 > "$WORK/fc2-first.json"
+PHASE=local-first-exec-bound
 local_daemon_start=$(python3 - "$WORK/local.first.process-transition.json" <<'PY'
 import json,sys
 from pathlib import Path
@@ -328,7 +363,9 @@ done
 PHASE=quiet-same-build-handover
 upgrade local second "$candidate_local"
 upgrade fc2 second "$candidate_remote"
+PHASE=local-second-exec-bound
 python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" local second --min-ms 0 --max-ms 6000 > "$WORK/local-second.json"
+PHASE=fc2-second-exec-bound
 python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" fc2 second --min-ms 0 --max-ms 6000 > "$WORK/fc2-second.json"
 touch "$OUT/stop"
 wait "$MONITOR_PID"

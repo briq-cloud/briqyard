@@ -247,4 +247,5 @@ jobs:
             native-logs/mixed-two-host-contract.json
             native-logs/seals.log
             native-logs/handover-qualification.json
+            native-logs/handover-failure.json
           if-no-files-found: ignore
