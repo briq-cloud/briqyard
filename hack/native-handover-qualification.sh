@@ -176,6 +176,23 @@ live_daemon_sha() {
   "${run[@]}" bash -c 'pid=$(systemctl show --property=MainPID --value briqyardd.service)
     [[ "$pid" =~ ^[1-9][0-9]+$ ]] && sha256sum "/proc/$pid/exe"' | awk '{print $1}'
 }
+await_created() {
+  local host=$1 machine=$2 state deadline=$((SECONDS + 30))
+  local -a client=(briqyard)
+  if [ "$host" = fc2 ]; then
+    client=("$SECOND" env BRIQYARD_URL=http://127.0.0.1:7420 BRIQYARD_TOKEN=mixed-fc2-token briqyard)
+  fi
+  while (( SECONDS < deadline )); do
+    state=$(timeout 5 "${client[@]}" machine get "$machine" | jq -er .state) || return 1
+    case "$state" in
+      created) return 0 ;;
+      creating) sleep 0.2 ;;
+      *) echo 'refusal fixture machine left creating without reaching created' >&2; return 1 ;;
+    esac
+  done
+  echo 'refusal fixture machine did not reach created before its deadline' >&2
+  return 1
+}
 refused_start() {
   local result
   if result=$("$@" 2>&1); then
@@ -240,6 +257,8 @@ LOCAL_BLOCKER=$(briqyard machine run --namespace "$LOCAL_NS" --name blocker --im
 PHASE=old-local-refused-create
 LOCAL_REFUSED=$(briqyard machine run --namespace "$LOCAL_NS" --name refused --image alpine:3.20 \
   --vcpus 4 --memory 4096 --sleep never --no-start -- /bin/sleep 3600 | jq -er .id)
+PHASE=old-local-refused-await-created
+await_created local "$LOCAL_REFUSED"
 PHASE=old-local-start-refusal
 refused_start briqyard machine start "$LOCAL_REFUSED"
 PHASE=old-fc2-blocker-create
@@ -248,6 +267,8 @@ REMOTE_BLOCKER=$(remote_cli machine run --namespace "$REMOTE_NS" --name blocker 
 PHASE=old-fc2-refused-create
 REMOTE_REFUSED=$(remote_cli machine run --namespace "$REMOTE_NS" --name refused --image alpine:3.20 \
   --vcpus 1 --memory 1024 --sleep never --no-start -- /bin/sleep 3600 | jq -er .id)
+PHASE=old-fc2-refused-await-created
+await_created fc2 "$REMOTE_REFUSED"
 PHASE=old-fc2-start-refusal
 refused_start remote_cli machine start "$REMOTE_REFUSED"
 PHASE=old-local-ticket-snapshot
@@ -351,6 +372,8 @@ python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/
   --min-ms 80000 --max-ms 120000 --daemon-start-ns "$local_daemon_start" --startup-min-ms 80000 > "$WORK/local-first.json"
 
 PHASE=candidate-refusals
+await_created local "$LOCAL_REFUSED"
+await_created fc2 "$REMOTE_REFUSED"
 refused_start briqyard machine start "$LOCAL_REFUSED"
 refused_start remote_cli machine start "$REMOTE_REFUSED"
 ticket_snapshot local "$ticket_path_local" "$WORK/local.candidate-refused.json"
