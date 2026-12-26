@@ -166,7 +166,15 @@ impl Manager {
             if !self.proven_stopped_after_move_boot(&before) || before.version < journal.before {
                 return Err(MError::MoveUnresolved);
             }
-            store.put_durable("machines", id, &before)?;
+            let stopped = {
+                let mut record = entry.rec.lock().unwrap();
+                record.restarting_at = None;
+                if let Some(exit) = &mut record.exit {
+                    exit.restarting = false;
+                }
+                record.clone()
+            };
+            store.put_durable("machines", id, &stopped)?;
             let reply = self.failed_move_boot(intent, &entry);
             return self.finish_stopped_move_boot(journal, reply);
         }

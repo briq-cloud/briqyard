@@ -580,3 +580,27 @@ async fn a_destination_stopped_before_its_boot_receipt_was_written_settles_as_fa
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_move_boot_settled_as_failed_cancels_the_scheduled_restart() {
+    let (h, intent) = destination_fixture().await;
+    let entry = h.m.own_entry("m_source").unwrap();
+    entry.rec.lock().unwrap().restart = api::RestartPolicy {
+        policy: "always".into(),
+        max_retries: 0,
+    };
+    h.m.start("m_source", Some(42)).await.unwrap();
+    publish_destination(&h, &intent, true);
+    let pid = entry.snapshot().pid;
+    h.host.exit(pid, 1, false);
+    while entry.snapshot().state != state::STOPPED {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(entry.snapshot().restarting_at.is_some());
+    let settled = h.m.boot_stopped_move_destination(intent).await.unwrap();
+    assert_eq!(settled.outcome, DestinationBootOutcome::RelocatedBootFailed);
+    assert!(settled.machine.restarting_at.is_none());
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let record = entry.snapshot();
+    assert_eq!((record.state.as_str(), record.pid), (state::STOPPED, 0));
+}

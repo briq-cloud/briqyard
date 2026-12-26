@@ -313,7 +313,10 @@ impl Manager {
             }
             let _turns = e.lock_for_start().await;
             let r = e.snapshot();
-            if r.state != state::STOPPED || r.stopped_reason != stop::EXIT {
+            if r.state != state::STOPPED
+                || r.stopped_reason != stop::EXIT
+                || r.restarting_at.is_none()
+            {
                 return;
             }
             match m.start_boxed(&e, false).await {
