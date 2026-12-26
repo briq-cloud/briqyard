@@ -443,6 +443,7 @@ async fn a_source_that_moved_on_before_the_hold_refuses_for_good_and_aborts() {
 
 async fn destination_fixture() -> (Harness, Intent) {
     let (h, e, _busy) = source(4096, 8).await;
+    h.m.inner.events.floor(42);
     h.disks(&e).await;
     let store = &h.m.inner.store;
     store
@@ -554,4 +555,28 @@ async fn a_running_destination_whose_boot_receipt_was_not_written_settles_on_rep
         serde_json::to_value(replayed).unwrap(),
         serde_json::to_value(booted).unwrap()
     );
+}
+
+#[tokio::test]
+async fn a_destination_stopped_before_its_boot_receipt_was_written_settles_as_failed() {
+    for suspend in [false, true] {
+        let (h, intent) = destination_fixture().await;
+        h.m.start("m_source", Some(42)).await.unwrap();
+        h.m.stop("m_source", Duration::ZERO, suspend, None)
+            .await
+            .unwrap();
+        publish_destination(&h, &intent, true);
+        let settled =
+            h.m.boot_stopped_move_destination(intent.clone())
+                .await
+                .unwrap();
+        assert_eq!(settled.outcome, DestinationBootOutcome::RelocatedBootFailed);
+        assert_eq!(settled.machine.state, state::STOPPED);
+        assert!(settled.machine.started_at.is_none() && !settled.machine.suspended);
+        let replayed = h.m.boot_stopped_move_destination(intent).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(replayed).unwrap(),
+            serde_json::to_value(settled).unwrap()
+        );
+    }
 }

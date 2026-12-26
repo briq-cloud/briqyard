@@ -167,11 +167,7 @@ impl Manager {
                 return Err(MError::MoveUnresolved);
             }
             store.put_durable("machines", id, &before)?;
-            let reply = DestinationBoot {
-                intent,
-                outcome: DestinationBootOutcome::RelocatedBootFailed,
-                machine: self.view(&entry),
-            };
+            let reply = self.failed_move_boot(intent, &entry);
             return self.finish_stopped_move_boot(journal, reply);
         }
         if !quiet_stopped_record(&before)
@@ -195,12 +191,19 @@ impl Manager {
             return Err(MError::MoveUnresolved);
         }
         store.put_durable("machines", id, &current)?;
-        let reply = DestinationBoot {
+        let reply = self.failed_move_boot(intent, &entry);
+        self.finish_stopped_move_boot(journal, reply)
+    }
+
+    fn failed_move_boot(&self, intent: Intent, entry: &Entry) -> DestinationBoot {
+        let mut machine = self.view(entry);
+        machine.started_at = None;
+        machine.suspended = false;
+        DestinationBoot {
             intent,
             outcome: DestinationBootOutcome::RelocatedBootFailed,
-            machine: self.view(&entry),
-        };
-        self.finish_stopped_move_boot(journal, reply)
+            machine,
+        }
     }
 
     fn read_stopped_move_boot(&self, intent: &Intent) -> Result<Option<DestinationBoot>, MError> {
@@ -228,7 +231,6 @@ impl Manager {
 
     fn proven_stopped_after_move_boot(&self, r: &Record) -> bool {
         r.pid == 0
-            && r.started_at.is_none()
             && matches!(r.state.as_str(), state::STOPPED | state::ERROR)
             && self.inner.vmm.launch_settlement(&r.id) == fc::LaunchSettlement::Settled
     }
