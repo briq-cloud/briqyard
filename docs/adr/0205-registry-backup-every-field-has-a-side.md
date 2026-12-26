@@ -7,10 +7,11 @@ Date: 2026-12-26 · Status: accepted · Amends: [ADR 0151](0151-registry-backup-
 ADR 0151 listed what waits ten minutes; every other field is written at once. ADR 0173 then added
 `first_creates` and left it off the list: every plain first create of a namespace added a record,
 its expiry removed it, and each change was written within a minute. A replayed day of one first
-create a minute wrote 1,441 versions of the newest object instead of 145 (the store's limit
-lifted to count them). Production wrote about
+create a minute wrote 1,441 versions of the newest object instead of 145 (the test store's
+limit lifted to count them). Production wrote about
 145 a day until 2026-12-22 and 425 to 726 a day after, in bursts of one write a minute, with no
-failed write. The object stops taking writes after some thousands of versions (ADR 0151).
+failed write. Each write is a version of the object until it expires, and
+the bursts repeated the alert on the write rate (ADR 0151).
 
 ## Decisions
 
