@@ -255,6 +255,33 @@ async fn a_plain_first_create_leaves_a_record_with_the_machine_the_host_answered
 }
 
 #[tokio::test]
+async fn a_plain_first_create_and_its_delete_do_not_write_the_backup_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let recipient = crate::backup::keygen(&dir.path().join("backup.key")).unwrap();
+    let (f, _ds) = fleet_in_regions_with(&["fsn"], |c| {
+        c.backup = config::Backup {
+            store: format!("file://{}", dir.path().join("store").display()),
+            recipient,
+            ..Default::default()
+        };
+    })
+    .await;
+    let backup = f.st.backup.as_ref().unwrap();
+    assert!(backup.push(&f.st.reg).await.unwrap());
+    for i in 0..3 {
+        let namespace = format!("ns{i}");
+        let (s, m) = create(&f, &namespace, "web").await;
+        assert_eq!(s, StatusCode::CREATED, "{m}");
+        assert!(first(&f, &namespace).is_some(), "a plain first create");
+        assert!(!backup.push(&f.st.reg).await.unwrap(), "create {i}");
+        let path = format!("/v1/machines/{}", m["id"].as_str().unwrap());
+        let (s, _, b) = call(&f.st, "DELETE", &path, "api", None).await;
+        assert!(s.is_success(), "{s} {b}");
+        assert!(!backup.push(&f.st.reg).await.unwrap(), "delete {i}");
+    }
+}
+
+#[tokio::test]
 async fn a_second_create_a_gateway_a_quota_and_a_move_end_the_record() {
     let (f, _ds) = fleet_with_daemons(2).await;
     create(&f, "ns", "a").await;

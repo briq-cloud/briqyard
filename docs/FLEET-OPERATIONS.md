@@ -176,7 +176,7 @@ writes `fleet/registry.json.age` once a minute when the registry changed, and
 telemetry (`last_seen`, `used`, free disk, conditions) waits for the hour, and one that is only
 the churn of creates and deletes (namespaces and their pins, machines, endpoints, versions, replay
 routes and admissions) waits ten minutes (ADR 0151), so `restore` raises the version floor past every
-version it reads; a host's pool key is served only once
+version it reads; the first-create records of a vacate are never written (ADR 0205); a host's pool key is served only once
 the store holds it (503 `backup` otherwise). A failed write is `registry backup` at `error`.
 
 To restore, on the fleet's host: stop the fleet, move `registry.json` aside if there is one,
@@ -191,9 +191,11 @@ which writes the registry (`0600`), refuses to write over one, and prints what t
 trust: each host's id, url, pin prefix, token and pool key there or not, and the newest
 heartbeat in the backup. Check them, then start the fleet and remove the identity from the
 host. A backup can be up to ten minutes behind on pins, so let every host report (`briqyard host ls`
-shows each one ready) before you admit creates, and treat a host that stays silent as holding
+shows each one's last seen move on after the start; `ready` or a first value can come from the backup
+or the start itself) before you admit creates, and treat a host that stays silent as holding
 namespaces the fleet does not know. From the backup's last minute, a restore does not bring back an added host not yet
-keyed (add it again), a rotated token (put it in the record), a drain, or a forget. Placements made since the backup come back from the hosts' heartbeats.
+keyed (add it again), a rotated token (put it in the record), a drain, or a forget. Placements made since the backup come back from the hosts' heartbeats. A backup written before ADR
+0205 holds first-create records: restore it with a `restore` that has that change, which drops them.
 `age -d -i fleet-backup.key registry.json.age | zstd -dcf` reads a backup without us (the sealed plaintext is zstd-compressed JSON since 0.2.11; `-f` passes an older, plain one through).
 
 If permanent retirement is enabled, refresh `retirement_floor` from the trusted off-fleet

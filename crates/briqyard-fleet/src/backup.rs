@@ -24,10 +24,9 @@ pub const LATEST: &str = "fleet/registry.json.age";
 /// change reached that limit in days and then failed for good. A registry at rest is written
 /// after this long too, so its backup is never older and a broken store shows.
 const TELEMETRY_REFRESH: std::time::Duration = std::time::Duration::from_secs(3600);
-/// A registry that differs from the last write only in what every create and delete moves (the
-/// namespaces, their pins, machines, endpoints, versions, replay routes and admissions; see
-/// `settled_digest`) is written again after this long. It is not worth a version a minute (ADR
-/// 0151), the hosts' heartbeats teach it back, and a restore raises the version floor past
+/// A registry that differs from the last write only in what every create and delete moves (see
+/// `Registry::without_churn`) is written again after this long. It is not worth a version a minute
+/// (ADR 0151), the hosts' heartbeats teach it back, and a restore raises the version floor past
 /// anything lost here (`Registry::raise_floor_after_restore`).
 const CHURN_REFRESH: std::time::Duration = std::time::Duration::from_secs(600);
 /// A write of the registry is given this long, retries included: a key request waits on it,
@@ -312,48 +311,16 @@ where
     }
 }
 
-/// The digest of the registry without what each heartbeat rewrites (`last_seen`, `used`, free
-/// disk, conditions, the machine count, the boot queue): the next report after a restore is the truth for all
-/// of them. Two registries with the same digest differ in nothing a restore needs.
+/// The digest of the registry without what each heartbeat rewrites
+/// (`Registry::without_telemetry`): the next report after a restore is the truth for all of it.
+/// Two registries with the same digest differ in nothing a restore needs.
 fn stable_digest(reg: &Registry) -> [u8; 32] {
-    Sha256::digest(encode(&without_telemetry(reg))).into()
+    Sha256::digest(encode(&reg.without_telemetry())).into()
 }
 
-fn without_telemetry(reg: &Registry) -> Registry {
-    let mut stable = reg.clone();
-    for h in stable.hosts.values_mut() {
-        h.last_seen = chrono::DateTime::UNIX_EPOCH;
-        h.used = Default::default();
-        h.disk_free_mb = None;
-        h.conditions.clear();
-        h.machines = 0;
-        h.boots_at_once = None;
-        h.boot_queue = None;
-    }
-    stable
-}
-
-/// `stable_digest` without what every create and delete moves, which a restored fleet learns
-/// again from its hosts or can lose for ten minutes: the namespaces and their pins, the machines
-/// and endpoints, the versions and their floor, the replay routes and admissions, and each
-/// host's list of namespaces. What stays is what only the fleet knows: each host's identity,
-/// token, pin and pool key, the retired keys, the join tokens and the namespace moves (ADR
-/// 0151).
+/// `stable_digest` without the churn of creates and deletes either (`Registry::without_churn`).
 fn settled_digest(reg: &Registry) -> [u8; 32] {
-    let mut settled = without_telemetry(reg);
-    settled
-        .hosts
-        .values_mut()
-        .for_each(|h| h.namespaces.clear());
-    settled.namespaces.clear();
-    settled.pinned_at.clear();
-    settled.machines.clear();
-    settled.endpoints.clear();
-    settled.namespace_versions.clear();
-    settled.namespace_version_floor = 0;
-    settled.sandbox_requests.clear();
-    settled.sandbox_admissions.clear();
-    Sha256::digest(encode(&settled)).into()
+    Sha256::digest(encode(&reg.without_churn())).into()
 }
 
 /// The registry as written: the same bytes as `registry.json`.
@@ -460,8 +427,7 @@ impl Backup {
                 .lock()
                 .map_err(|_| anyhow!("registry unavailable"))?
                 .clone();
-            let data = encode(&reg);
-            let digest: [u8; 32] = Sha256::digest(&data).into();
+            let digest: [u8; 32] = Sha256::digest(encode(&reg)).into();
             // Unchanged too is written after an hour: a fleet at rest still proves its backup works.
             {
                 let last = self
@@ -490,6 +456,7 @@ impl Backup {
             if unchanged_for_a_restore {
                 return Ok(false);
             }
+            let data = encode(&reg.archived());
             let recipient = self.recipient.clone();
             let mut written = Written {
                 ack_timestamp_seconds: None,
@@ -1698,6 +1665,39 @@ pub(super) mod tests {
         );
     }
 
+    /// A day of plain first creates, one new namespace a minute, through the registry calls
+    /// `create` makes, each record expiring after the vacate window (ADR 0173): the same ten
+    /// minutes as any other churn.
+    #[tokio::test]
+    async fn a_day_of_plain_first_creates_writes_a_version_every_ten_minutes_at_most() {
+        let (_dir, b, reg) = fixture();
+        let (versions, put) = counting_store();
+        let push = || bounded(b.push_with(&reg, put.clone()));
+        assert!(push().await.unwrap());
+        let policy = crate::registry::Policy::default();
+        let start = reg.lock().unwrap().hosts["h1"].last_seen;
+        for minute in 1..=24 * 60 {
+            {
+                let mut reg = reg.lock().unwrap();
+                let now = start + chrono::Duration::minutes(minute);
+                reg.hosts.get_mut("h1").unwrap().last_seen = now;
+                reg.sweep(&policy, now);
+                let (ns, machine) = (format!("n{minute}"), format!("m{minute}"));
+                reg.pin(&ns, "h1");
+                reg.note_first_create(&ns, "h1", now);
+                reg.index_machine(&machine, &ns, "h1");
+                reg.note_first_machine(&ns, "h1", &machine);
+                assert!(reg.first_creates.len() <= 11, "records expire");
+            }
+            if minute % 10 == 0 {
+                b.last.lock().unwrap().published =
+                    Instant::now().checked_sub(CHURN_REFRESH + Duration::from_secs(1));
+            }
+            push().await.unwrap();
+        }
+        assert_eq!(versions.lock().unwrap()[LATEST], 1 + 24 * 6);
+    }
+
     /// What only the fleet knows is written at once, with or without churn beside it.
     #[tokio::test]
     async fn what_only_the_fleet_knows_is_written_at_once_with_the_churn() {
@@ -1757,6 +1757,10 @@ pub(super) mod tests {
             Instant::now().checked_sub(CHURN_REFRESH + Duration::from_secs(1));
         assert!(push().await.unwrap());
         assert_eq!(count(), 7);
+        // A vacate's tombstone: only the fleet knows it (ADR 0173).
+        reg.lock().unwrap().vacate("n4", "h1", chrono::Utc::now());
+        assert!(push().await.unwrap());
+        assert_eq!(count(), 8);
     }
 
     /// `briqyard-fleet restore` puts the floor past what the backup holds: the backup lags the
@@ -1771,7 +1775,16 @@ pub(super) mod tests {
         let mut reg = Registry::default();
         reg.namespace_version_floor = 50;
         reg.namespace_versions.insert("a".into(), 60);
-        assert!(b.push(&RegLock::new(reg)).await.unwrap());
+        reg.note_first_create("a", "h1", chrono::Utc::now());
+        assert!(b.push(&RegLock::new(reg.clone())).await.unwrap());
+        let identity = identity(&key).unwrap();
+        let archived = b.fetch(LATEST, &identity).await.unwrap();
+        assert!(archived.first_creates.is_empty(), "never written");
+        // An earlier release's archive holds them: the restore drops them.
+        let earlier = seal(&b.recipient, &encode(&reg)).unwrap();
+        b.store.put_bytes(LATEST, &earlier).await.unwrap();
+        let held = b.fetch(LATEST, &identity).await.unwrap();
+        assert!(!held.first_creates.is_empty());
         let cfg = crate::config::Config {
             state_dir: dir.path().join("state"),
             backup: crate::config::Backup {
@@ -1790,6 +1803,7 @@ pub(super) mod tests {
         crate::restore(&cfg, &path, &key, LATEST).await.unwrap();
         let mut restored = Registry::load(&path).unwrap();
         assert_eq!(restored.namespace_version_floor, 60 + 1_000_000);
+        assert!(restored.first_creates.is_empty(), "nothing is vacatable");
         restored.note_namespace_create("a");
         assert!(restored.namespace_version("a") > 60 + 1_000_000);
     }

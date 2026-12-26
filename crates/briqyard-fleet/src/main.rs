@@ -835,6 +835,8 @@ async fn restore(
     retirement::verify_floor(cfg, &reg)?;
     enrollment::verify_config(cfg, &reg)?;
     reg.raise_floor_after_restore();
+    // An archive of an earlier release holds them (ADR 0205).
+    reg.first_creates.clear();
     std::fs::create_dir_all(&cfg.state_dir)?;
     move_floor::record_local(&cfg.state_dir, epoch)?;
     write_registry(state_path, &backup::encode(&reg))
