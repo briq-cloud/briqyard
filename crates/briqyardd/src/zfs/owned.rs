@@ -360,9 +360,31 @@ impl Zfs {
         F: FnOnce(Paced<tokio::process::ChildStdin>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
+        self.receive_owned(name, true, receive).await
+    }
+
+    pub async fn receive_new_with<T, F, Fut>(&self, name: &str, receive: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Paced<tokio::process::ChildStdin>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        self.receive_owned(name, false, receive).await
+    }
+
+    async fn receive_owned<T, F, Fut>(&self, name: &str, force: bool, receive: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Paced<tokio::process::ChildStdin>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
         let mut command = self.tools.zfs.command();
+        command.arg("receive");
+        if force {
+            command.arg("-F");
+        }
         command
-            .args(["receive", "-F", "-u", &self.ds(name)])
+            .args(["-u", &self.ds(name)])
             .stdin(Stdio::piped())
             .stdout(Stdio::null());
         let pace = Pace::moving();

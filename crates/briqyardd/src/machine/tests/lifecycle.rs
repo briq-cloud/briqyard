@@ -103,6 +103,40 @@ async fn a_reservation_is_one_step() {
 }
 
 #[tokio::test]
+async fn start_reservation_separates_compute_refusal_from_host_prerequisites() {
+    use crate::machine::{memory_host, views::ReserveError};
+
+    for (memory_mb, vcpus, expected) in [
+        (768, 1000, "768 MB used of 768"),
+        (4096, 1, "1000 CPU millis used of 1000, 1000 more asked"),
+    ] {
+        let h = harness_config(|cfg| {
+            cfg.capacity.memory_mb = memory_mb;
+            cfg.capacity.vcpus = vcpus;
+        })
+        .await;
+        let active = h.add("m_active", state::STOPPED, 512);
+        let waiting = h.add("m_waiting", state::STOPPED, 512);
+        h.m.reserve(&active, None).unwrap();
+        let before = serde_json::to_value(waiting.snapshot()).unwrap();
+        assert!(matches!(
+            h.m.reserve_with_provenance(&waiting, None, false),
+            Err(ReserveError::Compute(MError::Capacity(message))) if message == expected
+        ));
+        assert_eq!(serde_json::to_value(waiting.snapshot()).unwrap(), before);
+        assert!(waiting.live.lock().unwrap().is_none());
+
+        *h.m.inner.memory_host.lock().unwrap() = Some(memory_host::CAPACITY_EXCEEDS_PHYSICAL);
+        assert!(matches!(
+            h.m.reserve_with_provenance(&waiting, None, false),
+            Err(ReserveError::Other(MError::Capacity(message)))
+                if message.starts_with("host memory prerequisite:")
+        ));
+        assert_eq!(serde_json::to_value(waiting.snapshot()).unwrap(), before);
+    }
+}
+
+#[tokio::test]
 async fn a_machine_being_destroyed_is_not_started() {
     let h = harness("10.64.0.0/22", 4096).await;
     let e = h.add("m_d", state::DESTROYING, 512);

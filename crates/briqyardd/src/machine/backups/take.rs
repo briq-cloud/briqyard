@@ -114,6 +114,7 @@ impl Manager {
     ) -> Result<api::Backup, MError> {
         let store = self.backup_store()?;
         let rec = e.snapshot();
+        self.check_move_entry(e)?;
         if rec.volume_from.is_some() {
             return Err(MError::Conflict(
                 "a machine with a lineage volume cannot be backed up".into(),

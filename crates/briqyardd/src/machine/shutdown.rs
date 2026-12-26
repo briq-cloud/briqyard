@@ -313,7 +313,10 @@ impl Manager {
             }
             let _turns = e.lock_for_start().await;
             let r = e.snapshot();
-            if r.state != state::STOPPED || r.stopped_reason != stop::EXIT {
+            if r.state != state::STOPPED
+                || r.stopped_reason != stop::EXIT
+                || r.restarting_at.is_none()
+            {
                 return;
             }
             match m.start_boxed(&e, false).await {
@@ -509,6 +512,7 @@ impl Manager {
                         && why == stop::USER
                         && r.stopped_reason != stop::USER
                     {
+                        self.check_move_entry(e)?;
                         let mut rec = e.rec.lock().unwrap();
                         rec.stopped_reason = stop::USER.into();
                         let ev = Ev::normal(
@@ -796,10 +800,12 @@ impl Manager {
     ) -> Result<api::DestroyResult, MError> {
         let e = match self.entry(id) {
             Ok(e) => e,
-            Err(_) => return Ok(api::DestroyResult::default()),
+            Err(MError::NotFound) => return Ok(api::DestroyResult::default()),
+            Err(error) => return Err(error),
         };
         let (others, published) = {
             let _guard = e.lock.lock().await;
+            self.check_move_entry(&e)?;
             if !self.inner.machines.lock().unwrap().contains_key(id) {
                 // A destroy that held the lock before this one finished the job.
                 return Ok(api::DestroyResult::default());

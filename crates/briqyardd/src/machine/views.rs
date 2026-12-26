@@ -2,6 +2,26 @@
 
 use super::*;
 
+#[derive(Debug)]
+pub(super) enum ReserveError {
+    Compute(MError),
+    Other(MError),
+}
+
+impl From<MError> for ReserveError {
+    fn from(error: MError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<ReserveError> for MError {
+    fn from(error: ReserveError) -> Self {
+        match error {
+            ReserveError::Compute(error) | ReserveError::Other(error) => error,
+        }
+    }
+}
+
 impl Manager {
     // --- lookup and views ---
 
@@ -157,7 +177,7 @@ impl Manager {
     /// namespaces have (gateways not counted).
     pub fn usage(&self) -> (api::Capacity, usize, usize) {
         let machines = self.inner.machines.lock().unwrap();
-        let (used, running) = committed(&machines);
+        let (used, running) = self.committed_with_moves(&machines, None);
         let total = machines
             .values()
             .filter(|e| e.rec.lock().unwrap().is_namespaces())
@@ -172,17 +192,64 @@ impl Manager {
     /// image, resolved. Its events are logged once that lock is let go: the log syncs to disk,
     /// and the map is every request's. Nothing else moves the machine meanwhile: its own lock
     /// is held.
+    #[cfg(test)]
     pub(super) fn reserve(&self, e: &Entry, image: Option<image::Image>) -> Result<(), MError> {
-        self.reserve_with_refusal(e, image, false)
+        self.reserve_with_provenance(e, image, false)
+            .map_err(Into::into)
     }
 
-    pub(super) fn reserve_with_refusal(
+    pub(super) fn start_admission(
+        &self,
+        machines: &HashMap<String, Arc<Entry>>,
+        e: &Entry,
+        certify_memory_refusal: bool,
+    ) -> Result<Option<quotas::Exceeded>, ReserveError> {
+        let (id, namespace, size, own, own_host) = {
+            let r = e.rec.lock().unwrap();
+            let own = if commits_memory(&r) {
+                r.size
+            } else {
+                api::Size::default()
+            };
+            (
+                r.id.clone(),
+                r.namespace.clone(),
+                r.pending.as_ref().and_then(|p| p.size).unwrap_or(r.size),
+                own,
+                if e.commits_memory(&r) {
+                    e.memory_charge(&r)
+                } else {
+                    0
+                },
+            )
+        };
+        if let Some(exceeded) = self.quota_refusal(machines, &namespace, &own, &size) {
+            return Ok(Some(exceeded));
+        }
+        self.memory_admission_for(machines, own.memory_mb > 0)?;
+        let (used, _) = self.committed_with_moves(machines, Some(&id));
+        admit_cpu(
+            used.cpu_millis().saturating_sub(own.cpu_millis()),
+            self.capacity().cpu_millis(),
+            size.cpu_millis(),
+        )
+        .map_err(ReserveError::Compute)?;
+        admit_memory(
+            used.memory_mb.saturating_sub(own_host),
+            self.capacity().memory_mb,
+            host_memory(size.memory_mb)?,
+            certify_memory_refusal,
+        )
+        .map_err(ReserveError::Compute)?;
+        Ok(None)
+    }
+
+    pub(super) fn reserve_with_provenance(
         &self,
         e: &Entry,
         image: Option<image::Image>,
         certify_memory_refusal: bool,
-    ) -> Result<(), MError> {
-        let namespace = e.rec.lock().unwrap().namespace.clone();
+    ) -> Result<(), ReserveError> {
         let mut applied = None;
         // A memory snapshot taken under another Firecracker or host kernel is not loaded
         // (ADR 0027): this start is cold.
@@ -190,41 +257,9 @@ impl Manager {
         let mut dropped = None;
         let over = {
             let machines = self.inner.machines.lock().unwrap();
-            // A create's start: its memory is counted since it was recorded, and taken again
-            // here, the count without it (ADR 0048).
-            let (size, own, own_host) = {
-                let r = e.rec.lock().unwrap();
-                let own = match commits_memory(&r) {
-                    true => r.size,
-                    false => api::Size::default(),
-                };
-                (
-                    r.pending.as_ref().and_then(|p| p.size).unwrap_or(r.size),
-                    own,
-                    if e.commits_memory(&r) {
-                        e.memory_charge(&r)
-                    } else {
-                        0
-                    },
-                )
-            };
-            match self.quota_refusal(&machines, &namespace, &own, &size) {
+            match self.start_admission(&machines, e, certify_memory_refusal)? {
                 Some(x) => Some(x),
                 None => {
-                    self.memory_admission_for(&machines, own.memory_mb > 0)?;
-                    let (used, _) = committed(&machines);
-                    admit_cpu(
-                        used.cpu_millis().saturating_sub(own.cpu_millis()),
-                        self.capacity().cpu_millis(),
-                        size.cpu_millis(),
-                    )?;
-                    let used = used.memory_mb.saturating_sub(own_host);
-                    admit_memory(
-                        used,
-                        self.capacity().memory_mb,
-                        host_memory(size.memory_mb)?,
-                        certify_memory_refusal,
-                    )?;
                     *e.memory_protection.lock().unwrap() = None;
                     e.set_state(state::STARTING, |r| {
                         r.egress_tag = None;
@@ -255,6 +290,11 @@ impl Manager {
                         }
                         None
                     });
+                    self.inner
+                        .stopped_move_compute
+                        .lock()
+                        .unwrap()
+                        .remove(&e.rec.lock().unwrap().id);
                     None
                 }
             }
@@ -262,7 +302,7 @@ impl Manager {
         if let Some(x) = over {
             e.note(x.event(format!("start refused: {x}")));
             let _ = self.save(e);
-            return Err(MError::Quota(x.to_string()));
+            return Err(MError::Quota(x.to_string()).into());
         }
         if let Some(fields) = applied {
             e.note(

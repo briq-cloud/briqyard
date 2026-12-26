@@ -28,6 +28,61 @@ impl Zfs {
         self.ensure_parent(name).await
     }
 
+    pub async fn reserve_move_parent(&self, name: &str, claim: &str, bytes: u64) -> Result<u64> {
+        const PROPERTY: &str = "org.briqyard:move-claim";
+        if !self.exists(name).await? {
+            self.ensure_parent(name).await?;
+            self.run(&[
+                "create",
+                "-o",
+                "mountpoint=none",
+                "-o",
+                &format!("reservation={bytes}"),
+                "-o",
+                &format!("{PROPERTY}={claim}"),
+                &self.ds(name),
+            ])
+            .await?;
+        }
+        let name_on_pool = self.ds(name);
+        let found = self
+            .run(&[
+                "get",
+                "-H",
+                "-o",
+                "value",
+                "-s",
+                "local",
+                PROPERTY,
+                &name_on_pool,
+            ])
+            .await?;
+        let reserved = self
+            .run(&[
+                "get",
+                "-H",
+                "-p",
+                "-o",
+                "value",
+                "reservation",
+                &name_on_pool,
+            ])
+            .await?;
+        anyhow::ensure!(
+            found.trim() == claim
+                && reserved.trim().parse::<u64>().ok() == Some(bytes)
+                && self.inherits_pool_key(name).await?,
+            "stopped-move staging parent does not match its reservation"
+        );
+        self.guid(name).await
+    }
+
+    pub async fn release_move_reservation(&self, name: &str) -> Result<()> {
+        self.run(&["set", "reservation=none", &self.ds(name)])
+            .await?;
+        Ok(())
+    }
+
     /// Removes one snapshot. Missing is success.
     pub async fn destroy_snapshot(&self, name: &str, snap: &str) -> Result<()> {
         match self

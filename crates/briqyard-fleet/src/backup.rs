@@ -13,6 +13,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub(super) mod checkpoint;
+
 /// The newest backup; one more per UTC day (`registry-<day>.json.age`), the last of that day.
 pub const LATEST: &str = "fleet/registry.json.age";
 

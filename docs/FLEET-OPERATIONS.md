@@ -202,6 +202,18 @@ missing any exact floor entry or containing a live record for a tombstoned ID. I
 backup predates the floor, recover a newer registry; do not lower the floor, invent a
 tombstone, or start an older fleet with a different configuration.
 
+If restore refuses a registry because it predates a stopped move, pass the exact encrypted
+checkpoint named in the refusal to the same command:
+
+```bash
+briqyard-fleet restore --identity fleet-backup.key --from '<checkpoint-object>'
+```
+
+The selected archive must pass the same floor checks. If it lacks another required move, use
+the next checkpoint named in the refusal. Do not lower the floor or restart with a rejected
+registry. A delayed backup write from a former fleet process can leave `LATEST` stale
+([ADR 0187](adr/0187-fenced-move-of-a-stopped-machine.md)).
+
 Before restoring or downgrading a fleet that has accepted an initially withdrawn host,
 keep it off the serving path and follow the [external enrollment check](#enroll-a-host-with-placement-withdrawn-adr-0166).
 The retirement floor does not check enrollment state.

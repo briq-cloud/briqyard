@@ -159,6 +159,7 @@ struct AppState {
     /// The registry's backup, when `backup.store` is set (ADR 0032).
     backup: Option<backup::Backup>,
     peer_loss_turn: tokio::sync::Mutex<()>,
+    stopped_move_turn: tokio::sync::Mutex<()>,
     /// Key creation and local save/rollback take turns (ADR 0026). Publication
     /// waits release this gate; exact ACK and authenticated identity are rechecked.
     key_turn: tokio::sync::Mutex<()>,
@@ -617,6 +618,7 @@ async fn run(args: Args) -> Result<()> {
         upgrade: Default::default(),
         backup: published.map(|b| b.with_acks(acks_file)),
         peer_loss_turn: Default::default(),
+        stopped_move_turn: Default::default(),
         key_turn: Default::default(),
         list_timeout: LIST_TIMEOUT,
         answer_timeout: ANSWER_TIMEOUT,
@@ -815,8 +817,21 @@ async fn restore(
     }
     let epoch = cfg.stopped_move_floor_epoch.as_deref();
     move_floor::verify_local(&cfg.state_dir, epoch)?;
-    let mut reg = b.fetch(from, &backup::identity(identity)?).await?;
-    move_floor::verify(epoch, Some(b.floor_store()), &reg).await?;
+    let offline = backup::identity(identity)?;
+    let mut reg = b.fetch(from, &offline).await?;
+    if let Err(error) = move_floor::verify(epoch, Some(b.floor_store()), &reg).await {
+        let accepted = match epoch {
+            Some(epoch) => b.stopped_move_recovery_candidates(epoch, &offline).await,
+            None => Ok(Vec::new()),
+        };
+        return Err(match accepted {
+            Ok(accepted) if !accepted.is_empty() => error.context(format!(
+                "{from} lacks stopped-move evidence; restore one of these checkpoints with --from: {}",
+                accepted.join(" ")
+            )),
+            _ => error,
+        });
+    }
     retirement::verify_floor(cfg, &reg)?;
     enrollment::verify_config(cfg, &reg)?;
     reg.raise_floor_after_restore();

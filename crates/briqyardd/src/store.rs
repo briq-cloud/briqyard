@@ -114,6 +114,15 @@ impl Store {
             "execution-idle-protection",
             "execution-namespace-fence",
             "stopped-moves",
+            "stopped-move-source-intents",
+            "stopped-move-source-manifests",
+            "stopped-move-source-commits",
+            "stopped-move-target-inputs",
+            "stopped-move-target-plans",
+            "stopped-move-target-ready",
+            "stopped-move-target-aborts",
+            "stopped-move-target-publications",
+            "stopped-move-target-boots",
             STOPPED_MOVE_ADDRESS_HOLDS,
         ] {
             private_dir(&root.join(d))?;

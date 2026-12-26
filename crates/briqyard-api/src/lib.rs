@@ -12,6 +12,7 @@ pub mod kvm;
 pub mod listeners;
 pub mod metrics;
 pub mod move_reader;
+pub mod move_writer;
 mod openapi;
 #[cfg(feature = "tls")]
 pub mod poolkey;
