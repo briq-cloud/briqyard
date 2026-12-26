@@ -20,7 +20,7 @@ failed write. The object stops taking writes after some thousands of versions (A
 | `vacated` | at once | The tombstone. No host can teach it: without it a host that comes back pins the namespace again, which may then run on two. Only a vacate and its clean write it |
 | `peer_losses` | at once | The operator's permanent loss claim (ADR 0187). No host can teach it, and a registry is loaded only if it matches its moves and retirements |
 
-**`first_creates` is left out of the backup.** A record in a lagging copy can be of a namespace
+**`first_creates` is left out of the backup, and of the stopped-move checkpoints (ADR 0187).** A record in a lagging copy can be of a namespace
 that was created in again since, and its version still matches: a restore raises the floor, not an
 entry. It could then be vacated, which only a fresh one may, and the reclaim would delete the later
 machines too. Waiting ten minutes would widen that window; an archive without the records closes

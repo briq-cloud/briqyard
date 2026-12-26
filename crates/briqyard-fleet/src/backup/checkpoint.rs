@@ -193,7 +193,7 @@ impl Backup {
                         bytes: &mut data,
                         limit: MAX_PLAINTEXT,
                     },
-                    registry,
+                    &registry.archived(),
                 )
                 .context("encode stopped-move registry checkpoint")?;
                 let proposed = tokio::task::spawn_blocking(move || {
@@ -363,6 +363,7 @@ mod tests {
         registry
             .machines
             .insert("m_first".into(), "h_source".into());
+        registry.note_first_create("ns", "h_source", chrono::Utc::now());
         let evidence = "a".repeat(64);
         let phase = CheckpointPhase::Intent;
         let first = backup
@@ -378,6 +379,7 @@ mod tests {
         assert_eq!(first, replay);
         let restored = open(&sealed, &identity).unwrap();
         assert_eq!(restored.machines["m_first"], "h_source");
+        assert!(restored.first_creates.is_empty(), "never written");
         assert!(backup
             .stopped_move_checkpoint("epoch_test", "mv_test", phase, &"b".repeat(64), &registry)
             .await
