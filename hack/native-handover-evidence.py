@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""Private receipt checks for the disposable native handover qualification."""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+
+TICKET_ID = re.compile(r"[a-fA-F0-9]{32}\Z")
+MAX_SAMPLE_GAP_NS = 4_000_000_000
+
+
+def read_tickets(path):
+    raw = Path(path).read_bytes()
+    if len(raw) > 4 * 1024 * 1024:
+        raise ValueError("ticket state exceeds its bound")
+    record = json.loads(raw)
+    if isinstance(record, list):
+        if len(record) > 4096 or any(not isinstance(ticket_id, str)
+                                     or not TICKET_ID.fullmatch(ticket_id) for ticket_id in record):
+            raise ValueError("ticket identity snapshot is invalid")
+        if len(set(record)) != len(record):
+            raise ValueError("ticket identity snapshot is duplicated")
+        return sorted(record)
+    if not isinstance(record, dict):
+        raise ValueError("ticket state is invalid")
+    pending = record.get("pending")
+    if not isinstance(pending, dict) or len(pending) > 4096:
+        raise ValueError("pending ticket state is invalid")
+    ids = sorted(pending)
+    if any(not isinstance(ticket_id, str) or not TICKET_ID.fullmatch(ticket_id)
+           or not isinstance(pending[ticket_id], dict)
+           or pending[ticket_id].get("id") != ticket_id for ticket_id in ids):
+        raise ValueError("pending ticket identity is invalid")
+    return ids
+
+
+def read_json_lines(path):
+    text = Path(path).read_text()
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines.pop()
+    return [json.loads(line) for line in lines]
+
+
+def compare_tickets(before, after, expected_new, expected_removed):
+    before_ids = read_tickets(before)
+    after_ids = read_tickets(after)
+    added = sorted(set(after_ids) - set(before_ids))
+    removed = sorted(set(before_ids) - set(after_ids))
+    if len(added) != expected_new or len(removed) != expected_removed:
+        raise ValueError("pending ticket state changed outside the expected handover")
+    return {"before": before_ids, "after": after_ids, "added": added, "removed": removed}
+
+
+def check_hop(samples_path, marks_path, host, hop, lower_ms, upper_ms,
+              daemon_start_ns=None, startup_min_ms=0):
+    samples = read_json_lines(samples_path)
+    marks = read_json_lines(marks_path)
+    relevant = [mark for mark in marks if mark.get("host") == host and mark.get("hop") == hop]
+    started = next((m["monotonicNs"] for m in relevant if m.get("event") == "start"), None)
+    ended = next((m["monotonicNs"] for m in relevant if m.get("event") == "end"), None)
+    if not isinstance(started, int) or not isinstance(ended, int) or ended <= started:
+        raise ValueError("handover timing marks are incomplete")
+    host_samples = sorted(
+        (sample for sample in samples if sample.get("host") == host),
+        key=lambda sample: sample.get("startedNs", -1),
+    )
+    first_failure_index = next(
+        (index for index, sample in enumerate(host_samples)
+         if sample.get("startedNs", 0) >= started and sample.get("ok") is False),
+        None,
+    )
+    if first_failure_index is None or first_failure_index == 0:
+        raise ValueError("no failed exec probe was observed during the handover")
+    first_failure = host_samples[first_failure_index]
+    if first_failure.get("startedNs", 0) > ended:
+        raise ValueError("exec refusal began after the handover command completed")
+    prior = host_samples[first_failure_index - 1]
+    if prior.get("ok") is not True or prior.get("endedNs", 0) > first_failure["startedNs"]:
+        raise ValueError("failed probe is not immediately preceded by a successful exec")
+    failures = []
+    index = first_failure_index
+    while index < len(host_samples) and host_samples[index].get("ok") is False:
+        failures.append(host_samples[index])
+        index += 1
+    if index == len(host_samples) or host_samples[index].get("ok") is not True:
+        raise ValueError("failed exec interval has no successful closing probe")
+    later = host_samples[index]
+    for sample in host_samples[index:]:
+        if sample["startedNs"] >= ended and sample["ok"] is True:
+            break
+        if sample["ok"] is False:
+            raise ValueError("multiple exec refusal intervals during one handover")
+    bracket = [prior, *failures, later]
+    if any(right["startedNs"] - left["startedNs"] > MAX_SAMPLE_GAP_NS
+           for left, right in zip(bracket, bracket[1:])):
+        raise ValueError("exec probes have a cadence gap around the refusal interval")
+    failure_lower_ms = max(
+        0.0, (failures[-1]["startedNs"] - failures[0]["endedNs"]) / 1_000_000
+    )
+    outage_upper_ms = (later["endedNs"] - prior["startedNs"]) / 1_000_000
+    if failure_lower_ms < lower_ms or outage_upper_ms >= upper_ms:
+        raise ValueError("measured exec refusal is outside the qualification bounds")
+    startup_elapsed_ms = None
+    if startup_min_ms:
+        if not isinstance(daemon_start_ns, int) or daemon_start_ns <= 0:
+            raise ValueError("daemon monotonic start is missing for the long outage proof")
+        startup_elapsed_ms = (later["startedNs"] - daemon_start_ns) / 1_000_000
+        if startup_elapsed_ms < startup_min_ms:
+            raise ValueError("successful exec occurred before the expected daemon startup barrier")
+    return {
+        "host": host,
+        "hop": hop,
+        "failedProbeCount": len(failures),
+        "execOutageLowerBoundMs": round(failure_lower_ms, 3),
+        "execOutageUpperBoundMs": round(outage_upper_ms, 3),
+        "daemonStartupElapsedMs": None if startup_elapsed_ms is None else round(startup_elapsed_ms, 3),
+    }
+
+
+def await_success(samples_path, host, after_ns, timeout_seconds):
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            samples = read_json_lines(samples_path)
+        except FileNotFoundError:
+            samples = []
+        found = next((sample for sample in reversed(samples)
+                      if sample.get("host") == host and sample.get("ok") is True
+                      and sample.get("startedNs", 0) >= after_ns), None)
+        if found is not None:
+            return found
+        time.sleep(0.1)
+    raise ValueError("no successful exec probe arrived after the handover")
+
+
+def daemon_identity():
+    result = subprocess.run(
+        ["systemctl", "show", "--property=MainPID", "--value", "briqyardd.service"],
+        check=True, capture_output=True, text=True, timeout=5,
+    )
+    pid = int(result.stdout.strip())
+    if pid <= 1:
+        raise ValueError("daemon MainPID is invalid")
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    if Path(f"/proc/{pid}/comm").read_text().strip() != "briqyardd":
+        raise ValueError("daemon MainPID does not name briqyardd")
+    start_ticks = int(fields[19])
+    ticks_per_second = os.sysconf("SC_CLK_TCK")
+    return {
+        "bootId": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "pid": pid,
+        "startTicks": start_ticks,
+        "startMonotonicNs": start_ticks * 1_000_000_000 // ticks_per_second,
+    }
+
+
+def compare_daemons(before_path, after_path):
+    before = json.loads(Path(before_path).read_text())
+    after = json.loads(Path(after_path).read_text())
+    if before.get("bootId") != after.get("bootId"):
+        raise ValueError("host boot identity changed during in-place handover")
+    if before.get("pid") == after.get("pid") and before.get("startTicks") == after.get("startTicks"):
+        raise ValueError("daemon process was not replaced by the handover")
+    if not isinstance(after.get("startMonotonicNs"), int) or after["startMonotonicNs"] <= 0:
+        raise ValueError("new daemon monotonic start is invalid")
+    return {"bootId": after["bootId"], "pidChanged": before["pid"] != after["pid"],
+            "startTicksChanged": before["startTicks"] != after["startTicks"],
+            "startMonotonicNs": after["startMonotonicNs"], "replaced": True}
+
+
+def check_unprotected(ticket_path, receipt_dir, machine, namespace):
+    fence_path = Path(ticket_path)
+    if fence_path.is_symlink():
+        raise ValueError("fence state file is a symlink")
+    if fence_path.exists():
+        raw = fence_path.read_bytes()
+        if len(raw) > 4 * 1024 * 1024:
+            raise ValueError("fence state exceeds its bound")
+        fence = json.loads(raw)
+    else:
+        fence = {}
+    if not isinstance(fence, dict):
+        raise ValueError("fence state is invalid")
+    protected = fence.get("protected_until_ms", {})
+    pending = fence.get("pending", {})
+    if not isinstance(protected, dict) or not isinstance(pending, dict):
+        raise ValueError("fence state maps are invalid")
+    if namespace in protected:
+        raise ValueError("probe namespace has a retained execution protection")
+    for ticket in pending.values():
+        if not isinstance(ticket, dict):
+            raise ValueError("pending fence ticket is invalid")
+        generations = ticket.get("generations", [])
+        if not isinstance(generations, list):
+            raise ValueError("pending fence generations are invalid")
+        if any(not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str)
+               or not isinstance(pair[1], int) for pair in generations):
+            raise ValueError("pending fence generation entry is invalid")
+        if any(isinstance(pair, list) and len(pair) == 2 and pair[0] == namespace
+               for pair in generations):
+            raise ValueError("probe namespace has a pending fence ticket")
+    root = Path(receipt_dir)
+    paths = sorted(root.iterdir()) if root.exists() else []
+    if len(paths) > 4096:
+        raise ValueError("receipt directory exceeds its entry bound")
+    total_bytes = 0
+    for path in paths:
+        if path.suffix != ".json" or path.is_symlink() or not path.is_file():
+            raise ValueError("receipt directory contains an unsafe entry")
+        total_bytes += path.stat().st_size
+        if path.stat().st_size > 4 * 1024 * 1024 or total_bytes > 32 * 1024 * 1024:
+            raise ValueError("receipt directory exceeds its byte bound")
+        record = json.loads(path.read_bytes())
+        if not isinstance(record, dict) or not isinstance(record.get("targets"), list):
+            raise ValueError("receipt record is invalid")
+        if any(not isinstance(target, dict) or not isinstance(target.get("machine"), str)
+               or not isinstance(target.get("namespace"), str) for target in record["targets"]):
+            raise ValueError("receipt target is invalid")
+        if any(target.get("machine") == machine or target.get("namespace") == namespace
+               for target in record["targets"]):
+            raise ValueError("probe machine or namespace has a retained execution receipt")
+    return {"machine": machine, "namespace": namespace,
+            "pendingTicketCount": len(pending), "receiptCount": len(paths), "unprotected": True}
+
+
+def check_clean_state(ticket_path, receipt_dir):
+    fence_path = Path(ticket_path)
+    if fence_path.is_symlink():
+        raise ValueError("fence state file is a symlink")
+    if fence_path.exists():
+        if fence_path.stat().st_size > 4 * 1024 * 1024:
+            raise ValueError("fence state file is unsafe or too large")
+        fence = json.loads(fence_path.read_bytes())
+    else:
+        fence = {}
+    if not isinstance(fence, dict):
+        raise ValueError("fence state is invalid")
+    pending = fence.get("pending", {})
+    protected = fence.get("protected_until_ms", {})
+    if not isinstance(pending, dict) or not isinstance(protected, dict):
+        raise ValueError("fence state maps are invalid")
+    if pending or protected:
+        raise ValueError("source host execution fence is not empty")
+    check_empty_receipt_dir(receipt_dir)
+    return {"pendingTicketCount": 0, "protectedNamespaceCount": 0,
+            "receiptCount": 0, "clean": True}
+
+
+def check_empty_receipt_dir(receipt_dir):
+    root = Path(receipt_dir)
+    paths = sorted(root.iterdir()) if root.exists() else []
+    if paths:
+        raise ValueError("source host execution receipt directory is not empty")
+    return {"receiptCount": 0, "empty": True}
+
+
+def mark(path, host, hop, event):
+    if host not in {"local", "fc2"} or hop not in {"first", "second"} or event not in {"start", "end"}:
+        raise ValueError("invalid handover timing mark")
+    entry = {"host": host, "hop": hop, "event": event, "monotonicNs": time.monotonic_ns()}
+    target = Path(path)
+    with target.open("a", encoding="utf-8") as output:
+        output.write(json.dumps(entry, sort_keys=True) + "\n")
+        output.flush()
+    print(entry["monotonicNs"])
+
+
+def monitor(samples_path, stop_path, local_command, remote_command):
+    target = Path(samples_path)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target.touch(mode=0o600, exist_ok=True)
+    stop = Path(stop_path)
+    finish = threading.Event()
+
+    def run(host, command):
+        while not finish.is_set() and not stop.exists():
+            started = time.monotonic_ns()
+            try:
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, timeout=3, check=False)
+                ok = result.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                ok = False
+            ended = time.monotonic_ns()
+            with target.open("a", encoding="utf-8") as output:
+                output.write(json.dumps({"host": host, "startedNs": started,
+                                         "endedNs": ended, "ok": ok}, sort_keys=True) + "\n")
+                output.flush()
+            finish.wait(0.2)
+
+    workers = [threading.Thread(target=run, args=("local", local_command), daemon=True),
+               threading.Thread(target=run, args=("fc2", remote_command), daemon=True)]
+    for worker in workers:
+        worker.start()
+    try:
+        while not finish.is_set() and not stop.exists():
+            finish.wait(0.1)
+    finally:
+        finish.set()
+        for worker in workers:
+            worker.join(timeout=5)
+        if any(worker.is_alive() for worker in workers):
+            raise ValueError("exec observer did not stop within its bound")
+
+
+def wait_baseline(samples_path):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            samples = read_json_lines(samples_path)
+        except FileNotFoundError:
+            samples = []
+        if all(any(sample.get("host") == host and sample.get("ok") is True for sample in samples)
+               for host in ("local", "fc2")):
+            return
+        time.sleep(0.1)
+    raise ValueError("both host exec probes did not establish a successful baseline")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    tickets = commands.add_parser("tickets")
+    tickets.add_argument("state_file")
+    compare = commands.add_parser("compare")
+    compare.add_argument("before")
+    compare.add_argument("after")
+    compare.add_argument("--new", type=int, default=0)
+    compare.add_argument("--removed", type=int, default=0)
+    timing = commands.add_parser("hop")
+    timing.add_argument("samples")
+    timing.add_argument("marks")
+    timing.add_argument("host", choices=("local", "fc2"))
+    timing.add_argument("hop", choices=("first", "second"))
+    timing.add_argument("--min-ms", type=float, required=True)
+    timing.add_argument("--max-ms", type=float, required=True)
+    timing.add_argument("--daemon-start-ns", type=int)
+    timing.add_argument("--startup-min-ms", type=float, default=0)
+    marker = commands.add_parser("mark")
+    marker.add_argument("path")
+    marker.add_argument("host", choices=("local", "fc2"))
+    marker.add_argument("hop", choices=("first", "second"))
+    marker.add_argument("event", choices=("start", "end"))
+    observer = commands.add_parser("monitor")
+    observer.add_argument("samples")
+    observer.add_argument("stop")
+    observer.add_argument("--local-arg", action="append", required=True)
+    observer.add_argument("--remote-arg", action="append", required=True)
+    baseline = commands.add_parser("baseline")
+    baseline.add_argument("samples")
+    awaited = commands.add_parser("await-success")
+    awaited.add_argument("samples")
+    awaited.add_argument("host", choices=("local", "fc2"))
+    awaited.add_argument("after_ns", type=int)
+    awaited.add_argument("--timeout", type=float, default=30)
+    daemon = commands.add_parser("daemon")
+    daemons = commands.add_parser("compare-daemons")
+    daemons.add_argument("before")
+    daemons.add_argument("after")
+    unprotected = commands.add_parser("unprotected")
+    unprotected.add_argument("fence_state")
+    unprotected.add_argument("receipt_dir")
+    unprotected.add_argument("--machine", required=True)
+    unprotected.add_argument("--namespace", required=True)
+    clean = commands.add_parser("clean-state")
+    clean.add_argument("fence_state")
+    clean.add_argument("receipt_dir")
+    empty = commands.add_parser("empty-receipts")
+    empty.add_argument("receipt_dir")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "tickets":
+            print(json.dumps(read_tickets(args.state_file), separators=(",", ":")))
+        elif args.command == "compare":
+            print(json.dumps(compare_tickets(args.before, args.after, args.new, args.removed), sort_keys=True))
+        elif args.command == "hop":
+            print(json.dumps(check_hop(args.samples, args.marks, args.host, args.hop,
+                                       args.min_ms, args.max_ms,
+                                       args.daemon_start_ns, args.startup_min_ms), sort_keys=True))
+        elif args.command == "monitor":
+            monitor(args.samples, args.stop, args.local_arg, args.remote_arg)
+        elif args.command == "baseline":
+            wait_baseline(args.samples)
+        elif args.command == "await-success":
+            print(json.dumps(await_success(args.samples, args.host, args.after_ns, args.timeout),
+                             sort_keys=True))
+        elif args.command == "daemon":
+            print(json.dumps(daemon_identity(), sort_keys=True))
+        elif args.command == "compare-daemons":
+            print(json.dumps(compare_daemons(args.before, args.after), sort_keys=True))
+        elif args.command == "unprotected":
+            print(json.dumps(check_unprotected(
+                args.fence_state, args.receipt_dir, args.machine, args.namespace
+            ), sort_keys=True))
+        elif args.command == "clean-state":
+            print(json.dumps(check_clean_state(args.fence_state, args.receipt_dir), sort_keys=True))
+        elif args.command == "empty-receipts":
+            print(json.dumps(check_empty_receipt_dir(args.receipt_dir), sort_keys=True))
+        else:
+            mark(args.path, args.host, args.hop, args.event)
+    except Exception:
+        print("native handover evidence: invalid or incomplete bounded receipt", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

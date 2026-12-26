@@ -19,6 +19,11 @@ on:
         description: Successful release run whose existing dist-x86_64 artifacts to qualify (must match ref)
         required: false
         type: string
+      handover_qualification:
+        description: Run the disposable pending-ticket and renewable-receipt two-host qualification
+        required: false
+        default: false
+        type: boolean
       runner:
         description: Runner label (ubuntu-26.04 or ubuntu-24.04)
         required: false
@@ -75,7 +80,7 @@ jobs:
             case "$HEAD_REF" in chore/v*) run=true ;; esac
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
             changed=$(git diff --name-only "$BASE_SHA" HEAD)
-            echo "$changed" | grep -qxE '\.github/workflows/native-upgrade\.yml|hack/native-ci-upgrade\.sh|hack/bootstrap-host\.sh|hack/bootstrap/[a-z]+\.sh|hack/native-(clone|mixed|mixed-two-host)-contract\.py|hack/native-mixed-authority\.py|hack/scoped-execution-native\.sh|hack/test_native_mixed_authority\.py|hack/native-mixed-two-host\.sh|hack/native-two-host-probe\.sh|hack/test_native_mixed(_two_host)?_contract\.py|hack/test_native_mixed_dispatch\.py|docs/adr/0107-.*' && run=true
+            echo "$changed" | grep -qxE '\.github/workflows/native-upgrade\.yml|hack/native-ci-upgrade\.sh|hack/bootstrap-host\.sh|hack/bootstrap/[a-z]+\.sh|hack/native-(clone|mixed|mixed-two-host)-contract\.py|hack/native-mixed-authority\.py|hack/scoped-execution-native\.sh|hack/test_native_mixed_authority\.py|hack/native-mixed-two-host\.sh|hack/native-two-host-probe\.sh|hack/test_native_mixed(_two_host)?_contract\.py|hack/test_native_mixed_dispatch\.py|hack/native-handover-(evidence\.py|qualification\.sh)|hack/test_native_handover_evidence\.py|docs/adr/0107-.*' && run=true
             # The workspace version, as a version PR changes it.
             ver() { python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["workspace"]["package"]["version"])'; }
             [ "$(git show "$BASE_SHA:Cargo.toml" | ver)" != "$(ver < Cargo.toml)" ] && run=true
@@ -130,6 +135,14 @@ jobs:
           assert run['head_branch'] == 'v' + version
           print('Existing release artifacts match the checked-out candidate source')
           PY
+      - name: Validate handover qualification inputs
+        if: steps.gate.outputs.run == 'true' && inputs.handover_qualification
+        env:
+          PREVIOUS: ${{ inputs.previous }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+        run: |
+          [ "$PREVIOUS" = v0.2.33 ] || { echo 'handover qualification requires previous=v0.2.33' >&2; exit 1; }
+          [[ "$CANDIDATE_RUN" =~ ^[1-9][0-9]*$ ]] || { echo 'handover qualification requires candidate_run from the successful release workflow' >&2; exit 1; }
       - name: Download the candidate's artifacts
         if: steps.gate.outputs.run == 'true' && (inputs.candidate || inputs.candidate_run != '')
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -182,6 +195,12 @@ jobs:
           # The runtime binaries still come exclusively from the selected artifact.
           cmp crates/briqyard-testing/src/scoped_execution_native.rs .native-harness/crates/briqyard-testing/src/scoped_execution_native.rs
           cargo build --release --locked -p briqyard-testing --features scoped-native --bin scoped-execution-native
+      - name: Build the native fleet callback fixture
+        if: steps.gate.outputs.run == 'true' && inputs.handover_qualification
+        run: |
+          set -o pipefail
+          cargo test --release --locked -p briqyard-fleet --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "briqyard-fleet" and .profile.test and .executable != null) | .executable' > target/scoped-native-fleet-test
       - name: Install what the host needs
         if: steps.gate.outputs.run == 'true'
         run: sudo apt-get install -y jq openssl postgresql-client openssh-server python3-yaml bc
@@ -190,6 +209,7 @@ jobs:
         env:
           NATIVE_UPGRADE_SEALED_SIBLINGS: ${{ inputs.candidate_run != '' && '1' || '0' }}
           NATIVE_UPGRADE_NESTED: ${{ (inputs.candidate || inputs.candidate_run != '') && '1' || '0' }}
+          NATIVE_HANDOVER_QUALIFICATION: ${{ inputs.handover_qualification && '1' || '0' }}
         run: |
           mkdir -p native-logs
           set -o pipefail
@@ -225,4 +245,5 @@ jobs:
             native-logs/mixed-contract.json
             native-logs/mixed-two-host-contract.json
             native-logs/seals.log
+            native-logs/handover-qualification.json
           if-no-files-found: ignore

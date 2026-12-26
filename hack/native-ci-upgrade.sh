@@ -26,6 +26,8 @@ export NATIVE_UPGRADE_NESTED=${NATIVE_UPGRADE_NESTED:-0}
 case "$NATIVE_UPGRADE_NESTED" in 0) CLASSES= ;; 1) CLASSES=nested ;; *) exit 2 ;; esac
 SEALED_SIBLINGS=${NATIVE_UPGRADE_SEALED_SIBLINGS:-0}
 case "$SEALED_SIBLINGS" in 0|1) ;; *) exit 2 ;; esac
+HANDOVER_QUALIFICATION=${NATIVE_HANDOVER_QUALIFICATION:-0}
+case "$HANDOVER_QUALIFICATION" in 0|1) ;; *) exit 2 ;; esac
 NS=upgrade-ci
 PARENT=/sys/fs/cgroup/firecracker
 TOKEN=upgrade-ci-token
@@ -277,7 +279,12 @@ sudo python3 "$HARNESS/native-mixed-contract.py" --capture > "$WORK/mixed-head.j
 python3 "$HARNESS/native-mixed-contract.py" "$NS" "$SEED" "$SNAP" \
   "$WORK/mixed-source.json" "$WORK/mixed-head.json" native-logs/mixed-contract.json \
   "$PREV" "$HEAD_DIR" "$WORK/prev.sums" "$GEN" || die "mixed fleet contract failed"
-bash "$HARNESS/native-mixed-two-host.sh" "$PREV" "$WORK/previous" "$HEAD_DIR" "$WORK/prev.sums" || die "two-host mixed fleet contract failed"
+bash "$HARNESS/native-mixed-two-host.sh" "$PREV" "$WORK/previous" "$HEAD_DIR" "$WORK/prev.sums" \
+  "$HANDOVER_QUALIFICATION" "$WEB" "$NS" || die "two-host mixed fleet contract failed"
+if [ "$HANDOVER_QUALIFICATION" = 1 ]; then
+  echo 'result: disposable two-host handover qualification completed'
+  exit 0
+fi
 R=/var/lib/briqyard-fleet/release
 sudo rm -rf $R && sudo mkdir -p $R && sudo cp "$HEAD_DIR"/* $R/
 HEAD_VER=$(briqyard --version | awk '{print $2}')
