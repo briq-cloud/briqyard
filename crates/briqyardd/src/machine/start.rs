@@ -17,10 +17,11 @@ impl Manager {
             state::CREATING => return self.creating(&e),
             state::RUNNING => {}
             other => {
-                self.start_entry_with_refusal(
+                self.start_entry_inner(
                     &e,
                     true,
                     matches!(other, state::CREATED | state::STOPPED),
+                    None,
                 )
                 .await?
             }
@@ -46,7 +47,7 @@ impl Manager {
                 e.note(x.event(format!("start refused: {x}")));
                 return Err(MError::Quota(x.to_string()));
             }
-            let (used, _) = committed(&machines);
+            let (used, _) = self.committed_with_moves(&machines, None);
             self.memory_admission(&machines)?;
             admit(
                 used.memory_mb,
@@ -112,15 +113,20 @@ impl Manager {
         e: &'a Arc<Entry>,
         asked: bool,
     ) -> impl std::future::Future<Output = Result<(), MError>> + Send + 'a {
-        self.start_entry_with_refusal(e, asked, false)
+        self.start_entry_inner(e, asked, false, None)
     }
 
-    async fn start_entry_with_refusal(
+    pub(super) async fn start_entry_inner(
         &self,
         e: &Arc<Entry>,
         asked: bool,
         certify_memory_refusal: bool,
+        move_intent: Option<&api::move_writer::Intent>,
     ) -> Result<(), MError> {
+        match move_intent {
+            None => self.check_move_entry(e)?,
+            Some(_) => self.check_move_custody(e)?,
+        }
         self.check_gateway_isolation(e)?;
         // In the host's boot queue from here to the gate, a create's place included.
         let _queued = self.boot_queued(e);
@@ -181,7 +187,8 @@ impl Manager {
         Self::check_policy_fork_start(&rec)?;
         // Resolved before anything moves: a `via` whose machine is gone refuses the start.
         let policy = self.policy_for(&rec)?;
-        if e.egress_attachment.lock().unwrap().owned().is_some() {
+        let attachment = *e.egress_attachment.lock().unwrap();
+        if attachment.owned().is_some() {
             self.unplug(&rec.id, &rec.ip)
                 .await
                 .context("revoke previous start's network attachment")?;
@@ -214,14 +221,9 @@ impl Manager {
             false => None,
         };
         let reserving = crate::profile::span("reserve", &rec.id);
-        let reservation = if certify_memory_refusal {
-            self.reserve_with_refusal(e, image, true)
-        } else {
-            self.reserve(e, image)
-        };
-        if let Err(err) = reservation {
+        if let Err(err) = self.reserve_with_provenance(e, image, certify_memory_refusal) {
             self.finish_execution_mutation(&publication)?;
-            return Err(err);
+            return Err(err.into());
         }
         drop(gateway_turn);
         let _ = self.save(e);
@@ -529,6 +531,14 @@ impl Manager {
                 None => json!({ "pid": pid }),
             }))
         });
+        let mut move_receipt = Ok(());
+        if let Some(intent) = move_intent {
+            if live.resumed || live.pid == 0 || rec.boots.checked_add(1) != Some(e.snapshot().boots)
+            {
+                return Err(MError::MoveUnresolved);
+            }
+            move_receipt = self.record_stopped_move_boot(e, intent);
+        }
         if rec.template_birth.as_ref().is_none_or(|b| b.is_service()) {
             self.spawn_probes(e, &live, generation, asked);
         }
@@ -550,7 +560,7 @@ impl Manager {
         }
         self.finish_execution_mutation(&publication)?;
         drop(finishing);
-        Ok(())
+        move_receipt
     }
 
     /// Memory publication may not turn unconfirmed adoption metadata into a strong claim.

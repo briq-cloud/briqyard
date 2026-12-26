@@ -248,6 +248,7 @@ impl Manager {
             api::check_snapshot_name(n).map_err(invalid)?;
         }
         let _lock = e.lock.lock().await;
+        self.check_move_entry(&e)?;
         self.settle_stopped_update(&e)?;
         let r = e.snapshot();
         if r.volume_from.is_some() {
@@ -467,6 +468,7 @@ impl Manager {
         let parents = {
             // The turn too, as a restore takes it: no backup sends while a retired disk goes.
             let _turns = e.lock_with_turn().await;
+            self.check_move_entry(&e)?;
             let r = e.snapshot();
             if let Some(s) = &r.restoring {
                 return Err(unfinished(s));

@@ -21,10 +21,10 @@ impl MoveReaders {
             .map(|record| &record.identity)
     }
 
-    fn held_endpoint_counts(
+    fn held_endpoints(
         &self,
         endpoints: &HashMap<String, EndpointRec>,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(HashSet<u16>, HashSet<String>)> {
         let mut tcp = self.address_holds.tcp.clone();
         let mut http = self.address_holds.http.clone();
         for identity in self.custody_without_address_manifest() {
@@ -45,19 +45,64 @@ impl MoveReaders {
                 }
             }
         }
-        Some((tcp.len(), http.len()))
+        Some((tcp, http))
     }
 
-    fn held_subnet_count(&self, namespaces: &HashMap<String, Namespace>) -> Option<usize> {
+    fn held_subnets(&self, namespaces: &HashMap<String, Namespace>) -> Option<HashSet<u32>> {
         let mut subnets = self.address_holds.subnets.clone();
         for identity in self.custody_without_address_manifest() {
             subnets.insert(namespaces.get(&identity.namespace)?.rec.subnet_index);
         }
-        Some(subnets.len())
+        Some(subnets)
     }
 }
 
 impl Manager {
+    pub(in crate::machine::stopped_moves) fn check_projected_source_holds(
+        &self,
+        moves: &MoveReaders,
+        identity: &MoveIdentity,
+        endpoints: &HashMap<String, EndpointRec>,
+    ) -> Result<(), MError> {
+        let (mut tcp, mut http) = moves
+            .held_endpoints(endpoints)
+            .ok_or(MError::MoveUnresolved)?;
+        for id in &identity.endpoints {
+            let row = raw_held_endpoint(identity, id, endpoints).ok_or(MError::MoveUnresolved)?;
+            match row.protocol.as_str() {
+                "tcp" if row.host.is_empty() => {
+                    tcp.insert(row.host_port.ok_or(MError::MoveUnresolved)?);
+                }
+                "http" if row.host_port.is_none() => {
+                    let label = crate::ingress::http_route_key(&row.host);
+                    if label.len() > 253 || !label.split('.').all(api::valid_name) {
+                        return Err(MError::MoveUnresolved);
+                    }
+                    http.insert(label);
+                }
+                _ => return Err(MError::MoveUnresolved),
+            }
+        }
+        let namespaces = self.inner.namespaces.lock().unwrap();
+        let mut subnets = moves
+            .held_subnets(&namespaces)
+            .ok_or(MError::MoveUnresolved)?;
+        let Some(namespace) = namespaces.get(&identity.namespace) else {
+            return Err(MError::MoveUnresolved);
+        };
+        subnets.insert(namespace.rec.subnet_index);
+        let (first, last) = endpoints::port_range(&self.inner.cfg.ingress.tcp_ports)?;
+        if tcp.len() > pool_limit(usize::from(last) - usize::from(first) + 1)
+            || http.len() > MAX_HELD_PER_KIND
+            || subnets.len() > pool_limit(self.inner.range.count() as usize)
+        {
+            return Err(MError::Capacity(
+                "stopped-move source address hold limit".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn stopped_move_address_holds_report(&self) -> Option<StoppedMoveAddressHolds> {
         let (first, last) = endpoints::port_range(&self.inner.cfg.ingress.tcp_ports).ok()?;
         let mut report = StoppedMoveAddressHolds {
@@ -83,13 +128,15 @@ impl Manager {
         {
             let endpoints = self.inner.endpoints.lock().unwrap();
             let moves = self.inner.stopped_moves.lock().unwrap();
-            (report.tcp_ports.held, report.http_labels.held) =
-                moves.held_endpoint_counts(&endpoints).unzip();
+            (report.tcp_ports.held, report.http_labels.held) = moves
+                .held_endpoints(&endpoints)
+                .map(|(tcp, http)| (tcp.len(), http.len()))
+                .unzip();
         }
         {
             let namespaces = self.inner.namespaces.lock().unwrap();
             let moves = self.inner.stopped_moves.lock().unwrap();
-            report.subnets.held = moves.held_subnet_count(&namespaces);
+            report.subnets.held = moves.held_subnets(&namespaces).map(|subnets| subnets.len());
         }
         Some(report)
     }

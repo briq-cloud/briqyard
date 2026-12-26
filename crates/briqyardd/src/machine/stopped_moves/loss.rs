@@ -17,6 +17,7 @@ impl Manager {
             return Err(MError::MoveUnresolved);
         }
 
+        let _io_turn = self.stopped_move_turn(&claim.identity.machine)?;
         let _transition = self.inner.namespace_lifecycle.write().await;
         let store = &self.inner.store;
         let mut moves = MoveReaders::load(store, &self.inner.host_id)?;
@@ -140,6 +141,9 @@ impl Manager {
         {
             let mut machines = self.inner.machines.lock().unwrap();
             let mut view = self.inner.stopped_moves.lock().unwrap();
+            if after.phase == HostPhase::TargetAbandoned {
+                self.inner.stopped_move_compute.lock().unwrap().remove(id);
+            }
             if let Some((_, ref record)) = source_to_publish {
                 machines.insert(
                     id.clone(),
@@ -159,7 +163,7 @@ impl Manager {
         Ok(after)
     }
 
-    async fn prepare_aborted_source(
+    pub(super) async fn prepare_aborted_source(
         &self,
         identity: &MoveIdentity,
     ) -> Result<(Namespace, Record), MError> {

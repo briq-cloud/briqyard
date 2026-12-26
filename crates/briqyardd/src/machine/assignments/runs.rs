@@ -559,7 +559,7 @@ impl Manager {
         } else {
             0
         };
-        let (physical, _) = committed(&machines);
+        let (physical, _) = self.committed_with_moves(&machines, None);
         admit(
             physical.memory_mb.saturating_sub(prior_memory),
             self.capacity().memory_mb,

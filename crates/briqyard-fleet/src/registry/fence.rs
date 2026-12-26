@@ -24,6 +24,10 @@ impl FencedMoves {
         self.0.values()
     }
 
+    pub(crate) fn get(&self, machine: &str) -> Option<&FleetMove> {
+        self.0.get(machine)
+    }
+
     pub(crate) fn get_mut(&mut self, machine: &str) -> Option<&mut FleetMove> {
         self.0.get_mut(machine)
     }

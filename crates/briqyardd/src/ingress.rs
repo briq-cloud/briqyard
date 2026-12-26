@@ -31,6 +31,7 @@ pub struct Ingress {
     store: Arc<Listeners>,
     /// The accept loop of each listener, by its name in the store.
     accepting: Arc<Mutex<HashMap<String, AcceptLoop>>>,
+    stopped_move_listeners: Arc<Mutex<HashMap<String, (EndpointRec, TcpListener)>>>,
     listener_changes: Arc<tokio::sync::Mutex<()>>,
     hosts: Arc<Mutex<HashMap<String, EndpointRec>>>,
     /// Set at a hand-over or a stop: no listener opens or accepts again.
@@ -126,6 +127,7 @@ impl Ingress {
             wake_timeout: boot_timeout + Duration::from_secs(30),
             store,
             accepting: Default::default(),
+            stopped_move_listeners: Default::default(),
             listener_changes: Default::default(),
             hosts: Default::default(),
             stopped: Default::default(),
@@ -214,6 +216,7 @@ impl Ingress {
         for (_, h) in self.accepting.lock().unwrap().drain() {
             h.task.abort();
         }
+        self.stopped_move_listeners.lock().unwrap().clear();
     }
 
     /// Waits until no connection is served, or until `deadline`. Returns how many still are.
@@ -227,6 +230,54 @@ impl Ingress {
     pub(crate) async fn add(&self, ep: EndpointRec) -> Result<()> {
         let _transition = self.listener_changes.lock().await;
         self.install_endpoint(ep)
+    }
+
+    pub(crate) async fn prepare_stopped_move_endpoints(
+        &self,
+        endpoints: &[EndpointRec],
+    ) -> Result<()> {
+        let _transition = self.listener_changes.lock().await;
+        anyhow::ensure!(
+            !self.stopped.load(SeqCst),
+            "ingress is no longer accepting work"
+        );
+        let mut held = self.stopped_move_listeners.lock().unwrap();
+        for endpoint in endpoints {
+            anyhow::ensure!(
+                self.mgr.check_move_endpoint(&endpoint.id).is_err(),
+                "stopped-move endpoint is not held"
+            );
+            match endpoint.protocol.as_str() {
+                "tcp" => {
+                    anyhow::ensure!(
+                        !self.accepting.lock().unwrap().contains_key(&endpoint.id),
+                        "held stopped-move endpoint already has an accept loop"
+                    );
+                    if let Some((previous, _)) = held.get(&endpoint.id) {
+                        anyhow::ensure!(
+                            same_delivery(previous, endpoint),
+                            "held stopped-move listener changed"
+                        );
+                        continue;
+                    }
+                    let addr = self.tcp_addr(
+                        endpoint
+                            .host_port
+                            .context("missing stopped-move TCP port")?,
+                    )?;
+                    let listener = self.listen(&endpoint.id, addr)?;
+                    held.insert(endpoint.id.clone(), (endpoint.clone(), listener));
+                }
+                "http" => {
+                    anyhow::ensure!(
+                        self.accepting.lock().unwrap().contains_key("http"),
+                        "HTTP listener is not serving"
+                    );
+                }
+                _ => anyhow::bail!("invalid stopped-move endpoint protocol"),
+            }
+        }
+        Ok(())
     }
 
     fn tcp_addr(&self, port: u16) -> Result<SocketAddr> {
@@ -260,7 +311,16 @@ impl Ingress {
                 }
                 let port = ep.host_port.context("TCP endpoint has no host port")?;
                 let addr = self.tcp_addr(port)?;
-                let ln = self.listen(&name, addr)?;
+                let held = self.stopped_move_listeners.lock().unwrap().remove(&name);
+                let ln = if let Some((previous, listener)) = held {
+                    anyhow::ensure!(
+                        same_delivery(&previous, &ep),
+                        "stopped-move TCP delivery changed"
+                    );
+                    listener
+                } else {
+                    self.listen(&name, addr)?
+                };
                 tracing::info!(endpoint = ep.id, machine = ep.machine_id, %addr, port = ep.port, "tcp endpoint listening");
                 let me = self.clone();
                 let endpoint = ep.clone();

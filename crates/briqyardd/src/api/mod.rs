@@ -28,6 +28,7 @@ mod lineages;
 mod machines;
 mod namespaces;
 mod observe;
+mod stopped_move_writer;
 #[cfg(test)]
 mod tests;
 mod warm;
@@ -101,6 +102,7 @@ type S = State<Arc<AppState>>;
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
+        .nest(api::move_writer::HOST_PREFIX, stopped_move_writer::routes())
         .route(
             api::move_reader::SETTLE_PEER_LOSS_PATH,
             post(settle_move_peer_loss),

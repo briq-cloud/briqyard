@@ -231,6 +231,32 @@ impl Zfs {
         Ok(())
     }
 
+    pub async fn inherits_pool_key(&self, name: &str) -> Result<bool> {
+        let root = self.get_ds(&self.pool, "encryptionroot").await?;
+        Ok(root != "-" && self.get(name, "encryptionroot").await? == root)
+    }
+
+    pub async fn inherit_move_key(&self, name: &str, key: &str) -> Result<()> {
+        let ds = self.ds(name);
+        anyhow::ensure!(
+            self.get(name, "encryptionroot").await? == ds,
+            "received move disk is not an independent encryption root"
+        );
+        match self.get(name, "keystatus").await?.as_str() {
+            "unavailable" => self.load_key(&ds, key).await?,
+            "available" => {
+                self.run_input(
+                    &["load-key", "-n", "-L", "prompt", &ds],
+                    format!("{key}\n").as_bytes(),
+                )
+                .await?;
+            }
+            _ => anyhow::bail!("received move disk did not confirm encryption status"),
+        }
+        self.run(&["change-key", "-i", &ds]).await?;
+        Ok(())
+    }
+
     /// Makes `name` a filesystem mounted at `dir`, whatever it was before: made, moved or
     /// mounted as needed, nothing when it is already there. Never over files: a directory
     /// that holds some while the dataset is not mounted there is refused, since mounting

@@ -37,6 +37,46 @@ pub(super) struct AddressHold {
 }
 
 impl AddressHold {
+    pub(super) fn committed_source(manager: &Manager, manifest: &SourceManifest) -> Result<Self> {
+        let record = &manifest.namespace;
+        let mut endpoints = Vec::with_capacity(manifest.endpoints.len());
+        for row in &manifest.endpoints {
+            let delivery = match (row.protocol.as_str(), row.host_port, row.host.as_str()) {
+                ("tcp", Some(port), "") if port != 0 => Delivery::Tcp(SocketAddr::new(
+                    manager.inner.cfg.ingress.bind.parse()?,
+                    port,
+                )),
+                ("http", None, name) if !name.is_empty() => Delivery::Http(name.to_owned()),
+                _ => anyhow::bail!("invalid stopped-move endpoint delivery"),
+            };
+            endpoints.push(EndpointHold {
+                id: row.id.clone(),
+                created_at: row.created_at,
+                guest_port: std::num::NonZeroU16::new(row.port)
+                    .context("missing stopped-move guest port")?,
+                delivery,
+            });
+        }
+        Ok(Self {
+            format: Format::V1,
+            identity: manifest.intent.identity.clone(),
+            daemon: manifest.intent.source.daemon.clone(),
+            disposition: FleetPhase::Published,
+            subnet: Some(SubnetHold {
+                index: record.subnet_index,
+                cidr: manager.inner.range.subnet(record.subnet_index)?.cidr(),
+                created_at: record.created_at,
+            }),
+            endpoints,
+            never_reserved: Vec::new(),
+            unreserved_abort_receipt: None,
+            private_subnet_abort: None,
+            private_subnet_receipt: None,
+            private_tcp_abort: None,
+            private_tcp_receipt: None,
+        })
+    }
+
     pub(super) fn reservations_sha256(&self) -> Result<String> {
         let manifest = serde_json::to_vec(&(
             self.format,

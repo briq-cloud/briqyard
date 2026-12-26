@@ -112,6 +112,39 @@ pub(super) fn routed(reg: &Registry, what: Indexed, id: &str) -> Result<Option<H
     }
 }
 
+pub(super) fn check_forwarded(
+    reg: &Registry,
+    what: Indexed,
+    id: &str,
+    host: &HostRec,
+) -> Result<(), Refusal> {
+    let fence = match what {
+        Indexed::Machine => reg.fence_machine(id),
+        Indexed::Endpoint => reg.fence_endpoint(id),
+    };
+    match fence {
+        Fence::Clear => Ok(()),
+        Fence::Owner(owner)
+            if owner == host.id
+                && reg.hosts.get(owner).is_some_and(|current| {
+                    current.url == host.url
+                        && current.tls_fingerprint == host.tls_fingerprint
+                        && current.enrollment.as_ref().map(enrollment::Enrollment::id)
+                            == host.enrollment.as_ref().map(enrollment::Enrollment::id)
+                }) =>
+        {
+            Ok(())
+        }
+        Fence::Unavailable(m) => Err(unavailable(m)),
+        Fence::Lost(m) => Err(lost(m)),
+        _ => Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "move_unresolved",
+            "stopped-move owner changed during the request",
+        )),
+    }
+}
+
 /// What a listing is allowed while a move is unresolved. A namespace's listing of an affected
 /// namespace is unavailable. Any other listing is unavailable when it must be complete; a partial
 /// one names the hosts of the move as unanswered. Returns those hosts.
