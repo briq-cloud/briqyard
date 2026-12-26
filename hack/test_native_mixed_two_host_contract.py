@@ -59,21 +59,20 @@ class PairTests(unittest.TestCase):
     def test_fleet_rewrite_preserves_the_explicit_plain_http_setting(self):
         import yaml
         script = Path(__file__).with_name("native-mixed-two-host.sh").read_text()
-        block = script.split("sudo python3 - \"$HANDOVER_QUALIFICATION\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        block = script.split("sudo python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "fleet.yaml"
+            config.write_text("listen: 127.0.0.1:7430\ntls: off\n"
+                              "hosts:\n  - id: local\n    region: dev\n")
             code = block.replace("Path('/etc/briqyard/fleet.yaml')", "Path(config_path)")
-            for mode, expected_ssh in (("0", None), ("1", "127.0.0.2")):
-                with self.subTest(mode=mode), patch("sys.argv", ["-", mode]):
-                    config.write_text("listen: 127.0.0.1:7430\ntls: off\n"
-                                      "hosts:\n  - id: local\n    region: dev\n")
-                    exec(compile(code, "native-mixed-two-host.sh:config", "exec"),
-                         {"config_path": str(config)})
-                    rewritten = yaml.safe_load(config.read_text())
-                    self.assertEqual("off", rewritten["tls"])
-                    self.assertEqual("0.0.0.0:7430", rewritten["listen"])
-                    self.assertEqual(["local", "fc2"], [host["id"] for host in rewritten["hosts"]])
-                    self.assertEqual(expected_ssh, rewritten["hosts"][1].get("ssh"))
+            exec(compile(code, "native-mixed-two-host.sh:config", "exec"),
+                 {"config_path": str(config)})
+            rewritten = yaml.safe_load(config.read_text())
+            self.assertEqual("off", rewritten["tls"])
+            self.assertEqual("0.0.0.0:7430", rewritten["listen"])
+            self.assertEqual(["local", "fc2"], [host["id"] for host in rewritten["hosts"]])
+            self.assertEqual({"id", "url", "token", "region"}, set(rewritten["hosts"][1]))
+            self.assertEqual("http://127.0.0.2:27420", rewritten["hosts"][1]["url"])
 
     def test_two_regions_and_existing_namespaces_reach_both_hosts(self):
         api = API()

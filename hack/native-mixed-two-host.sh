@@ -19,6 +19,7 @@ WORK=$(mktemp -d)
 RECEIPT=$PWD/native-logs/mixed-two-host-contract.json
 changed=0
 contract_started=0
+phase=capture
 sudo cp /etc/briqyard/fleet.yaml "$WORK/fleet.yaml"
 sudo python3 "$HARNESS/native-mixed-contract.py" --capture > "$WORK/original.json"
 cleanup() {
@@ -73,12 +74,14 @@ PY
       fi
     fi
   fi
-  python3 - "$RECEIPT" "$restored" <<'PY' || rc=1
+  python3 - "$RECEIPT" "$restored" "$phase" "$rc" <<'PY' || rc=1
 import json,sys
 from pathlib import Path
 p=Path(sys.argv[1])
 v=json.loads(p.read_bytes()) if p.exists() else {'schema':1,'passed':False,'cleanup':'not-started'}
 v['fleetConfigurationRestored']=sys.argv[2]=='1'
+if sys.argv[4] != '0' or not v['fleetConfigurationRestored']:
+    v['failedPhase']=sys.argv[3] if sys.argv[4] != '0' else 'restore-fleet'
 v['passed']=v['passed'] and v['fleetConfigurationRestored']
 p.write_text(json.dumps(v,sort_keys=True,indent=2)+'\n')
 PY
@@ -101,19 +104,19 @@ trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 
 # The candidate must know the second host before the old bootstrap requests its pool key.
 changed=1
-sudo python3 - "$HANDOVER_QUALIFICATION" <<'PY'
-import sys
+phase=configure-static-fleet
+sudo python3 - <<'PY'
 from pathlib import Path
 import yaml
 p=Path('/etc/briqyard/fleet.yaml'); c=yaml.safe_load(p.read_text())
 if len(c['hosts']) != 1 or c['hosts'][0]['id'] != 'local': raise SystemExit(1)
 c['listen']='0.0.0.0:7430'; c['tls']='off'
 c['hosts'].append({'id':'fc2','url':'http://127.0.0.2:27420','token':'mixed-fc2-token','region':'mixed-second'})
-if sys.argv[1] == '1':
-    c['hosts'][-1]['ssh']='127.0.0.2'
 p.write_text(yaml.safe_dump(c,sort_keys=False))
 PY
+phase=restart-static-fleet
 sudo systemctl restart briqyard-fleet
+phase=install-previous-nested-daemon
 git -C "$PREVIOUS" archive HEAD > "$WORK/previous.tar"
 scp_opts=(-i "$PROBE/key" -P 2222 -o UserKnownHostsFile="$PROBE/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes)
 scp "${scp_opts[@]}" "$WORK/previous.tar" ubuntu@127.0.0.1:/tmp/mixed-previous.tar
@@ -144,6 +147,7 @@ PY
 systemctl restart briqyardd
 GUEST
 if [ "$HANDOVER_QUALIFICATION" = 1 ]; then
+  phase=nested-fleet-ssh-preflight
   FLEET_PUBLIC_KEY=$(sudo bash -c 'key=$(</etc/briqyard/fleet_ssh_key.pub); printf "%s" "$key"')
   [[ "$FLEET_PUBLIC_KEY" == ssh-ed25519\ * ]] || { echo 'fleet SSH public key is unavailable' >&2; exit 1; }
   "$SECOND" bash -c 'install -d -m 0700 /root/.ssh; touch /root/.ssh/authorized_keys; grep -qxF "$1" /root/.ssh/authorized_keys || printf "%s\n" "$1" >> /root/.ssh/authorized_keys; chmod 0600 /root/.ssh/authorized_keys' _ "$FLEET_PUBLIC_KEY"
@@ -163,6 +167,7 @@ if [ "$HANDOVER_QUALIFICATION" = 1 ]; then
     -o UserKnownHostsFile=/var/lib/briqyard-fleet/known_hosts -i /etc/briqyard/fleet_ssh_key \
     root@127.0.0.2 true || { echo 'pinned nested fleet SSH preflight failed' >&2; exit 1; }
 fi
+phase=await-mixed-fleet
 ready=0
 for _ in $(seq 1 90); do
   if curl -fsS -H "Authorization: Bearer $BRIQYARD_TOKEN" http://127.0.0.1:7430/v1/hosts |
@@ -174,9 +179,11 @@ sudo python3 "$HARNESS/native-mixed-contract.py" --capture > "$WORK/local.json"
 "$SECOND" python3 /tmp/mixed-contract/native-mixed-two-host-contract.py --capture-daemon > "$WORK/second.json"
 # Set before invoking any contract request: a missing receipt after this point is uncertainty.
 contract_started=1
+phase=mixed-fleet-contract
 python3 "$HARNESS/native-mixed-two-host-contract.py" "$WORK/local.json" "$WORK/second.json" \
   "$PREV" "$HEAD_DIR" "$SUMS" "$SECOND" "$RECEIPT"
 if [ "$HANDOVER_QUALIFICATION" = 1 ]; then
+  phase=handover-qualification
   bash "$HARNESS/native-handover-qualification.sh" "$PREV" "$HEAD_DIR" "$SUMS" "$SECOND" \
     "$LOCAL_PROBE" "$LOCAL_PROBE_NS"
 fi
