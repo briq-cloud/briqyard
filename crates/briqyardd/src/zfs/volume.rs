@@ -432,6 +432,7 @@ mod tests {
             f.zfs.create("m/x/root", 1 << 20).await.unwrap();
             // The first `settle` to list the volumes stops there until `hold` goes.
             let (hold, held, resumed) = (dev.join("hold"), dev.join("held"), dev.join("resumed"));
+            let waiting = dev.join("waiting");
             let script = std::fs::read_to_string(&udevadm).unwrap();
             // The end of the kernel's part, the volumes listed.
             let listed = "2>/dev/null; done < \"$DEVS.$$\"\n";
@@ -442,7 +443,10 @@ mod tests {
                 resumed.display()
             );
             assert!(script.contains(listed));
-            std::fs::write(&udevadm, script.replacen(listed, &wait, 1)).unwrap();
+            // And one that waits for another's lock says so.
+            let waits = format!("do touch \"{}\"; [ -d \"$DEVS\" ]", waiting.display());
+            let script = script.replacen(listed, &wait, 1);
+            std::fs::write(&udevadm, script.replace("do [ -d \"$DEVS\" ]", &waits)).unwrap();
             std::fs::write(&hold, "").unwrap();
             // Run here, not by `Zfs::settle`, which gives up on it after 5 s.
             let settle = || {
@@ -462,6 +466,8 @@ mod tests {
             })
             .await
             .expect("the earlier settle lists the volumes");
+            // What waited for the settles before it is not what this looks for.
+            let _ = std::fs::remove_file(&waiting);
             if killed {
                 earlier.kill().await.unwrap();
             }
@@ -470,9 +476,15 @@ mod tests {
                 .await
                 .unwrap();
             let mut later = settle();
-            // It waits for the earlier one. Were it to run beside it, it would link the new
-            // volume here, before the earlier one sweeps.
-            let _ = tokio::time::timeout(Duration::from_secs(1), later.wait()).await;
+            // Released once the later one waits, or has ended: run beside the earlier one, it
+            // has by then linked the volume the earlier one is about to sweep.
+            tokio::time::timeout(LINK_WAIT, async {
+                while !waiting.exists() && later.try_wait().unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the later settle waits or ends");
             std::fs::remove_file(&hold).unwrap();
             // The earlier one's output ends with the last of its commands, killed or not.
             let mut out = earlier.stdout.take().unwrap();
