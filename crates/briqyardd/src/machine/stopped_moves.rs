@@ -406,6 +406,11 @@ impl Manager {
     }
 
     pub(super) fn check_move_entry(&self, entry: &Entry) -> Result<(), MError> {
+        self.check_move_custody(entry)?;
+        self.check_first_move_boot(entry)
+    }
+
+    pub(super) fn check_move_custody(&self, entry: &Entry) -> Result<(), MError> {
         let id = entry.rec.lock().unwrap().id.clone();
         let tracked = {
             let moves = self.inner.stopped_moves.lock().unwrap();

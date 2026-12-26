@@ -150,10 +150,17 @@ impl Manager {
         }
         let entry = self.own_entry(id)?;
         let _turns = entry.lock_once_stopped(false).await;
-        self.check_move_entry(&entry)?;
+        self.check_move_custody(&entry)?;
         let before = entry.snapshot();
         if journal.attempted {
             if let Some(reply) = self.read_stopped_move_boot(&intent)? {
+                return self.finish_stopped_move_boot(journal, reply);
+            }
+            if before.state == state::RUNNING && before.pid != 0 && before.started_at.is_some() {
+                self.record_stopped_move_boot(&entry, &intent)?;
+                let reply = self
+                    .read_stopped_move_boot(&intent)?
+                    .ok_or(MError::MoveUnresolved)?;
                 return self.finish_stopped_move_boot(journal, reply);
             }
             if !self.proven_stopped_after_move_boot(&before) || before.version < journal.before {

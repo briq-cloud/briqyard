@@ -180,14 +180,20 @@ impl Manager {
                 return Ok(held);
             }
         }
-        let e = self.own_entry(&id.machine)?;
+        let moved_on = || {
+            MError::Conflict("stopped-move source is no longer the machine the claim names".into())
+        };
+        let e = match self.own_entry(&id.machine) {
+            Err(MError::NotFound) => return Err(moved_on()),
+            entry => entry?,
+        };
         let (_backup_turn, _entry_turn) = e.lock_with_turn().await;
         let record = e.snapshot();
         if record.version != id.stopped_version
             || record.namespace != id.namespace
             || !self.quiet_stopped_move_source(&e, &record)
         {
-            return Err(MError::MoveUnresolved);
+            return Err(moved_on());
         }
         self.check_move_machine(&id.machine)?;
         self.require_empty_move_backups(&id.machine).await?;
@@ -214,17 +220,17 @@ impl Manager {
             || record.namespace != id.namespace
             || !self.quiet_stopped_move_source(&e, &record)
         {
-            return Err(MError::MoveUnresolved);
+            return Err(moved_on());
         }
         self.refuse_unresolved_rename(&id.namespace)
             .map_err(|_| MError::MoveUnresolved)?;
         let Some(namespace) = self.namespace_of(&id.namespace) else {
-            return Err(MError::MoveUnresolved);
+            return Err(moved_on());
         };
         if namespace.rec.quota != api::Quota::default()
             || namespace.rec.subnet_index != record.subnet_index
         {
-            return Err(MError::MoveUnresolved);
+            return Err(moved_on());
         }
         self.check_move_namespace(&id.namespace)?;
         self.check_host_size(&record.size)?;
@@ -237,7 +243,7 @@ impl Manager {
                     *other != id.machine && entry.rec.lock().unwrap().namespace == id.namespace
                 })
             {
-                return Err(MError::MoveUnresolved);
+                return Err(moved_on());
             }
             match self.start_admission(&machines, &e, false) {
                 Err(ReserveError::Compute(_)) => {}
@@ -256,7 +262,7 @@ impl Manager {
             .map(|row| row.id.as_str())
             .collect();
         if actual != id.endpoints.iter().map(String::as_str).collect() {
-            return Err(MError::MoveUnresolved);
+            return Err(moved_on());
         }
         let mut moves = MoveReaders::load(&self.inner.store, &self.inner.host_id)?;
         self.check_projected_source_holds(&moves, id, &endpoints)?;
@@ -280,7 +286,9 @@ impl Manager {
             &self.inner.host_id,
         )?;
         let fence = self.inner.execution_fence.lock().unwrap();
-        fence.ensure_never_tracked(&id.namespace)?;
+        fence
+            .ensure_never_tracked(&id.namespace)
+            .map_err(|_| moved_on())?;
         let store = &self.inner.store;
         if store
             .get::<serde_json::Value>("machines", &id.machine)?

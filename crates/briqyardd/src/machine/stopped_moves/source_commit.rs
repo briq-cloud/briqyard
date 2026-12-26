@@ -26,25 +26,32 @@ impl Manager {
             return Err(MError::MoveUnresolved);
         }
         if store.get::<HostMove>(RECORDS, &id.machine)?.is_none() {
-            let entry = self.own_entry(&id.machine)?;
-            let (_backup_turn, _entry_turn) = entry.lock_with_turn().await;
+            let entry = match self.own_entry(&id.machine) {
+                Err(MError::NotFound) => None,
+                entry => Some(entry?),
+            };
+            let _turns = match &entry {
+                Some(entry) => Some(entry.lock_with_turn().await),
+                None => None,
+            };
             let _transition = self
                 .inner
                 .namespace_lifecycle
                 .try_write()
                 .map_err(|_| MError::MoveUnresolved)?;
             let mut moves = MoveReaders::load(store, &self.inner.host_id)?;
-            let record = entry.snapshot();
-            if moves.records.contains_key(&id.machine)
-                || !self.holds(&entry)
-                || record.namespace != id.namespace
-                || store
-                    .get::<Record>("machines", &id.machine)?
-                    .is_none_or(|stored| {
-                        stored.id != id.machine || stored.namespace != id.namespace
-                    })
-            {
+            let stored = store.get::<Record>("machines", &id.machine)?;
+            let unchanged = match &entry {
+                Some(entry) => {
+                    self.holds(entry) && stored.is_some_and(|stored| stored.id == id.machine)
+                }
+                None => stored.is_none(),
+            };
+            if moves.records.contains_key(&id.machine) || !unchanged {
                 return Err(MError::MoveUnresolved);
+            }
+            if entry.is_none() {
+                store.sync_dir("machines")?;
             }
             if claimed.is_none() {
                 store.put_durable(SOURCE_INTENTS, &id.machine, intent)?;

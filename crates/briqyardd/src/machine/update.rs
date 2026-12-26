@@ -108,6 +108,7 @@ impl Manager {
         if !self.holds(&e) {
             return Err(MError::NotFound);
         }
+        self.check_move_entry(&e)?;
         if gateway_turn
             .as_ref()
             .is_some_and(|(namespace, _)| e.rec.lock().unwrap().namespace != *namespace)

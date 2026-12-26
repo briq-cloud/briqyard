@@ -93,6 +93,7 @@ impl Manager {
             if !self.holds(&e) {
                 return Err(MError::NotFound);
             }
+            self.check_move_entry(&e)?;
             let rec = e.snapshot();
             if rec.namespace != first.namespace {
                 return Err(MError::Conflict("move source namespace changed".into()));
@@ -342,6 +343,7 @@ impl Manager {
         if !self.holds(e) {
             return Err(MError::NotFound);
         }
+        self.check_move_entry(e)?;
         let r = e.snapshot();
         if r.namespace != source {
             return Err(MError::Conflict("move source namespace changed".into()));

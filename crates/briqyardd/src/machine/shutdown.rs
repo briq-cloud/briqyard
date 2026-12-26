@@ -509,6 +509,7 @@ impl Manager {
                         && why == stop::USER
                         && r.stopped_reason != stop::USER
                     {
+                        self.check_move_entry(e)?;
                         let mut rec = e.rec.lock().unwrap();
                         rec.stopped_reason = stop::USER.into();
                         let ev = Ev::normal(

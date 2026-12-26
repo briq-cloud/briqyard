@@ -2,7 +2,9 @@ use super::*;
 use crate::machine::egress::Attachment;
 use crate::store::NAMESPACES;
 use briqyard_api::move_reader::{Format, HostLossPredecessor, HostMove, HostPhase, MoveIdentity};
-use briqyard_api::move_writer::{DiskRole, Intent, Participant, TargetReady};
+use briqyard_api::move_writer::{
+    DestinationBootOutcome, DiskRole, Intent, Participant, TargetReady,
+};
 use std::num::NonZeroU64;
 
 async fn source(memory_mb: u32, vcpus: u32) -> (Harness, Arc<Entry>, Arc<Entry>) {
@@ -394,4 +396,162 @@ async fn stopped_move_source_snapshot_replays_both_exact_disks_and_refuses_lost_
         h.m.snapshot_stopped_move_source(&intent).await,
         Err(MError::MoveUnresolved)
     ));
+}
+
+#[tokio::test]
+async fn a_source_that_moved_on_before_the_hold_refuses_for_good_and_aborts() {
+    for change in ["version", "renamed", "sibling", "endpoint", "destroyed"] {
+        let (h, mut intent) = source_hold_fixture().await;
+        match change {
+            "version" => {
+                h.m.own_entry("m_source")
+                    .unwrap()
+                    .rec
+                    .lock()
+                    .unwrap()
+                    .version = 43
+            }
+            "renamed" => {
+                let entry = h.m.own_entry("m_source").unwrap();
+                entry.rec.lock().unwrap().namespace = "t2".into();
+                let record = entry.snapshot();
+                h.m.inner
+                    .store
+                    .put_durable("machines", "m_source", &record)
+                    .unwrap();
+            }
+            "sibling" => {
+                h.add("m_sibling", state::STOPPED, 512);
+            }
+            "endpoint" => intent.identity.endpoints = vec!["ep_gone".into()],
+            _ => h.m.destroy("m_source", None).await.unwrap(),
+        }
+        let held = h.m.hold_stopped_move_source(&intent).await;
+        assert!(
+            matches!(held, Err(MError::Conflict(_))),
+            "{change}: {held:?}"
+        );
+        let aborted = h.m.abort_stopped_move_source(&intent).await.unwrap();
+        assert_eq!(aborted.phase, HostPhase::SourceAborted, "{change}");
+        assert_eq!(
+            h.m.abort_stopped_move_source(&intent).await.unwrap(),
+            aborted,
+            "{change}"
+        );
+    }
+}
+
+async fn destination_fixture() -> (Harness, Intent) {
+    let (h, e, _busy) = source(4096, 8).await;
+    h.disks(&e).await;
+    let store = &h.m.inner.store;
+    store
+        .put_durable("machines", "m_source", &e.snapshot())
+        .unwrap();
+    std::fs::write(
+        store.dir("meta").join("required-stopped-move-reader"),
+        format!("{}\n", briqyard_api::move_reader::ROLLBACK_CAPABILITY),
+    )
+    .unwrap();
+    h.m.inner.started.lock().unwrap().at = Utc::now();
+    let participant = |daemon: String, url: &str| Participant {
+        daemon,
+        url: url.into(),
+        registration: HostLossPredecessor {
+            tls_fingerprint: "a".repeat(64),
+            enrollment_id: None,
+        },
+    };
+    let intent = Intent {
+        epoch: "epoch_moves".into(),
+        caller_digest: "b".repeat(64),
+        identity: MoveIdentity {
+            operation: "mv_exact".into(),
+            machine: "m_source".into(),
+            namespace: "t1".into(),
+            stopped_version: 42,
+            source: "h_source".into(),
+            target: "h_target".into(),
+            endpoints: Vec::new(),
+        },
+        source: participant("daemon_source".into(), "https://source.invalid"),
+        target: participant(h.m.host_id().into(), "https://target.invalid"),
+    };
+    (h, intent)
+}
+
+fn publish_destination(h: &Harness, intent: &Intent, attempted: bool) {
+    let store = &h.m.inner.store;
+    let published = HostMove {
+        format: Format::V1,
+        identity: intent.identity.clone(),
+        daemon: h.m.host_id().into(),
+        phase: HostPhase::TargetPublished,
+        cleanup_parent_guid: None,
+    };
+    store
+        .put_durable(
+            crate::machine::stopped_moves::RECORDS,
+            "m_source",
+            &published,
+        )
+        .unwrap();
+    store
+        .put_durable(
+            "stopped-move-target-boots",
+            "m_source",
+            &serde_json::json!({
+                "intent": intent, "before": 42, "attempted": attempted, "reply": null
+            }),
+        )
+        .unwrap();
+    *h.m.inner.stopped_moves.lock().unwrap() =
+        crate::machine::stopped_moves::MoveReaders::load(store, h.m.host_id()).unwrap();
+}
+
+#[tokio::test]
+async fn a_published_destination_refuses_changes_until_its_first_boot_settles() {
+    let (h, intent) = destination_fixture().await;
+    publish_destination(&h, &intent, false);
+    let patch = || -> api::UpdateMachineRequest {
+        serde_json::from_value(serde_json::json!({ "sleep": "10m" })).unwrap()
+    };
+    assert!(matches!(
+        h.m.update("m_source", patch(), None).await,
+        Err(MError::MoveUnresolved)
+    ));
+    assert!(matches!(
+        h.m.stop("m_source", Duration::ZERO, false, None).await,
+        Err(MError::MoveUnresolved)
+    ));
+    assert!(matches!(
+        h.m.destroy("m_source", None).await,
+        Err(MError::MoveUnresolved)
+    ));
+    assert!(matches!(
+        h.m.start("m_source", None).await,
+        Err(MError::MoveUnresolved)
+    ));
+    assert_eq!(h.m.own_entry("m_source").unwrap().snapshot().version, 42);
+    let booted = h.m.boot_stopped_move_destination(intent).await.unwrap();
+    assert_eq!(booted.outcome, DestinationBootOutcome::RelocatedColdBoot);
+    h.m.update("m_source", patch(), None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_running_destination_whose_boot_receipt_was_not_written_settles_on_replay() {
+    let (h, intent) = destination_fixture().await;
+    h.m.start("m_source", Some(42)).await.unwrap();
+    publish_destination(&h, &intent, true);
+    let booted =
+        h.m.boot_stopped_move_destination(intent.clone())
+            .await
+            .unwrap();
+    assert_eq!(booted.outcome, DestinationBootOutcome::RelocatedColdBoot);
+    assert_eq!(booted.machine.state, state::RUNNING);
+    let replayed = h.m.boot_stopped_move_destination(intent).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(replayed).unwrap(),
+        serde_json::to_value(booted).unwrap()
+    );
 }

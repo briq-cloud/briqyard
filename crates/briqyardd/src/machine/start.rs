@@ -123,10 +123,10 @@ impl Manager {
         certify_memory_refusal: bool,
         move_intent: Option<&api::move_writer::Intent>,
     ) -> Result<(), MError> {
-        if move_intent.is_none() {
-            self.check_first_move_boot(e)?;
+        match move_intent {
+            None => self.check_move_entry(e)?,
+            Some(_) => self.check_move_custody(e)?,
         }
-        self.check_move_entry(e)?;
         self.check_gateway_isolation(e)?;
         // In the host's boot queue from here to the gate, a create's place included.
         let _queued = self.boot_queued(e);
@@ -531,12 +531,13 @@ impl Manager {
                 None => json!({ "pid": pid }),
             }))
         });
+        let mut move_receipt = Ok(());
         if let Some(intent) = move_intent {
             if live.resumed || live.pid == 0 || rec.boots.checked_add(1) != Some(e.snapshot().boots)
             {
                 return Err(MError::MoveUnresolved);
             }
-            self.record_stopped_move_boot(e, intent)?;
+            move_receipt = self.record_stopped_move_boot(e, intent);
         }
         if rec.template_birth.as_ref().is_none_or(|b| b.is_service()) {
             self.spawn_probes(e, &live, generation, asked);
@@ -559,7 +560,7 @@ impl Manager {
         }
         self.finish_execution_mutation(&publication)?;
         drop(finishing);
-        Ok(())
+        move_receipt
     }
 
     /// Memory publication may not turn unconfirmed adoption metadata into a strong claim.

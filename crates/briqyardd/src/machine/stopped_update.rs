@@ -87,6 +87,7 @@ impl Manager {
         if !self.holds(&e) {
             return Err(MError::NotFound);
         }
+        self.check_move_entry(&e)?;
         self.check_version(&e, Some(at))?;
         let removed = e.removed.lock().unwrap();
         if *removed {
