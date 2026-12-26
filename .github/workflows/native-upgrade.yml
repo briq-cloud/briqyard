@@ -201,6 +201,7 @@ jobs:
           set -o pipefail
           cargo test --release --locked -p briqyard-fleet --no-run --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .target.name == "briqyard-fleet" and .profile.test and .executable != null) | .executable' > target/scoped-native-fleet-test
+          test "$(wc -l < target/scoped-native-fleet-test)" = 1
       - name: Install what the host needs
         if: steps.gate.outputs.run == 'true'
         run: sudo apt-get install -y jq openssl postgresql-client openssh-server python3-yaml bc

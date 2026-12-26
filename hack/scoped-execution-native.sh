@@ -47,6 +47,7 @@ PY
   briqyard namespace rm "$handover_namespace" >/dev/null
   sudo cp "$HANDOVER_DIRECTORY/host-original.yaml" /etc/briqyard/config.yaml
   sudo systemctl restart briqyardd
+  timeout 120 bash -c 'until briqyard status >/dev/null 2>&1; do sleep 1; done'
   sudo rm -rf "$HANDOVER_DIRECTORY"
   exit 0
 fi

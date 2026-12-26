@@ -54,10 +54,20 @@ cleanup() {
     if [ "$restored" = 1 ]; then
       sudo python3 "$HARNESS/native-mixed-contract.py" --capture > "$WORK/restored.json" || restored=0
       if [ "$restored" = 1 ]; then
-        python3 - "$WORK/original.json" "$WORK/restored.json" <<'PY' || restored=0
+        python3 - "$WORK/original.json" "$WORK/restored.json" "$HANDOVER_QUALIFICATION" \
+          "$HEAD_DIR/SHA256SUMS-x86_64" <<'PY' || restored=0
 import json,sys
 from pathlib import Path
-if json.loads(Path(sys.argv[1]).read_bytes()) != json.loads(Path(sys.argv[2]).read_bytes()):
+original=json.loads(Path(sys.argv[1]).read_bytes())
+restored=json.loads(Path(sys.argv[2]).read_bytes())
+if sys.argv[3] == '1':
+    candidate, = [sha for sha, name in map(str.split, Path(sys.argv[4]).read_text().splitlines())
+                  if name == 'briqyardd-linux-x86_64']
+    if restored['binaries']['briqyardd']['sha256'] != candidate or restored['processSha256']['briqyardd'] != candidate:
+        raise SystemExit(1)
+    original['binaries']['briqyardd'] = restored['binaries']['briqyardd']
+    original['processSha256']['briqyardd'] = candidate
+if original != restored:
     raise SystemExit(1)
 PY
       fi
@@ -73,6 +83,17 @@ v['passed']=v['passed'] and v['fleetConfigurationRestored']
 p.write_text(json.dumps(v,sort_keys=True,indent=2)+'\n')
 PY
   [ "$restored" = 1 ] || rc=1
+  if [ "$HANDOVER_QUALIFICATION" = 1 ] && [ -f native-logs/handover-qualification.json ]; then
+    python3 - native-logs/handover-qualification.json "$rc" <<'PY' || rc=1
+import json,sys
+from pathlib import Path
+p=Path(sys.argv[1])
+v=json.loads(p.read_bytes())
+v['fleetCleanupVerified']=sys.argv[2]=='0'
+v['passed']=v['passed'] and v['fleetCleanupVerified']
+p.write_text(json.dumps(v,sort_keys=True,indent=2)+'\n')
+PY
+  fi
   exit "$rc"
 }
 trap cleanup EXIT
@@ -80,14 +101,16 @@ trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 
 # The candidate must know the second host before the old bootstrap requests its pool key.
 changed=1
-sudo python3 - <<'PY'
+sudo python3 - "$HANDOVER_QUALIFICATION" <<'PY'
+import sys
 from pathlib import Path
 import yaml
 p=Path('/etc/briqyard/fleet.yaml'); c=yaml.safe_load(p.read_text())
 if len(c['hosts']) != 1 or c['hosts'][0]['id'] != 'local': raise SystemExit(1)
 c['listen']='0.0.0.0:7430'; c['tls']='off'
 c['hosts'].append({'id':'fc2','url':'http://127.0.0.2:27420','token':'mixed-fc2-token','region':'mixed-second'})
-c['hosts'][-1]['ssh']='127.0.0.2'
+if sys.argv[1] == '1':
+    c['hosts'][-1]['ssh']='127.0.0.2'
 p.write_text(yaml.safe_dump(c,sort_keys=False))
 PY
 sudo systemctl restart briqyard-fleet
@@ -120,24 +143,26 @@ p.write_text(yaml.safe_dump(c,sort_keys=False))
 PY
 systemctl restart briqyardd
 GUEST
-FLEET_PUBLIC_KEY=$(sudo bash -c 'key=$(</etc/briqyard/fleet_ssh_key.pub); printf "%s" "$key"')
-[[ "$FLEET_PUBLIC_KEY" == ssh-ed25519\ * ]] || { echo 'fleet SSH public key is unavailable' >&2; exit 1; }
-"$SECOND" bash -c 'install -d -m 0700 /root/.ssh; touch /root/.ssh/authorized_keys; grep -qxF "$1" /root/.ssh/authorized_keys || printf "%s\n" "$1" >> /root/.ssh/authorized_keys; chmod 0600 /root/.ssh/authorized_keys' _ "$FLEET_PUBLIC_KEY"
-sudo install -d -m 0700 /root/.ssh
-sudo touch /root/.ssh/config
-if ! sudo grep -qx 'Host 127.0.0.2' /root/.ssh/config; then
-  printf 'Host 127.0.0.2\n  Port 2222\n' | sudo tee -a /root/.ssh/config >/dev/null
+if [ "$HANDOVER_QUALIFICATION" = 1 ]; then
+  FLEET_PUBLIC_KEY=$(sudo bash -c 'key=$(</etc/briqyard/fleet_ssh_key.pub); printf "%s" "$key"')
+  [[ "$FLEET_PUBLIC_KEY" == ssh-ed25519\ * ]] || { echo 'fleet SSH public key is unavailable' >&2; exit 1; }
+  "$SECOND" bash -c 'install -d -m 0700 /root/.ssh; touch /root/.ssh/authorized_keys; grep -qxF "$1" /root/.ssh/authorized_keys || printf "%s\n" "$1" >> /root/.ssh/authorized_keys; chmod 0600 /root/.ssh/authorized_keys' _ "$FLEET_PUBLIC_KEY"
+  sudo install -d -m 0700 /root/.ssh
+  sudo touch /root/.ssh/config
+  if ! sudo grep -qx 'Host 127.0.0.2' /root/.ssh/config; then
+    printf 'Host 127.0.0.2\n  Port 2222\n' | sudo tee -a /root/.ssh/config >/dev/null
+  fi
+  sudo chmod 0600 /root/.ssh/config
+  sudo ssh -G 127.0.0.2 | awk '$1 == "port" && $2 == "2222" {ok=1} END {exit !ok}' || {
+    echo 'nested fleet SSH alias does not resolve to forwarded port 2222' >&2; exit 1;
+  }
+  sudo ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new \
+    -o UserKnownHostsFile=/var/lib/briqyard-fleet/known_hosts -i /etc/briqyard/fleet_ssh_key \
+    root@127.0.0.2 true || { echo 'nested fleet SSH preflight failed' >&2; exit 1; }
+  sudo ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile=/var/lib/briqyard-fleet/known_hosts -i /etc/briqyard/fleet_ssh_key \
+    root@127.0.0.2 true || { echo 'pinned nested fleet SSH preflight failed' >&2; exit 1; }
 fi
-sudo chmod 0600 /root/.ssh/config
-sudo ssh -G 127.0.0.2 | awk '$1 == "port" && $2 == "2222" {ok=1} END {exit !ok}' || {
-  echo 'nested fleet SSH alias does not resolve to forwarded port 2222' >&2; exit 1;
-}
-sudo ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new \
-  -o UserKnownHostsFile=/var/lib/briqyard-fleet/known_hosts -i /etc/briqyard/fleet_ssh_key \
-  root@127.0.0.2 true || { echo 'nested fleet SSH preflight failed' >&2; exit 1; }
-sudo ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
-  -o UserKnownHostsFile=/var/lib/briqyard-fleet/known_hosts -i /etc/briqyard/fleet_ssh_key \
-  root@127.0.0.2 true || { echo 'pinned nested fleet SSH preflight failed' >&2; exit 1; }
 ready=0
 for _ in $(seq 1 90); do
   if curl -fsS -H "Authorization: Bearer $BRIQYARD_TOKEN" http://127.0.0.1:7430/v1/hosts |

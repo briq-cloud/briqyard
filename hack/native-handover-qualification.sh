@@ -64,10 +64,6 @@ cleanup() {
     wait "$MONITOR_PID" || rc=1
     MONITOR_PID=
   fi
-  if [ -n "$PROTECTION_DIRECTORY" ] && sudo test -s "$PROTECTION_DIRECTORY/handover.json"; then
-    RUNNER_ENVIRONMENT=github-hosted bash "$HARNESS/scoped-execution-native.sh" \
-      handover-cleanup "$PROTECTION_DIRECTORY" || rc=1
-  fi
   for id in "$LOCAL_BLOCKER" "$LOCAL_REFUSED"; do
     [ -n "$id" ] || continue
     briqyard machine rm "$id" >/dev/null 2>&1 || rc=1
@@ -80,6 +76,10 @@ cleanup() {
   done
   remove_remote_namespace "$REMOTE_NS" || rc=1
   remove_remote_namespace "$REMOTE_PROBE_NS" || rc=1
+  if [ -n "$PROTECTION_DIRECTORY" ] && sudo test -s "$PROTECTION_DIRECTORY/handover.json"; then
+    RUNNER_ENVIRONMENT=github-hosted bash "$HARNESS/scoped-execution-native.sh" \
+      handover-cleanup "$PROTECTION_DIRECTORY" || rc=1
+  fi
   rm -rf "$WORK" || rc=1
   if [ -f "$OUT/qualification-evidence.json" ]; then
     python3 - "$OUT/qualification-evidence.json" "$OUT/qualification.json" "$QUALIFICATION_PASSED" "$rc" <<'PY' || rc=1
