@@ -11,6 +11,12 @@ LOCAL_PROBE_NS=${6:?local probe namespace}
 [[ "$PREV" = v0.2.33 ]] || { echo 'handover qualification requires v0.2.33' >&2; exit 2; }
 [ -x "$SECOND" ] || { echo 'nested host command unavailable' >&2; exit 2; }
 HARNESS=$(cd "$(dirname "$0")" && pwd)
+export CARGO_TARGET_DIR
+CARGO_TARGET_DIR=$(realpath -e "${CARGO_TARGET_DIR:-$PWD/target}")
+[ -x "$CARGO_TARGET_DIR/release/scoped-execution-native" ] &&
+  [ -s "$CARGO_TARGET_DIR/scoped-native-fleet-test" ] || {
+  echo 'native handover qualification: scoped fixture build outputs unavailable' >&2; exit 2;
+}
 OUT=${RUNNER_TEMP:?}/handover-qualification
 WORK=$(mktemp -d "$RUNNER_TEMP/handover-work.XXXXXX")
 mkdir -m 0700 -p "$OUT"
