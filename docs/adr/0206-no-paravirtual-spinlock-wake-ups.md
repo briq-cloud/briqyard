@@ -57,7 +57,9 @@ again after the upgrade, as in ADR 0087: accepting them would start new machines
 - A release that also changes the host kernel, the guest kernel or Firecracker still boots
   suspended machines cold.
 - An assigned cold start that was recorded but not yet launched is bound to the exact template.
-  An orderly hand-over refuses while one is pending. If the older daemon dies between the
-  replacement of its binary and the hand-over with one pending, the new daemon refuses to start:
-  put the older release back, let it settle, then upgrade. Any change of the boot identity does this.
+  An orderly hand-over refuses while the host holds such state. If the older daemon dies between
+  the replacement of its binary and the hand-over, the new daemon refuses to start. This is so for
+  any change of the boot identity, and this ADR does not change it. Putting the older release back
+  does not by itself make the host eligible for the upgrade again; `briqyard warm-maintenance`
+  (ADR 0123) reports whether it is.
 - Only one older template is accepted. The next change of the template replaces it.
