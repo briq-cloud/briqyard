@@ -19,7 +19,7 @@ use super::*;
 /// The shell test the fakes' waits share: the parent that started them still runs. `$PPID` is
 /// read when the shell starts, so a parent that exited by then left it 1 (init, launchd): a
 /// pid that never ends (a root `kill -0 1` succeeds), which would hold the fake forever.
-const PARENT_RUNS: &str = r#"[ "$PPID" != 1 ] && kill -0 "$PPID" 2>/dev/null"#;
+pub(super) const PARENT_RUNS: &str = r#"[ "$PPID" != 1 ] && kill -0 "$PPID" 2>/dev/null"#;
 
 const FAKE: &str = r#"#!/bin/sh
 DEV="__DEV__"
@@ -235,26 +235,25 @@ exit 0
 /// Each waits while `hang.udevadm` (`hang.zvol_id`) is in the state, a udevd wedged, and
 /// its test process runs.
 ///
-/// What a `udevadm` links or removes is checked against the volumes there are at that moment,
-/// not at the list it started from: several run at once, and a `settle` killed once its link is
-/// right (ADR 0195) leaves the commands it started running, which must not undo a volume made
-/// since.
+/// One works at a time, so none works from a list another made stale. It works in a subshell,
+/// which a kill of the `udevadm` started does not end: a `settle` killed once its link is right
+/// (ADR 0195) finishes before the next lists the volumes, and undoes nothing made since.
 const FAKE_UDEVADM: &str = r#"#!/bin/sh
 DEV="__DEV__"; LINKS="__LINKS__"; DEVS="__DEVS__"
 printf 'udevadm %s\n' "$*" >> "__LOG__"
 while [ -f "$DEV/hang.udevadm" ] && __PARENT__; do sleep 0.1; done
 for a in "$@"; do last="$a"; done
+(
+until mkdir "$DEVS.lock" 2>/dev/null; do [ -d "$DEVS" ] && __PARENT__ || exit 0; sleep 0.01; done
+trap 'rm -f "$DEVS.$$"; rmdir "$DEVS.lock"' EXIT
 # Each volume's inode and name; the kernel's part: a device for each volume that has none.
 find "$DEV" -mindepth 2 -type f ! -name '*@*' ! -name '*.origin' -exec ls -i {} + |
   awk -v d="$DEV/" '{ sub(d, "", $2); print $1, $2 }' > "$DEVS.$$"
-trap 'rm -f "$DEVS.$$"' EXIT
 while read -r i n; do [ -e "$DEVS/zd$i" ] || ln "$DEV/$n" "$DEVS/zd$i" 2>/dev/null; done < "$DEVS.$$"
 name_of() { awk -v i="${1##*/zd}" '$1 == i { print $2; exit }' "$DEVS.$$"; }
 # udev's part for one device: linked at its volume's name only, or gone with its volume.
 link() {
   n=$(name_of "$1")
-  if [ -n "$n" ]; then [ "$1" -ef "$DEV/$n" ] || return 0
-  else [ -n "$(find "$1" -links 1)" ] || return 0; fi
   find "$LINKS" -type l | while read -r l; do
 [ "$l" -ef "$1" ] && [ "${l#$LINKS/}" != "$n" ] && rm -f "$l"
   done
@@ -265,17 +264,20 @@ case "$1" in
   settle)
 [ -f "$DEV/udev.drop" ] && exit 0
 while read -r i n; do
-  [ "$DEVS/zd$i" -ef "$DEV/$n" ] || continue
   [ "$LINKS/$n" -ef "$DEVS/zd$i" ] || { mkdir -p "$LINKS/${n%/*}"; ln -sfn "$DEVS/zd$i" "$LINKS/$n"; }
 done < "$DEVS.$$"
-find "$LINKS" -type l | while read -r l; do [ -f "$DEV/${l#$LINKS/}" ] || rm -f "$l"; done
-find "$DEVS" -type f -links 1 -exec rm -f {} +;;
+find "$LINKS" -type l | sed "s|^$LINKS/||" | awk 'NR == FNR { v[$2]; next } !($0 in v)' "$DEVS.$$" - |
+  while read -r l; do rm -f "$LINKS/$l"; done
+ls "$DEVS" | sed 's/^zd//' | awk 'NR == FNR { v[$1]; next } !($0 in v)' "$DEVS.$$" - |
+  while read -r i; do rm -f "$DEVS/zd$i"; done;;
   trigger)
 case "$last" in
   --sysname-match=*) for d in "$DEVS"/zd*; do [ -e "$d" ] && link "$d"; done;;
   *) link "$last";;
 esac;;
 esac
+) &
+wait $!
 exit 0
 "#;
 

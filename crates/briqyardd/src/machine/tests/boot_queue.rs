@@ -14,10 +14,15 @@ async fn until(mut done: impl FnMut() -> bool) {
 }
 
 /// Waits for a create's boot to end, however slow the run: the machine has left `creating`, and
-/// its make has given the lock back, its place in the queue with it.
+/// its make has given the lock back, its place in the queue with it. The limit only ends a
+/// test whose make never leaves `creating`.
 async fn made(e: &Entry) {
-    e.left(state::CREATING).await;
-    drop(e.lock.lock().await);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        e.left(state::CREATING).await;
+        drop(e.lock.lock().await);
+    })
+    .await
+    .expect("the create's boot ends");
 }
 
 /// Takes every turn at the gate, so a boot waits.
