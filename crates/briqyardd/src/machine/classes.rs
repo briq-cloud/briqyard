@@ -34,16 +34,16 @@ pub(super) fn inherited(
     Ok(source.to_string())
 }
 
-/// The boot identity of each configured class: its own kernel's digest and, unless its
-/// machines see the virtualization extensions, the host's CPU template.
+/// The boot identity of each configured class: its own kernel's digest and the CPU template its
+/// machines boot with.
 pub(super) fn identities(
     cfg: &Config,
-    cpu_template: Option<&serde_json::Value>,
+    cpu_templates: Option<&fc::Templates>,
 ) -> Result<BTreeMap<String, fc::BootIdentity>> {
     cfg.runtime_classes
         .iter()
         .map(|(name, c)| {
-            let template = if c.nested { None } else { cpu_template };
+            let template = cpu_templates.map(|t| t.of(c.nested));
             let identity =
                 fc::BootIdentity::read(&c.kernel, &cfg.firecracker, cfg.pci, fc::digest(template))
                     .with_context(|| format!("runtime class {name}"))?;

@@ -981,7 +981,11 @@ impl fc::Vmm for Mock {
         )
     }
 
-    /// A class named `nested` boots without the template, as the daemon's does when its
+    fn previous_cpu_config(&self, class: &str) -> Option<String> {
+        (class != "nested").then(|| "previous-template".into())
+    }
+
+    /// A class named `nested` boots with another template, as the daemon's does when its
     /// configuration says `nested: true`; any other has its own kernel and the template.
     fn class_boot_identity(&self, class: &str, reporting: bool) -> Option<fc::BootIdentity> {
         let mut identity = self.boot_identity(reporting)?;

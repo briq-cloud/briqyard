@@ -396,6 +396,39 @@ async fn failed_observation_retains_metadata_but_unbound_memory_is_ambiguous_and
     assert_eq!(h.m.get(&machine.id).unwrap().state, state::STOPPED);
 }
 
+/// ADR 0206: a machine suspended under the template of the release before keeps its memory, and
+/// its record keeps saying which template it runs with until it boots cold.
+#[tokio::test]
+async fn suspended_machine_of_the_previous_template_resumes_until_its_next_cold_boot() {
+    let h = reporting_harness().await;
+    let machine = h.m.create_made(h.request("reporting")).await.unwrap();
+    h.m.stop(&machine.id, Duration::ZERO, true, None)
+        .await
+        .unwrap();
+    let e = h.m.entry(&machine.id).unwrap();
+    let change = |f: fn(&mut fc::BootIdentity)| {
+        f(e.rec.lock().unwrap().boot_identity.as_mut().unwrap());
+    };
+    let template = || {
+        let identity = h.stored(&machine.id).unwrap().boot_identity;
+        identity.unwrap().cpu_config
+    };
+    change(|i| i.cpu_config = "previous-template".into());
+    for _ in 0..2 {
+        h.m.start(&machine.id, None).await.unwrap();
+        assert_eq!(h.reasons(&machine.id).last().unwrap(), "resumed");
+        assert_eq!(template(), "previous-template");
+        h.m.stop(&machine.id, Duration::ZERO, true, None)
+            .await
+            .unwrap();
+        assert!(e.snapshot().suspended);
+    }
+    change(|i| i.host_kernel = "other".into());
+    h.m.start(&machine.id, None).await.unwrap();
+    assert_eq!(h.reasons(&machine.id).last().unwrap(), "started");
+    assert_eq!(template(), "test-template");
+}
+
 /// ADR 0087: a snapshot resumes with the CPUID it was taken with, so one of an older
 /// template generation is never loaded: the start is a cold boot, not a failure.
 #[tokio::test]

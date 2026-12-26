@@ -106,6 +106,19 @@ impl BootIdentity {
             && self == &host.with_reporting(self.device_profile == REPORTING_PROFILE)
     }
 
+    /// Whether a machine's own memory, saved under this identity, resumes on `host`: a compatible
+    /// one, or one that differs only by having the CPU template of the release before (ADR 0206).
+    /// Never for memory that other machines start from.
+    pub fn resumes(&self, host: &Self, previous_cpu_config: Option<&str>) -> bool {
+        self.compatible(host)
+            || (previous_cpu_config == Some(self.cpu_config.as_str())
+                && Self {
+                    cpu_config: host.cpu_config.clone(),
+                    ..self.clone()
+                }
+                .compatible(host))
+    }
+
     /// Old daemons retain unknown record fields, so a rollback's cold boot can leave
     /// stale provenance. Only a successful contradictory observation invalidates it.
     pub fn after_adoption(
