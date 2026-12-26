@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.37 — 2026-12-25
+
+### Upgrade notes
+
+- A protected host whose old daemon could not write a hand-over witness still takes its first full drain (60 seconds, or 80 with a retained renewable receipt), then rechecks the wall clock. Later orderly hand-overs can carry the remaining time without clearing inherited tickets. Old readers safely fall back to the full drain.
+- Suspended wake tracing now breaks out VMM API polling, vsock connection, first pong and clock refinement (#394). The timing is off at the default log level.
+- The guest init sources and dependencies are unchanged.
+
+### Fixes
+
+- keep large backup streams within multipart limits (#399) ([d49c4c76](https://github.com/briq-cloud/briqyard/commit/d49c4c763ff3be08ba93a41520d159e7c7621c96))
+
+- preserve handover timing across inherited mutation tickets (#402) ([fdbc0803](https://github.com/briq-cloud/briqyard/commit/fdbc080330faa78955a723c2b3e58dcd2249e475))
+
 ## 0.2.36 — 2026-12-25
 
 ### Upgrade notes

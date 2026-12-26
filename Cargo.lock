@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "briqyard"
-version = "0.2.36"
+version = "0.2.37"
 dependencies = [
  "anyhow",
  "axum",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "briqyard-fleet"
-version = "0.2.36"
+version = "0.2.37"
 dependencies = [
  "age",
  "anyhow",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "briqyard-objstore"
-version = "0.2.36"
+version = "0.2.37"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "briqyard-testing"
-version = "0.2.36"
+version = "0.2.37"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -497,11 +497,11 @@ dependencies = [
 
 [[package]]
 name = "briqyard-version"
-version = "0.2.36"
+version = "0.2.37"
 
 [[package]]
 name = "briqyardd"
-version = "0.2.36"
+version = "0.2.37"
 dependencies = [
  "anyhow",
  "async-trait",
