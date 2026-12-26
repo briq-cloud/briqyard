@@ -425,8 +425,7 @@ impl Backup {
                 .lock()
                 .map_err(|_| anyhow!("registry unavailable"))?
                 .clone();
-            let data = encode(&reg);
-            let digest: [u8; 32] = Sha256::digest(&data).into();
+            let digest: [u8; 32] = Sha256::digest(encode(&reg)).into();
             // Unchanged too is written after an hour: a fleet at rest still proves its backup works.
             {
                 let last = self
@@ -455,6 +454,7 @@ impl Backup {
             if unchanged_for_a_restore {
                 return Ok(false);
             }
+            let data = encode(&reg.archived());
             let recipient = self.recipient.clone();
             let mut written = Written {
                 ack_timestamp_seconds: None,
@@ -1774,7 +1774,15 @@ pub(super) mod tests {
         reg.namespace_version_floor = 50;
         reg.namespace_versions.insert("a".into(), 60);
         reg.note_first_create("a", "h1", chrono::Utc::now());
-        assert!(b.push(&RegLock::new(reg)).await.unwrap());
+        assert!(b.push(&RegLock::new(reg.clone())).await.unwrap());
+        let identity = identity(&key).unwrap();
+        let archived = b.fetch(LATEST, &identity).await.unwrap();
+        assert!(archived.first_creates.is_empty(), "never written");
+        // An earlier release's archive holds them: the restore drops them.
+        let earlier = seal(&b.recipient, &encode(&reg)).unwrap();
+        b.store.put_bytes(LATEST, &earlier).await.unwrap();
+        let held = b.fetch(LATEST, &identity).await.unwrap();
+        assert!(!held.first_creates.is_empty());
         let cfg = crate::config::Config {
             state_dir: dir.path().join("state"),
             backup: crate::config::Backup {

@@ -1,13 +1,23 @@
-//! What the registry's backup may lag (ADR 0032, ADR 0151). Every field of a `Registry` and of a
-//! `HostRec` is named here, without `..`: a new one does not build until it is put on a side.
+//! What the registry's backup holds and may lag (ADR 0032, ADR 0151, ADR 0205). Every field of a
+//! `Registry` and of a `HostRec` is named here, without `..`: a new one does not build until it is
+//! put on a side.
 
 use super::*;
 
 impl Registry {
-    /// Without what each heartbeat rewrites (`last_seen`, `used`, free disk, conditions, the
-    /// machine count, the boot queue).
+    /// What the backup holds: all but the first-create records. One only permits a vacate, and a
+    /// copy that lags could permit it for a namespace created in again since, whatever release
+    /// restores it (ADR 0205).
+    pub fn archived(&self) -> Registry {
+        let mut archived = self.clone();
+        archived.first_creates.clear();
+        archived
+    }
+
+    /// `archived` without what each heartbeat rewrites (`last_seen`, `used`, free disk,
+    /// conditions, the machine count, the boot queue).
     pub fn without_telemetry(&self) -> Registry {
-        let mut stable = self.clone();
+        let mut stable = self.archived();
         for h in stable.hosts.values_mut() {
             let HostRec {
                 // Telemetry: written again after an hour.
@@ -80,7 +90,6 @@ impl Registry {
             namespace_version_floor,
             sandbox_requests,
             sandbox_admissions,
-            first_creates,
             // Only the fleet knows these: written at once.
             namespace_moves: _,
             retired_keys: _,
@@ -92,6 +101,7 @@ impl Registry {
             stopped_move_decisions: _,
             unknown: _,
             // Never written.
+            first_creates: _,
             last_hold: _,
             suspect_transitions: _,
             probes: _,
@@ -108,7 +118,6 @@ impl Registry {
         *namespace_version_floor = 0;
         sandbox_requests.clear();
         sandbox_admissions.clear();
-        first_creates.clear();
         settled
     }
 }
