@@ -191,8 +191,8 @@ which writes the registry (`0600`), refuses to write over one, and prints what t
 trust: each host's id, url, pin prefix, token and pool key there or not, and the newest
 heartbeat in the backup. Check them, then start the fleet and remove the identity from the
 host. A backup can be up to ten minutes behind on pins, so let every host report (`briqyard host ls`
-shows each one seen since the fleet started; `ready` alone can come from the backup) before you admit
-creates, and treat a host that stays silent as holding
+shows each one's last seen move on after the start; `ready` or a first value can come from the backup
+or the start itself) before you admit creates, and treat a host that stays silent as holding
 namespaces the fleet does not know. From the backup's last minute, a restore does not bring back an added host not yet
 keyed (add it again), a rotated token (put it in the record), a drain, or a forget. Placements made since the backup come back from the hosts' heartbeats. A backup written before ADR
 0205 holds first-create records: restore it with a `restore` that has that change, which drops them.
