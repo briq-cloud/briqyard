@@ -399,7 +399,7 @@ upgrade fc2 second "$candidate_remote"
 PHASE=local-second-daemon-drain
 drain_receipt second
 PHASE=local-second-exec-bound
-local_second_max=$(jq -er '[20000,([.remainingAtStopMs,.carriedWitnessMs]|max)+6000]|min' \
+local_second_max=$(jq -er '[20000,.remainingAtStopMs+6000]|min' \
   "$WORK/local-second-drain.json")
 python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" local second --min-ms 0 --max-ms "$local_second_max" > "$WORK/local-second.json"
 PHASE=fc2-second-exec-bound
