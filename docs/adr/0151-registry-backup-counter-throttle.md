@@ -1,6 +1,6 @@
 # ADR 0151: The churn of creates and deletes is written to the registry backup every ten minutes
 
-2026-11-30 · Status: implemented candidate; validation pending
+2026-11-30 · Status: implemented candidate; validation pending; amended by [ADR 0205](0205-registry-backup-every-field-has-a-side.md)
 
 ## Context
 

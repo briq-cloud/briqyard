@@ -175,8 +175,9 @@ writes `fleet/registry.json.age` once a minute when the registry changed, and
 `fleet/registry-<day>.json.age` with the last of each day; a change that is only heartbeat
 telemetry (`last_seen`, `used`, free disk, conditions) waits for the hour, and one that is only
 the churn of creates and deletes (namespaces and their pins, machines, endpoints, versions, replay
-routes and admissions) waits ten minutes (ADR 0151), so `restore` raises the version floor past every
-version it reads; a host's pool key is served only once
+routes, admissions and first-create records) waits ten minutes (ADR 0151, ADR 0205), so `restore`
+raises the version floor past every version it reads and drops the first-create records (no namespace
+created before it can be vacated); a host's pool key is served only once
 the store holds it (503 `backup` otherwise). A failed write is `registry backup` at `error`.
 
 To restore, on the fleet's host: stop the fleet, move `registry.json` aside if there is one,

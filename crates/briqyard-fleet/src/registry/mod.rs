@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 mod admission_holds;
+mod digest;
 mod fence;
 mod shared;
 mod tokens;
