@@ -392,7 +392,7 @@ A release that changes the boot identity (ADR 0087: the CPU template) makes ever
 before it refused by name. With a control plane that names seeds in its creates: it stops naming
 them first (its creates boot cold), then the hosts upgrade and the seeds are sealed and qualified
 again, then it names the new ones. ADR 0206 changes the template too: a machine suspended before
-the upgrade keeps its memory. After a rollback, one suspended by the newer daemon boots cold,
+the upgrade keeps its memory, as long as the host kernel, the guest kernel and Firecracker stay the same. After a rollback, one suspended by the newer daemon boots cold,
 unless it still had the older template. A running or resumed machine takes the new template at its
 next cold boot.
 

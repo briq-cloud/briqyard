@@ -10,8 +10,6 @@ check "alpine running (${boot}s)" '[ "$state" = running ]'
 check "uname"        'briqyard machine exec "$A" -- uname -r | grep -q "^6\."'
 # ADR 0087. Meaningful on x86_64 only; no arm64 guest lists either flag, so it holds there too.
 check "no vmx or svm in the guest" 'briqyard machine exec "$A" -- sh -c "! grep -Ewq \"vmx|svm\" /proc/cpuinfo"'
-# ADR 0206. The guest kernel says it whatever its number of vCPUs; an arm64 one says nothing.
-check "no paravirtual spinlock wake-ups" 'briqyard machine exec "$A" -- sh -c "[ \"\$(uname -m)\" != x86_64 ] || dmesg | grep -q \"PV spinlocks disabled, no host support\""'
 # ADR 0186. As a user without privileges: what a program has to be to read it.
 check "memory pressure is readable" 'briqyard machine exec "$A" -- su -s /bin/sh nobody -c "cat /proc/pressure/memory" | grep -q "^full avg10="'
 check "hostname"     '[ "$(briqyard machine exec "$A" -- hostname)" = alp ]'
@@ -245,6 +243,9 @@ briqyard machine rm "$L" >/dev/null
 
 echo "== disk limits: the host's for the size under its own, a slow disk, changed live and at a resume"
 DK=$(briqyard machine run --image alpine:3.20 --name disk --namespace "$T" --memory 256 --vcpus 2 --volume 1G:/data --disk-bw 4 --disk-burst 0 -- sleep 3600 | jq -r .id)
+# ADR 0206. On 2 vCPUs: with one, the guest kernel needs no such lock and never looks at the bit.
+briqyard machine wait "$DK" >/dev/null 2>&1 || true
+check "no paravirtual spinlock wake-ups" 'briqyard machine exec "$DK" -- sh -c "[ \"\$(uname -m)\" != x86_64 ] || dmesg | grep -q \"PV spinlocks disabled, no host support\""'
 dk() { briqyard machine get "$DK" | jq -c "$1"; }
 # Whole seconds for `dd` in the machine, with O_DIRECT so the guest's page cache takes none of it.
 took() {

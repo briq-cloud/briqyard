@@ -56,4 +56,8 @@ again after the upgrade, as in ADR 0087: accepting them would start new machines
 - After a rollback, a machine suspended with the new template boots cold: files kept, memory lost.
 - A release that also changes the host kernel, the guest kernel or Firecracker still boots
   suspended machines cold.
+- An assigned cold start that was recorded but not yet launched is bound to the exact template.
+  An orderly hand-over refuses while one is pending. If the older daemon dies between the
+  replacement of its binary and the hand-over with one pending, the new daemon refuses to start:
+  put the older release back, let it settle, then upgrade. Any change of the boot identity does this.
 - Only one older template is accepted. The next change of the template replaces it.
