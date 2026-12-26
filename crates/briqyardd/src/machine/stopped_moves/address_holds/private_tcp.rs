@@ -185,6 +185,22 @@ mod tests {
         }
     }
 
+    /// Binds `addr` once it is free. A test that spawns a process while a socket is open
+    /// forks a child that holds its copy until it execs, so a port can stay taken for an
+    /// instant after its socket is dropped here.
+    fn rebind(addr: std::net::SocketAddr) -> TcpListener {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match Listeners::hold_unbound_tcp(addr) {
+                Ok(listener) => return listener,
+                Err(error) if std::time::Instant::now() >= deadline => {
+                    panic!("{addr} was not released: {error}")
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
     fn distinct_explicit_listeners() -> [TcpListener; 3] {
         static NEXT: Mutex<u16> = Mutex::new(20000);
         let mut next = NEXT.lock().unwrap();
@@ -345,7 +361,7 @@ mod tests {
         let notify = notify_dir.path().join("notify");
         let receiver = UnixDatagram::bind(&notify).unwrap();
         receiver.set_nonblocking(true).unwrap();
-        let socket = TcpListener::bind(f.addrs[2]).unwrap();
+        let socket = rebind(f.addrs[2]);
         let listeners = Arc::new(Listeners::new(
             vec![("ep_a".into(), socket.into())],
             Some(notify.to_str().unwrap().into()),
@@ -360,11 +376,11 @@ mod tests {
         assert!((0..3).all(|i| f.held(i)));
         drop(listeners);
 
-        let busy = Listeners::hold_unbound_tcp(f.addrs[1]).unwrap();
+        let busy = rebind(f.addrs[1]);
         let ing = f.ingress(Arc::new(Listeners::none()));
         assert!(f.settle(&ing).await.is_err());
         assert!((0..3).all(|i| f.held(i)));
-        assert!(Listeners::hold_unbound_tcp(f.addrs[0]).is_ok());
+        rebind(f.addrs[0]);
         drop(busy);
         let changed_bind = Ingress::new(
             f.h.m.clone(),
@@ -377,8 +393,8 @@ mod tests {
         assert!(f.held(0) && f.held(1));
         assert_eq!(f.settle(&ing).await.unwrap().claim, f.claim);
         assert!(!f.held(0) && !f.held(1) && f.held(2));
-        assert!(Listeners::hold_unbound_tcp(f.addrs[0]).is_ok());
-        assert!(Listeners::hold_unbound_tcp(f.addrs[1]).is_ok());
+        rebind(f.addrs[0]);
+        rebind(f.addrs[1]);
     }
 
     #[tokio::test]
@@ -420,7 +436,7 @@ mod tests {
         s.delete_durable("endpoints", "ep_a").unwrap();
         f.settle(&ing).await.unwrap();
         ing.add(old.clone()).await.unwrap();
-        assert!(Listeners::hold_unbound_tcp(f.addrs[0]).is_ok());
+        rebind(f.addrs[0]);
         s.put_durable("endpoints", &old.id, &old).unwrap();
         assert!(f.h.m.load_records(true).is_err());
     }
