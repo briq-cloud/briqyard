@@ -50,10 +50,14 @@ def summarize_diagnostics(data):
             continue
         try:
             item = json.loads(line[len(prefix):])
-            if not isinstance(item, dict) or item.get("code") not in ("ticket_delta", "timing_out_of_bounds"):
+            if not isinstance(item, dict) or item.get("code") not in (
+                    "ticket_delta", "timing_out_of_bounds", "daemon_drain_too_short"):
                 continue
-            known = ("before", "after", "added", "removed") if item["code"] == "ticket_delta" else (
-                "lowerMs", "upperMs", "minimumMs", "maximumMs")
+            known = {
+                "ticket_delta": ("before", "after", "added", "removed"),
+                "timing_out_of_bounds": ("lowerMs", "upperMs", "minimumMs", "maximumMs"),
+                "daemon_drain_too_short": ("elapsedMs", "minimumMs"),
+            }[item["code"]]
             if all(type(item.get(key)) in (int, float) and 0 <= item[key] <= 1_000_000 for key in known):
                 summaries.append({"code": item["code"], **{key: item[key] for key in known}})
         except (ValueError, TypeError):
@@ -108,8 +112,7 @@ def compare_tickets(before, after, expected_new, expected_removed):
     return {"before": before_ids, "after": after_ids, "added": added, "removed": removed}
 
 
-def check_hop(samples_path, marks_path, host, hop, lower_ms, upper_ms,
-              daemon_start_ns=None, startup_min_ms=0):
+def check_hop(samples_path, marks_path, host, hop, lower_ms, upper_ms):
     samples = read_json_lines(samples_path)
     marks = read_json_lines(marks_path)
     relevant = [mark for mark in marks if mark.get("host") == host and mark.get("hop") == hop]
@@ -134,7 +137,7 @@ def check_hop(samples_path, marks_path, host, hop, lower_ms, upper_ms,
     if first_success_after is None:
         raise ValueError("no successful exec following the handover")
     if first_failure_index is None or first_failure_index > first_success_after:
-        if lower_ms or startup_min_ms:
+        if lower_ms:
             raise ValueError("no failed exec probe was observed during the handover")
         before_start = next(
             (index for index in range(first_success_after - 1, -1, -1)
@@ -159,7 +162,7 @@ def check_hop(samples_path, marks_path, host, hop, lower_ms, upper_ms,
                                   maximumMs=upper_ms)
         return {
             "host": host, "hop": hop, "failedProbeCount": 0, "execOutageLowerBoundMs": 0.0,
-            "execOutageUpperBoundMs": round(outage_upper_ms, 3), "daemonStartupElapsedMs": None,
+            "execOutageUpperBoundMs": round(outage_upper_ms, 3),
         }
     if first_failure_index == 0:
         raise ValueError("no failed exec probe was observed during the handover")
@@ -193,21 +196,71 @@ def check_hop(samples_path, marks_path, host, hop, lower_ms, upper_ms,
     if failure_lower_ms < lower_ms or outage_upper_ms >= upper_ms:
         raise EvidenceRefusal("timing_out_of_bounds", lowerMs=round(failure_lower_ms, 3),
                               upperMs=round(outage_upper_ms, 3), minimumMs=lower_ms, maximumMs=upper_ms)
-    startup_elapsed_ms = None
-    if startup_min_ms:
-        if not isinstance(daemon_start_ns, int) or daemon_start_ns <= 0:
-            raise ValueError("daemon monotonic start is missing for the long outage proof")
-        startup_elapsed_ms = (later["startedNs"] - daemon_start_ns) / 1_000_000
-        if startup_elapsed_ms < startup_min_ms:
-            raise ValueError("successful exec occurred before the expected daemon startup barrier")
     return {
         "host": host,
         "hop": hop,
         "failedProbeCount": len(failures),
         "execOutageLowerBoundMs": round(failure_lower_ms, 3),
         "execOutageUpperBoundMs": round(outage_upper_ms, 3),
-        "daemonStartupElapsedMs": None if startup_elapsed_ms is None else round(startup_elapsed_ms, 3),
     }
+
+
+def check_drain(stream, before_path, after_path, expiry_ms, hop):
+    before = json.loads(Path(before_path).read_bytes())
+    after = json.loads(Path(after_path).read_bytes())
+    if before["bootId"] != after["bootId"] or before["pid"] == after["pid"]:
+        raise ValueError("handover drain identity did not change on the same boot")
+    boot_id = before["bootId"].replace("-", "")
+    events = {}
+    for index, raw in enumerate(stream):
+        if index >= 512 or len(raw) > 65536:
+            raise ValueError("handover journal exceeded its bounds")
+        row = json.loads(raw)
+        if row.get("_BOOT_ID") != boot_id:
+            continue
+        identity = next((item for item in (before, after)
+                         if str(item["pid"]) == row.get("_PID")), None)
+        if identity is None:
+            continue
+        monotonic_us = int(row["__MONOTONIC_TIMESTAMP"])
+        if monotonic_us * 1000 < identity["startMonotonicNs"]:
+            continue
+        try:
+            fields = json.loads(row.get("MESSAGE", "")).get("fields", {})
+        except (ValueError, AttributeError, TypeError):
+            continue
+        name = fields.get("message")
+        allowed = ("handed over",) if identity is before else (
+            "briqyardd listening", "serving again", "hand-over fence witness accepted",
+            "hand-over fence witness not used",
+        )
+        if name in allowed:
+            if name in events:
+                raise ValueError("duplicate daemon handover journal event")
+            events[name] = (monotonic_us, int(row["__REALTIME_TIMESTAMP"]), fields)
+    old_mono, old_wall, _ = events["handed over"]
+    new_mono, new_wall, _ = events["briqyardd listening"]
+    elapsed_ms = (new_mono - old_mono) / 1000
+    if abs((new_wall - old_wall) - (new_mono - old_mono)) > 100_000:
+        raise ValueError("journal clocks changed during daemon handover")
+    remaining_ms = max(0.0, expiry_ms - old_wall / 1000)
+    decision = "hand-over fence witness not used" if hop == "first" else "hand-over fence witness accepted"
+    decision_mono, _, fields = events[decision]
+    if not old_mono <= decision_mono <= new_mono:
+        raise ValueError("daemon handover journal events are out of order")
+    carried_ms = fields.get("wait_ms") if hop == "second" else 0
+    if type(carried_ms) is not int or not 0 <= carried_ms <= 80_000:
+        raise ValueError("invalid daemon witness remainder")
+    minimum_ms = max(remaining_ms, 80_000 if hop == "first" else carried_ms)
+    if elapsed_ms < minimum_ms:
+        raise EvidenceRefusal("daemon_drain_too_short", elapsedMs=round(elapsed_ms, 3),
+                              minimumMs=round(minimum_ms, 3))
+    gap = events.get("serving again")
+    reported_gap_ms = gap[2].get("gap_ms") if gap is not None and gap[0] >= new_mono else None
+    return {"elapsedMonotonicMs": round(elapsed_ms, 3), "minimumMs": round(minimum_ms, 3),
+            "remainingAtStopMs": round(remaining_ms, 3), "carriedWitnessMs": carried_ms,
+            "witnessAccepted": hop == "second",
+            "daemonReportedWallGapMs": reported_gap_ms if type(reported_gap_ms) is int else None}
 
 
 def await_success(samples_path, host, after_ns, timeout_seconds):
@@ -427,8 +480,11 @@ def build_parser():
     timing.add_argument("hop", choices=("first", "second"))
     timing.add_argument("--min-ms", type=float, required=True)
     timing.add_argument("--max-ms", type=float, required=True)
-    timing.add_argument("--daemon-start-ns", type=int)
-    timing.add_argument("--startup-min-ms", type=float, default=0)
+    drain = commands.add_parser("drain")
+    drain.add_argument("before")
+    drain.add_argument("after")
+    drain.add_argument("--expiry-ms", type=int, required=True)
+    drain.add_argument("--hop", choices=("first", "second"), required=True)
     marker = commands.add_parser("mark")
     marker.add_argument("path")
     marker.add_argument("host", choices=("local", "fc2"))
@@ -473,8 +529,10 @@ def main(argv=None):
             print(json.dumps(compare_tickets(args.before, args.after, args.new, args.removed), sort_keys=True))
         elif args.command == "hop":
             print(json.dumps(check_hop(args.samples, args.marks, args.host, args.hop,
-                                       args.min_ms, args.max_ms,
-                                       args.daemon_start_ns, args.startup_min_ms), sort_keys=True))
+                                       args.min_ms, args.max_ms), sort_keys=True))
+        elif args.command == "drain":
+            print(json.dumps(check_drain(sys.stdin.buffer, args.before, args.after,
+                                         args.expiry_ms, args.hop), sort_keys=True))
         elif args.command == "monitor":
             monitor(args.samples, args.stop, args.local_arg, args.remote_arg)
         elif args.command == "baseline":

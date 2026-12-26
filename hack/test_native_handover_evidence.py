@@ -134,12 +134,10 @@ class HandoverEvidenceTests(unittest.TestCase):
                 {"host": "local", "hop": "first", "event": "start", "monotonicNs": 1_000_000_000},
                 {"host": "local", "hop": "first", "event": "end", "monotonicNs": 89_000_000_000},
             ]) + "\n")
-            result = evidence.check_hop(samples, marks, "local", "first", 80_000, 120_000,
-                                        daemon_start_ns=100_000_000, startup_min_ms=80_000)
+            result = evidence.check_hop(samples, marks, "local", "first", 0, 100_000)
             self.assertEqual(result["failedProbeCount"], 27)
             self.assertGreaterEqual(result["execOutageLowerBoundMs"], 80_000)
             self.assertLess(result["execOutageUpperBoundMs"], 120_000)
-            self.assertGreaterEqual(result["daemonStartupElapsedMs"], 80_000)
             split = [{**sample, "ok": True} if i == 12 else sample
                      for i, sample in enumerate(records)]
             samples.write_text("\n".join(json.dumps(sample) for sample in split) + "\n")
@@ -159,13 +157,44 @@ class HandoverEvidenceTests(unittest.TestCase):
                 {"host": "local", "hop": "first", "event": "end", "monotonicNs": 79_100_000_000},
             ]) + "\n")
             with self.assertRaises(ValueError):
-                evidence.check_hop(samples, short_marks, "local", "first", 80_000, 120_000,
-                                   daemon_start_ns=1_200_000_000, startup_min_ms=80_000)
+                evidence.check_hop(samples, short_marks, "local", "first", 0, 75_000)
             records.pop(12)
             samples.write_text("\n".join(json.dumps(sample) for sample in records) + "\n")
             with self.assertRaises(ValueError):
-                evidence.check_hop(samples, marks, "local", "first", 80_000, 120_000,
-                                   daemon_start_ns=100_000_000, startup_min_ms=80_000)
+                evidence.check_hop(samples, marks, "local", "first", 0, 100_000)
+
+    def test_protected_drain_requires_monotonic_wait_not_a_large_reported_wall_gap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            before = Path(directory) / "before.json"
+            after = Path(directory) / "after.json"
+            before.write_text(json.dumps({"pid": 10, "bootId": "d-e", "startMonotonicNs": 1}))
+            after.write_text(json.dumps({"pid": 20, "bootId": "d-e", "startMonotonicNs": 20_000_000}))
+
+            def row(pid, monotonic_us, message, **fields):
+                return json.dumps({"_PID": str(pid), "_BOOT_ID": "de",
+                                   "__MONOTONIC_TIMESTAMP": str(monotonic_us),
+                                   "__REALTIME_TIMESTAMP": str(10_000_000_000 + monotonic_us),
+                                   "MESSAGE": json.dumps({"fields": {"message": message, **fields}})}).encode()
+
+            old = row(10, 10_000, "handed over")
+            refused = row(20, 50_000, "hand-over fence witness not used")
+            first = [old, refused, row(20, 81_000_000, "briqyardd listening"),
+                     row(20, 81_000_001, "serving again", gap_ms=83079)]
+            result = evidence.check_drain(first, before, after, 10_080_000, "first")
+            self.assertEqual(result["elapsedMonotonicMs"], 80_990)
+            self.assertEqual(result["remainingAtStopMs"], 79_990)
+            self.assertEqual(result["daemonReportedWallGapMs"], 83079)
+            short = [old, refused, row(20, 79_000_000, "briqyardd listening"),
+                     row(20, 79_000_001, "serving again", gap_ms=83079)]
+            with self.assertRaisesRegex(evidence.EvidenceRefusal, "daemon_drain_too_short"):
+                evidence.check_drain(short, before, after, 10_080_000, "first")
+            second = [old, row(20, 50_000, "hand-over fence witness accepted", wait_ms=30),
+                      row(20, 60_000, "briqyardd listening")]
+            result = evidence.check_drain(second, before, after, 10_000_000, "second")
+            self.assertTrue(result["witnessAccepted"])
+            self.assertEqual(result["carriedWitnessMs"], 30)
+            with self.assertRaises(KeyError):
+                evidence.check_drain([old, refused, second[-1]], before, after, 10_000_000, "second")
 
     def test_uninterrupted_short_hop_has_a_sampling_bound_not_a_zero_claim(self):
         with tempfile.TemporaryDirectory() as directory:

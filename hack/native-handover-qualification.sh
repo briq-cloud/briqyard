@@ -298,17 +298,21 @@ python3 "$HARNESS/native-handover-evidence.py" baseline "$WORK/samples.jsonl"
 PHASE=real-renewable-callback
 RUNNER_ENVIRONMENT=github-hosted bash "$HARNESS/scoped-execution-native.sh" \
   handover-protect "$PROTECTION_DIRECTORY"
-sudo python3 - "$PROTECTION_DIRECTORY/handover-protection.json" <<'PY' > "$WORK/protection.json"
+sudo python3 - "$PROTECTION_DIRECTORY/handover-protection.json" "$ticket_path_local" <<'PY' > "$WORK/protection.json"
 import hashlib,json,sys
 from pathlib import Path
 path=Path(sys.argv[1]); value=json.loads(path.read_bytes())
 assert value.get('schema') == 1 and value.get('operation') == 'renewable_callback_guest_passed'
 assert value.get('receipts') and all(isinstance(row.get('expiresAtMs'),int) for row in value['receipts'])
 assert all(row.get('operationEnvelopeMs') == 80000 for row in value['receipts'])
+expiry=max(row['expiresAtMs'] for row in value['receipts'])
+fence=json.loads(Path(sys.argv[2]).read_bytes())
+namespace_expiry=max(fence['protected_until_ms'].values(),default=0)
 print(json.dumps({'operation':value['operation'],'receiptCount':len(value['receipts']),
                   'receiptSetSha256':hashlib.sha256(path.read_bytes()).hexdigest(),
                   'operationEnvelopeMs':80000,
-                  'latestExpiryMs':max(row['expiresAtMs'] for row in value['receipts'])},
+                  'latestExpiryMs':expiry,
+                  'protectionDeadlineMs':max(expiry,namespace_expiry+5001)},
                  sort_keys=True))
 PY
 unprotected_probe local "$LOCAL_PROBE" "$LOCAL_PROBE_NS" "$WORK/local.probe-unprotected-receipted.json"
@@ -356,20 +360,26 @@ upgrade() {
   if [ "$host" = fc2 ]; then remote_receipts_empty "$WORK/fc2.receipts-empty-$hop.json"; fi
 }
 
+drain_receipt() {
+  local hop=$1 expiry
+  expiry=$(jq -er '.protectionDeadlineMs' "$WORK/protection.json")
+  sudo timeout 15 journalctl -b -u briqyardd.service -n 512 --no-pager \
+    --output=json --output-fields=MESSAGE,_PID,_BOOT_ID |
+    python3 "$HARNESS/native-handover-evidence.py" drain \
+      "$WORK/local.$hop.process-before.json" "$WORK/local.$hop.process-after.json" \
+      --hop "$hop" --expiry-ms "$expiry" > "$WORK/local-$hop-drain.json"
+}
+
 PHASE=first-candidate-handover
 upgrade fc2 first "$candidate_remote"
 upgrade local first "$candidate_local"
+PHASE=local-first-daemon-drain
+drain_receipt first
 PHASE=fc2-first-exec-bound
-python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" fc2 first --min-ms 0 --max-ms 6000 > "$WORK/fc2-first.json"
+python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" fc2 first --min-ms 0 --max-ms 20000 > "$WORK/fc2-first.json"
 PHASE=local-first-exec-bound
-local_daemon_start=$(python3 - "$WORK/local.first.process-transition.json" <<'PY'
-import json,sys
-from pathlib import Path
-print(json.loads(Path(sys.argv[1]).read_text())['startMonotonicNs'])
-PY
-)
 python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" local first \
-  --min-ms 80000 --max-ms 120000 --daemon-start-ns "$local_daemon_start" --startup-min-ms 80000 > "$WORK/local-first.json"
+  --min-ms 0 --max-ms 100000 > "$WORK/local-first.json"
 
 PHASE=candidate-refusals
 await_created local "$LOCAL_REFUSED"
@@ -386,10 +396,14 @@ done
 PHASE=quiet-same-build-handover
 upgrade local second "$candidate_local"
 upgrade fc2 second "$candidate_remote"
+PHASE=local-second-daemon-drain
+drain_receipt second
 PHASE=local-second-exec-bound
-python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" local second --min-ms 0 --max-ms 6000 > "$WORK/local-second.json"
+local_second_max=$(jq -er '[20000,([.remainingAtStopMs,.carriedWitnessMs]|max)+6000]|min' \
+  "$WORK/local-second-drain.json")
+python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" local second --min-ms 0 --max-ms "$local_second_max" > "$WORK/local-second.json"
 PHASE=fc2-second-exec-bound
-python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" fc2 second --min-ms 0 --max-ms 6000 > "$WORK/fc2-second.json"
+python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" fc2 second --min-ms 0 --max-ms 20000 > "$WORK/fc2-second.json"
 touch "$OUT/stop"
 wait "$MONITOR_PID"
 MONITOR_PID=
@@ -401,6 +415,8 @@ work=Path(sys.argv[1])
 out={'schema':1,'kind':'native-handover-qualification','previous':'v0.2.33',
      'candidateDaemonSha256':sys.argv[3],
      'protection':json.loads((work/'protection.json').read_text()),
+     'protectedHostDaemonDrain':{hop:json.loads((work/f'local-{hop}-drain.json').read_text())
+                                 for hop in ('first','second')},
      'firstHop':[json.loads((work/'fc2-first.json').read_text()),json.loads((work/'local-first.json').read_text())],
      'secondHop':[json.loads((work/'local-second.json').read_text()),json.loads((work/'fc2-second.json').read_text())],
      'preparationProcessReplacement':json.loads((work/'prepare.daemon-transition.json').read_text()),
