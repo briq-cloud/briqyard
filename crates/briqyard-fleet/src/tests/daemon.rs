@@ -9,8 +9,6 @@ pub(super) struct Daemon {
     pub(super) id: String,
     pub(super) token: String,
     pub(super) calls: Mutex<Vec<String>>,
-    /// Each call with the connection it came on: the caller's address.
-    pub(super) peers: Mutex<Vec<(String, std::net::SocketAddr)>>,
     /// Holds a snapshot listing: the first told when it arrives, the second lets it answer.
     pub(super) snapshots_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// Answers a snapshot listing with this status and no list.
@@ -191,7 +189,6 @@ pub(super) async fn start_daemon_on(
         id: id.into(),
         token: token.into(),
         calls: Mutex::new(vec![]),
-        peers: Mutex::new(vec![]),
         snapshots_gate: Mutex::new(None),
         snapshots_refusal: Mutex::new(None),
         machines: Mutex::new(vec![]),
@@ -919,12 +916,6 @@ pub(super) async fn start_daemon_on(
             req.method(),
             req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("")
         );
-        if let Some(peer) = req
-            .extensions()
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        {
-            d.peers.lock().unwrap().push((line.clone(), peer.0));
-        }
         d.calls.lock().unwrap().push(line);
         if let Some(v) = req.headers().get(header::IF_MATCH) {
             d.if_match
@@ -1019,7 +1010,7 @@ pub(super) async fn start_daemon_on(
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let app = app.into_make_service();
     let url = match cert {
         None => {
             tokio::spawn(axum_server::from_tcp(listener).serve(app));

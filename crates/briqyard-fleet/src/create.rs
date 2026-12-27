@@ -536,16 +536,32 @@ async fn create(
                 .await
         }
         None => {
-            forward_with(
-                &st,
-                &host,
-                Method::POST,
-                "/v1/machines",
-                &headers,
-                body,
-                Some(needs),
-            )
-            .await
+            if req.sandbox_seed.is_some() {
+                forward_direct(
+                    &st,
+                    &host,
+                    Method::POST,
+                    "/v1/machines",
+                    &headers,
+                    body,
+                    Call {
+                        needs: Some(needs),
+                        direct: Some(FORWARD_TIMEOUT),
+                    },
+                )
+                .await
+            } else {
+                forward_with(
+                    &st,
+                    &host,
+                    Method::POST,
+                    "/v1/machines",
+                    &headers,
+                    body,
+                    Some(needs),
+                )
+                .await
+            }
         }
     };
     if let Some(f) = restoring {

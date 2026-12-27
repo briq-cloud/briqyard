@@ -212,4 +212,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0202: Certify a target's memory refusal](0202-certify-a-target-memory-refusal.md)
 - [0203: Size multipart backups to the stream; a transfer that moves is not stalled](0203-long-backups.md)
 - [0205: Every registry field has a side in the backup's ten minutes](0205-registry-backup-every-field-has-a-side.md)
-- [0208: A seeded create asks a distant host fewer times](0208-seeded-create-round-trips.md)
+- [0208: A seed check asks a distant host both questions at once](0208-seeded-create-round-trips.md)

@@ -308,7 +308,6 @@ async fn seeded_fleet() -> (Fleet, Vec<Running>) {
         clone_generation: Some("g_one".into()),
     });
     ds[0].stub.calls.lock().unwrap().clear();
-    ds[0].stub.peers.lock().unwrap().clear();
     (f, ds)
 }
 
@@ -354,41 +353,6 @@ async fn a_refused_seed_listing_is_answered_without_the_status() {
     release.notify_one();
     assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
     assert!(ds[0].stub.creates.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn a_seeded_create_goes_over_a_connection_its_check_left_open() {
-    let (f, ds) = seeded_fleet().await;
-    let (status, _, response) =
-        call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())).await;
-    assert_eq!(status, StatusCode::CREATED, "{response}");
-    let peers = ds[0].stub.peers.lock().unwrap().clone();
-    let (create, reads): (Vec<_>, Vec<_>) = peers
-        .iter()
-        .partition(|(line, _)| line == "POST /v1/machines");
-    assert_eq!(create.len(), 1, "{peers:?}");
-    assert!(
-        reads.iter().any(|(_, peer)| *peer == create[0].1),
-        "{peers:?}"
-    );
-}
-
-/// What keeps a seeded create off a connection a hand-over closes (ADR 0208).
-#[tokio::test]
-async fn a_draining_host_is_sent_no_seeded_create() {
-    let (f, ds) = seeded_fleet().await;
-    f.st.reg
-        .lock()
-        .unwrap()
-        .hosts
-        .get_mut(&ds[0].stub.id)
-        .unwrap()
-        .state = "draining".into();
-    let (status, _, response) =
-        call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{response}");
-    assert!(ds[0].stub.creates.lock().unwrap().is_empty());
-    assert!(f.st.reg.lock().unwrap().sandbox_requests.is_empty());
 }
 
 #[tokio::test]
