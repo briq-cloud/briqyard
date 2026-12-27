@@ -26,12 +26,12 @@ vCPUs as the host has CPUs, so 4 guests ask for four times what there is. Ratio 
 | | 4 vCPUs, 1 guest | 4 vCPUs, 4 guests | 8 vCPUs, 1 guest | 8 vCPUs, 4 guests |
 |---|---:|---:|---:|---:|
 | Contended lock | 1.09 | 1.10 | 2.22 | 1.10 |
-| Create and delete files | 1.11 | 1.07 | 1.10 | 1.14 |
+| Create and delete files | 1.11 | 1.07 | 1.10 | 1.13 |
 | Map and unmap memory (noisy) | 0.99 | 0.96 | 1.00 | 0.99 |
 | Pipe ring | 0.97 | 1.00 | 0.98 | 1.04 |
 
-The guests themselves lose nothing measurable. A neighbour can: a waiting vCPU now uses the CPU it
-gave back before. A guest of 1 vCPU that only computes kept 0.81 of its speed beside 4 guests of 8
+These runs show no consistent loss for the guests themselves. A neighbour can lose: a waiting vCPU
+now spins where it gave its CPU back. A guest of 1 vCPU that only computes kept 0.81 of its speed beside 4 guests of 8
 vCPUs on the contended lock, 0.90 beside one, and 0.98 to 1.02 beside the other loads.
 
 ## Decisions
