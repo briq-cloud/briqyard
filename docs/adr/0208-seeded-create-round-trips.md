@@ -43,5 +43,7 @@ connection, 82 ms either way. In production the stall was about 75 ms: the sum d
 the caller's kernel holds back the ACK.
 
 **Decision:** `briqyardd` sets `TCP_NODELAY` on its API and execution listeners; accepted
-connections inherit it. It saves the wait on every new connection to a host, not only a seeded
-create's. A listener a daemon hands over keeps the option, which an older daemon does not mind.
+connections inherit it. It saves the wait on each connection made from then on, not only a seeded
+create's. Linux copies the option when the connection is made, not when it is accepted, so one
+already queued at the first hand-over from an older daemon keeps the old behaviour. A listener a
+daemon hands over keeps the option, which an older daemon does not mind.
