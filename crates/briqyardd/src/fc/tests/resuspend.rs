@@ -41,7 +41,7 @@ fn restored(dir: &Path, api: &Path) -> (Firecracker, Vm, PathBuf) {
         version: String::new(),
         identity: BootIdentity::ambiguous(LEGACY_PROFILE),
         classes: Default::default(),
-        cpu_template: None,
+        cpu_templates: None,
         resuspend_diff: false,
     };
     (vmm, vm, retained)

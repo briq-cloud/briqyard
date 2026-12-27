@@ -16,7 +16,7 @@ pub struct Boot {
     /// The runtime class's modules image, attached read-only after the machine's other drives
     /// (ADR 0088).
     pub modules: Option<PathBuf>,
-    /// The guest sees the CPU's virtualization extensions: no CPU template (ADR 0087, 0088).
+    /// The guest sees the CPU's virtualization extensions (ADR 0087, 0088).
     pub virtualization: bool,
     pub boot_args: String,
     pub config_drive: PathBuf,
@@ -343,6 +343,12 @@ pub trait Vmm: Send + Sync {
         }
     }
 
+    /// The `cpu_config` of the release before, of which a machine's own memory still resumes
+    /// (ADR 0206); none for a class whose machines never had it.
+    fn previous_cpu_config(&self, _class: &str) -> Option<String> {
+        None
+    }
+
     fn cpu_fingerprint(&self) -> Option<String> {
         None
     }
@@ -373,8 +379,8 @@ pub struct Firecracker {
     pub identity: BootIdentity,
     /// The boot identity of each runtime class besides the default, by name (ADR 0088).
     pub classes: std::collections::BTreeMap<String, BootIdentity>,
-    /// The CPU template of every cold boot, built once at the daemon's start (ADR 0087).
-    pub cpu_template: Option<serde_json::Value>,
+    /// The CPU templates of a cold boot, built once at the daemon's start (ADR 0087).
+    pub cpu_templates: Option<Templates>,
 }
 
 /// `<Firecracker's version>/<the host kernel's release>`, `v1.17.0/6.8.0-45-generic`: what a
@@ -700,8 +706,8 @@ impl Vmm for Firecracker {
                 let config = proc.expose_file(&b.config_drive, "config.tar")?;
                 let root = proc.expose_block(&b.root, "root")?;
                 c.machine_config(b.vcpus, b.memory_mb).await?;
-                if let Some(template) = self.cpu_template.as_ref().filter(|_| !b.virtualization) {
-                    c.cpu_config(template).await?;
+                if let Some(templates) = &self.cpu_templates {
+                    c.cpu_config(templates.of(b.virtualization)).await?;
                 }
                 c.boot_source(&kernel, &b.boot_args).await?;
                 let io = DriveIo {
@@ -947,6 +953,12 @@ impl Vmm for Firecracker {
             "" => self.boot_identity(reporting),
             _ => self.classes.get(class).map(|i| i.with_reporting(reporting)),
         }
+    }
+
+    fn previous_cpu_config(&self, class: &str) -> Option<String> {
+        let templates = self.cpu_templates.as_ref()?;
+        let now = self.class_boot_identity(class, false)?.cpu_config;
+        (now == digest(Some(&templates.guest))).then(|| digest(Some(&templates.previous)))
     }
 
     async fn balloon_statistics(&self, vm: &Vm) -> Result<Option<BalloonStatistics>> {

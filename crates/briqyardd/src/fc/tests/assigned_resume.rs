@@ -22,7 +22,7 @@ fn owned(dir: &Path, api: &Path) -> (Firecracker, Vm, watch::Sender<bool>) {
             version: String::new(),
             identity: BootIdentity::ambiguous(LEGACY_PROFILE),
             classes: Default::default(),
-            cpu_template: None,
+            cpu_templates: None,
         },
         Vm {
             #[cfg(target_os = "linux")]

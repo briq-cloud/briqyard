@@ -107,7 +107,7 @@ impl Manager {
             template_verification_hold: Default::default(),
             vmm: Arc::new({
                 cfg.check_runtime_classes(&crate::config::ClassHost::read())?;
-                let cpu_template = fc::host_template();
+                let cpu_templates = fc::host_templates();
                 fc::Firecracker {
                     launches: Default::default(),
                     orphans: Default::default(),
@@ -124,10 +124,10 @@ impl Manager {
                         &cfg.kernel,
                         &cfg.firecracker,
                         cfg.pci,
-                        fc::digest(cpu_template.as_ref()),
+                        fc::digest(cpu_templates.as_ref().map(|t| t.of(false))),
                     )?,
-                    classes: classes::identities(&cfg, cpu_template.as_ref())?,
-                    cpu_template,
+                    classes: classes::identities(&cfg, cpu_templates.as_ref())?,
+                    cpu_templates,
                 }
             }),
             guest: Arc::new(guestc::Vsock),
