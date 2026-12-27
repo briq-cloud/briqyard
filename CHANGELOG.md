@@ -6,9 +6,9 @@
 
 - **On x86_64, seeds, warm slots and templates made before the upgrade are refused and must be made again** (#406, ADR 0206). Stop naming the old seeds before the first host upgrades, and seal and name new ones after the last. Creates are cold in between. Keep the old seed machines until you have ruled out a rollback.
 - **A suspended machine, or its own memory snapshot, still resumes** when the only change to its boot identity is the CPU template of the release before. It keeps that template, as do machines that run through the upgrade, and can still hang until it boots cold. After a rollback, a machine suspended with the new template boots cold, files kept. This includes an older machine that booted cold on this release.
-- **A host with outstanding warm ownership, or an assigned cold start not yet launched, refuses the hand-over** (ADR 0123, ADR 0206). `briqyard warm-maintenance` reports eligibility. If the older daemon dies between the replacement of its binary and the hand-over while such a start is held, the new daemon refuses to start, and putting the older release back does not clear this.
-- **The first hand-over from 0.2.37 still waits the full drain once** on a protected host that holds a pending ticket added since its daemon started (#407). Later hand-overs can carry it; a ticket added later costs the drain again.
-- **Moving a stopped machine on start is in this release with its writer off** (#395, ADR 0187). Do not enable it: enabling sets a minimum rollback version that turning it off does not clear.
+- **A host with outstanding warm ownership, or an assigned cold start not yet launched, refuses the hand-over** (ADR 0123, ADR 0206). `briqyard warm-maintenance` reports eligibility. If the older daemon dies between the replacement of its binary and the hand-over while such a start is held, the new daemon refuses to start; putting the older release back does not make the host eligible to upgrade again.
+- **The first hand-over from 0.2.37 still waits the full drain once** on a protected host that holds a pending ticket added since its daemon started (#407). Later hand-overs can carry it; a new ticket still pending at hand-over can force another full drain.
+- **Moving a stopped machine on start is in this release with its writer off** (#395, ADR 0187). Do not enable it: it requires arming a minimum rollback version first, which turning the writer off does not clear.
 
 ### Features
 
