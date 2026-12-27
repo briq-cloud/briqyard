@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.2.38 — 2026-12-27
+
+### Upgrade notes
+
+- **On x86_64, seeds, warm slots and templates made before the upgrade are refused and must be made again** (#406, ADR 0206). Stop naming the old seeds before the first host upgrades, and seal and name new ones after the last. Creates are cold in between. Keep the old seed machines until you have ruled out a rollback.
+- **A suspended machine, or its own memory snapshot, still resumes** when the only change to its boot identity is the CPU template of the release before. It keeps that template, as do machines that run through the upgrade, and can still hang until it boots cold. After a rollback, a machine suspended with the new template boots cold, files kept. This includes an older machine that booted cold on this release.
+- **A host with outstanding warm ownership, or an assigned cold start not yet launched, refuses the hand-over** (ADR 0123, ADR 0206). `briqyard warm-maintenance` reports eligibility. If the older daemon dies between the replacement of its binary and the hand-over while such a start is held, the new daemon refuses to start; putting the older release back does not make the host eligible to upgrade again.
+- **The first hand-over from 0.2.37 still waits the full drain once** on a protected host that holds a pending ticket added since its daemon started (#407). Later hand-overs can carry it; a new ticket still pending at hand-over can force another full drain.
+- **Moving a stopped machine on start is in this release with its writer off** (#395, ADR 0187). Do not enable it: it requires arming a minimum rollback version first, which turning the writer off does not clear.
+
+### Features
+
+- relocate eligible stopped machines on opted-in start (#395) ([90028a7c](https://github.com/briq-cloud/briqyard/commit/90028a7ce98783c1749d1b160fa314103ed244be))
+
+
+### Fixes
+
+- never write first-create records to the registry backup (#404) ([f6ffe7a8](https://github.com/briq-cloud/briqyard/commit/f6ffe7a8d5e1ecacde91bd8dd633f5ac712acb42))
+
+- read an interrupted link listing again instead of failing a namespace removal (#407) ([e406d0ce](https://github.com/briq-cloud/briqyard/commit/e406d0ce9cb7c86d0c36f523f31341e421d544a7))
+
+- hide paravirtual spinlock wake-ups from guests (#406) ([49ef73db](https://github.com/briq-cloud/briqyard/commit/49ef73db5736874c5a957e66a35bd10060a02728))
+
+- do not count a full host's refusal of a create the caller sends again (#408) ([a1c5b17b](https://github.com/briq-cloud/briqyard/commit/a1c5b17b882600c49853902260939fc6552bb16d))
+
+- read a seed's listing and status at once (#409) ([eb2b189f](https://github.com/briq-cloud/briqyard/commit/eb2b189f1aad2238e14265e1d3db1a700793fc52))
+
+- send each write at once on the API and execution listeners (#410) ([379677a6](https://github.com/briq-cloud/briqyard/commit/379677a670c601bc403cdda70ccbfd436e939209))
+
+- write the registry on one line (#411) ([ccea01c4](https://github.com/briq-cloud/briqyard/commit/ccea01c4df1a5247be8b62178a856e0421247259))
+
+
+### Maintenance
+
+- wait for a dropped probe port and lock to be released (#401) ([1e3bf83c](https://github.com/briq-cloud/briqyard/commit/1e3bf83cab5da9cefb2c258cd66d1689b45efc89))
+
+- fix the fake udevadm race and the empty suite selection (#405) ([425c0a90](https://github.com/briq-cloud/briqyard/commit/425c0a90216fcd55c0a9bc5fef91b70ed454ca24))
+
 ## 0.2.37 — 2026-12-25
 
 ### Upgrade notes
