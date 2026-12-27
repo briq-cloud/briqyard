@@ -37,3 +37,13 @@ In the dev VM, a fleet of its own in front of the VM's daemon, before (v0.1.1+ae
 | `hack/stress.py --tenants 8 --per-tenant 4 --workers 32` | 1 create 500 `registry` (and 20 refused for disk, ADR 0044) | 0 `registry` (the same 20 for disk) |
 
 The VM's disk syncs fast and one host heartbeats: the real hosts' rate (about 1 create in 3) is the same race with slower syncs.
+
+## Amendment (2026-12-27): the file is written on one line
+
+The registry was written indented. In production it had grown to 10.3 MB, a third of it
+indentation, and a create writes it three times. It is now written compact, and so is its backup.
+Any layout still reads, by this fleet and older ones, so a rollback needs nothing.
+
+On an anonymised copy of the two largest maps, not on the hub, encoding and checksumming one
+write took 17 ms indented and 13 ms compact (medians of 40). The disk sync varied too much
+between runs to credit a saving to it.

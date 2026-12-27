@@ -229,7 +229,8 @@ Behind `tls: off` on any other address only the token is checked. **Retire or fo
 before its server or a disk leaves our hands.** A disk the provider swaps while the host stays
 carries the host's token: rotate it (a static host: a new `token` in its `hosts:` entry and in
 its `/etc/briqyard/config.yaml`, then restart the fleet and the daemon; an added host: no
-route yet, the same edit in `registry.json` with the fleet stopped).
+route yet, the same edit in `registry.json` with the fleet stopped; the file is one line, and the
+fleet reads any layout).
 
 The fleet's own listener serves TLS with a certificate of yours: `tls: { cert, key }`, PEM
 files, a chain for the fleet's name (Let's Encrypt in production: `certbot certonly
