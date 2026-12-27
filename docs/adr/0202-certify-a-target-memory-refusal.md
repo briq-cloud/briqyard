@@ -1,6 +1,7 @@
 # ADR 0202: Certify a target's memory refusal
 
-Date: 2026-12-25 · Status: accepted
+Date: 2026-12-25 · Status: accepted; [ADR 0207](0207-host-refusals-the-caller-retries.md) widens
+`x-briqyard-will-retry-host-memory` to plain creates
 
 The fleet's `dispatched: false` (ADR 0190) says no host was asked. A disk fork must ask its
 source's host, and a start must ask its machine's host. A heartbeat cannot prove room or
