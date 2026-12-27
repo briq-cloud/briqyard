@@ -33,3 +33,17 @@ From the host's and the fleet's logs of those creates:
   opens a second while the first read is unanswered, so the gain is then smaller.
 - Expected, not measured: up to 82 ms less at each of admission and create, per seeded create on a
   distant host. The handshake and the wait for the ticket's ACK remain.
+
+## Amendment (2026-12-27): the daemon sends each write at once
+
+The wait for the ticket's ACK was reproduced: two network namespaces 82 ms apart, the daemon's TLS
+server settings and the fleet's client settings. A request on a new connection took 373 ms, against
+248 ms once the listening socket had `TCP_NODELAY` (medians of 15, two runs); on a reused
+connection, 82 ms either way. In production the stall was about 75 ms: the sum depends on how long
+the caller's kernel holds back the ACK.
+
+**Decision:** `briqyardd` sets `TCP_NODELAY` on its API and execution listeners; accepted
+connections inherit it. It saves the wait on each connection made from then on, not only a seeded
+create's. Linux copies the option when the connection is made, not when it is accepted, so one
+already queued at the first hand-over from an older daemon keeps the old behaviour. A listener a
+daemon hands over keeps the option, which an older daemon does not mind.

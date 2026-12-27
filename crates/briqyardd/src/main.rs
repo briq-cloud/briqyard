@@ -321,10 +321,8 @@ async fn run(args: Args) -> Result<()> {
         .ok()
         .and_then(|mut a| a.next())
         .ok_or_else(|| anyhow!("listen {}: want address:port", cfg.listen))?;
-    let listener = listeners
-        .tcp("api", addr)
-        .with_context(|| format!("listen {}", cfg.listen))?;
-    listener.set_nonblocking(true)?;
+    let listener =
+        api::listen(&listeners, "api", addr).with_context(|| format!("listen {}", cfg.listen))?;
     let mut execution_channel = None;
     let execution = if let Some(execution) = &cfg.execution {
         let (credentials, keys, tls) = execution.load().map_err(anyhow::Error::msg)?;
@@ -361,8 +359,7 @@ async fn run(args: Args) -> Result<()> {
             5,
         )
         .map_err(|_| anyhow!("invalid execution channel"))?;
-        let listener = listeners.tcp("execution", execution.listen)?;
-        listener.set_nonblocking(true)?;
+        let listener = api::listen(&listeners, "execution", execution.listen)?;
         let channel = Arc::new(channel);
         execution_channel = Some(channel.clone());
         Some((listener, tls, api::execution::router(channel)))
