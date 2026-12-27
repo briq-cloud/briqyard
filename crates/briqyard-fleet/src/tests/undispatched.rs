@@ -163,6 +163,51 @@ async fn a_hosts_refusal_is_counted_whatever_the_caller_says() {
 }
 
 #[tokio::test]
+async fn a_full_hosts_refusal_of_a_plain_create_is_not_counted_only_with_the_host_retry_promise() {
+    let (f, ds) = fleet_with_daemons(1).await;
+    let source = ds[0].stub.add("t0", "big", 50_000);
+    poll_static_hosts_once(&f.st).await;
+    let plain = create_body("t0", "more", 20_000);
+    let mut fork = plain.clone();
+    fork["fork"] = serde_json::json!({"machine_id": source.id});
+    let memory = "the host is full: 50000 MB used of 60000";
+    let cpu = "the host is full: 15500 CPU millis used of 16000, 1000 more asked";
+    let other = "the host is full: startup: recovery_unresolved";
+    let host_retry: &[(&str, &str)] = &[
+        ("x-briqyard-will-retry", "true"),
+        ("x-briqyard-will-retry-host-memory", "true"),
+    ];
+    let older: &[(&str, &str)] = &[("x-briqyard-will-retry", "true")];
+    let cases = [
+        (&plain, memory, host_retry, 0),
+        (&plain, cpu, host_retry, 0),
+        (&plain, memory, older, 1),
+        (&plain, memory, &[][..], 2),
+        (&plain, other, host_retry, 3),
+        (&fork, memory, host_retry, 4),
+    ];
+    for (request, error, headers, counted) in cases {
+        *ds[0].stub.create_answer.lock().unwrap() = Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"code": "capacity", "error": error}),
+        ));
+        let (status, _, body) = call_with(
+            &f.st,
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            headers,
+            "POST",
+            "/v1/machines",
+            &f.st.cfg.token,
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(json(&body)["error"], error, "{body}");
+        assert_eq!(refused(&f), counted, "{error} {headers:?}");
+    }
+}
+
+#[tokio::test]
 async fn only_a_proven_fork_memory_refusal_with_an_explicit_retry_promise_is_not_counted() {
     let (f, ds) = fleet_with_daemons(1).await;
     let source = ds[0].stub.add("t0", "big", 50_000);
