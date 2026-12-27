@@ -243,6 +243,9 @@ briqyard machine rm "$L" >/dev/null
 
 echo "== disk limits: the host's for the size under its own, a slow disk, changed live and at a resume"
 DK=$(briqyard machine run --image alpine:3.20 --name disk --namespace "$T" --memory 256 --vcpus 2 --volume 1G:/data --disk-bw 4 --disk-burst 0 -- sleep 3600 | jq -r .id)
+# ADR 0206. On 2 vCPUs: with one, the guest kernel needs no such lock and never looks at the bit.
+briqyard machine wait "$DK" >/dev/null 2>&1 || true
+check "no paravirtual spinlock wake-ups" 'briqyard machine exec "$DK" -- sh -c "[ \"\$(uname -m)\" != x86_64 ] || dmesg | grep -q \"PV spinlocks disabled, no host support\""'
 dk() { briqyard machine get "$DK" | jq -c "$1"; }
 # Whole seconds for `dd` in the machine, with O_DIRECT so the guest's page cache takes none of it.
 took() {

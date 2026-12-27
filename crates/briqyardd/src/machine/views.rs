@@ -269,18 +269,7 @@ impl Manager {
                         r.pid = 0;
                         r.restarting_at = None;
                         applied = apply_pending(r, image);
-                        let compatible = match (
-                            &r.boot_identity,
-                            self.inner.vmm.class_boot_identity(&r.runtime_class, false),
-                        ) {
-                            (Some(saved), Some(host)) => {
-                                r.vmm_version == vmm && saved.compatible(&host)
-                            }
-                            (Some(_), None) => false,
-                            (None, Some(_)) => false,
-                            (None, None) => r.vmm_version == vmm,
-                        };
-                        if r.suspended && !compatible {
+                        if r.suspended && !self.resume_compatible(r) {
                             r.suspended = false;
                             dropped = Some(if r.vmm_version != vmm {
                                 r.vmm_version.clone()
