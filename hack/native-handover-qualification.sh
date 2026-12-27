@@ -33,6 +33,8 @@ LOCAL_REFUSED=
 REMOTE_BLOCKER=
 REMOTE_REFUSED=
 REMOTE_PROBE=
+LEAK_NS=handover-leak-local-$$
+CHURN_PIDS=()
 QUALIFICATION_PASSED=0
 PHASE=guard
 remove_local_namespace() {
@@ -47,6 +49,25 @@ remove_local_namespace() {
       return 1
     fi
   fi
+}
+start_link_churn() {
+  local i
+  rm -f "$WORK/churn.stop"
+  # Enough links that one `ip -d link show` takes several netlink messages.
+  for i in $(seq 1 120); do sudo ip link add "lkst$i" type bridge; done
+  for i in 1 2 3 4; do
+    sudo bash -c 'while [ ! -e "$1" ]; do ip link add "$2" type bridge; ip link del "$2"; done' _ \
+      "$WORK/churn.stop" "lkch$i" >/dev/null 2>&1 &
+    CHURN_PIDS+=("$!")
+  done
+}
+stop_link_churn() {
+  local i
+  [ "${#CHURN_PIDS[@]}" != 0 ] || return 0
+  touch "$WORK/churn.stop"
+  wait "${CHURN_PIDS[@]}" 2>/dev/null
+  CHURN_PIDS=()
+  for i in $(seq 1 120); do sudo ip link del "lkst$i" 2>/dev/null || true; done
 }
 remove_remote_namespace() {
   local namespace=$1 snapshot
@@ -92,6 +113,8 @@ PY
     wait "$MONITOR_PID" || rc=1
     MONITOR_PID=
   fi
+  stop_link_churn || rc=1
+  briqyard namespace rm "$LEAK_NS" >/dev/null 2>&1 || true
   for id in "$LOCAL_BLOCKER" "$LOCAL_REFUSED"; do
     [ -n "$id" ] || continue
     briqyard machine rm "$id" >/dev/null 2>&1 || rc=1
@@ -345,9 +368,11 @@ upgrade() {
   sha=$(live_daemon_sha "$host")
   [ "$sha" = "$candidate_sha" ] || { echo "native handover qualification: $host exact candidate digest mismatch" >&2; return 1; }
   local ticket_before=$WORK/$host.ticketed.json expected_removed=0
-  if [ "$hop" = second ]; then
-    ticket_before=$WORK/$host.first.json
-  fi
+  case "$host.$hop" in
+    local.second) ticket_before=$WORK/local.leaked.json ;;
+    fc2.second) ticket_before=$WORK/fc2.first.json ;;
+    local.third) ticket_before=$WORK/local.second.json ;;
+  esac
   ticket_snapshot "$host" "$([ "$host" = local ] && echo "$ticket_path_local" || echo "$ticket_path_remote")" "$WORK/$host.$hop.json"
   python3 "$HARNESS/native-handover-evidence.py" compare "$ticket_before" "$WORK/$host.$hop.json" \
     --new 0 --removed "$expected_removed" > "$WORK/$host.$hop.tickets.json"
@@ -362,12 +387,13 @@ upgrade() {
 
 drain_receipt() {
   local hop=$1 expiry
+  shift
   expiry=$(jq -er '.protectionDeadlineMs' "$WORK/protection.json")
   sudo timeout 15 journalctl -b -u briqyardd.service -n 512 --no-pager \
     --output=json --output-fields=MESSAGE,_PID,_BOOT_ID |
     python3 "$HARNESS/native-handover-evidence.py" drain \
       "$WORK/local.$hop.process-before.json" "$WORK/local.$hop.process-after.json" \
-      --hop "$hop" --expiry-ms "$expiry" > "$WORK/local-$hop-drain.json"
+      --hop "$hop" --expiry-ms "$expiry" "$@" > "$WORK/local-$hop-drain.json"
 }
 
 PHASE=first-candidate-handover
@@ -393,22 +419,57 @@ for host in local fc2; do
     "$WORK/$host.candidate-refused.json" --new 0 > "$WORK/$host.candidate-refusal-delta.json"
 done
 
-PHASE=quiet-same-build-handover
+PHASE=new-kind-leak
+# The exact release, no fault injection: destroy an empty namespace while other links change,
+# until `ip link show` answers with an interrupted dump.
+direct=(env BRIQYARD_URL=http://127.0.0.1:7420 BRIQYARD_TOKEN=upgrade-ci-token briqyard)
+start_link_churn
+LEAKED=0
+since=$(date +%s)
+for attempt in $(seq 1 400); do
+  id=$("${direct[@]}" machine run --namespace "$LEAK_NS" --name leak --image alpine:3.20 \
+    --memory 128 --sleep never --no-start -- /bin/sleep 60 | jq -er .id)
+  for _ in $(seq 1 100); do
+    [ "$("${direct[@]}" machine get "$id" | jq -er .state)" = creating ] || break
+    sleep 0.2
+  done
+  "${direct[@]}" machine rm "$id" >/dev/null
+  if ! "${direct[@]}" namespace rm "$LEAK_NS" >/dev/null 2>&1; then
+    sleep 1
+    said=$(sudo journalctl -u briqyardd --since "@$since" --no-pager -o cat)
+    grep -q 'complete ip link inventory' <<< "$said" || { echo 'namespace removal failed otherwise' >&2; exit 1; }
+    LEAKED=$attempt
+    break
+  fi
+done
+stop_link_churn
+[ "$LEAKED" != 0 ] || { echo 'no interrupted link listing was met' >&2; exit 1; }
+"${direct[@]}" namespace rm "$LEAK_NS" >/dev/null
+ticket_snapshot local "$ticket_path_local" "$WORK/local.leaked.json"
+python3 "$HARNESS/native-handover-evidence.py" compare "$WORK/local.candidate-refused.json" \
+  "$WORK/local.leaked.json" --new 1 > "$WORK/local.leak-delta.json"
+echo "native handover qualification: one ticket leaked by namespace removal $LEAKED" >&3
+
+PHASE=same-build-handover-with-new-ticket
 upgrade local second "$candidate_local"
 upgrade fc2 second "$candidate_remote"
 PHASE=local-second-daemon-drain
-drain_receipt second
+drain_receipt second --fallback
 PHASE=local-second-exec-bound
-local_second_max=$(jq -er '[20000,.remainingAtStopMs+6000]|min' \
-  "$WORK/local-second-drain.json")
-python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" local second --min-ms 0 --max-ms "$local_second_max" > "$WORK/local-second.json"
+python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" local second --min-ms 60000 --max-ms 100000 > "$WORK/local-second.json"
 PHASE=fc2-second-exec-bound
 python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" fc2 second --min-ms 0 --max-ms 20000 > "$WORK/fc2-second.json"
+PHASE=quiet-same-build-handover
+upgrade local third "$candidate_local"
+PHASE=local-third-daemon-drain
+drain_receipt third
+PHASE=local-third-exec-bound
+python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" local third --min-ms 0 --max-ms 20000 > "$WORK/local-third.json"
 touch "$OUT/stop"
 wait "$MONITOR_PID"
 MONITOR_PID=
 PHASE=receipt
-python3 - "$WORK" "$OUT/qualification-evidence.json" "$candidate_sha" <<'PY'
+python3 - "$WORK" "$OUT/qualification-evidence.json" "$candidate_sha" "$LEAKED" <<'PY'
 import hashlib,json,sys
 from pathlib import Path
 work=Path(sys.argv[1])
@@ -416,7 +477,9 @@ out={'schema':1,'kind':'native-handover-qualification','previous':'v0.2.33',
      'candidateDaemonSha256':sys.argv[3],
      'protection':json.loads((work/'protection.json').read_text()),
      'protectedHostDaemonDrain':{hop:json.loads((work/f'local-{hop}-drain.json').read_text())
-                                 for hop in ('first','second')},
+                                 for hop in ('first','second','third')},
+     'newTicketLeak':{'attempts':int(sys.argv[4]),'added':len(json.loads((work/'local.leak-delta.json').read_text())['added'])},
+     'thirdHop':json.loads((work/'local-third.json').read_text()),
      'firstHop':[json.loads((work/'fc2-first.json').read_text()),json.loads((work/'local-first.json').read_text())],
      'secondHop':[json.loads((work/'local-second.json').read_text()),json.loads((work/'fc2-second.json').read_text())],
      'preparationProcessReplacement':json.loads((work/'prepare.daemon-transition.json').read_text()),

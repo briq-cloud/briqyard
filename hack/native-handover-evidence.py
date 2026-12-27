@@ -205,7 +205,8 @@ def check_hop(samples_path, marks_path, host, hop, lower_ms, upper_ms):
     }
 
 
-def check_drain(stream, before_path, after_path, expiry_ms, hop):
+def check_drain(stream, before_path, after_path, expiry_ms, hop, fallback=False):
+    fallback = fallback or hop == "first"
     before = json.loads(Path(before_path).read_bytes())
     after = json.loads(Path(after_path).read_bytes())
     if before["bootId"] != after["bootId"] or before["pid"] == after["pid"]:
@@ -230,7 +231,8 @@ def check_drain(stream, before_path, after_path, expiry_ms, hop):
         except (ValueError, AttributeError, TypeError):
             continue
         name = fields.get("message")
-        allowed = ("handed over",) if identity is before else (
+        allowed = ("handed over", "hand-over fence witness written",
+                   "hand-over fence witness not written") if identity is before else (
             "briqyardd listening", "serving again", "hand-over fence witness accepted",
             "hand-over fence witness not used",
         )
@@ -244,14 +246,15 @@ def check_drain(stream, before_path, after_path, expiry_ms, hop):
     if abs((new_wall - old_wall) - (new_mono - old_mono)) > 100_000:
         raise ValueError("journal clocks changed during daemon handover")
     remaining_ms = max(0.0, expiry_ms - old_wall / 1000)
-    decision = "hand-over fence witness not used" if hop == "first" else "hand-over fence witness accepted"
+    decision = "hand-over fence witness not used" if fallback else "hand-over fence witness accepted"
     decision_mono, _, fields = events[decision]
     if not old_mono <= decision_mono <= new_mono:
         raise ValueError("daemon handover journal events are out of order")
-    carried_ms = fields.get("wait_ms") if hop == "second" else 0
+    carried_ms = 0 if fallback else fields.get("wait_ms")
     if type(carried_ms) is not int or not 0 <= carried_ms <= 80_000:
         raise ValueError("invalid daemon witness remainder")
-    minimum_ms = max(remaining_ms, 80_000 if hop == "first" else carried_ms)
+    minimum_ms = max(remaining_ms, 80_000 if fallback else carried_ms)
+    refused = events.get("hand-over fence witness not written")
     if elapsed_ms < minimum_ms:
         raise EvidenceRefusal("daemon_drain_too_short", elapsedMs=round(elapsed_ms, 3),
                               minimumMs=round(minimum_ms, 3))
@@ -259,7 +262,8 @@ def check_drain(stream, before_path, after_path, expiry_ms, hop):
     reported_gap_ms = gap[2].get("gap_ms") if gap is not None and gap[0] >= new_mono else None
     return {"elapsedMonotonicMs": round(elapsed_ms, 3), "minimumMs": round(minimum_ms, 3),
             "remainingAtStopMs": round(remaining_ms, 3), "carriedWitnessMs": carried_ms,
-            "witnessAccepted": hop == "second",
+            "witnessAccepted": not fallback,
+            "witnessNotWrittenReason": refused[2].get("reason") if refused else None,
             "daemonReportedWallGapMs": reported_gap_ms if type(reported_gap_ms) is int else None}
 
 
@@ -477,18 +481,19 @@ def build_parser():
     timing.add_argument("samples")
     timing.add_argument("marks")
     timing.add_argument("host", choices=("local", "fc2"))
-    timing.add_argument("hop", choices=("first", "second"))
+    timing.add_argument("hop", choices=("first", "second", "third"))
     timing.add_argument("--min-ms", type=float, required=True)
     timing.add_argument("--max-ms", type=float, required=True)
     drain = commands.add_parser("drain")
     drain.add_argument("before")
     drain.add_argument("after")
     drain.add_argument("--expiry-ms", type=int, required=True)
-    drain.add_argument("--hop", choices=("first", "second"), required=True)
+    drain.add_argument("--hop", choices=("first", "second", "third"), required=True)
+    drain.add_argument("--fallback", action="store_true")
     marker = commands.add_parser("mark")
     marker.add_argument("path")
     marker.add_argument("host", choices=("local", "fc2"))
-    marker.add_argument("hop", choices=("first", "second"))
+    marker.add_argument("hop", choices=("first", "second", "third"))
     marker.add_argument("event", choices=("start", "end"))
     observer = commands.add_parser("monitor")
     observer.add_argument("samples")
@@ -532,7 +537,7 @@ def main(argv=None):
                                        args.min_ms, args.max_ms), sort_keys=True))
         elif args.command == "drain":
             print(json.dumps(check_drain(sys.stdin.buffer, args.before, args.after,
-                                         args.expiry_ms, args.hop), sort_keys=True))
+                                         args.expiry_ms, args.hop, args.fallback), sort_keys=True))
         elif args.command == "monitor":
             monitor(args.samples, args.stop, args.local_arg, args.remote_arg)
         elif args.command == "baseline":
