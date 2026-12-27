@@ -99,6 +99,24 @@ fn bearer_for(path: &str, loopback: bool) -> Bearer {
 
 type S = State<Arc<AppState>>;
 
+/// Has every connection accepted on `listener` send each write as it is made (`TCP_NODELAY`,
+/// which Linux copies from the listening socket). Without it the first answer of a new TLS
+/// connection waits for the ACK of the session tickets sent just before it: a whole round trip
+/// to a distant fleet (ADR 0208).
+pub fn send_at_once(listener: &std::net::TcpListener) -> std::io::Result<()> {
+    nix::sys::socket::setsockopt(listener, nix::sys::socket::sockopt::TcpNoDelay, &true)
+        .map_err(std::io::Error::from)
+}
+
+#[cfg(test)]
+#[test]
+fn a_connection_accepted_on_the_api_listener_sends_at_once() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    send_at_once(&listener).unwrap();
+    let _caller = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    assert!(listener.accept().unwrap().0.nodelay().unwrap());
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))

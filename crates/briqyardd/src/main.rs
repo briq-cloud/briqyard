@@ -325,6 +325,7 @@ async fn run(args: Args) -> Result<()> {
         .tcp("api", addr)
         .with_context(|| format!("listen {}", cfg.listen))?;
     listener.set_nonblocking(true)?;
+    api::send_at_once(&listener)?;
     let mut execution_channel = None;
     let execution = if let Some(execution) = &cfg.execution {
         let (credentials, keys, tls) = execution.load().map_err(anyhow::Error::msg)?;
@@ -363,6 +364,7 @@ async fn run(args: Args) -> Result<()> {
         .map_err(|_| anyhow!("invalid execution channel"))?;
         let listener = listeners.tcp("execution", execution.listen)?;
         listener.set_nonblocking(true)?;
+        api::send_at_once(&listener)?;
         let channel = Arc::new(channel);
         execution_channel = Some(channel.clone());
         Some((listener, tls, api::execution::router(channel)))
