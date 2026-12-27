@@ -452,17 +452,40 @@ pub async fn delete_bridge(index: u32) -> Result<()> {
 }
 
 async fn listed_bridge(name: &str) -> Result<bool> {
-    let out = crate::host_process::command("ip")
-        .args(["-j", "-d", "link", "show"])
-        .output()
-        .await
-        .context("read ip link inventory")?;
+    let out = whole_dump(|| async {
+        crate::host_process::command("ip")
+            .args(["-j", "-d", "link", "show"])
+            .output()
+            .await
+    })
+    .await
+    .context("read ip link inventory")?;
     anyhow::ensure!(
         out.status.success() && out.stderr.is_empty(),
         "could not read a complete ip link inventory for {name}"
     );
     bridge_in_link_dump(std::str::from_utf8(&out.stdout)?, name)
 }
+
+/// The kernel marks a dump that links changed under, and iproute2 says so on stderr, often
+/// with exit status 0. Only a whole dump proves a bridge absent, so it is read again: on a
+/// host whose machines come and go this is ordinary, and a failure here leaves the caller's
+/// mutation ticket pending for good.
+async fn whole_dump<F, R>(mut read: F) -> std::io::Result<std::process::Output>
+where
+    F: FnMut() -> R,
+    R: std::future::Future<Output = std::io::Result<std::process::Output>>,
+{
+    for _ in 1..LINK_DUMP_READS {
+        let out = read().await?;
+        if !String::from_utf8_lossy(&out.stderr).contains("Dump was interrupted") {
+            return Ok(out);
+        }
+    }
+    read().await
+}
+
+const LINK_DUMP_READS: usize = 20;
 
 fn bridge_in_link_dump(output: &str, name: &str) -> Result<bool> {
     #[derive(serde::Deserialize)]
@@ -581,6 +604,36 @@ mod attachment_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_interrupted_link_dump_is_read_again_and_nothing_else_is() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = |stderr: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let interrupted = "Dump was interrupted and may be inconsistent.\n";
+        for (answers, reads, clean) in [
+            (vec![interrupted, interrupted, ""], 3, true),
+            (vec!["Cannot open netlink socket", ""], 1, false),
+            (
+                vec![interrupted; LINK_DUMP_READS + 1],
+                LINK_DUMP_READS,
+                false,
+            ),
+        ] {
+            let mut read = 0;
+            let out = whole_dump(|| {
+                let answer = output(answers[read]);
+                read += 1;
+                std::future::ready(Ok(answer))
+            })
+            .await
+            .unwrap();
+            assert_eq!((read, out.stderr.is_empty()), (reads, clean));
+        }
+    }
 
     #[test]
     fn bridge_absence_requires_a_decoded_link_inventory() {

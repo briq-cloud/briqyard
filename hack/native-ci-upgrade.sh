@@ -264,6 +264,9 @@ BEFORE_START=$(hostf .started.at)
 OLD_VMM=$(hostf .vmm_version)
 fc_sha() { sudo python3 -c 'import hashlib, yaml; print(hashlib.sha256(open(yaml.safe_load(open("/etc/briqyard/config.yaml"))["firecracker"], "rb").read()).hexdigest())'; }
 OLD_FC=$(fc_sha) || die "the Firecracker digest before the upgrade"
+# The CPU template a machine was last booted with, from its record.
+cpu_template() { sudo python3 -c 'import json, sys; print(json.load(open("/var/lib/briqyard/state/machines/" + sys.argv[1] + ".json"))["boot_identity"]["cpu_config"])' "$1"; }
+OLD_CPU=$(cpu_template "$SUS") || die "the CPU template before the upgrade"
 SINCE=$(date '+%Y-%m-%d %H:%M:%S')
 # The fleet first, then the host (docs/OPERATIONS.md#upgrade).
 mkdir -p native-logs
@@ -342,33 +345,37 @@ check "the suspended machine stays suspended" '[ "$(briqyard machine get "$SUS" 
 briqyard machine start "$SUS" >/dev/null 2>&1
 # A memory snapshot is tied to the boot identity of the daemon that took it: the Firecracker's
 # version and binary, the host kernel, the kernel image (ADR 0027, ADR 0087). A release with another
-# Firecracker boots a suspended machine cold, on its disks, and refuses a sealed seed.
+# Firecracker boots a suspended machine cold, on its disks, and refuses a sealed seed. One with
+# another CPU template only resumes the machine, which keeps its template, and refuses the seed
+# (ADR 0206).
 NEW_VMM=$(hostf .vmm_version)
 NEW_FC=$(fc_sha) || die "the Firecracker digest after the upgrade"
-echo "   vmm: previous $OLD_VMM ${OLD_FC:0:12}, head $NEW_VMM ${NEW_FC:0:12}"
+NEW_CPU=$(cpu_template "$STP") || die "the CPU template after the upgrade"
+echo "   vmm: previous $OLD_VMM ${OLD_FC:0:12}, head $NEW_VMM ${NEW_FC:0:12}; CPU template: previous ${OLD_CPU:0:12}, head ${NEW_CPU:0:12}"
 events_of() { local out; out=$(briqyard events --machine "$SUS") || return 1; grep -c -- "$1" <<<"$out" || true; }
 resumes() { local out; out=$(briqyard events --machine "$SUS") || return 1; awk '$4 == "resumed"' <<<"$out" | wc -l; }
 refused_loads() { events_of 'its memory snapshot was taken under\|boot identity is incompatible'; }
 attempted_loads() { events_of 'resuming from its memory snapshot'; }
 if [ "$OLD_FC" = "$NEW_FC" ] && [ "$OLD_VMM" = "$NEW_VMM" ]; then
   check "the suspended machine resumes with its memory" 'wait_running "$SUS" && [ "$(briqyard machine exec "$SUS" -- cat /dev/shm/mark)" = memory-mark ] && [ "$(resumes)" = 1 ]'
+  check "the resumed machine keeps the CPU template it booted with" '[ "$(cpu_template "$SUS")" = "$OLD_CPU" ]'
 else
   check "the suspended machine boots cold under the new Firecracker: the load is refused before it is attempted, never resumed" 'wait_running "$SUS" && [ "$(briqyard machine exec "$SUS" -- sh -c "test -e /dev/shm/mark && echo kept || echo gone")" = gone ] && [ "$(resumes)" = 0 ] && [ "$(attempted_loads)" = 0 ] && [ "$(refused_loads)" -ge 1 ]'
 fi
 
 # ADR 0101: a seed is bound to the init's digest and to the host's root size (ADR 0155: the
 # upgrade lifts an 8 GB root to 20) and, as a memory snapshot, to the Firecracker that took it
-# (ADR 0087). All unchanged: the clone is accepted. Any changed: the clone is refused, with a client error that says so, never a 5xx.
+# and the CPU template it booted with (ADR 0087). All unchanged: the clone is accepted. Any changed: the clone is refused, with a client error that says so, never a 5xx.
 NEW_ROOT=$(root_disk) || die "root size after the upgrade"
 echo "   init digest previous ${OLD_INIT:0:12}, head ${NEW_INIT:0:12}; root ${OLD_ROOT} GB, head ${NEW_ROOT} GB"
 code=$(seal_machine post-clone | curl -sS -o "$WORK/clone.out" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d @- http://127.0.0.1:7420/v1/machines)
-if [ "$OLD_INIT" = "$NEW_INIT" ] && [ "$OLD_ROOT" = "$NEW_ROOT" ] && [ "$OLD_FC" = "$NEW_FC" ] && [ "$OLD_VMM" = "$NEW_VMM" ]; then
-  check "seed: the init, the root size and the Firecracker are unchanged, so the clone is accepted" '[ "$code" = 200 ] || [ "$code" = 201 ]'
+if [ "$OLD_INIT" = "$NEW_INIT" ] && [ "$OLD_ROOT" = "$NEW_ROOT" ] && [ "$OLD_FC" = "$NEW_FC" ] && [ "$OLD_VMM" = "$NEW_VMM" ] && [ "$OLD_CPU" = "$NEW_CPU" ]; then
+  check "seed: the init, the root size, the Firecracker and the CPU template are unchanged, so the clone is accepted" '[ "$code" = 200 ] || [ "$code" = 201 ]'
   [ -z "$(jq -r '.id // empty' "$WORK/clone.out" 2>/dev/null)" ] || briqyard machine rm "$(jq -r .id "$WORK/clone.out")" >/dev/null 2>&1
 else
-  check "seed: the init, the root size or the Firecracker changed, so the clone is refused (HTTP $code) by a client error" '[ "$code" -ge 400 ] && [ "$code" -lt 500 ]'
+  check "seed: the init, the root size, the Firecracker or the CPU template changed, so the clone is refused (HTTP $code) by a client error" '[ "$code" -ge 400 ] && [ "$code" -lt 500 ]'
   if [ "$OLD_INIT" = "$NEW_INIT" ] && [ "$OLD_ROOT" = "$NEW_ROOT" ]; then
-    check "seed: only the Firecracker changed, so the refusal is the boot identity's" 'grep -q "boot identity is incompatible" "$WORK/clone.out"'
+    check "seed: only the Firecracker or the CPU template changed, so the refusal is the boot identity's" 'grep -q "boot identity is incompatible" "$WORK/clone.out"'
   fi
   echo "       refusal: $(head -c 300 "$WORK/clone.out")"
 fi
