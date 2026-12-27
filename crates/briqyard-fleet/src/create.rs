@@ -1125,26 +1125,29 @@ async fn check_selector(
             )
         })?;
     require_memory_profile(&host, st.policy.down_after, "sandbox-ready-v1")?;
-    // Asked at once: each read of a distant host costs a round trip.
+    // Asked at once: each read of a distant host costs a round trip. A listing that fails is
+    // answered without waiting for the status.
     let listing = format!("/v1/machines/{}/snapshots", seed.machine_id);
-    let ((parts, bytes), (status_parts, status_bytes)) = tokio::join!(
-        async { read(source_read(st, &host, &listing, exact).await).await },
-        async { read(source_read(st, &host, "/v1/status", exact).await).await },
-    );
-    if !parts.status.is_success() {
-        return Err(err(
-            parts.status,
-            "invalid",
-            "sandbox snapshot listing failed",
-        ));
-    }
-    let snapshots: Vec<api::Snapshot> = serde_json::from_slice(&bytes).map_err(|_| {
-        err(
-            StatusCode::BAD_GATEWAY,
-            "host_unreachable",
-            "invalid sandbox snapshot listing",
-        )
-    })?;
+    let (snapshots, (status_parts, status_bytes)) = tokio::try_join!(
+        async {
+            let (parts, bytes) = read(source_read(st, &host, &listing, exact).await).await;
+            if !parts.status.is_success() {
+                return Err(err(
+                    parts.status,
+                    "invalid",
+                    "sandbox snapshot listing failed",
+                ));
+            }
+            serde_json::from_slice::<Vec<api::Snapshot>>(&bytes).map_err(|_| {
+                err(
+                    StatusCode::BAD_GATEWAY,
+                    "host_unreachable",
+                    "invalid sandbox snapshot listing",
+                )
+            })
+        },
+        async { Ok(read(source_read(st, &host, "/v1/status", exact).await).await) },
+    )?;
     // Snapshot provenance uses the daemon's intrinsic identity, while routing uses the
     // operator-assigned fleet identity. Both come from the same authenticated, pinned host.
     let daemon = status_parts

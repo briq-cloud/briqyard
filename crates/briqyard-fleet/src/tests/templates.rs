@@ -322,7 +322,9 @@ async fn a_seed_check_asks_for_the_identity_while_the_listing_is_unanswered() {
     let create = tokio::spawn(async move {
         call(&st, "POST", "/v1/machines", "api", Some(sandbox_body())).await
     });
-    entered.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+        .await
+        .expect("the listing is asked");
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while !ds[0].stub.calls().iter().any(|c| c == "GET /v1/status") {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -334,6 +336,24 @@ async fn a_seed_check_asks_for_the_identity_while_the_listing_is_unanswered() {
     release.notify_one();
     let (status, _, response) = create.await.unwrap();
     assert_eq!(status, StatusCode::CREATED, "{response}");
+}
+
+#[tokio::test]
+async fn a_refused_seed_listing_is_answered_without_the_status() {
+    let (f, ds) = seeded_fleet().await;
+    *ds[0].stub.snapshots_refusal.lock().unwrap() = Some(StatusCode::NOT_FOUND);
+    let release = Arc::new(tokio::sync::Notify::new());
+    *ds[0].stub.status_gate.lock().unwrap() =
+        Some((Arc::new(tokio::sync::Notify::new()), release.clone()));
+    let (status, _, response) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())),
+    )
+    .await
+    .expect("the refusal waits for the status");
+    release.notify_one();
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    assert!(ds[0].stub.creates.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -351,6 +371,24 @@ async fn a_seeded_create_goes_over_a_connection_its_check_left_open() {
         reads.iter().any(|(_, peer)| *peer == create[0].1),
         "{peers:?}"
     );
+}
+
+/// What keeps a seeded create off a connection a hand-over closes (ADR 0208).
+#[tokio::test]
+async fn a_draining_host_is_sent_no_seeded_create() {
+    let (f, ds) = seeded_fleet().await;
+    f.st.reg
+        .lock()
+        .unwrap()
+        .hosts
+        .get_mut(&ds[0].stub.id)
+        .unwrap()
+        .state = "draining".into();
+    let (status, _, response) =
+        call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(ds[0].stub.creates.lock().unwrap().is_empty());
+    assert!(f.st.reg.lock().unwrap().sandbox_requests.is_empty());
 }
 
 #[tokio::test]

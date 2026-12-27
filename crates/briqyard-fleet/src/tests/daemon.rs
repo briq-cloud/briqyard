@@ -13,6 +13,8 @@ pub(super) struct Daemon {
     pub(super) peers: Mutex<Vec<(String, std::net::SocketAddr)>>,
     /// Holds a snapshot listing: the first told when it arrives, the second lets it answer.
     pub(super) snapshots_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// Answers a snapshot listing with this status and no list.
+    pub(super) snapshots_refusal: Mutex<Option<StatusCode>>,
     pub(super) machines: Mutex<Vec<api::Machine>>,
     pub(super) endpoints: Mutex<Vec<api::Endpoint>>,
     /// Namespaces' gateways: the namespace and the memory it takes.
@@ -191,6 +193,7 @@ pub(super) async fn start_daemon_on(
         calls: Mutex::new(vec![]),
         peers: Mutex::new(vec![]),
         snapshots_gate: Mutex::new(None),
+        snapshots_refusal: Mutex::new(None),
         machines: Mutex::new(vec![]),
         endpoints: Mutex::new(vec![]),
         gateways: Mutex::new(vec![]),
@@ -760,6 +763,9 @@ pub(super) async fn start_daemon_on(
             {
                 return StatusCode::GATEWAY_TIMEOUT.into_response();
             }
+        }
+        if let Some(refusal) = *d.snapshots_refusal.lock().unwrap() {
+            return refusal.into_response();
         }
         Json(d.snapshots.lock().unwrap().clone()).into_response()
     }
