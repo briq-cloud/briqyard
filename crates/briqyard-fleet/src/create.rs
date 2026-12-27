@@ -1157,36 +1157,35 @@ async fn check_selector(
             )
         })?;
     require_memory_profile(&host, st.policy.down_after, "sandbox-ready-v1")?;
-    let response = source_read(
-        st,
-        &host,
-        &format!("/v1/machines/{}/snapshots", seed.machine_id),
-        exact,
-    )
-    .await;
-    let (parts, bytes) = read(response).await;
-    if !parts.status.is_success() {
-        return Err(err(
-            parts.status,
-            "invalid",
-            "sandbox snapshot listing failed",
-        ));
-    }
-    let snapshots: Vec<api::Snapshot> = serde_json::from_slice(&bytes).map_err(|_| {
-        err(
-            StatusCode::BAD_GATEWAY,
-            "host_unreachable",
-            "invalid sandbox snapshot listing",
-        )
-    })?;
+    // Asked at once: each read of a distant host costs a round trip. A listing that fails is
+    // answered without waiting for the status.
+    let listing = format!("/v1/machines/{}/snapshots", seed.machine_id);
+    let (snapshots, (status_parts, status_bytes)) = tokio::try_join!(
+        async {
+            let (parts, bytes) = read(source_read(st, &host, &listing, exact).await).await;
+            if !parts.status.is_success() {
+                return Err(err(
+                    parts.status,
+                    "invalid",
+                    "sandbox snapshot listing failed",
+                ));
+            }
+            serde_json::from_slice::<Vec<api::Snapshot>>(&bytes).map_err(|_| {
+                err(
+                    StatusCode::BAD_GATEWAY,
+                    "host_unreachable",
+                    "invalid sandbox snapshot listing",
+                )
+            })
+        },
+        async { Ok(read(source_read(st, &host, "/v1/status", exact).await).await) },
+    )?;
     // Snapshot provenance uses the daemon's intrinsic identity, while routing uses the
-    // operator-assigned fleet identity. Read it from the same authenticated, pinned host.
-    let response = source_read(st, &host, "/v1/status", exact).await;
-    let (parts, bytes) = read(response).await;
-    let daemon = parts
+    // operator-assigned fleet identity. Both come from the same authenticated, pinned host.
+    let daemon = status_parts
         .status
         .is_success()
-        .then(|| serde_json::from_slice::<api::Status>(&bytes).ok())
+        .then(|| serde_json::from_slice::<api::Status>(&status_bytes).ok())
         .flatten()
         .filter(|s| !s.host_id.is_empty())
         .ok_or_else(|| {

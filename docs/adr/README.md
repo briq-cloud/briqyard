@@ -214,3 +214,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0205: Every registry field has a side in the backup's ten minutes](0205-registry-backup-every-field-has-a-side.md)
 - [0206: No paravirtual spinlock wake-ups in guests](0206-no-paravirtual-spinlock-wake-ups.md)
 - [0207: A full host's refusal of a create the caller sends again is not counted](0207-host-refusals-the-caller-retries.md)
+- [0208: A seed check asks a distant host both questions at once](0208-seeded-create-round-trips.md)

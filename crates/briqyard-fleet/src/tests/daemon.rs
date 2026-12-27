@@ -9,6 +9,10 @@ pub(super) struct Daemon {
     pub(super) id: String,
     pub(super) token: String,
     pub(super) calls: Mutex<Vec<String>>,
+    /// Holds a snapshot listing: the first told when it arrives, the second lets it answer.
+    pub(super) snapshots_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// Answers a snapshot listing with this status and no list.
+    pub(super) snapshots_refusal: Mutex<Option<StatusCode>>,
     pub(super) machines: Mutex<Vec<api::Machine>>,
     pub(super) endpoints: Mutex<Vec<api::Endpoint>>,
     /// Namespaces' gateways: the namespace and the memory it takes.
@@ -185,6 +189,8 @@ pub(super) async fn start_daemon_on(
         id: id.into(),
         token: token.into(),
         calls: Mutex::new(vec![]),
+        snapshots_gate: Mutex::new(None),
+        snapshots_refusal: Mutex::new(None),
         machines: Mutex::new(vec![]),
         endpoints: Mutex::new(vec![]),
         gateways: Mutex::new(vec![]),
@@ -744,8 +750,21 @@ pub(super) async fn start_daemon_on(
         ));
         (status, Json(body)).into_response()
     }
-    async fn snapshots(State(d): D) -> Json<Vec<api::Snapshot>> {
-        Json(d.snapshots.lock().unwrap().clone())
+    async fn snapshots(State(d): D) -> Response {
+        let gate = d.snapshots_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            if tokio::time::timeout(std::time::Duration::from_secs(5), release.notified())
+                .await
+                .is_err()
+            {
+                return StatusCode::GATEWAY_TIMEOUT.into_response();
+            }
+        }
+        if let Some(refusal) = *d.snapshots_refusal.lock().unwrap() {
+            return refusal.into_response();
+        }
+        Json(d.snapshots.lock().unwrap().clone()).into_response()
     }
     async fn backups(State(d): D) -> Json<Vec<serde_json::Value>> {
         Json(d.backup_records.lock().unwrap().clone())
