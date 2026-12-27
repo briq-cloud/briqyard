@@ -178,17 +178,19 @@ async fn a_full_hosts_refusal_of_a_plain_create_is_not_counted_only_with_the_hos
         ("x-briqyard-will-retry-host-memory", "true"),
     ];
     let older: &[(&str, &str)] = &[("x-briqyard-will-retry", "true")];
+    let full = StatusCode::SERVICE_UNAVAILABLE;
     let cases = [
-        (&plain, memory, host_retry, 0),
-        (&plain, cpu, host_retry, 0),
-        (&plain, memory, older, 1),
-        (&plain, memory, &[][..], 2),
-        (&plain, other, host_retry, 3),
-        (&fork, memory, host_retry, 4),
+        (&plain, full, memory, host_retry, 0),
+        (&plain, full, cpu, host_retry, 0),
+        (&plain, full, memory, older, 1),
+        (&plain, full, memory, &[][..], 2),
+        (&plain, full, other, host_retry, 3),
+        (&fork, full, memory, host_retry, 4),
+        (&plain, StatusCode::CONFLICT, memory, host_retry, 5),
     ];
-    for (request, error, headers, counted) in cases {
+    for (request, answered, error, headers, counted) in cases {
         *ds[0].stub.create_answer.lock().unwrap() = Some((
-            StatusCode::SERVICE_UNAVAILABLE,
+            answered,
             serde_json::json!({"code": "capacity", "error": error}),
         ));
         let (status, _, body) = call_with(
@@ -201,7 +203,7 @@ async fn a_full_hosts_refusal_of_a_plain_create_is_not_counted_only_with_the_hos
             Some(request.clone()),
         )
         .await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(status, answered, "{body}");
         assert_eq!(json(&body)["error"], error, "{body}");
         assert_eq!(refused(&f), counted, "{error} {headers:?}");
     }

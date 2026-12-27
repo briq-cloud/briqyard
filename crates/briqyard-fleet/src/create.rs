@@ -640,8 +640,11 @@ async fn create(
         && serde_json::from_slice::<serde_json::Value>(&data)
             .is_ok_and(|v| v["host_memory_refused"] == true);
     // A plain create has no field to certify it: the host's words tell (ADR 0207).
-    let plain_full =
-        exact.is_none() && req.sandbox_seed.is_none() && req.fork.is_none() && out_of_room(&data);
+    let plain_full = exact.is_none()
+        && req.sandbox_seed.is_none()
+        && req.fork.is_none()
+        && parts.status == StatusCode::SERVICE_UNAVAILABLE
+        && out_of_room(&data);
     let retry_promised = (certified || plain_full)
         && headers
             .get("x-briqyard-will-retry-host-memory")
