@@ -6,6 +6,7 @@
 
 - **Seeds, warm slots and templates are refused after the upgrade and must be made again** (#406, ADR 0206). Stop naming the old seeds before the first host upgrades; seal and name new ones after the last. Creates are cold in between. Decide whether to roll back before naming the new list: once it is named, the old seeds are deleted as soon as no clone reads them.
 - **Suspended machines keep their memory** when the host kernel, guest kernel and Firecracker are unchanged. They, and machines running through the upgrade, keep the old CPU template and can still hang until they boot cold. After a rollback, a machine first booted on this release and then suspended boots cold, with its files.
+- **A host with an assigned cold start not yet launched refuses the hand-over**, as for any change of the boot identity (ADR 0206). `briqyard warm-maintenance` reports whether it is eligible.
 - **The first hand-over from 0.2.37 still waits the full drain once** on a protected host that holds a pending ticket added since its daemon started (#407). The next one carries it.
 - **Moving a stopped machine on start is in this release with its writer off** (#395, ADR 0187). Do not enable it.
 
