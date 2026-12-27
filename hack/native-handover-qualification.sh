@@ -459,12 +459,14 @@ PHASE=local-second-exec-bound
 python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" local second --min-ms 60000 --max-ms 100000 > "$WORK/local-second.json"
 PHASE=fc2-second-exec-bound
 python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" fc2 second --min-ms 0 --max-ms 20000 > "$WORK/fc2-second.json"
+echo "native handover qualification: with the new ticket: drain $(jq -c . "$WORK/local-second-drain.json") exec $(jq -c . "$WORK/local-second.json")" >&3
 PHASE=quiet-same-build-handover
 upgrade local third "$candidate_local"
 PHASE=local-third-daemon-drain
 drain_receipt third
 PHASE=local-third-exec-bound
 python3 "$HARNESS/native-handover-evidence.py" hop "$WORK/samples.jsonl" "$WORK/marks.jsonl" local third --min-ms 0 --max-ms 20000 > "$WORK/local-third.json"
+echo "native handover qualification: the hand-over after: drain $(jq -c . "$WORK/local-third-drain.json") exec $(jq -c . "$WORK/local-third.json")" >&3
 touch "$OUT/stop"
 wait "$MONITOR_PID"
 MONITOR_PID=

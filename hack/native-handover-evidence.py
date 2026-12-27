@@ -405,7 +405,7 @@ def check_empty_receipt_dir(receipt_dir):
 
 
 def mark(path, host, hop, event):
-    if host not in {"local", "fc2"} or hop not in {"first", "second"} or event not in {"start", "end"}:
+    if host not in {"local", "fc2"} or hop not in {"first", "second", "third"} or event not in {"start", "end"}:
         raise ValueError("invalid handover timing mark")
     entry = {"host": host, "hop": hop, "event": event, "monotonicNs": time.monotonic_ns()}
     target = Path(path)
