@@ -172,44 +172,32 @@ pub(super) async fn forward_with(
     body: Bytes,
     needs: Option<request_body::Capabilities>,
 ) -> Response {
-    let call = Call {
+    forward_within(
+        st,
+        host,
+        method,
+        path,
+        headers,
+        body,
         needs,
-        direct: None,
-    };
-    forward_inner(st, host, method, path, headers, body, call).await
+        FORWARD_TIMEOUT,
+    )
+    .await
 }
 
-/// A call whose answer must be the host's own, never another endpoint's: no redirect is followed
-/// (a 3xx is relayed as the answer), and `limit` bounds the whole call, its body included.
-pub(super) async fn forward_direct(
+/// `forward_with`, with `limit` on the whole call, its body included. `needs` are the
+/// capabilities the body needs, read from it when absent.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn forward_within(
     st: &AppState,
     host: &HostRec,
     method: Method,
     path: &str,
     headers: &HeaderMap,
     body: Bytes,
-    call: Call,
+    needs: Option<request_body::Capabilities>,
+    limit: std::time::Duration,
 ) -> Response {
-    forward_inner(st, host, method, path, headers, body, call).await
-}
-
-/// How a forward is made: the capabilities its body needs (read from the body when absent) and,
-/// for a direct call, its time limit.
-pub(super) struct Call {
-    pub needs: Option<request_body::Capabilities>,
-    pub direct: Option<std::time::Duration>,
-}
-
-async fn forward_inner(
-    st: &AppState,
-    host: &HostRec,
-    method: Method,
-    path: &str,
-    headers: &HeaderMap,
-    body: Bytes,
-    call: Call,
-) -> Response {
-    let Call { needs, direct } = call;
     if let Some(refused) = down(host) {
         return refused;
     }
@@ -236,20 +224,7 @@ async fn forward_inner(
         }
     }
     let bound = answer_bound(st.answer_timeout, &method, path);
-    let (request, limit) = match direct {
-        Some(limit) => (
-            request_on(
-                st.client_without_redirects(host),
-                host,
-                method,
-                HostRoute::Forward(path),
-                headers,
-            ),
-            limit,
-        ),
-        None => (to_host(st, host, method, path, headers), FORWARD_TIMEOUT),
-    };
-    let req = match request {
+    let req = match to_host(st, host, method, path, headers) {
         Ok(r) => r.body(body).timeout(limit),
         Err(refused) => return refused.into_response(),
     };

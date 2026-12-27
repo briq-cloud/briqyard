@@ -246,17 +246,15 @@ async fn ask_host(
     let body = Bytes::from(serde_json::to_vec(&query).expect("lookup serializes"));
     let path = "/v1/sandbox-requests/lookup";
     let response = if proof {
-        forward_direct(
+        forward_within(
             st,
             &host,
             Method::POST,
             path,
             &headers,
             body,
-            Call {
-                needs: None,
-                direct: Some(PROOF_LIMIT),
-            },
+            None,
+            PROOF_LIMIT,
         )
         .await
     } else {

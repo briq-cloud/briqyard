@@ -278,6 +278,81 @@ async fn sandbox_selector_pins_source_host_generation_and_existing_namespace_pla
     );
     assert!(ds[1].stub.creates.lock().unwrap().is_empty());
 }
+/// A fleet of one host that holds the seed `sandbox_body` names, its earlier calls forgotten.
+async fn seeded_fleet() -> (Fleet, Vec<Running>) {
+    let (f, ds) = fleet_with_daemons(1).await;
+    let id = ds[0].stub.id.clone();
+    {
+        let mut reg = f.st.reg.lock().unwrap();
+        reg.machines.insert("m_operator".into(), id.clone());
+        let host = reg.hosts.get_mut(&id).unwrap();
+        host.named_memory_fork_v1 = true;
+        host.named_memory_profiles = vec!["sandbox-ready-v1".into()];
+    }
+    ds[0].stub.snapshots.lock().unwrap().push(api::Snapshot {
+        copy_consistency: Default::default(),
+        id: "s_one".into(),
+        machine_id: "m_operator".into(),
+        name: None,
+        created_at: Utc::now(),
+        disks: vec!["root".into(), "data".into()],
+        memory: true,
+        clone_profile: Some("sandbox-ready-v1".into()),
+        source_host: Some(id),
+        clone_size: Some(api::Size {
+            vcpus: 1,
+            memory_mb: 256,
+            cpu_millis: None,
+        }),
+        clone_ram_marker: None,
+        clone_generation: Some("g_one".into()),
+    });
+    ds[0].stub.calls.lock().unwrap().clear();
+    ds[0].stub.peers.lock().unwrap().clear();
+    (f, ds)
+}
+
+#[tokio::test]
+async fn a_seed_check_asks_for_the_identity_while_the_listing_is_unanswered() {
+    let (f, ds) = seeded_fleet().await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *ds[0].stub.snapshots_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+    let st = f.st.clone();
+    let create = tokio::spawn(async move {
+        call(&st, "POST", "/v1/machines", "api", Some(sandbox_body())).await
+    });
+    entered.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !ds[0].stub.calls().iter().any(|c| c == "GET /v1/status") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the status read waits for the listing");
+    assert!(ds[0].stub.creates.lock().unwrap().is_empty());
+    release.notify_one();
+    let (status, _, response) = create.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+}
+
+#[tokio::test]
+async fn a_seeded_create_goes_over_a_connection_its_check_left_open() {
+    let (f, ds) = seeded_fleet().await;
+    let (status, _, response) =
+        call(&f.st, "POST", "/v1/machines", "api", Some(sandbox_body())).await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    let peers = ds[0].stub.peers.lock().unwrap().clone();
+    let (create, reads): (Vec<_>, Vec<_>) = peers
+        .iter()
+        .partition(|(line, _)| line == "POST /v1/machines");
+    assert_eq!(create.len(), 1, "{peers:?}");
+    assert!(
+        reads.iter().any(|(_, peer)| *peer == create[0].1),
+        "{peers:?}"
+    );
+}
+
 #[tokio::test]
 async fn sandbox_seed_is_unavailable_without_configured_fleet_authentication() {
     let f = fleet(config::Config::default());

@@ -239,9 +239,10 @@ fn client_builder() -> reqwest::ClientBuilder {
 /// unacknowledged for ten seconds closes the connection (Linux's `TCP_USER_TIMEOUT`, which
 /// keep-alive does not cover: it probes only a connection with nothing in flight). Not for a
 /// stream, which a peer may stop reading for longer without being gone (a guest that stalls
-/// a file's writes): the peer's zero window would end it.
+/// a file's writes): the peer's zero window would end it. It follows no redirect: a host
+/// sends none, and an answer is the host's own, never another endpoint's (ADR 0181, 0208).
 fn control_client_builder() -> reqwest::ClientBuilder {
-    let builder = client_builder();
+    let builder = client_builder().redirect(reqwest::redirect::Policy::none());
     #[cfg(target_os = "linux")]
     let builder = builder.tcp_user_timeout(std::time::Duration::from_secs(10));
     builder

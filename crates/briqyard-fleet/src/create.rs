@@ -536,32 +536,16 @@ async fn create(
                 .await
         }
         None => {
-            if req.sandbox_seed.is_some() {
-                forward_direct(
-                    &st,
-                    &host,
-                    Method::POST,
-                    "/v1/machines",
-                    &headers,
-                    body,
-                    Call {
-                        needs: Some(needs),
-                        direct: Some(FORWARD_TIMEOUT),
-                    },
-                )
-                .await
-            } else {
-                forward_with(
-                    &st,
-                    &host,
-                    Method::POST,
-                    "/v1/machines",
-                    &headers,
-                    body,
-                    Some(needs),
-                )
-                .await
-            }
+            forward_with(
+                &st,
+                &host,
+                Method::POST,
+                "/v1/machines",
+                &headers,
+                body,
+                Some(needs),
+            )
+            .await
         }
     };
     if let Some(f) = restoring {
@@ -1141,14 +1125,12 @@ async fn check_selector(
             )
         })?;
     require_memory_profile(&host, st.policy.down_after, "sandbox-ready-v1")?;
-    let response = source_read(
-        st,
-        &host,
-        &format!("/v1/machines/{}/snapshots", seed.machine_id),
-        exact,
-    )
-    .await;
-    let (parts, bytes) = read(response).await;
+    // Asked at once: each read of a distant host costs a round trip.
+    let listing = format!("/v1/machines/{}/snapshots", seed.machine_id);
+    let ((parts, bytes), (status_parts, status_bytes)) = tokio::join!(
+        async { read(source_read(st, &host, &listing, exact).await).await },
+        async { read(source_read(st, &host, "/v1/status", exact).await).await },
+    );
     if !parts.status.is_success() {
         return Err(err(
             parts.status,
@@ -1164,13 +1146,11 @@ async fn check_selector(
         )
     })?;
     // Snapshot provenance uses the daemon's intrinsic identity, while routing uses the
-    // operator-assigned fleet identity. Read it from the same authenticated, pinned host.
-    let response = source_read(st, &host, "/v1/status", exact).await;
-    let (parts, bytes) = read(response).await;
-    let daemon = parts
+    // operator-assigned fleet identity. Both come from the same authenticated, pinned host.
+    let daemon = status_parts
         .status
         .is_success()
-        .then(|| serde_json::from_slice::<api::Status>(&bytes).ok())
+        .then(|| serde_json::from_slice::<api::Status>(&status_bytes).ok())
         .flatten()
         .filter(|s| !s.host_id.is_empty())
         .ok_or_else(|| {

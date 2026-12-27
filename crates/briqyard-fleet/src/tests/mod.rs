@@ -45,8 +45,9 @@ fn fleet_at(mut cfg: config::Config, dir: tempfile::TempDir, state_path: PathBuf
         },
         cfg,
         reg: RegLock::new(reg),
-        // A stub daemon that never answers fails its test rather than holding it forever.
-        http: reqwest::Client::builder()
+        // The fleet's own client; a stub daemon that never answers fails its test rather than
+        // holding it forever.
+        http: control_client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap(),

@@ -9,6 +9,10 @@ pub(super) struct Daemon {
     pub(super) id: String,
     pub(super) token: String,
     pub(super) calls: Mutex<Vec<String>>,
+    /// Each call with the connection it came on: the caller's address.
+    pub(super) peers: Mutex<Vec<(String, std::net::SocketAddr)>>,
+    /// Holds a snapshot listing: the first told when it arrives, the second lets it answer.
+    pub(super) snapshots_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     pub(super) machines: Mutex<Vec<api::Machine>>,
     pub(super) endpoints: Mutex<Vec<api::Endpoint>>,
     /// Namespaces' gateways: the namespace and the memory it takes.
@@ -185,6 +189,8 @@ pub(super) async fn start_daemon_on(
         id: id.into(),
         token: token.into(),
         calls: Mutex::new(vec![]),
+        peers: Mutex::new(vec![]),
+        snapshots_gate: Mutex::new(None),
         machines: Mutex::new(vec![]),
         endpoints: Mutex::new(vec![]),
         gateways: Mutex::new(vec![]),
@@ -744,8 +750,18 @@ pub(super) async fn start_daemon_on(
         ));
         (status, Json(body)).into_response()
     }
-    async fn snapshots(State(d): D) -> Json<Vec<api::Snapshot>> {
-        Json(d.snapshots.lock().unwrap().clone())
+    async fn snapshots(State(d): D) -> Response {
+        let gate = d.snapshots_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            if tokio::time::timeout(std::time::Duration::from_secs(5), release.notified())
+                .await
+                .is_err()
+            {
+                return StatusCode::GATEWAY_TIMEOUT.into_response();
+            }
+        }
+        Json(d.snapshots.lock().unwrap().clone()).into_response()
     }
     async fn backups(State(d): D) -> Json<Vec<serde_json::Value>> {
         Json(d.backup_records.lock().unwrap().clone())
@@ -897,6 +913,12 @@ pub(super) async fn start_daemon_on(
             req.method(),
             req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("")
         );
+        if let Some(peer) = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        {
+            d.peers.lock().unwrap().push((line.clone(), peer.0));
+        }
         d.calls.lock().unwrap().push(line);
         if let Some(v) = req.headers().get(header::IF_MATCH) {
             d.if_match
@@ -991,7 +1013,7 @@ pub(super) async fn start_daemon_on(
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = app.into_make_service();
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     let url = match cert {
         None => {
             tokio::spawn(axum_server::from_tcp(listener).serve(app));
