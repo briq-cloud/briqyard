@@ -323,9 +323,10 @@ fn settled_digest(reg: &Registry) -> [u8; 32] {
     Sha256::digest(encode(&reg.without_churn())).into()
 }
 
-/// The registry as written: the same bytes as `registry.json`.
+/// The registry as written: the same bytes as `registry.json`, on one line. Every create writes
+/// it several times, so it carries no layout (ADR 0043).
 pub fn encode(reg: &Registry) -> Vec<u8> {
-    serde_json::to_vec_pretty(reg).expect("a registry serializes")
+    serde_json::to_vec(reg).expect("a registry serializes")
 }
 
 impl Backup {
@@ -2087,6 +2088,11 @@ pub(super) mod tests {
         reg
     }
 
+    #[test]
+    fn the_registry_is_written_on_one_line() {
+        assert!(!encode(&many_hosts()).contains(&b'\n'));
+    }
+
     /// The sealed plaintext is zstd; it round-trips and is far smaller than the JSON.
     #[tokio::test]
     async fn a_compressed_backup_round_trips_and_is_small() {
@@ -2094,7 +2100,8 @@ pub(super) mod tests {
         let identity = age::x25519::Identity::generate();
         let b = backup(dir.path(), &identity.to_public().to_string());
         let reg = many_hosts();
-        let json = encode(&reg);
+        // The bound on the sealed size: a fifth of the registry's indented JSON.
+        let json = serde_json::to_vec_pretty(&reg).unwrap();
         let reg = RegLock::new(reg);
         assert!(b.push(&reg).await.unwrap());
         let sealed = std::fs::read(dir.path().join(LATEST)).unwrap();
