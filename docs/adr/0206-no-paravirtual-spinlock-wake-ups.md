@@ -19,17 +19,20 @@ Guests with one vCPU are not concerned. The hang was found by reading. It did no
 0 of 512 restores as shipped and 0 of 528 with the bit hidden (2 vCPUs, memory from a file). That
 load had few page arrivals per guest, so it is weak evidence.
 
-Throughput with the bit hidden, against the bit shown (guests of 4 vCPUs on 4 CPUs, nested KVM,
-median of 3):
+Throughput with the bit hidden, against the bit shown, under nested KVM. Each guest has as many
+vCPUs as the host has CPUs, so 4 guests ask for four times what there is. Ratio of the medians of
+3 runs (4 vCPUs) and of 5 (8 vCPUs):
 
-| | 1 guest | 4 guests |
-|---|---:|---:|
-| Contended lock | 1.09 | 1.10 |
-| Create and delete files | 1.11 | 1.07 |
-| Map and unmap memory (noisy) | 0.99 | 0.96 |
-| Pipe ring | 0.97 | 1.00 |
+| | 4 vCPUs, 1 guest | 4 vCPUs, 4 guests | 8 vCPUs, 1 guest | 8 vCPUs, 4 guests |
+|---|---:|---:|---:|---:|
+| Contended lock | 1.09 | 1.10 | 2.22 | 1.10 |
+| Create and delete files | 1.11 | 1.07 | 1.10 | 1.14 |
+| Map and unmap memory (noisy) | 0.99 | 0.96 | 1.00 | 0.99 |
+| Pipe ring | 0.97 | 1.00 | 0.98 | 1.04 |
 
-Guests of 8 vCPUs were not measured.
+The guests themselves lose nothing measurable. A neighbour can: a waiting vCPU now uses the CPU it
+gave back before. A guest of 1 vCPU that only computes kept 0.81 of its speed beside 4 guests of 8
+vCPUs on the contended lock, 0.90 beside one, and 0.98 to 1.02 beside the other loads.
 
 ## Decisions
 
