@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.39
+
+- Version-only candidate artifact; no runtime code changed.
+
 ## 0.2.38 — 2026-12-27
 
 ### Upgrade notes
