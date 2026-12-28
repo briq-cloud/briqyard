@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "briqyard-objstore"
-version = "0.2.38"
+version = "0.2.39"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -300,11 +300,11 @@ dependencies = [
 
 [[package]]
 name = "briqyard-version"
-version = "0.2.38"
+version = "0.2.39"
 
 [[package]]
 name = "briqyardd"
-version = "0.2.38"
+version = "0.2.39"
 dependencies = [
  "anyhow",
  "async-trait",
