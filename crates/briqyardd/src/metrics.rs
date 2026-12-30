@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 pub mod backup_census;
 pub mod copies;
+mod host_health;
 pub mod warm;
 
 /// The host's figures.
@@ -38,6 +39,7 @@ pub struct Host {
     /// VMM cgroup leaves at the last pass; none when it could not read them.
     pub cgroup_leaves: Option<crate::machine::Leaves>,
     pub egress: EgressHealth,
+    pub health: crate::host_health::Snapshot,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -360,6 +362,7 @@ pub fn render(h: &Host, machines: &[Machine]) -> String {
     h.copies.render(o);
     warm::render(o, &h.warm, &h.warm_operations);
     backup_census::render(o, &h.backup_census);
+    host_health::render(o, &h.health);
     let states = h
         .by_state
         .iter()

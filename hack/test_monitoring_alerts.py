@@ -61,7 +61,17 @@ class TestConfig(unittest.TestCase):
                      "briqyard-registry-backup-failing",  # a store that refuses writes: the stale rule covers the same hours
                      "briqyard-registry-backup-write-rate",  # a day of writes: the bucket's version limit takes days to reach
                      "briqyard-region-memory-warning",  # 35 % and 60 % of a region's memory held for ten minutes: tens of GB;
-                     "briqyard-region-memory-critical"}  # the expressions have promtool fixtures
+                     "briqyard-region-memory-critical",  # the expressions have promtool fixtures
+                     # A failed or worn disk and a full root disk are not made on a runner; promtool fixtures cover them.
+                     "briqyard-raid-degraded",
+                     "briqyard-zpool-unhealthy",
+                     "briqyard-root-disk",
+                     "briqyard-root-disk-full",
+                     "briqyard-nvme-wear",
+                     "briqyard-nvme-media-errors",
+                     "briqyard-nvme-warning",
+                     "briqyard-disk-health-unread",
+                     "briqyard-disk-health-missing"}
         uids = {r["uid"] for g in alerts.production_rules()["groups"] for r in g["rules"]}
         self.assertEqual(uids, covered | uncovered)
 

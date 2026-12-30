@@ -810,6 +810,11 @@ registry backups, operator archives and local backing/reference scopes are exclu
   | `briqyard_memory_mb`, `briqyard_vcpus` | `kind="used\|capacity"` | committed to running machines, handed out |
   | `briqyard_pool_bytes`, `briqyard_disk_free_mb` | `kind="size\|used\|free"` | the pool |
   | `briqyard_host_condition` | `condition` | 1 while true |
+  | `briqyard_host_health_read` | `source="md\|zpool\|root\|nvme"` | 1 when the last read of that source of disk health succeeded (ADR 0209) |
+  | `briqyard_host_md_{healthy,missing_disks,failed_disks}` | `array` | the md arrays |
+  | `briqyard_host_zpool_state` | `pool`, `state` | 1 for the state the pool is in |
+  | `briqyard_host_root_bytes` | `kind="size\|used\|avail"` | the root filesystem |
+  | `briqyard_host_nvme_{percentage_used,available_spare_percent,spare_threshold_percent,critical_warning,media_errors_total}` | `device` | each NVMe drive's health log |
   | `briqyard_events_total` | `type`, `reason` | events since the daemon started, folded repeats included |
   | `briqyard_dns_forwards_dropped_total` | | guest DNS queries dropped at a forward limit (ADR 0197) |
   | `briqyard_{boots,resumes,suspends,execs,starts_failed,backups}_total`, `briqyard_namespaces`, `briqyard_endpoints` | | counts (`execs`: exec sessions included) |
@@ -1131,6 +1136,10 @@ To verify delivery without an alert, `python3 hack/monitoring-webhook-check.py` 
 | Region memory over 35 % | warning: a region's `briqyard_memory_mb{kind="used"}` over its `kind="capacity"`, summed over its hosts, above 0.35 for 10 minutes: about where a two-host region's runtime roll starts being refused (ADR 0158) |
 | Region memory over 60 % | critical: the same ratio above 0.6 for 10 minutes: more than the other host of a two-host region holds at the fill ceiling |
 | Host memory low | a host's `briqyard_warm_memory_available_bytes` (MemAvailable, from a probe under 60 s old) below 8 GiB for 5 minutes: real memory, which committed memory does not show (ADR 0199). Stop or move machines off the host |
+| RAID array degraded, Pool not online | an md array or the pool is not whole for 2 minutes (ADR 0209): replace the disk |
+| Root disk over 80 %, over 90 % | the root filesystem, as `df` counts it, for 15 and 5 minutes |
+| NVMe wear over 80 %, media errors, critical warning | a drive's own health log: 80 % of its rated endurance used, an unrecovered media error in a day, or any critical warning for 15 minutes |
+| Disk health unreadable, no longer reported | a source could not be read for 15 minutes, or a host that answers stopped reporting one it reported in the last 7 days. A host whose daemon never reported it stays silent |
 
 **Creates refused: no room** covers memory, CPU time and disk placement refusals.
 CPU refusals also include hosts that do not report CPU-time capacity. Upgrade such a

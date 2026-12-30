@@ -409,3 +409,246 @@ groups:
           severity: warning
         annotations:
           summary: "Host {{ .Labels.host }} has had under 8 GiB of memory available for 5 minutes (what the kernel has left, not what is committed to machines). Stop or move machines off it before the kernel kills one."
+      - uid: briqyard-raid-degraded
+        title: "RAID array degraded"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'max by (host, array) (briqyard_host_md_healthy)'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: lt, params: [1] }
+        noDataState: OK
+        execErrState: Error
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Host {{ .Labels.host }}: md array {{ .Labels.array }} is degraded, has a faulty or missing member, or is not running."
+          description: "Read /proc/mdstat on the host. Data is safe while one member is left: replace the disk before the other fails."
+      - uid: briqyard-zpool-unhealthy
+        title: "Pool not online"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'max by (host, pool, state) (briqyard_host_zpool_state{state!="online"})'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+        noDataState: OK
+        execErrState: Error
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Host {{ .Labels.host }}: pool {{ .Labels.pool }} is {{ .Labels.state }}."
+          description: "Read `zpool status` on the host, then replace the failed device (`zpool replace`)."
+      - uid: briqyard-root-disk
+        title: "Root disk over 80 %"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'max by (host) (briqyard_host_root_bytes{kind="used"}) / (max by (host) (briqyard_host_root_bytes{kind="used"}) + max by (host) (briqyard_host_root_bytes{kind="avail"}))'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0.8] }
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host {{ .Labels.host }}: its root filesystem is over 80 % used."
+          description: "Find what grows (journal, old releases, images outside the pool) before it fills."
+      - uid: briqyard-root-disk-full
+        title: "Root disk over 90 %"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'max by (host) (briqyard_host_root_bytes{kind="used"}) / (max by (host) (briqyard_host_root_bytes{kind="used"}) + max by (host) (briqyard_host_root_bytes{kind="avail"}))'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0.9] }
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Host {{ .Labels.host }}: its root filesystem is over 90 % used."
+          description: "Free space now: a full root filesystem stops the daemon from writing its state."
+      - uid: briqyard-nvme-wear
+        title: "NVMe wear over 80 %"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'max by (host, device) (briqyard_host_nvme_percentage_used)'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [79] }
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host {{ .Labels.host }}: drive {{ .Labels.device }} has used 80 % or more of its rated endurance."
+          description: "The vendor estimate, not a failure. Plan the replacement while the drive still works."
+      - uid: briqyard-nvme-media-errors
+        title: "NVMe media errors"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'max by (host, device) ((briqyard_host_nvme_media_errors_total > 0 unless briqyard_host_nvme_media_errors_total offset 24h) or increase(briqyard_host_nvme_media_errors_total[24h]))'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host {{ .Labels.host }}: drive {{ .Labels.device }} counted unrecovered media errors in the last day, or has some with no day of history."
+          description: "Data the drive could not return. Check the pool and the arrays, and plan the replacement."
+      - uid: briqyard-nvme-warning
+        title: "NVMe critical warning"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'max by (host, device) (briqyard_host_nvme_critical_warning)'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Host {{ .Labels.host }}: drive {{ .Labels.device }} raises a critical warning (spare, temperature, reliability or read-only)."
+          description: "Read the SMART log of the drive on the host."
+      - uid: briqyard-disk-health-unread
+        title: "Disk health unreadable"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'min by (host, source) (briqyard_host_health_read)'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: lt, params: [1] }
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host {{ .Labels.host }}: the daemon cannot read its {{ .Labels.source }} health, so a failure there would not be seen."
+          description: "A read that hangs or fails. Check that source on the host."
+      - uid: briqyard-disk-health-missing
+        title: "Disk health no longer reported"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              expr: 'group by (host, source) (last_over_time(briqyard_host_health_read[7d])) unless on (host, source) group by (host, source) (briqyard_host_health_read) and on (host) group by (host) (up == 1)'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host {{ .Labels.host }} answers, but stopped reporting its {{ .Labels.source }} health within the last seven days."
+          description: "A daemon older than the one that reported it, or a fault in the daemon. A host that never reported it does not fire; the alert clears by itself seven days after the last sample."

@@ -14,6 +14,15 @@ UIDS = {
     "briqyard-region-memory-warning": ("10m", {"type": "gt", "params": [0.35]}, "warning"),
     "briqyard-region-memory-critical": ("10m", {"type": "gt", "params": [0.6]}, "critical"),
     "briqyard-host-memory": ("5m", {"type": "lt", "params": [8589934592]}, "warning"),
+    "briqyard-raid-degraded": ("2m", {"type": "lt", "params": [1]}, "critical"),
+    "briqyard-zpool-unhealthy": ("2m", {"type": "gt", "params": [0]}, "critical"),
+    "briqyard-root-disk": ("15m", {"type": "gt", "params": [0.8]}, "warning"),
+    "briqyard-root-disk-full": ("5m", {"type": "gt", "params": [0.9]}, "critical"),
+    "briqyard-nvme-wear": ("15m", {"type": "gt", "params": [79]}, "warning"),
+    "briqyard-nvme-media-errors": ("0s", {"type": "gt", "params": [0]}, "warning"),
+    "briqyard-nvme-warning": ("15m", {"type": "gt", "params": [0]}, "critical"),
+    "briqyard-disk-health-unread": ("15m", {"type": "lt", "params": [1]}, "warning"),
+    "briqyard-disk-health-missing": ("30m", {"type": "gt", "params": [0]}, "warning"),
 }
 COMPARISONS = {"gt": ">", "lt": "<"}
 

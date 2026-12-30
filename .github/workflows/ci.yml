@@ -50,6 +50,12 @@ jobs:
           bash -n hack/native-mixed-two-host.sh
           python3 hack/release.py check > /dev/null
           python3 hack/monitoring-alert-check.py --check-source
+          version=$(sed -n 's/^PROMETHEUS_VERSION=//p' hack/install-monitoring.sh)
+          sha=$(sed -n '/x86_64) arch=amd64/{n;s/.*PROMETHEUS_SHA256=//p;}' hack/install-monitoring.sh)
+          curl -fsSL -o "$RUNNER_TEMP/prometheus.tar.gz" "https://github.com/prometheus/prometheus/releases/download/v$version/prometheus-$version.linux-amd64.tar.gz"
+          echo "$sha  $RUNNER_TEMP/prometheus.tar.gz" | sha256sum -c --quiet -
+          tar -xzf "$RUNNER_TEMP/prometheus.tar.gz" -C "$RUNNER_TEMP"
+          python3 hack/monitoring-alert-check.py --promtool "$RUNNER_TEMP/prometheus-$version.linux-amd64/promtool"
           bash -n hack/bootstrap-host.sh
           bash -n hack/monitoring-auth.sh
           bash -n hack/monitoring-check.sh

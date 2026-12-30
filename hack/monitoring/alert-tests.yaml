@@ -405,3 +405,212 @@ tests:
   - expr: *host-memory
     eval_time: 0m
     exp_samples: []
+- name: 'briqyard-raid-degraded: healthy, then a missing member'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_md_healthy{host="h-a", array="md1"}
+    values: "1 1 0"
+  - series: briqyard_host_md_healthy{host="h-a", array="md2"}
+    values: "1x2"
+  promql_expr_test:
+  - expr: &raid-degraded >-
+      (max by (host, array) (briqyard_host_md_healthy)) < bool 1
+    eval_time: 1m
+    exp_samples:
+    - labels: '{host="h-a", array="md1"}'
+      value: 0
+    - labels: '{host="h-a", array="md2"}'
+      value: 0
+  - expr: *raid-degraded
+    eval_time: 2m
+    exp_samples:
+    - labels: '{host="h-a", array="md1"}'
+      value: 1
+    - labels: '{host="h-a", array="md2"}'
+      value: 0
+- name: 'briqyard-raid-degraded: a host that reports no array'
+  interval: 1m
+  input_series:
+  - series: up{host="h-a"}
+    values: "1"
+  promql_expr_test:
+  - expr: *raid-degraded
+    eval_time: 0m
+    exp_samples: []
+- name: 'briqyard-zpool-unhealthy: healthy, then degraded'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_zpool_state{host="h-a", pool="byard", state="online"}
+    values: "1 0"
+  - series: briqyard_host_zpool_state{host="h-a", pool="byard", state="degraded"}
+    values: "0 1"
+  promql_expr_test:
+  - expr: &zpool-unhealthy >-
+      (max by (host, pool, state) (briqyard_host_zpool_state{state!="online"})) > bool 0
+    eval_time: 0m
+    exp_samples:
+    - labels: '{host="h-a", pool="byard", state="degraded"}'
+      value: 0
+  - expr: *zpool-unhealthy
+    eval_time: 1m
+    exp_samples:
+    - labels: '{host="h-a", pool="byard", state="degraded"}'
+      value: 1
+- name: 'briqyard-root-disk: 80 % does not fire, more does'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_root_bytes{host="h-a", kind="used"}
+    values: "80 81"
+  - series: briqyard_host_root_bytes{host="h-a", kind="avail"}
+    values: "20 19"
+  - series: briqyard_host_root_bytes{host="h-a", kind="size"}
+    values: "100"
+  promql_expr_test:
+  - expr: &root-disk >-
+      (max by (host) (briqyard_host_root_bytes{kind="used"}) / (max by (host) (briqyard_host_root_bytes{kind="used"}) + max by (host) (briqyard_host_root_bytes{kind="avail"}))) > bool 0.8
+    eval_time: 0m
+    exp_samples:
+    - labels: '{host="h-a"}'
+      value: 0
+  - expr: *root-disk
+    eval_time: 1m
+    exp_samples:
+    - labels: '{host="h-a"}'
+      value: 1
+- name: 'briqyard-root-disk-full: full, with blocks kept for root'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_root_bytes{host="h-a", kind="used"}
+    values: "90 95"
+  - series: briqyard_host_root_bytes{host="h-a", kind="avail"}
+    values: "10 0"
+  - series: briqyard_host_root_bytes{host="h-a", kind="size"}
+    values: "100"
+  promql_expr_test:
+  - expr: &root-disk-full >-
+      (max by (host) (briqyard_host_root_bytes{kind="used"}) / (max by (host) (briqyard_host_root_bytes{kind="used"}) + max by (host) (briqyard_host_root_bytes{kind="avail"}))) > bool 0.9
+    eval_time: 0m
+    exp_samples:
+    - labels: '{host="h-a"}'
+      value: 0
+  - expr: *root-disk-full
+    eval_time: 1m
+    exp_samples:
+    - labels: '{host="h-a"}'
+      value: 1
+- name: 'briqyard-nvme-wear: 67 % is quiet, 80 % is not'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_nvme_percentage_used{host="h-a", device="nvme0"}
+    values: "67 80"
+  promql_expr_test:
+  - expr: &nvme-wear >-
+      (max by (host, device) (briqyard_host_nvme_percentage_used)) > bool 79
+    eval_time: 0m
+    exp_samples:
+    - labels: '{host="h-a", device="nvme0"}'
+      value: 0
+  - expr: *nvme-wear
+    eval_time: 1m
+    exp_samples:
+    - labels: '{host="h-a", device="nvme0"}'
+      value: 1
+- name: 'briqyard-nvme-media-errors: none'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_nvme_media_errors_total{host="h-a", device="nvme0"}
+    values: "0x10"
+  promql_expr_test:
+  - expr: &nvme-media-errors >-
+      (max by (host, device) ((briqyard_host_nvme_media_errors_total > 0 unless briqyard_host_nvme_media_errors_total offset 24h) or increase(briqyard_host_nvme_media_errors_total[24h]))) > bool 0
+    eval_time: 10m
+    exp_samples:
+    - labels: '{host="h-a", device="nvme0"}'
+      value: 0
+- name: 'briqyard-nvme-media-errors: errors with no history fire, an old count does not'
+  interval: 5m
+  input_series:
+  - series: briqyard_host_nvme_media_errors_total{host="h-a", device="nvme0"}
+    values: "2x300"
+  promql_expr_test:
+  - expr: *nvme-media-errors
+    eval_time: 0m
+    exp_samples:
+    - labels: '{host="h-a", device="nvme0"}'
+      value: 1
+  - expr: *nvme-media-errors
+    eval_time: 25h
+    exp_samples:
+    - labels: '{host="h-a", device="nvme0"}'
+      value: 0
+- name: 'briqyard-nvme-warning: quiet, then a warning'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_nvme_critical_warning{host="h-a", device="nvme0"}
+    values: "0 4"
+  promql_expr_test:
+  - expr: &nvme-warning >-
+      (max by (host, device) (briqyard_host_nvme_critical_warning)) > bool 0
+    eval_time: 0m
+    exp_samples:
+    - labels: '{host="h-a", device="nvme0"}'
+      value: 0
+  - expr: *nvme-warning
+    eval_time: 1m
+    exp_samples:
+    - labels: '{host="h-a", device="nvme0"}'
+      value: 1
+- name: 'briqyard-disk-health-unread: a source that stops being readable'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_health_read{host="h-a", source="nvme"}
+    values: "1 0"
+  promql_expr_test:
+  - expr: &disk-health-unread >-
+      (min by (host, source) (briqyard_host_health_read)) < bool 1
+    eval_time: 0m
+    exp_samples:
+    - labels: '{host="h-a", source="nvme"}'
+      value: 0
+  - expr: *disk-health-unread
+    eval_time: 1m
+    exp_samples:
+    - labels: '{host="h-a", source="nvme"}'
+      value: 1
+- name: 'briqyard-disk-health-missing: reported, then gone while the host answers'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_health_read{host="h-a", source="md"}
+    values: "1 1 stale"
+  - series: up{host="h-a"}
+    values: "1x60"
+  promql_expr_test:
+  - expr: &disk-health-missing >-
+      (group by (host, source) (last_over_time(briqyard_host_health_read[7d])) unless on (host, source) group by (host, source) (briqyard_host_health_read) and on (host) group by (host) (up == 1)) > bool 0
+    eval_time: 1m
+    exp_samples: []
+  - expr: *disk-health-missing
+    eval_time: 10m
+    exp_samples:
+    - labels: '{host="h-a", source="md"}'
+      value: 1
+- name: 'briqyard-disk-health-missing: a daemon that never reported it'
+  interval: 1m
+  input_series:
+  - series: up{host="h-a"}
+    values: "1x60"
+  promql_expr_test:
+  - expr: *disk-health-missing
+    eval_time: 10m
+    exp_samples: []
+- name: 'briqyard-disk-health-missing: a host that does not answer is another alert'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_health_read{host="h-a", source="md"}
+    values: "1 stale"
+  - series: up{host="h-a"}
+    values: "0x20"
+  promql_expr_test:
+  - expr: *disk-health-missing
+    eval_time: 10m
+    exp_samples: []

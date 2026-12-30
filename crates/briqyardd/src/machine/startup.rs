@@ -88,6 +88,7 @@ impl Manager {
             observation_incarnation: hex::encode(rand::random::<[u8; 16]>()),
             stats: Stats::default(),
             warm_lock: tokio::sync::RwLock::new(()),
+            host_health: Arc::new(crate::host_health::Monitor::host(&cfg.storage.pool)),
             sandbox_create_lock: tokio::sync::RwLock::new(()),
             sandbox_turns: Default::default(),
             warm_names: Mutex::new(HashMap::new()),
@@ -272,6 +273,8 @@ impl Manager {
             let settle = m.clone();
             tokio::spawn(async move { settle.settle_attempts(left).await });
         }
+        // Before the recovery gate: a failed disk matters most on a host that does not recover.
+        tokio::spawn(m.inner.host_health.clone().run());
         if m.recovery_fault().is_some() {
             // Nothing is reconciled against records that recovery could not settle.
             return Ok(m);

@@ -215,3 +215,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0206: No paravirtual spinlock wake-ups in guests](0206-no-paravirtual-spinlock-wake-ups.md)
 - [0207: A full host's refusal of a create the caller sends again is not counted](0207-host-refusals-the-caller-retries.md)
 - [0208: A seed check asks a distant host both questions at once](0208-seeded-create-round-trips.md)
+- [0209: The daemon reports the host's disk health](0209-host-disk-health.md)

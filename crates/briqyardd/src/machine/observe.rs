@@ -226,6 +226,7 @@ impl Manager {
         host.conditions = self.conditions();
         host.events = self.inner.events.emitted();
         host.egress = egress_health;
+        host.health = self.inner.host_health.snapshot(std::time::Instant::now());
         host.resident_bytes = metrics::resident_bytes();
         host.backup_census = self.backup_census_observation();
         host.counters = vec![
