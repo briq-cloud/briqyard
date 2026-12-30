@@ -173,7 +173,10 @@ mod tests {
     fn text(sources: Vec<(Source, Sample)>) -> String {
         let mut out = String::new();
         render(&mut out, &Snapshot { sources });
-        check_exposition(&out);
+        // Nothing at all is rendered before the first read.
+        if !out.is_empty() {
+            check_exposition(&out);
+        }
         out
     }
 
