@@ -78,6 +78,27 @@ fn a_missing_member_and_an_array_that_is_not_running() {
 }
 
 #[test]
+fn an_array_that_takes_no_write_is_not_healthy() {
+    let dir = tempfile::tempdir().unwrap();
+    array(dir.path(), "md1", "broken", 0, &["in_sync", "in_sync"]);
+    array(
+        dir.path(),
+        "md2",
+        "write-pending",
+        0,
+        &["in_sync", "in_sync"],
+    );
+    array(dir.path(), "md3", "suspended", 0, &["in_sync", "in_sync"]);
+    array(dir.path(), "md4", "read-auto", 0, &["in_sync", "in_sync"]);
+    let healthy: Vec<_> = read_md(dir.path())
+        .arrays
+        .iter()
+        .map(|a| a.healthy)
+        .collect();
+    assert_eq!(healthy, [false, false, false, true]);
+}
+
+#[test]
 fn what_cannot_be_read_is_said_and_the_rest_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     array(dir.path(), "md1", "clean", 0, &["in_sync", "in_sync"]);

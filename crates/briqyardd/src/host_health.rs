@@ -202,10 +202,11 @@ fn names(dir: &Path, prefix: &str) -> io::Result<Vec<String>> {
 }
 
 fn read_array(md: &Path, name: &str) -> io::Result<Array> {
-    let active = !matches!(
-        line(&md.join("array_state"))?.as_str(),
-        "clear" | "inactive"
-    );
+    let state = line(&md.join("array_state"))?;
+    let active = !matches!(state.as_str(), "clear" | "inactive");
+    // Assembled, but not serving writes. One that only passes through such a state is not seen
+    // twice in a row, which the alert waits for.
+    let blocked = matches!(state.as_str(), "broken" | "suspended" | "write-pending");
     // Only a level with redundancy has `degraded`; an array that is not running has no level.
     let redundant = active && !matches!(line(&md.join("level"))?.as_str(), "raid0" | "linear");
     let missing = match redundant {
@@ -221,7 +222,7 @@ fn read_array(md: &Path, name: &str) -> io::Result<Array> {
     }
     Ok(Array {
         name: name.to_string(),
-        healthy: active && missing == 0 && failed == 0,
+        healthy: active && !blocked && missing == 0 && failed == 0,
         missing,
         failed,
     })

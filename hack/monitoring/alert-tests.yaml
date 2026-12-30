@@ -594,6 +594,19 @@ tests:
     exp_samples:
     - labels: '{host="h-a", source="md"}'
       value: 1
+- name: 'briqyard-disk-health-missing: unread, then gone'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_health_read{host="h-a", source="md"}
+    values: "1 0 stale"
+  - series: up{host="h-a"}
+    values: "1x60"
+  promql_expr_test:
+  - expr: *disk-health-missing
+    eval_time: 10m
+    exp_samples:
+    - labels: '{host="h-a", source="md"}'
+      value: 1
 - name: 'briqyard-disk-health-missing: a daemon that never reported it'
   interval: 1m
   input_series:
