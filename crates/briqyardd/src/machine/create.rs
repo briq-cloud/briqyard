@@ -1197,15 +1197,7 @@ impl Manager {
                 self.check_sandbox_disk(r, &dev)?;
                 return Ok(());
             }
-            let mut formatter = crate::host_process::command("mkfs.ext4");
-            formatter.args([
-                "-q",
-                "-F",
-                "-L",
-                "data",
-                "-E",
-                "lazy_itable_init=0,lazy_journal_init=0",
-            ]);
+            let mut formatter = crate::image::mkfs_ext4("data");
             if r.launch_identity.is_some()
                 || r.clone_origin.as_ref().is_some_and(|o| o.sandbox.is_some())
             {
