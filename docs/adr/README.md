@@ -216,3 +216,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0207: A full host's refusal of a create the caller sends again is not counted](0207-host-refusals-the-caller-retries.md)
 - [0208: A seed check asks a distant host both questions at once](0208-seeded-create-round-trips.md)
 - [0209: The daemon reports the host's disk health](0209-host-disk-health.md)
+- [0210: The registry backup is compressed harder, and its byte warning follows the store's limit](0210-registry-backup-bytes.md)

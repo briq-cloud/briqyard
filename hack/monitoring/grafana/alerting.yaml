@@ -232,10 +232,12 @@ groups:
             model:
               refId: A
               # 1 when the fleet acknowledged over 400 writes (a counter alone is written every
-              # ten minutes: about 144 a day) or over 100 MiB of them in a day, 0 otherwise. Each
+              # ten minutes: about 144 a day) or over 512 MiB of them in a day, 0 otherwise. Each
               # write is a version of one object in a bucket that keeps them and refuses writes
-              # to an object that holds too many. A fleet without a backup reads 0.
-              expr: '((increase(briqyard_fleet_registry_backup_latest_puts_total[24h]) > bool 400) + (increase(briqyard_fleet_registry_backup_latest_put_bytes_total[24h]) > bool 104857600)) * on(instance, job) briqyard_fleet_registry_backup_configured'
+              # to an object that holds too many or too much. Were old versions to stop expiring,
+              # either rate leaves over two weeks before a refusal (ADR 0210). A fleet without a
+              # backup reads 0.
+              expr: '((increase(briqyard_fleet_registry_backup_latest_puts_total[24h]) > bool 400) + (increase(briqyard_fleet_registry_backup_latest_put_bytes_total[24h]) > bool 536870912)) * on(instance, job) briqyard_fleet_registry_backup_configured'
               instant: true
           - refId: C
             datasourceUid: __expr__
@@ -251,8 +253,8 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "{{ .Labels.instance }} wrote its registry backup far more often than expected in a day: the object's versions are filling."
-          description: "Count the object's versions with the bucket's owner key and prune the old ones (the runbook); then find what changes the registry so often. The counters measure writes since the fleet started, not the versions the bucket holds."
+          summary: "{{ .Labels.instance }} wrote its registry backup too often or too much in a day: the object's versions are filling."
+          description: "Count the object's versions with the bucket's owner key and prune the old ones (the runbook); then find what changes the registry so often, or what made it so large. The counters measure writes since the fleet started, not the versions the bucket holds."
       - uid: briqyard-out-of-room
         title: "Creates refused: no room"
         condition: C
