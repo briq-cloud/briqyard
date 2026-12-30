@@ -183,7 +183,8 @@ Image extraction happens once per image into a directory the host controls: laye
 order, whiteouts applied, every path resolved inside the directory by the kernel (`openat2` with
 `RESOLVE_IN_ROOT` from the directory held open, then `*at` writes, ADR 0039: a symlink in a layer
 never leads outside, and the last component is never followed, so a rewritten link replaces the
-link rather than its target), devices skipped; then `mkfs.ext4 -d` builds the disk.
+link rather than its target), devices skipped; then `mkfs.ext4 -d` builds the disk. Guest disks have no `orphan_file`
+([ADR 0211](adr/0211-guest-disks-without-orphan-file.md)).
 
 A tag is resolved by its registry (a `HEAD`, remembered 10 minutes, ADR 0009); the content is
 then pulled by that digest, from the registry's mirror first when `registry_mirrors` names one

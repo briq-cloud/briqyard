@@ -217,3 +217,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0208: A seed check asks a distant host both questions at once](0208-seeded-create-round-trips.md)
 - [0209: The daemon reports the host's disk health](0209-host-disk-health.md)
 - [0210: The registry backup is compressed harder, and its byte warning follows the store's limit](0210-registry-backup-bytes.md)
+- [0211: Guest disks are made without ext4's orphan_file](0211-guest-disks-without-orphan-file.md)
