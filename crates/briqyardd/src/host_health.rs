@@ -4,7 +4,7 @@
 //! and the source is reported unread. A scrape, the tick and a hand-over never wait on it.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
