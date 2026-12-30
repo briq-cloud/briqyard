@@ -29,6 +29,10 @@ const TELEMETRY_REFRESH: std::time::Duration = std::time::Duration::from_secs(36
 /// (ADR 0151), the hosts' heartbeats teach it back, and a restore raises the version floor past
 /// anything lost here (`Registry::raise_floor_after_restore`).
 const CHURN_REFRESH: std::time::Duration = std::time::Duration::from_secs(600);
+/// The backup's zstd level. Settled requests are most of a busy fleet's registry and each write
+/// is a version the store keeps: level 9 seals them about a fifth smaller than the default 3, for
+/// some tens of milliseconds on a blocking thread (ADR 0210).
+const COMPRESSION_LEVEL: i32 = 9;
 /// A write of the registry is given this long, retries included: a key request waits on it,
 /// and the store's client retries for minutes, which suits a machine's backup.
 const PUT_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
@@ -571,7 +575,7 @@ const MAX_REGISTRY_BYTES: u64 = 1 << 30;
 
 /// The registry's JSON compressed with zstd, then encrypted to the recipient.
 fn seal(recipient: &age::x25519::Recipient, json: &[u8]) -> Result<Vec<u8>> {
-    let packed = zstd::bulk::compress(json, 3).context("compress the registry")?;
+    let packed = zstd::bulk::compress(json, COMPRESSION_LEVEL).context("compress the registry")?;
     age::encrypt(recipient, &packed).context("encrypt the registry")
 }
 
@@ -2112,6 +2116,100 @@ pub(super) mod tests {
         let back = b.fetch(LATEST, &identity).await.unwrap();
         assert_eq!(back.namespaces.len(), 2000);
         assert_eq!(open(&sealed, &identity).unwrap().namespaces.len(), 2000);
+    }
+
+    /// `n` settled placements, a quarter of them with a replay route, shaped as a fleet keeps them
+    /// for a day. Ids come from a hash, so the sizes are the same on every run.
+    fn settled_placements(n: u32) -> Registry {
+        let hash = |text: String| -> String {
+            Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let start = chrono::DateTime::UNIX_EPOCH + chrono::Duration::days(20_000);
+        let mut reg = Registry::default();
+        for i in 0..n {
+            let id = hash(format!("placement {i}"));
+            let team = hash(format!("team {}", i % 25));
+            let ns = format!("t-{}-{}", &team[..12], &id[..16]);
+            let request_id = format!("r_{}", &id[16..28]);
+            let host = format!("h{}", i % 5);
+            let nanos = u32::from_str_radix(&id[28..36], 16).unwrap() % 1_000_000_000;
+            let at = start
+                + chrono::Duration::seconds(i64::from(i) * 12)
+                + chrono::Duration::nanoseconds(i64::from(nanos));
+            let region = if i % 3 == 0 { "eu" } else { "na" };
+            let mut consumer = serde_json::json!({
+                "role": "consumer",
+                "size": {"vcpus": 1 + i % 3, "memory_mb": 512u32 << (i % 4)},
+                "volume_gb": 1 + 5 * (i % 7),
+            });
+            let mut decision = serde_json::json!({
+                "region": region, "host": host, "binding": "new", "mode": "cold",
+                "regions": [{"region": region, "outcome": "placed"}],
+            });
+            if i % 5 == 0 {
+                let seeds: Vec<_> = (0..3)
+                    .map(|k| {
+                        serde_json::json!({
+                            "machine_id": format!("m_{}", &hash(format!("seed {k} {}", i % 5))[..20]),
+                            "snapshot": format!("s_{}", &hash(format!("snapshot {k}"))[..16]),
+                            "generation": &hash(format!("generation {k}"))[..32],
+                        })
+                    })
+                    .collect();
+                decision["mode"] = "sandbox-seed".into();
+                decision["seed"] = seeds[0].clone();
+                consumer["sandbox_seeds"] = seeds.into();
+            }
+            let request = serde_json::json!({"regions": [region], "requirements": [consumer]});
+            let admission = serde_json::json!({
+                "namespace": ns, "request_id": request_id,
+                "fingerprint": request.to_string(), "request": null,
+                "mode": decision["mode"], "host": host, "phase": "dispatched", "at": at,
+                "kind": "placement",
+                "placement": {
+                    "request": request, "decision": decision, "dispatched": ["consumer"],
+                },
+            });
+            let key = serde_json::to_string(&(&ns, &request_id)).unwrap();
+            if i % 4 == 0 {
+                let route = serde_json::json!({
+                    "namespace": ns, "request_id": request_id, "host": host,
+                    "create_sha256": hash(format!("create {i}")), "accepted": true,
+                    "settled_at": at,
+                });
+                reg.sandbox_requests
+                    .insert(key.clone(), serde_json::from_value(route).unwrap());
+            }
+            reg.sandbox_admissions
+                .insert(key, serde_json::from_value(admission).unwrap());
+        }
+        reg
+    }
+
+    /// Each write is a version of one object that the store keeps, and settled placements are most
+    /// of its bytes: it is compressed past zstd's default level, and is still the archived
+    /// registry byte for byte, so a restore gets all of it back (ADR 0210).
+    #[tokio::test]
+    async fn settled_placements_seal_below_the_default_level_and_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = age::x25519::Identity::generate();
+        let b = backup(dir.path(), &identity.to_public().to_string());
+        let reg = settled_placements(4000);
+        let json = encode(&reg.archived());
+        assert!(b.push(&RegLock::new(reg)).await.unwrap());
+        let sealed = std::fs::read(dir.path().join(LATEST)).unwrap();
+        let packed = age::decrypt(&identity, &sealed).unwrap();
+        let default = zstd::bulk::compress(&json, 3).unwrap();
+        assert!(
+            packed.len() * 100 < default.len() * 92,
+            "{} bytes packed, {} at level 3",
+            packed.len(),
+            default.len()
+        );
+        assert_eq!(unpack(packed, MAX_REGISTRY_BYTES).unwrap(), json);
     }
 
     /// A backup written before compression (plain sealed JSON) still opens.
