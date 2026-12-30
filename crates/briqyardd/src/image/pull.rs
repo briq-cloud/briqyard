@@ -471,16 +471,8 @@ impl Builder {
             .zfs
             .create(&image.dataset(), (self.root_gb as u64) << 30)
             .await?;
-        let out = crate::host_process::command("mkfs.ext4")
-            .args([
-                "-q",
-                "-F",
-                "-L",
-                "root",
-                "-E",
-                "lazy_itable_init=0,lazy_journal_init=0",
-                "-d",
-            ])
+        let out = super::mkfs_ext4("root")
+            .arg("-d")
             .arg(&root)
             .arg(&dev)
             .output()

@@ -43,6 +43,15 @@ pub use mirror::Mirror;
 /// Where briqyard-init lives inside every root disk.
 pub const INIT_PATH: &str = "/.briqyard/init";
 
+/// The formatter of every guest disk, the device left to append. `orphan_file` is off: the
+/// kernel reads that file whole at every mount, so at every cold boot (ADR 0211).
+pub(crate) fn mkfs_ext4(label: &str) -> tokio::process::Command {
+    let mut command = crate::host_process::command("mkfs.ext4");
+    command.args(["-q", "-F", "-L", label, "-O", "^orphan_file"]);
+    command.args(["-E", "lazy_itable_init=0,lazy_journal_init=0"]);
+    command
+}
+
 /// The snapshot machines clone.
 pub const SNAP: &str = "base";
 

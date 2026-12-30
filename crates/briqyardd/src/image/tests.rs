@@ -792,3 +792,36 @@ async fn scratch_left_by_a_daemon_that_died_is_removed_at_start() {
     let b = builder(dir.path(), "a.test", "b.test").await;
     assert_nothing_left(&b, dir.path());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_guest_disk_has_no_orphan_file_whatever_the_host_defaults_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("mke2fs.conf");
+    std::fs::write(
+        &conf,
+        "[fs_types]\next4 = {\nfeatures = has_journal,extent,orphan_file\n}\n",
+    )
+    .unwrap();
+    let disk = dir.path().join("disk");
+    std::fs::File::create(&disk)
+        .unwrap()
+        .set_len(64 << 20)
+        .unwrap();
+    let out = mkfs_ext4("data")
+        .env("MKE2FS_CONFIG", &conf)
+        .arg(&disk)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The superblock starts at byte 1024; `s_feature_compat` is at 0x5c in it, and
+    // `orphan_file` is its 0x1000.
+    let superblock = std::fs::read(&disk).unwrap();
+    let compat = u32::from_le_bytes(superblock[1024 + 0x5c..1024 + 0x60].try_into().unwrap());
+    assert_eq!(compat & 0x1000, 0);
+}
