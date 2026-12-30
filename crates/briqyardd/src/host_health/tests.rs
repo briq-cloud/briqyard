@@ -127,7 +127,7 @@ fn page(path: &Path) -> io::Result<[u8; 512]> {
     page[0] = 0x04;
     page[3] = 97;
     page[4] = 10;
-    page[5] = 64;
+    page[5] = 42;
     page[160..176].copy_from_slice(&7u128.to_le_bytes());
     Ok(page)
 }
@@ -146,7 +146,7 @@ fn a_drive_that_does_not_answer_leaves_the_others_read() {
             critical_warning: 4,
             spare_percent: 97,
             spare_threshold_percent: 10,
-            used_percent: 64,
+            used_percent: 42,
             media_errors: 7,
         }]
     );

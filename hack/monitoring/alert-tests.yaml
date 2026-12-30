@@ -498,11 +498,11 @@ tests:
     exp_samples:
     - labels: '{host="h-a"}'
       value: 1
-- name: 'briqyard-nvme-wear: 67 % is quiet, 80 % is not'
+- name: 'briqyard-nvme-wear: 55 % is quiet, 80 % is not'
   interval: 1m
   input_series:
   - series: briqyard_host_nvme_percentage_used{host="h-a", device="nvme0"}
-    values: "67 80"
+    values: "55 80"
   promql_expr_test:
   - expr: &nvme-wear >-
       (max by (host, device) (briqyard_host_nvme_percentage_used)) > bool 79

@@ -231,7 +231,7 @@ mod tests {
                         critical_warning: 0,
                         spare_percent: 100,
                         spare_threshold_percent: 10,
-                        used_percent: 67,
+                        used_percent: 55,
                         media_errors: 2,
                     }],
                     ..read()
@@ -245,7 +245,7 @@ mod tests {
             r#"briqyard_host_zpool_state{pool="byard",state="online"} 0"#,
             r#"briqyard_host_zpool_state{pool="byard",state="degraded"} 1"#,
             r#"briqyard_host_root_bytes{kind="avail"} 0"#,
-            r#"briqyard_host_nvme_percentage_used{device="nvme0"} 67"#,
+            r#"briqyard_host_nvme_percentage_used{device="nvme0"} 55"#,
             r#"briqyard_host_nvme_media_errors_total{device="nvme0"} 2"#,
         ] {
             assert!(out.lines().any(|l| l == want), "{want}\n{out}");
