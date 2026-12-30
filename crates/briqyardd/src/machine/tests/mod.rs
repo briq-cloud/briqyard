@@ -292,6 +292,7 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             observation_incarnation: hex::encode(rand::random::<[u8; 16]>()),
             stats: Stats::default(),
             warm_lock: tokio::sync::RwLock::new(()),
+            host_health: Arc::new(crate::host_health::Monitor::host("byard")),
             sandbox_create_lock: tokio::sync::RwLock::new(()),
             sandbox_turns: Default::default(),
             warm_names: Mutex::new(HashMap::new()),

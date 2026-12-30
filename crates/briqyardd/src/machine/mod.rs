@@ -1046,6 +1046,7 @@ struct Inner {
     observation_incarnation: String,
     stats: Stats,
     warm_lock: tokio::sync::RwLock<()>,
+    host_health: Arc<crate::host_health::Monitor>,
     sandbox_create_lock: tokio::sync::RwLock<()>,
     /// Creates and lookups of one sandbox request, one at a time (`templates::sandbox::Turns`).
     sandbox_turns: templates::sandbox::Turns,
