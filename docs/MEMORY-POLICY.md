@@ -44,7 +44,8 @@ cat "$leaf/memory.swap.max" "$leaf/memory.swap.current" "$leaf/memory.events.loc
 
 Expected: hard memory is guest MiB plus 256 MiB, high is guest MiB plus 192 MiB, group 1, swap
 max 0. An adopted `nested` machine is healthy at that ceiling or a tenth of guest memory above it
-(rounded up), with high 64 MiB below whichever it has ([ADR 0213](adr/0213-nested-vmm-headroom.md)). During adoption high is reset to the live hard ceiling minus 64 MiB. A manual hard-ceiling
+(rounded up), with high 64 MiB below whichever it has ([ADR 0213](adr/0213-nested-vmm-headroom.md)).
+During adoption high is reset to the live hard ceiling minus 64 MiB. A manual hard-ceiling
 change must update high too, or it keeps its previous value until the next adoption. The process
 score is +500, or +250 for the runtime-owned gateway. The canonical leaf
 must match the process's cgroup membership; a persisted PID or path alone is insufficient

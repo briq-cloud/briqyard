@@ -49,7 +49,8 @@ fn leaf(id: &str) -> Option<String> {
 }
 
 /// Apply only after process ownership is established. A live ceiling is healthy at
-/// `expected_mb` or at one of `also_mb`. Read the live ceiling before writes; never lower it. An unknown ceiling reserves all remaining capacity and blocks admission.
+/// `expected_mb` or at one of `also_mb`. Read the live ceiling before writes; never lower it.
+/// An unknown ceiling reserves all remaining capacity and blocks admission.
 pub fn enforce(
     id: &str,
     pid: u32,

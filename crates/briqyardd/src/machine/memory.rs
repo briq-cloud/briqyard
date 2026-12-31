@@ -72,7 +72,13 @@ impl Manager {
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
+    /// Checks the VMM this daemon launched: its ceiling is the one it launches with.
     pub(super) fn retain_memory_policy(&self, e: &Entry, vm: &fc::Vm) {
+        self.check_memory_policy(e, vm, &[]);
+    }
+
+    /// Checks a VMM this daemon adopts, which another release may have launched (ADR 0213).
+    pub(super) fn retain_adopted_memory_policy(&self, e: &Entry, vm: &fc::Vm) {
         let rec = e.snapshot();
         let nested = self
             .inner
@@ -80,12 +86,21 @@ impl Manager {
             .runtime_classes
             .get(&rec.runtime_class)
             .is_some_and(|c| c.nested);
+        self.check_memory_policy(
+            e,
+            vm,
+            &api::also_accepted_vmm_mb(rec.size.memory_mb, nested),
+        );
+    }
+
+    fn check_memory_policy(&self, e: &Entry, vm: &fc::Vm, also_mb: &[u32]) {
+        let rec = e.snapshot();
         let policy = self.inner.vmm.memory_policy(
             vm,
             &rec.id,
             self.jail_for(&rec).is_some(),
             api::vmm_memory_mb(rec.size.memory_mb).unwrap_or(u32::MAX),
-            &api::also_accepted_vmm_mb(rec.size.memory_mb, nested),
+            also_mb,
             rec.oom_class(),
         );
         let policy = if api::vmm_memory_mb(rec.size.memory_mb).is_none() {

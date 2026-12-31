@@ -95,6 +95,15 @@ async fn a_machine_boots_its_classs_kernel_modules_and_template() {
 }
 
 #[tokio::test]
+async fn a_nested_machine_this_daemon_launches_has_one_ceiling() {
+    let h = classes_harness().await;
+    let nested = h.m.create_made(of_class(&h, "n", "nested")).await.unwrap();
+    assert!(h.host.ceilings_seen.lock().unwrap()[&nested.id]
+        .1
+        .is_empty());
+}
+
+#[tokio::test]
 async fn only_a_nested_machines_vmm_is_allowed_a_second_ceiling_after_a_restart() {
     let h = classes_harness().await;
     h.namespace("t1");

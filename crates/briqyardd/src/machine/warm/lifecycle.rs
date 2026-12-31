@@ -266,7 +266,7 @@ impl Manager {
                 vm.boot_identity = identity;
                 e.identity_trusted.store(true, Relaxed);
                 *e.live.lock().unwrap() = Some(vm.clone());
-                self.retain_memory_policy(e, &vm);
+                self.retain_adopted_memory_policy(e, &vm);
                 *e.pending_adoption.lock().unwrap() = Some((vm, false));
                 return true;
             }
