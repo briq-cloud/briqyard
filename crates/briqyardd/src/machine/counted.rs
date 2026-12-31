@@ -10,11 +10,23 @@ const KEPT: Duration = Duration::from_secs(60);
 /// itself for a while longer.
 const MOST: usize = 4096;
 
-#[derive(Default)]
 pub(super) struct Requests {
+    /// Set with the manager, so that a daemon that stops short of its start reports it too.
+    since: chrono::DateTime<chrono::Utc>,
     seq: u64,
     last: u64,
     followed: VecDeque<Request>,
+}
+
+impl Default for Requests {
+    fn default() -> Self {
+        Self {
+            since: chrono::Utc::now(),
+            seq: 0,
+            last: 0,
+            followed: VecDeque::new(),
+        }
+    }
 }
 
 struct Request {
@@ -129,7 +141,7 @@ impl Manager {
             .collect();
         let counted = api::Counted {
             epoch: self.inner.observation_incarnation.clone(),
-            since: self.started().at,
+            since: requests.since,
             seq: requests.seq,
             tokens,
         };
