@@ -26,11 +26,19 @@ pub(super) async fn delete_namespace(
 pub(super) async fn set_gateway(
     State(st): S,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(spec): Json<api::GatewaySpec>,
 ) -> Result<Json<api::Namespace>, AppError> {
     let m = st.mgr.clone();
+    let token = count_token(&headers);
     Ok(Json(
-        detached(async move { m.set_gateway(&id, spec).await }).await?,
+        detached(async move {
+            let counting = m.counting_gateway(token.as_deref(), &id, spec.size());
+            let namespace = m.set_gateway(&id, spec).await?;
+            counting.answered();
+            Ok(namespace)
+        })
+        .await?,
     ))
 }
 
@@ -41,6 +49,7 @@ pub(super) async fn set_gateway(
 pub(super) async fn set_gateway_at(
     State(st): S,
     Path((id, generation)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(spec): Json<api::GatewaySpec>,
 ) -> Result<Json<api::Namespace>, AppError> {
     let generation: u64 = generation.parse().map_err(|_| {
@@ -49,8 +58,15 @@ pub(super) async fn set_gateway_at(
         ))
     })?;
     let m = st.mgr.clone();
+    let token = count_token(&headers);
     Ok(Json(
-        detached(async move { m.set_gateway_at(&id, spec, generation).await }).await?,
+        detached(async move {
+            let counting = m.counting_gateway(token.as_deref(), &id, spec.size());
+            let namespace = m.set_gateway_at(&id, spec, generation).await?;
+            counting.answered();
+            Ok(namespace)
+        })
+        .await?,
     ))
 }
 

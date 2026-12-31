@@ -23,7 +23,7 @@ pub async fn run(cfg: FleetClient, api_token: String, tls_fingerprint: String, m
     }
     let client = client();
     loop {
-        let (used, _, total) = mgr.usage();
+        let (used, _, total, counted) = mgr.counted_usage();
         let req = api::RegisterHostRequest {
             memory_policy: Some(api::MemoryPolicy::CURRENT),
             egress_siblings_v1: true,
@@ -37,6 +37,7 @@ pub async fn run(cfg: FleetClient, api_token: String, tls_fingerprint: String, m
             region: cfg.region.clone(),
             capacity: mgr.capacity(),
             used,
+            counted: Some(counted),
             machines: total,
             stopped_move_custody: mgr.stopped_move_custody_report(),
             namespaces: Some(mgr.namespaces().into_iter().map(|t| t.id).collect()),

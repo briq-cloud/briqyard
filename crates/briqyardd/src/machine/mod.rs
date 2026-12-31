@@ -32,6 +32,7 @@ mod backups;
 mod boot_queue;
 mod classes;
 mod consistency;
+mod counted;
 mod create;
 mod egress;
 mod endpoints;
@@ -44,6 +45,7 @@ mod gateway;
 mod gateway_policy;
 mod handover_witness;
 mod policy_fork;
+pub use counted::Counting;
 pub use handover_witness::HandoverFence;
 mod idle_protection;
 mod launch_identity;
@@ -1089,6 +1091,7 @@ struct Inner {
     machines: Mutex<HashMap<String, Arc<Entry>>>,
     stopped_moves: Mutex<stopped_moves::MoveReaders>,
     stopped_move_compute: Mutex<HashMap<String, api::Size>>,
+    requests: Mutex<counted::Requests>,
     stopped_move_turns: Mutex<std::collections::HashSet<String>>,
     stopped_move_io: Arc<tokio::sync::Mutex<()>>,
     /// Destination slots reserved by moves before their record commits. Allocated under machines.

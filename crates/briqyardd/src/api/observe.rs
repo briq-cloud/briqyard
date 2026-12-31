@@ -18,7 +18,7 @@ pub(super) async fn metrics(State(st): S) -> Response {
 }
 
 pub(super) async fn status(State(st): S) -> Json<api::Status> {
-    let (used, running, machines) = st.mgr.usage();
+    let (used, running, machines, counted) = st.mgr.counted_usage();
     Json(api::Status {
         prepared_upgrade_v1: false,
         observation: st
@@ -45,6 +45,7 @@ pub(super) async fn status(State(st): S) -> Json<api::Status> {
         host_id: st.mgr.host_id().into(),
         capacity: st.mgr.capacity(),
         used,
+        counted: Some(counted),
         machines,
         running,
         disk_free_mb: st.mgr.disk_free_mb().await,

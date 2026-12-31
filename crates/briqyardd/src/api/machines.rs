@@ -37,10 +37,18 @@ pub(super) async fn list_machines(
 /// follow; `/wait` waits for them.
 pub(super) async fn create_machine(
     State(st): S,
+    headers: HeaderMap,
     Json(req): Json<api::CreateMachineRequest>,
 ) -> Result<(StatusCode, Json<api::Machine>), AppError> {
     let m = st.mgr.clone();
-    let made = detached(async move { m.create(req).await }).await?;
+    let token = count_token(&headers);
+    let made = detached(async move {
+        let counting = m.counting(token.as_deref(), &req.namespace, &req.name, req.size);
+        let made = m.create(req).await?;
+        counting.answered();
+        Ok(made)
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(made)))
 }
 
@@ -49,6 +57,12 @@ pub(super) async fn get_machine(
     Path(id): Path<String>,
 ) -> Result<Json<api::Machine>, AppError> {
     Ok(Json(st.mgr.get(&id)?))
+}
+
+/// The sender's token of a request it wants to see counted (ADR 0214).
+pub(super) fn count_token(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(api::COUNT_TOKEN_HEADER)?;
+    value.to_str().ok().map(str::to_owned)
 }
 
 /// `If-Match: <version>` (ADR 0019), the quotes of an HTTP entity tag allowed; absent is no
