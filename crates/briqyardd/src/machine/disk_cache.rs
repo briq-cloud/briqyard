@@ -201,6 +201,7 @@ impl Watch {
                     }
                     Err(error) => {
                         stats.failures.fetch_add(1, SeqCst);
+                        left.store(slab, SeqCst);
                         if !warned.swap(true, SeqCst) {
                             tracing::warn!(machine = id, %error, "disk cache not dropped");
                         }

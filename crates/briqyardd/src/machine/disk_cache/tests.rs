@@ -171,7 +171,11 @@ fn a_drop_that_fails_is_counted_and_tried_again() {
     watch.look(&a, now);
     until(|| stats.failures.load(SeqCst) == 1);
     settled(&watch);
+    // Not at every look: once a second.
     fake.set("a", 2, THRESHOLD);
+    watch.look(&a, now + EVERY);
+    assert_eq!(fake.dropped().len(), 1);
+    fake.set("a", 3, THRESHOLD);
     watch.look(&a, now + AGAIN);
     until(|| stats.failures.load(SeqCst) == 2);
     assert_eq!(stats.drops.load(SeqCst), 0);
