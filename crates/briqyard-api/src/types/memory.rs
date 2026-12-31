@@ -9,6 +9,13 @@ pub fn vmm_memory_mb(guest_mb: u32) -> Option<u32> {
     guest_mb.checked_add(VMM_OVERHEAD_MB)
 }
 
+/// The ceiling of a `nested` guest's VMM with room for the page tables the host keeps for the
+/// guest's own hypervisor, about a tenth of guest memory (ADR 0213). This release launches none
+/// with it; a daemon accepts it on a VMM it adopts.
+pub fn nested_vmm_memory_mb(guest_mb: u32) -> Option<u32> {
+    vmm_memory_mb(guest_mb)?.checked_add(guest_mb.div_ceil(10))
+}
+
 /// Host accounting semantics. Absence on the wire denotes a legacy host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryPolicy {
@@ -38,6 +45,10 @@ mod tests {
     fn hard_ceiling_is_checked_and_policy_is_explicit() {
         assert_eq!(vmm_memory_mb(128), Some(384));
         assert_eq!(vmm_memory_mb(u32::MAX), None);
+        assert_eq!(nested_vmm_memory_mb(128), Some(128 + 256 + 13));
+        assert_eq!(nested_vmm_memory_mb(16_384), Some(18_279));
+        assert_eq!(nested_vmm_memory_mb(262_144), Some(288_615));
+        assert_eq!(nested_vmm_memory_mb(u32::MAX - 256), None);
         assert_eq!(MemoryPolicy::CURRENT.reservation(2048), Some(2304));
         assert_eq!(
             MemoryPolicy {

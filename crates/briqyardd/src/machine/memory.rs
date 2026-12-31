@@ -74,11 +74,18 @@ impl Manager {
     }
     pub(super) fn retain_memory_policy(&self, e: &Entry, vm: &fc::Vm) {
         let rec = e.snapshot();
+        let nested = self
+            .inner
+            .cfg
+            .runtime_classes
+            .get(&rec.runtime_class)
+            .is_some_and(|c| c.nested);
         let policy = self.inner.vmm.memory_policy(
             vm,
             &rec.id,
             self.jail_for(&rec).is_some(),
             api::vmm_memory_mb(rec.size.memory_mb).unwrap_or(u32::MAX),
+            api::nested_vmm_memory_mb(rec.size.memory_mb).filter(|_| nested),
             rec.oom_class(),
         );
         let policy = if api::vmm_memory_mb(rec.size.memory_mb).is_none() {
