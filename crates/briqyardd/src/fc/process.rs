@@ -536,7 +536,7 @@ impl Process {
             let _ = tokio::time::timeout(Duration::from_secs(10), p.wait()).await;
             return Err(anyhow!("jailed VMM confinement identity unavailable"));
         }
-        let policy = enforce_memory(id, p.pid(), jail.is_some(), expected_mb, oom_class);
+        let policy = enforce_memory(id, p.pid(), jail.is_some(), expected_mb, &[], oom_class);
         if let Some(reason) = policy.degraded {
             // The process has not received boot/load/resume commands yet.
             p.abort(id);

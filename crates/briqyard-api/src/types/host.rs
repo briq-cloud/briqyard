@@ -335,6 +335,8 @@ pub fn valid_count_token(token: &str) -> bool {
 pub struct Counted {
     /// The daemon process: a new one is a new epoch.
     pub epoch: String,
+    /// When that process started: it orders the reports of two processes.
+    pub since: DateTime<Utc>,
     /// Rises with every report of the epoch: a lower one is older.
     pub seq: u64,
     /// The [`COUNT_TOKEN_HEADER`] of each request counted, while it runs and for a minute after.
