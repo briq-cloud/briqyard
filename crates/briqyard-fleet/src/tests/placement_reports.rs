@@ -110,7 +110,7 @@ async fn late_repeated_and_out_of_order_reports_count_each_create_once() {
     assert_eq!(free, Some(99_990), "the unanswered one's disk stays held");
 
     // The same report again, then an older one: neither changes anything.
-    report(&f, "a", 3, 0, &[], at(4));
+    report(&f, "a", 3, 2500, &[&one, &two], at(4));
     report(&f, "a", 2, 0, &[], at(5));
     assert_eq!(on_d1(&f), (2500, 1));
 
@@ -122,6 +122,47 @@ async fn late_repeated_and_out_of_order_reports_count_each_create_once() {
     made(&f, second, at(3601));
     report(&f, "a", 9, 2500, &[&two], at(3630));
     assert_eq!(on_d1(&f), (2500, 0));
+}
+
+#[tokio::test]
+async fn a_late_report_of_a_replaced_daemon_changes_nothing() {
+    let (f, _) = fleet_with_daemons(1).await;
+    let (hold, token) = held(&f);
+    made(&f, hold, Utc::now());
+    report(&f, "a", 2, 1000, &[&token], Utc::now());
+    report(&f, "b", 2, 1000, &[], Utc::now());
+    report(&f, "a", 1, 0, &[], Utc::now());
+    assert_eq!(on_d1(&f), (1000, 0));
+    // A rollback to a daemon that lists nothing does not let the replaced process back in.
+    let used = api::Capacity {
+        memory_mb: 1500,
+        ..Default::default()
+    };
+    {
+        let mut reg = f.st.reg.lock().unwrap();
+        let host = reg.hosts.get_mut("d1").unwrap();
+        assert!(host.report(used, None, None, Utc::now()));
+    }
+    report(&f, "a", 3, 0, &[], Utc::now());
+    report(&f, "b", 1, 0, &[], Utc::now());
+    assert_eq!(on_d1(&f), (1500, 0));
+}
+
+#[tokio::test]
+async fn a_late_heartbeat_changes_no_other_figure_of_its_host() {
+    let (f, _) = fleet_with_daemons(1).await;
+    let mut reg = f.st.reg.lock().unwrap();
+    let mut heartbeat = reg.hosts["d1"].clone();
+    for (seq, queue) in [(100, 3), (99, 0)] {
+        heartbeat.counted = Some(api::Counted {
+            epoch: "a".into(),
+            seq,
+            tokens: vec![],
+        });
+        heartbeat.boot_queue = Some(queue);
+        reg.heartbeat(heartbeat.clone(), Utc::now());
+    }
+    assert_eq!(reg.hosts["d1"].boot_queue, Some(3));
 }
 
 #[tokio::test]

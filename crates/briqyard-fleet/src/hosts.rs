@@ -460,6 +460,7 @@ pub(super) async fn register_host(
                 capacity: req.capacity,
                 used: req.used,
                 counted: req.counted,
+                previous_epoch: None,
                 memory_policy: req.memory_policy,
                 machines: req.machines,
                 stopped_move_custody: req.stopped_move_custody,
@@ -707,6 +708,7 @@ pub(super) fn new_added_host(
         enrollment: None,
         holds: Vec::new(),
         counted: None,
+        previous_epoch: None,
         suspect: false,
     })
 }
