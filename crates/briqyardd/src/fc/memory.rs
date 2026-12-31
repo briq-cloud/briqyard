@@ -462,6 +462,8 @@ mod tests {
         let group = cgroup(temp.path());
         let apply = |live_mb: u64, also_mb: &[u32]| {
             fs::write(group.join("memory.max"), (live_mb << 20).to_string()).unwrap();
+            // A plain file keeps the tail of a longer value; a cgroup file does not.
+            fs::write(group.join("memory.high"), "0").unwrap();
             enforce_at(
                 "m_owned",
                 &proc,
