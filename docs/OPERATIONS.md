@@ -932,7 +932,7 @@ registry backups, operator archives and local backing/reference scopes are exclu
 | `/wait` answers 409 `not_ready`, or the ingress 502 after a wait | The program runs but its readiness or startup probe does not pass: `briqyard machine describe` shows each probe's last result. A TCP or HTTP probe needs the program on the machine's address, not only `127.0.0.1` |
 | `startup_failed` then `error` | The startup probe did not pass within `failure_threshold` × `period_sec` of a start: the boot failed, as `boot_failed` does. On a restart it is a crash instead, restarted by the policy |
 | `the guest did not come up` | The kernel booted but the init did not answer on vsock within `boot_timeout_sec`: `machine logs --view runtime`, then the kernel (`kernel`) and init (`init`) paths |
-| `no host has room` (fleet) | `briqyard host ls`: fill, free memory, free disk, conditions, and per region what ran out (`UNSCHEDULABLE`, ADR 0042). `used` counts the creates placement sent that the host has not reported yet (ADR 0044) |
+| `no host has room` (fleet) | `briqyard host ls`: fill, free memory, free disk, conditions, and per region what ran out (`UNSCHEDULABLE`, ADR 0042). `used` counts the creates placement sent that the host does not count yet (ADR 0044, ADR 0214) |
 | `no host in region … has room` (fleet) | No ready host of that region under the ceiling: `briqyard host ls`, the `REGION` column; add one there |
 | `namespace … is in region …, not …` (fleet, 400) | The namespace lives on a host of another region. A team that changes region moves: backups, destroy, `namespace unpin`, restores with the new region |
 | 403 `quota` | The namespace is at a limit of its quota: `briqyard namespace quota <namespace>` shows the limit and the use |

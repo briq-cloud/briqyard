@@ -1,6 +1,6 @@
 # ADR 0044: Placement holds: given back when the host does not make the machine, a destroy's room at its answer
 
-Date: 2026-10-28 · Status: accepted; amends ADR 0013's reservation
+Date: 2026-10-28 · Status: accepted; amends ADR 0013's reservation; amended by ADR 0214 (a report names the creates it counts)
 
 ## Context
 

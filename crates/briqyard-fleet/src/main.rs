@@ -497,6 +497,7 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         unknown: Default::default(),
         enrollment: None,
         holds: Vec::new(),
+        counted: None,
         suspect: false,
     }
 }

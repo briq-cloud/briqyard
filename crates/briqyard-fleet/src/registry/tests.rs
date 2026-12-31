@@ -50,6 +50,7 @@ fn host(id: &str, cap: u32, used: u32, machines: usize) -> HostRec {
         unknown: Unknown::new(),
         enrollment: None,
         holds: Vec::new(),
+        counted: None,
         suspect: false,
     }
 }

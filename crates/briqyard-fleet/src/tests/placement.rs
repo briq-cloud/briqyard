@@ -506,6 +506,7 @@ async fn cpu_reservations_survive_reports_and_release_exactly_once() {
             cpu_millis: None,
         },
         Some(100_000),
+        None,
         Utc::now(),
     );
     assert_eq!(reg.hosts["d1"].used.cpu_millis(), 1750);
@@ -520,6 +521,7 @@ async fn cpu_reservations_survive_reports_and_release_exactly_once() {
             cpu_millis: Some(1500),
         },
         Some(100_000),
+        None,
         Utc::now() + Duration::seconds(1),
     );
     assert_eq!(reg.hosts["d1"].used.cpu_millis(), 1500);

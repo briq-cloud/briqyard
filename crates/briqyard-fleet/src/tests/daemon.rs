@@ -43,7 +43,14 @@ pub(super) struct Daemon {
     pub(super) move_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     pub(super) move_finished: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(super) create_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// Holds a create's answer after its machine is made and counted, as a daemon that records
+    /// a machine before it answers (ADR 0048): the first told when it is, the second lets it go.
+    pub(super) answer_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     pub(super) on_create: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// The count tokens of the creates and gateway puts it made, as its status lists them, and
+    /// how many reports it has given (ADR 0214).
+    pub(super) counted: Mutex<Vec<String>>,
+    pub(super) reports: AtomicUsize,
     /// The egress signals its status read says are raised.
     pub(super) raised: Mutex<Vec<api::RaisedEgressSignal>>,
     pub(super) creates: Mutex<Vec<api::CreateMachineRequest>>,
@@ -213,6 +220,9 @@ pub(super) async fn start_daemon_on(
         move_gate: Mutex::new(None),
         move_finished: Mutex::new(None),
         create_gate: Mutex::new(None),
+        answer_gate: Mutex::new(None),
+        counted: Mutex::new(vec![]),
+        reports: AtomicUsize::new(0),
         on_create: Mutex::new(None),
         raised: Mutex::new(vec![]),
         creates: Mutex::new(vec![]),
@@ -292,7 +302,11 @@ pub(super) async fn start_daemon_on(
                 vcpus: ms.len() as u32,
                 cpu_millis: Some(ms.iter().map(|m| m.size.cpu_millis()).sum()),
             },
-            counted: None,
+            counted: Some(api::Counted {
+                epoch: d.id.clone(),
+                seq: d.reports.fetch_add(1, Ordering::SeqCst) as u64 + 1,
+                tokens: d.counted.lock().unwrap().clone(),
+            }),
             machines: ms.len(),
             running: ms.len(),
             disk_free_mb: Some(100_000),
@@ -359,6 +373,7 @@ pub(super) async fn start_daemon_on(
     async fn set_gateway(
         State(d): D,
         Path(id): Path<String>,
+        headers: HeaderMap,
         Json(spec): Json<api::GatewaySpec>,
     ) -> Response {
         let need = spec.size().memory_mb;
@@ -371,12 +386,14 @@ pub(super) async fn start_daemon_on(
             .into_response();
         }
         d.gateways.lock().unwrap().push((id.clone(), need));
+        count(&d, &headers);
         Json(namespace_of(&d, &id).unwrap()).into_response()
     }
     /// The route an ordered put goes by: a rolled-back host has none, an unknown route.
     async fn set_gateway_at(
         State(d): D,
         Path((id, generation)): Path<(String, u64)>,
+        headers: HeaderMap,
         Json(spec): Json<api::GatewaySpec>,
     ) -> Response {
         if d.gateway_at_rolled_back.load(Ordering::SeqCst) {
@@ -386,7 +403,7 @@ pub(super) async fn start_daemon_on(
             .lock()
             .unwrap()
             .push((id.clone(), generation));
-        set_gateway(State(d), Path(id), Json(spec)).await
+        set_gateway(State(d), Path(id), headers, Json(spec)).await
     }
     async fn delete_gateway(State(d): D, Path(id): Path<String>) -> Response {
         if id == d.keep_namespace {
@@ -588,11 +605,27 @@ pub(super) async fn start_daemon_on(
     }
     /// Like the daemon: a bad name is refused, and a machine that does not fit in what the
     /// host has left.
-    async fn create(State(d): D, Json(req): Json<api::CreateMachineRequest>) -> Response {
+    async fn create(
+        State(d): D,
+        headers: HeaderMap,
+        Json(req): Json<api::CreateMachineRequest>,
+    ) -> Response {
         // Model a dispatched daemon operation that can outlive the fleet HTTP handler.
-        tokio::spawn(perform_create(d, req)).await.unwrap()
+        tokio::spawn(perform_create(d, headers, req)).await.unwrap()
     }
-    async fn perform_create(d: Arc<Daemon>, req: api::CreateMachineRequest) -> Response {
+    fn count(d: &Daemon, headers: &HeaderMap) {
+        if let Some(token) = headers.get(api::COUNT_TOKEN_HEADER) {
+            d.counted
+                .lock()
+                .unwrap()
+                .push(token.to_str().unwrap().into());
+        }
+    }
+    async fn perform_create(
+        d: Arc<Daemon>,
+        headers: HeaderMap,
+        req: api::CreateMachineRequest,
+    ) -> Response {
         let gate = d.create_gate.lock().unwrap().clone();
         if let Some((entered, release)) = gate {
             entered.notify_one();
@@ -617,8 +650,14 @@ pub(super) async fn start_daemon_on(
             f();
         }
         let m = d.add(&req.namespace, &req.name, req.size.memory_mb);
+        count(&d, &headers);
         if let Some(done) = d.create_finished.lock().unwrap().as_ref() {
             done.notify_one();
+        }
+        let gate = d.answer_gate.lock().unwrap().clone();
+        if let Some((recorded, release)) = gate {
+            recorded.notify_one();
+            release.notified().await;
         }
         (StatusCode::CREATED, Json(m)).into_response()
     }
