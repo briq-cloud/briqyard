@@ -59,8 +59,9 @@ groups:
             model:
               refId: A
               # A host's memory fills and empties with its machines: memory_pressure counts once it
-              # has held 15 minutes. Any other condition counts at once (ADR 0212).
-              expr: 'max by (host, condition) (briqyard_host_condition{condition!="memory_pressure"} or min_over_time(briqyard_host_condition{condition="memory_pressure"}[15m]))'
+              # has held 15 minutes, with a sample now and one 15 minutes ago (min_over_time skips
+              # gaps). Any other condition counts at once (ADR 0212).
+              expr: 'max by (host, condition) (briqyard_host_condition{condition!="memory_pressure"} or (min_over_time(briqyard_host_condition{condition="memory_pressure"}[15m]) and briqyard_host_condition{condition="memory_pressure"} and briqyard_host_condition{condition="memory_pressure"} offset 15m))'
               instant: true
           - refId: C
             datasourceUid: __expr__

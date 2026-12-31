@@ -116,13 +116,11 @@ tests:
     values: 0x4 1x30
   promql_expr_test:
   - expr: &condition >-
-      (max by (host, condition) (briqyard_host_condition{condition!="memory_pressure"} or min_over_time(briqyard_host_condition{condition="memory_pressure"}[15m]))) > bool 0
+      (max by (host, condition) (briqyard_host_condition{condition!="memory_pressure"} or (min_over_time(briqyard_host_condition{condition="memory_pressure"}[15m]) and briqyard_host_condition{condition="memory_pressure"} and briqyard_host_condition{condition="memory_pressure"} offset 15m))) > bool 0
     eval_time: 7m
     exp_samples:
     - labels: '{host="test-host",condition="disk_pressure"}'
       value: 1
-    - labels: '{host="test-host",condition="memory_pressure"}'
-      value: 0
   - expr: *condition
     eval_time: 20m
     exp_samples:
@@ -135,6 +133,29 @@ tests:
     exp_samples:
     - labels: '{host="test-host",condition="disk_pressure"}'
       value: 1
+    - labels: '{host="test-host",condition="memory_pressure"}'
+      value: 1
+- name: 'briqyard-host-condition: samples older than a scrape gap raise no memory_pressure'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_condition{host="test-host",condition="memory_pressure"}
+    values: 0x20 1x3 stale
+  promql_expr_test:
+  - expr: *condition
+    eval_time: 36m
+    exp_samples: []
+- name: 'briqyard-host-condition: memory_pressure on a new series waits 15 minutes'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_condition{host="test-host",condition="memory_pressure"}
+    values: 1x20
+  promql_expr_test:
+  - expr: *condition
+    eval_time: 2m
+    exp_samples: []
+  - expr: *condition
+    eval_time: 16m
+    exp_samples:
     - labels: '{host="test-host",condition="memory_pressure"}'
       value: 1
 - name: 'briqyard-backup-failed: first positive, second unchanged, ten-minute expiration'

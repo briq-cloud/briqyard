@@ -63,7 +63,7 @@ FOR_OVERRIDES = {"briqyard-slots-small": "1m",  # 1h
 KEEP_OVERRIDES = {uid: "1m" for uid in ("briqyard-host-condition", "briqyard-backup-failed", "briqyard-out-of-room",
                                         "briqyard-host-pressure", "briqyard-slots-small")}  # 30m and 1h
 EXPR_OVERRIDES = {"briqyard-out-of-room": ("[10m]", "[1m]"), "briqyard-host-pressure": ("[10m]", "[1m]"),
-                  "briqyard-host-condition": ("[15m]", "[90s]")}
+                  "briqyard-host-condition": ("15m", "90s")}  # the window and its offset
 BURST_QUIET = 150  # seconds between the one burst and the sustained refusals
 # Under 8 GiB available would mean filling the runner to the brim: the job's threshold is this far
 # under what the runner has available at setup, and a process then takes the memory down past it.

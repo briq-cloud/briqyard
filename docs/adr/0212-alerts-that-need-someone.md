@@ -23,3 +23,5 @@ minutes, one ongoing fault firing and resolving over and over.
 - **`for` on a refusal needs refusals that go on.** One burst leaves the 10-minute window before the
   15 minutes are up. The counter and the dashboard still hold it.
 - **`memory_pressure` is filtered in the expression**, so one rule keeps both delays.
+  `min_over_time` judges only the samples it has, so the rule also needs one now and one 15 minutes ago:
+  old samples of a host that stopped answering, or a series just appeared, raise nothing.
