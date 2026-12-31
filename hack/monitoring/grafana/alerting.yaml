@@ -58,7 +58,10 @@ groups:
             datasourceUid: briqyard-prometheus
             model:
               refId: A
-              expr: 'max by (host, condition) (briqyard_host_condition)'
+              # A host's memory fills and empties with its machines: memory_pressure counts once it
+              # has held 15 minutes, with a sample now and one 15 minutes ago (min_over_time skips
+              # gaps). Any other condition counts at once (ADR 0212).
+              expr: 'max by (host, condition) (briqyard_host_condition{condition!="memory_pressure"} or (min_over_time(briqyard_host_condition{condition="memory_pressure"}[15m]) and briqyard_host_condition{condition="memory_pressure"} and briqyard_host_condition{condition="memory_pressure"} offset 15m))'
               instant: true
           - refId: C
             datasourceUid: __expr__
@@ -71,6 +74,7 @@ groups:
         noDataState: OK
         execErrState: Error
         for: 1m
+        keepFiringFor: 1h
         labels:
           severity: warning
         annotations:
@@ -156,6 +160,7 @@ groups:
         noDataState: OK
         execErrState: Error
         for: 0s
+        keepFiringFor: 30m
         labels:
           severity: warning
         annotations:
@@ -264,7 +269,7 @@ groups:
             datasourceUid: briqyard-prometheus
             model:
               refId: A
-              expr: 'sum by (region, resource) (increase(briqyard_fleet_unschedulable_total{resource=~"memory|cpu|disk"}[5m]))'
+              expr: 'sum by (region, resource) (increase(briqyard_fleet_unschedulable_total{resource=~"memory|cpu|disk"}[10m]))'
               instant: true
           - refId: C
             datasourceUid: __expr__
@@ -276,11 +281,42 @@ groups:
                 - evaluator: { type: gt, params: [0] }
         noDataState: OK
         execErrState: Error
-        for: 0s
+        for: 15m
+        keepFiringFor: 1h
         labels:
           severity: warning
         annotations:
           summary: "Creates in region {{ .Labels.region }} were refused for want of {{ .Labels.resource }}: check capacity and host compatibility."
+      - uid: briqyard-refused-with-room
+        title: "Creates refused with room to spare"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: briqyard-prometheus
+            model:
+              refId: A
+              # Refusals for memory in a region that still takes the largest size: not a full
+              # fleet but a fault in what it counts. An ask of no region is held against any
+              # (ADR 0212).
+              expr: '(sum by (region) (increase(briqyard_fleet_unschedulable_total{resource="memory"}[5m])) and on (region) (max by (region) (briqyard_fleet_largest_slot_mb{resource="memory"}) >= @LARGEST_SLOT_MB@)) or (sum by (region) (increase(briqyard_fleet_unschedulable_total{resource="memory",region=""}[5m])) and on () (max(briqyard_fleet_largest_slot_mb{resource="memory"}) >= @LARGEST_SLOT_MB@))'
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [4.5] }
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        keepFiringFor: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Creates in region {{ .Labels.region }} were refused for want of memory five times or more in five minutes while a @LARGEST_SLOT_MB@ MB machine still fits: check what the fleet holds reserved, and hosts a namespace is pinned to."
       - uid: briqyard-host-pressure
         title: "Creates refused: host under pressure"
         condition: C
@@ -290,7 +326,7 @@ groups:
             datasourceUid: briqyard-prometheus
             model:
               refId: A
-              expr: 'sum by (region) (increase(briqyard_fleet_unschedulable_total{resource="pressure"}[5m]))'
+              expr: 'sum by (region) (increase(briqyard_fleet_unschedulable_total{resource="pressure"}[10m]))'
               instant: true
           - refId: C
             datasourceUid: __expr__
@@ -302,7 +338,8 @@ groups:
                 - evaluator: { type: gt, params: [0] }
         noDataState: OK
         execErrState: Error
-        for: 0s
+        for: 15m
+        keepFiringFor: 1h
         labels:
           severity: warning
         annotations:
@@ -328,7 +365,8 @@ groups:
                 - evaluator: { type: lt, params: ["@LARGEST_SLOT_MB@"] }
         noDataState: OK
         execErrState: Error
-        for: 10m
+        for: 1h
+        keepFiringFor: 1h
         labels:
           severity: warning
         annotations:
