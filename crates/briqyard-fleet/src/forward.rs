@@ -141,7 +141,11 @@ pub(super) fn request_on(
         .with_fields(serde_json::json!({ "host": host.id }))
     })?;
     let mut req = client.request(method, &url);
-    for h in [header::CONTENT_TYPE, header::IF_MATCH] {
+    for h in [
+        header::CONTENT_TYPE,
+        header::IF_MATCH,
+        axum::http::HeaderName::from_static(api::COUNT_TOKEN_HEADER),
+    ] {
         if let Some(v) = headers.get(&h) {
             req = req.header(h, v);
         }
@@ -150,6 +154,16 @@ pub(super) fn request_on(
         req = req.bearer_auth(&host.token);
     }
     Ok(req)
+}
+
+/// `headers` with the fleet's own count token in place of any the caller sent (ADR 0214).
+pub(super) fn with_count_token(headers: &HeaderMap, token: Option<&str>) -> HeaderMap {
+    let mut headers = headers.clone();
+    headers.remove(api::COUNT_TOKEN_HEADER);
+    if let Some(value) = token.and_then(|t| header::HeaderValue::from_str(t).ok()) {
+        headers.insert(api::COUNT_TOKEN_HEADER, value);
+    }
+    headers
 }
 
 pub(super) async fn forward(
@@ -381,6 +395,7 @@ pub(super) async fn forward_conditional(
     path: &str,
     body: Bytes,
     gateway: bool,
+    token: Option<&str>,
 ) -> Response {
     if let Some(refused) = down(host) {
         return refused;
@@ -393,7 +408,7 @@ pub(super) async fn forward_conditional(
         return refusal.into_response();
     }
     let client = st.client_without_redirects(host);
-    let mut headers = HeaderMap::new();
+    let mut headers = with_count_token(&HeaderMap::new(), token);
     headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),

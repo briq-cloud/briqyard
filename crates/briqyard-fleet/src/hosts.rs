@@ -459,6 +459,9 @@ pub(super) async fn register_host(
                 state: String::new(),
                 capacity: req.capacity,
                 used: req.used,
+                counted: req.counted,
+                counted_at: Default::default(),
+                whole_report: None,
                 memory_policy: req.memory_policy,
                 machines: req.machines,
                 stopped_move_custody: req.stopped_move_custody,
@@ -705,6 +708,9 @@ pub(super) fn new_added_host(
         unknown: Default::default(),
         enrollment: None,
         holds: Vec::new(),
+        counted: None,
+        counted_at: Default::default(),
+        whole_report: None,
         suspect: false,
     })
 }
@@ -924,6 +930,7 @@ pub(super) async fn poll_static_hosts_once(st: &AppState) -> bool {
             rec.runtime_classes = s.runtime_classes;
             rec.capacity = s.capacity;
             rec.used = s.used;
+            rec.counted = s.counted;
             rec.memory_policy = s.memory_policy;
             rec.machines = s.machines;
             rec.stopped_move_custody = s.stopped_move_custody;

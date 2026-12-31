@@ -204,12 +204,15 @@ pub(crate) async fn refresh_within(
     .await;
     let mut reg = st.reg.lock().unwrap();
     if let Some(s) = status {
-        if let Some(h) = reg.hosts.get_mut(&host.id) {
+        let current = reg.hosts.get_mut(&host.id).and_then(|h| {
+            let reported = h.report(s.used, s.disk_free_mb, s.counted, asked);
+            (reported == crate::registry::Reported::Taken).then_some(h)
+        });
+        if let Some(h) = current {
             h.egress_siblings_v1 = s.egress_siblings_v1;
             h.named_memory_fork_v1 = s.named_memory_fork_v1;
             h.volume_lineage_v1 = s.volume_lineage_v1;
             h.named_memory_profiles = s.named_memory_profiles;
-            h.report(s.used, s.disk_free_mb, asked);
             h.boots_at_once = s.boots_at_once;
             h.boot_queue = s.boot_queue;
             h.memory_policy = s.memory_policy;

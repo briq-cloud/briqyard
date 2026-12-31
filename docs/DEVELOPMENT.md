@@ -451,7 +451,7 @@ Every test and suite ends what it starts, however it ends (ADR 0049):
   300 writers at once, every read of the file parsing and the last write holding every change,
   64 creates at once all in it, a machine the host made answered when the write after it fails
   (ADR 0043); a create's hold given back when the host refuses and when its caller hangs up,
-  kept through a report before its answer and dropped by one after, a destroy's room back at
+  counted once by a report that lists it and by its hold until one does, ADR 0214, a destroy's room back at
   its answer (ADR 0044); a
   destroyed machine's backup deleted on the host that holds it, a namespace's backups listed from
   every host (ADR 0045); a delete with a query dropping the index entry), upgrades (the init's and

@@ -276,7 +276,7 @@ async fn create(
     let admission_id = crate::sandbox_admissions::header_id(&headers)?;
     enum Placement {
         Replay(crate::create_replay::SandboxRoute),
-        Admitted(Box<HostRec>, bool, u64, u64),
+        Admitted(Box<HostRec>, bool, u64, u64, Option<String>),
     }
     let placement_result = {
         let mut reg = st.reg.lock().unwrap();
@@ -499,6 +499,7 @@ async fn create(
             }
             let id = reg.hold(&host.id, physical, ask.disk_mb, ask.cpu_millis);
             reg.bind_hold_namespace(&host.id, id, &req.namespace);
+            let token = reg.count_token(&host.id, id);
             if plain {
                 reg.note_first_create(&req.namespace, &host.id, Utc::now());
             }
@@ -507,15 +508,19 @@ async fn create(
                 first,
                 id,
                 reg.namespace_version(&req.namespace),
+                token,
             )
         }
     };
-    let (host, first, hold, version) = match placement_result {
+    let (host, first, hold, version, token) = match placement_result {
         Placement::Replay(route) => {
             return crate::create_replay::sandbox_lookup(&st, &req, &headers, route).await
         }
-        Placement::Admitted(host, first, hold, version) => (host, first, hold, version),
+        Placement::Admitted(host, first, hold, version, token) => {
+            (host, first, hold, version, token)
+        }
     };
+    let headers = with_count_token(&headers, token.as_deref());
     let hold = Held {
         st: &st,
         host: host.id.clone(),

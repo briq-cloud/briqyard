@@ -63,6 +63,9 @@ impl Registry {
                 retirement_observation: _,
                 holds: _,
                 suspect: _,
+                counted: _,
+                counted_at: _,
+                whole_report: _,
             } = h;
             *last_seen = DateTime::UNIX_EPOCH;
             *used = Default::default();
@@ -103,6 +106,7 @@ impl Registry {
             // Never written.
             first_creates: _,
             last_hold: _,
+            run: _,
             suspect_transitions: _,
             probes: _,
             probing: _,

@@ -4,7 +4,7 @@
 use briqyard_api::{self as api, Capacity, Condition, DaemonStart, Host};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod admission_holds;
 mod backup_view;
@@ -170,6 +170,17 @@ pub struct HostRec {
     /// only; the host's next heartbeat or answered read clears it.
     #[serde(skip)]
     pub suspect: bool,
+    /// What the last report that said it listed as counted in `used` (ADR 0214); `None`: no
+    /// daemon of this host has said. In memory only, as the holds are.
+    #[serde(skip)]
+    pub counted: Option<api::Counted>,
+    /// When the report `counted` comes from was applied.
+    #[serde(skip)]
+    pub counted_at: DateTime<Utc>,
+    /// The daemon process and `seq` of the last heartbeat or poll applied: an older one of that
+    /// process is ignored whole. A status probe reads the figures alone and is not one.
+    #[serde(skip)]
+    pub whole_report: Option<(String, u64)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -178,8 +189,26 @@ pub struct RetirementObservation {
     pub empty: bool,
 }
 
+/// How long past its answer a create's hold waits for a report to list it, before the report's
+/// figure is taken to include it (ADR 0214).
+const SETTLE: Duration = Duration::seconds(60);
+/// How long after a daemon process was last heard a report of an earlier one is taken as late
+/// (ADR 0214). Past it, any process is heard: a clock set back never silences a host for good.
+const LATE: Duration = Duration::seconds(60);
+
+/// What the fleet takes of a report (ADR 0214).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reported {
+    Taken,
+    /// The same process has said something newer of its figures: they are kept, the rest of
+    /// the report is taken.
+    Superseded,
+    /// Out of order or from an earlier process: nothing of it is taken.
+    Late,
+}
+
 /// A create (or a gateway) placed on a host, counted in its `used` and `disk_free_mb` until a
-/// report counts it instead (ADR 0044).
+/// report counts it instead (ADR 0044, ADR 0214).
 #[derive(Clone, Debug, Default)]
 pub struct Hold {
     id: u64,
@@ -197,6 +226,12 @@ pub struct Hold {
     /// When an admission's hold is given back if no dispatch has taken it over; the heartbeat
     /// prunes it.
     deadline: Option<DateTime<Utc>>,
+    /// The token the host was sent, which its report lists once `used` includes the create (ADR
+    /// 0214); `None`: the host is not asked to.
+    token: Option<String>,
+    /// The last report lists it: its memory and CPU are in `used` already, and only its disk is
+    /// held.
+    listed: bool,
 }
 
 /// Reads a saved `disk_free_mb`: the number a fleet before this one wrote, where 0 stood for "no
@@ -315,8 +350,10 @@ impl HostRec {
 
     /// Takes what a hold asks from the host's figures and keeps it.
     fn take(&mut self, mut hold: Hold) {
-        self.used.cpu_millis = Some(self.used.cpu_millis().saturating_add(hold.cpu_millis));
-        self.used.memory_mb = self.used.memory_mb.saturating_add(hold.memory_mb);
+        if !hold.listed {
+            self.used.cpu_millis = Some(self.used.cpu_millis().saturating_add(hold.cpu_millis));
+            self.used.memory_mb = self.used.memory_mb.saturating_add(hold.memory_mb);
+        }
         if let Some(free) = self.disk_free_mb.as_mut() {
             hold.took_disk_mb = hold.disk_mb.min(*free);
             *free -= hold.took_disk_mb;
@@ -327,8 +364,10 @@ impl HostRec {
     /// Removes hold `i` and gives back what it took.
     fn give_back(&mut self, i: usize) -> Hold {
         let hold = self.holds.remove(i);
-        self.used.cpu_millis = Some(self.used.cpu_millis().saturating_sub(hold.cpu_millis));
-        self.used.memory_mb = self.used.memory_mb.saturating_sub(hold.memory_mb);
+        if !hold.listed {
+            self.used.cpu_millis = Some(self.used.cpu_millis().saturating_sub(hold.cpu_millis));
+            self.used.memory_mb = self.used.memory_mb.saturating_sub(hold.memory_mb);
+        }
         if let Some(free) = self.disk_free_mb.as_mut() {
             *free += hold.took_disk_mb;
         }
@@ -336,15 +375,53 @@ impl HostRec {
     }
 
     /// The host's own figures, received at `at`: they replace what the fleet had, and the holds
-    /// they do not count yet (a create not answered by then) are taken from them again.
-    pub fn report(&mut self, used: Capacity, disk_free_mb: Option<u64>, at: DateTime<Utc>) {
+    /// they do not count yet are taken from them again, each create counted once (ADR 0214).
+    /// A report older than one the fleet has, by the daemon's own count or from an earlier
+    /// process, changes no figure.
+    ///
+    /// A create the report lists is in `used`: its hold keeps only its disk, which a pool's free
+    /// space does not show for a thin volume, and goes once the create is answered. One it does
+    /// not list is added, until `SETTLE` past its answer. A daemon that lists none (older), or a
+    /// hold it was not asked about (a quota), goes at the first report after its answer.
+    pub fn report(
+        &mut self,
+        used: Capacity,
+        disk_free_mb: Option<u64>,
+        counted: Option<api::Counted>,
+        at: DateTime<Utc>,
+    ) -> Reported {
+        if let (Some(new), Some(last)) = (&counted, &self.counted) {
+            if new.epoch == last.epoch && new.seq < last.seq {
+                return Reported::Superseded;
+            }
+            if new.epoch != last.epoch && new.since < last.since && at - self.counted_at < LATE {
+                return Reported::Late;
+            }
+        }
         self.used = used;
         self.disk_free_mb = disk_free_mb;
-        for hold in std::mem::take(&mut self.holds) {
-            if hold.made.is_none_or(|made| made > at) {
+        let tokens: Option<HashSet<&str>> = counted
+            .as_ref()
+            .map(|c| c.tokens.iter().map(String::as_str).collect());
+        for mut hold in std::mem::take(&mut self.holds) {
+            let asked = tokens.as_ref().zip(hold.token.as_deref());
+            hold.listed = asked.is_some_and(|(tokens, token)| tokens.contains(token));
+            let settled = hold.made.is_some_and(|made| {
+                hold.listed
+                    || match asked {
+                        Some(_) => at - made >= SETTLE,
+                        None => made <= at,
+                    }
+            });
+            if !settled {
                 self.take(hold);
             }
         }
+        if counted.is_some() {
+            self.counted = counted;
+            self.counted_at = at;
+        }
+        Reported::Taken
     }
 
     pub fn fill(&self) -> f64 {
@@ -616,6 +693,10 @@ pub struct Registry {
     /// The id of the last hold made (ADR 0044).
     #[serde(skip)]
     last_hold: u64,
+    /// Drawn when the first token is made, so that no token of this run is one of an earlier
+    /// fleet's that a daemon still lists (ADR 0214).
+    #[serde(skip)]
+    run: u64,
     /// Hosts that became suspects and stopped being one since the fleet started, by `(to, cause)`
     /// (ADR 0169): `to` is `suspect` or `clear`, `cause` what showed it.
     #[serde(skip)]
@@ -742,8 +823,23 @@ impl Registry {
         }
         let entry = self.hosts.entry(h.id.clone()).or_insert_with(|| HostRec {
             state: "ready".into(),
+            counted: None,
             ..h.clone()
         });
+        let whole = h.counted.as_ref().map(|c| (c.epoch.clone(), c.seq));
+        let overtaken = whole
+            .as_ref()
+            .zip(entry.whole_report.as_ref())
+            .is_some_and(|((epoch, seq), (last, past))| epoch == last && seq < past);
+        let reported = match overtaken {
+            true => Reported::Late,
+            false => entry.report(h.used, h.disk_free_mb, h.counted, now),
+        };
+        if reported == Reported::Late {
+            // The address answered: nothing else of it is taken.
+            entry.last_seen = now;
+            return;
+        }
         entry.url = h.url;
         if !h.token.is_empty() {
             entry.token = h.token;
@@ -756,9 +852,13 @@ impl Registry {
         }
         entry.capacity = h.capacity;
         entry.memory_policy = h.memory_policy;
-        entry.report(h.used, h.disk_free_mb, now);
         entry.boots_at_once = h.boots_at_once;
-        entry.boot_queue = h.boot_queue;
+        if reported == Reported::Taken {
+            entry.boot_queue = h.boot_queue;
+        }
+        if whole.is_some() {
+            entry.whole_report = whole;
+        }
         entry.machines = h.machines;
         if h.stopped_move_custody == Some(true) {
             entry.stopped_move_custody = Some(true);
@@ -1084,6 +1184,23 @@ impl Registry {
             ..Default::default()
         });
         self.last_hold
+    }
+
+    /// The token to send with the create of hold `id`, which the host's reports list once their
+    /// `used` includes it (ADR 0214). `None`: no such hold.
+    pub fn count_token(&mut self, host: &str, id: u64) -> Option<String> {
+        if self.run == 0 {
+            self.run = rand::random::<u64>() | 1;
+        }
+        let token = format!("{:x}-{id:x}", self.run);
+        let hold = self
+            .hosts
+            .get_mut(host)?
+            .holds
+            .iter_mut()
+            .find(|hold| hold.id == id)?;
+        hold.token = Some(token.clone());
+        Some(token)
     }
 
     pub fn bind_hold_namespace(&mut self, host: &str, id: u64, namespace: &str) {

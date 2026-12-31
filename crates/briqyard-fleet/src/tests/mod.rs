@@ -280,6 +280,7 @@ mod peer_loss;
 mod placement;
 mod placement_admission;
 mod placement_lineage;
+mod placement_reports;
 mod placement_seed_spill;
 mod placement_spill;
 mod placement_suspect;

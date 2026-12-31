@@ -232,7 +232,7 @@ pub(super) async fn put_on_namespace(
         Outgoing::Raw(_) => None,
     };
     let gateway_at = matches!(body, Outgoing::GatewayAt(..));
-    let (host, first, hold, version) = {
+    let (host, first, hold, version, token) = {
         let mut reg = st.reg.lock().unwrap();
         crate::move_fence::guard(
             &reg,
@@ -312,8 +312,12 @@ pub(super) async fn put_on_namespace(
         }
         let hold = reg.hold(&host.id, physical, need_disk_mb, need_cpu_millis);
         reg.bind_hold_namespace(&host.id, hold, id);
+        // A quota write makes no machine: no host lists it.
+        let token = (what == "gateway")
+            .then(|| reg.count_token(&host.id, hold))
+            .flatten();
         let id = hold;
-        (host, first, id, reg.namespace_version(ask.namespace))
+        (host, first, id, reg.namespace_version(ask.namespace), token)
     };
     let hold = Held {
         st,
@@ -327,9 +331,12 @@ pub(super) async fn put_on_namespace(
         None => format!("/v1/namespaces/{id}/{what}"),
     };
     let resp = match body {
-        Outgoing::Raw(body) => forward(st, &host, Method::PUT, &path, headers, body).await,
+        Outgoing::Raw(body) => {
+            let headers = with_count_token(headers, token.as_deref());
+            forward(st, &host, Method::PUT, &path, &headers, body).await
+        }
         Outgoing::QuotaAt(_, body) | Outgoing::GatewayAt(_, body) => {
-            forward_conditional(st, &host, &path, body, gateway_at).await
+            forward_conditional(st, &host, &path, body, gateway_at, token.as_deref()).await
         }
     };
     let (parts, data) = read(resp).await;

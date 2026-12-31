@@ -33,11 +33,15 @@ An unanswered request is never forgotten for its age: a create can take minutes.
 | lists the token, create answered | dropped |
 | does not list it | taken again, until a report 60 s past the answer |
 | from a daemon without `counted` | ADR 0044's rule |
-| same `epoch`, `seq` not above the last | ignored |
+| a lower `seq` than a status probe that overtook it | `used`, free disk and boot queue kept; namespaces, conditions and the rest taken |
+| a lower `seq` than the last heartbeat or poll of its `epoch` | ignored whole |
+| from a process started earlier, within 60 s of the last one heard | ignored whole |
+
+A report is never refused for good: a daemon whose clock was set back between two processes is heard 60 s after the old one's last report. Status reads time out within seconds, far under that.
 
 Tokens start with a number the fleet draws when it starts, so a restarted fleet takes no earlier token for its own.
 
-**Every doubtful case over-counts.** A lost report, a daemon hand-over (a new `epoch` lists nothing from the old process) and an old daemon keep the hold.
+**A doubtful hold stays.** A lost report, a daemon hand-over (a new `epoch` lists nothing from the old process) and an old daemon keep it.
 
 ## What is left
 
@@ -47,4 +51,5 @@ Tokens start with a number the fleet draws when it starts, so a restarted fleet 
 - Starts, wakes and forks take no hold, so this changes nothing for them: the host refuses them from its own figure.
 - `queued` (ADR 0130) still counts every hold, listed or not.
 - A quota write holds as before.
+- A report without `counted` cannot be ordered: one from an older daemon delayed past its upgrade is applied, as before.
 - A fleet restarted while a create has not been recorded yet has neither a hold nor a figure for it.
