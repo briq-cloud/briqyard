@@ -94,6 +94,65 @@ async fn a_machine_boots_its_classs_kernel_modules_and_template() {
     assert_eq!(n.boot_identity, h.stored(&nested.id).unwrap().boot_identity);
 }
 
+#[tokio::test]
+async fn a_nested_machine_this_daemon_launches_has_one_ceiling() {
+    let h = classes_harness().await;
+    let nested = h.m.create_made(of_class(&h, "n", "nested")).await.unwrap();
+    assert!(h.host.ceilings_seen.lock().unwrap()[&nested.id]
+        .1
+        .is_empty());
+}
+
+#[tokio::test]
+async fn only_a_nested_machines_vmm_is_allowed_a_second_ceiling_after_a_restart() {
+    let h = classes_harness().await;
+    h.namespace("t1");
+    let adopted = [
+        ("m_nested", "nested"),
+        ("m_plain", "plain"),
+        ("m_default", ""),
+    ];
+    for (id, class) in adopted {
+        let e = h.add(id, state::RUNNING, 512);
+        let pid = h.host.left_running(id, &h.m.inner.cfg.run_dir().join(id));
+        let mut rec = e.rec.lock().unwrap();
+        rec.runtime_class = class.into();
+        rec.pid = pid;
+    }
+    h.m.recover().await.unwrap();
+    h.m.resume_recovery_workers().await;
+    let seen = h.host.ceilings_seen.lock().unwrap().clone();
+    assert_eq!(seen["m_nested"], (768, vec![820]));
+    assert_eq!(seen["m_plain"], (768, vec![]));
+    assert_eq!(seen["m_default"], (768, vec![]));
+}
+
+#[tokio::test]
+async fn a_nested_machine_adopted_at_a_larger_ceiling_is_charged_it_and_degrades_nothing() {
+    let h = classes_harness().await;
+    h.namespace("t1");
+    let e = h.add("m_nested", state::RUNNING, 512);
+    let pid = h
+        .host
+        .left_running("m_nested", &h.m.inner.cfg.run_dir().join("m_nested"));
+    {
+        let mut rec = e.rec.lock().unwrap();
+        rec.runtime_class = "nested".into();
+        rec.pid = pid;
+    }
+    // What the check of the live leaf answers for a ceiling of 820 MiB (fc/memory.rs).
+    *h.host.memory_policy.lock().unwrap() = Some(fc::MemoryProtection::verified(820));
+    h.m.recover().await.unwrap();
+    h.m.resume_recovery_workers().await;
+    assert_eq!(e.snapshot().state, state::RUNNING);
+    assert_eq!(h.m.usage().0.memory_mb, 820);
+    assert!(!h
+        .m
+        .conditions()
+        .iter()
+        .any(|c| c.kind == "memory_protection" && c.status));
+}
+
 #[test]
 fn the_modules_drive_follows_the_volume_in_the_guest_config() {
     // Firecracker names disks in the order it is given them: root, config, volume, modules.

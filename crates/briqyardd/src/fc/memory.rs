@@ -48,13 +48,15 @@ fn leaf(id: &str) -> Option<String> {
     .then(|| format!("/{}/{}", super::CGROUP_PARENT, super::fc_id(id)))
 }
 
-/// Apply only after process ownership is established. Read the live ceiling before writes;
-/// never lower it. An unknown ceiling reserves all remaining capacity and blocks admission.
+/// Apply only after process ownership is established. A live ceiling is healthy at
+/// `expected_mb` or at one of `also_mb`. Read the live ceiling before writes; never lower it.
+/// An unknown ceiling reserves all remaining capacity and blocks admission.
 pub fn enforce(
     id: &str,
     pid: u32,
     jailed: bool,
     expected_mb: u32,
+    also_mb: &[u32],
     class: OomClass,
 ) -> MemoryProtection {
     #[cfg(target_os = "linux")]
@@ -65,12 +67,13 @@ pub fn enforce(
             Path::new("/sys/fs/cgroup"),
             jailed,
             expected_mb,
+            also_mb,
             class,
         )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (id, pid, jailed, class);
+        let _ = (id, pid, jailed, also_mb, class);
         MemoryProtection {
             charge_mb: expected_mb,
             degraded: None,
@@ -86,6 +89,7 @@ fn enforce_at(
     cgroup_root: &Path,
     jailed: bool,
     expected_mb: u32,
+    also_mb: &[u32],
     class: OomClass,
 ) -> MemoryProtection {
     let mut report = MemoryProtection {
@@ -165,7 +169,10 @@ fn enforce_at(
         .is_none()
     {
         Some("local_oom_evidence_unavailable")
-    } else if charge != Some(expected_mb) || confirmed != Some(expected_mb) {
+    } else if [charge, confirmed]
+        .iter()
+        .any(|live| !live.is_some_and(|mb| mb == expected_mb || also_mb.contains(&mb)))
+    {
         Some("live_ceiling_differs")
     } else if group
         .read(c"memory.swap.current")
@@ -394,7 +401,17 @@ mod tests {
         let proc = temp.path().join("proc");
         process(&proc, 7);
         let group = cgroup(temp.path());
-        let apply = || enforce_at("m_owned", &proc, temp.path(), true, 512, OomClass::Machine);
+        let apply = || {
+            enforce_at(
+                "m_owned",
+                &proc,
+                temp.path(),
+                true,
+                512,
+                &[],
+                OomClass::Machine,
+            )
+        };
         let healthy = apply();
         assert_eq!(healthy.charge_mb, 512);
         assert_eq!(healthy.degraded, None);
@@ -439,13 +456,67 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_guests_vmm_is_healthy_at_both_of_its_ceilings_and_no_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let proc = temp.path().join("proc");
+        process(&proc, 7);
+        let group = cgroup(temp.path());
+        let apply = |live_mb: u64, also_mb: &[u32]| {
+            fs::write(group.join("memory.max"), (live_mb << 20).to_string()).unwrap();
+            // A plain file keeps the tail of a longer value; a cgroup file does not.
+            fs::write(group.join("memory.high"), "0").unwrap();
+            enforce_at(
+                "m_owned",
+                &proc,
+                temp.path(),
+                true,
+                512,
+                also_mb,
+                OomClass::Machine,
+            )
+        };
+        // This release's own launch, adopted after an upgrade or a restart.
+        let own = apply(512, &[538]);
+        assert_eq!((own.degraded, own.charge_mb), (None, 512));
+        // A later release's launch, adopted after going back: charged as it is, never lowered.
+        let later = apply(538, &[538]);
+        assert_eq!((later.degraded, later.charge_mb), (None, 538));
+        assert!(later.contained);
+        assert_eq!(
+            fs::read_to_string(group.join("memory.max")).unwrap(),
+            (538u64 << 20).to_string()
+        );
+        assert_eq!(
+            fs::read_to_string(group.join("memory.high")).unwrap(),
+            (474u64 << 20).to_string()
+        );
+        for other in [511, 513, 537, 539, 1024] {
+            assert_eq!(
+                apply(other, &[538]).degraded,
+                Some("live_ceiling_differs"),
+                "{other}"
+            );
+        }
+        // A machine that is not nested has one ceiling.
+        assert_eq!(apply(538, &[]).degraded, Some("live_ceiling_differs"));
+    }
+
+    #[test]
     fn a_lower_live_ceiling_keeps_the_soft_ceiling_below_it() {
         let temp = tempfile::tempdir().unwrap();
         let proc = temp.path().join("proc");
         process(&proc, 7);
         let group = cgroup(temp.path());
         fs::write(group.join("memory.max"), "503316480").unwrap();
-        let report = enforce_at("m_owned", &proc, temp.path(), true, 512, OomClass::Machine);
+        let report = enforce_at(
+            "m_owned",
+            &proc,
+            temp.path(),
+            true,
+            512,
+            &[],
+            OomClass::Machine,
+        );
         assert_eq!(report.charge_mb, 512);
         assert_eq!(report.degraded, Some("live_ceiling_differs"));
         assert_eq!(
@@ -464,7 +535,17 @@ mod tests {
         let proc = temp.path().join("proc");
         process(&proc, 7);
         let group = cgroup(temp.path());
-        let apply = || enforce_at("m_owned", &proc, temp.path(), true, 512, OomClass::Machine);
+        let apply = || {
+            enforce_at(
+                "m_owned",
+                &proc,
+                temp.path(),
+                true,
+                512,
+                &[],
+                OomClass::Machine,
+            )
+        };
         fs::write(group.join("memory.max"), "502792192").unwrap();
         assert_eq!(apply().charge_mb, 512);
         assert_eq!(
@@ -485,7 +566,17 @@ mod tests {
         let proc = temp.path().join("proc");
         process(&proc, 7);
         let group = cgroup(temp.path());
-        let apply = || enforce_at("m_owned", &proc, temp.path(), true, 512, OomClass::Machine);
+        let apply = || {
+            enforce_at(
+                "m_owned",
+                &proc,
+                temp.path(),
+                true,
+                512,
+                &[],
+                OomClass::Machine,
+            )
+        };
         fs::write(proc.join("cgroup"), "0::/firecracker/m-other\n").unwrap();
         assert!(apply().degraded.is_some());
         assert_eq!(
@@ -506,12 +597,26 @@ mod tests {
             fs::read_to_string(group.join("memory.max")).unwrap(),
             "536870912"
         );
-        assert!(
-            enforce_at("../other", &proc, temp.path(), true, 512, OomClass::Machine)
-                .degraded
-                .is_some()
+        assert!(enforce_at(
+            "../other",
+            &proc,
+            temp.path(),
+            true,
+            512,
+            &[],
+            OomClass::Machine
+        )
+        .degraded
+        .is_some());
+        let dev = enforce_at(
+            "m_owned",
+            &proc,
+            temp.path(),
+            false,
+            512,
+            &[],
+            OomClass::Machine,
         );
-        let dev = enforce_at("m_owned", &proc, temp.path(), false, 512, OomClass::Machine);
         assert_eq!(dev.degraded, None);
         assert!(!dev.contained);
     }
@@ -524,7 +629,15 @@ mod tests {
         let group = cgroup(temp.path());
         fs::remove_file(group.join("memory.high")).unwrap();
         fs::create_dir(group.join("memory.high")).unwrap();
-        let report = enforce_at("m_owned", &proc, temp.path(), true, 512, OomClass::Machine);
+        let report = enforce_at(
+            "m_owned",
+            &proc,
+            temp.path(),
+            true,
+            512,
+            &[],
+            OomClass::Machine,
+        );
         assert_eq!(report.degraded, Some("memory_policy_unavailable"));
         for (name, value) in [
             ("memory.max", "536870912"),
