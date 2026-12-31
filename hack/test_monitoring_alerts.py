@@ -19,8 +19,31 @@ class TestConfig(unittest.TestCase):
                 want = dict(r)
                 if r["uid"] in alerts.FOR_OVERRIDES:
                     want["for"] = alerts.FOR_OVERRIDES[r["uid"]]
-                self.assertEqual(tr, want, r["uid"])
+                self.assertEqual(tr, self.declared(want), r["uid"])
         self.assertEqual(test["contactPoints"], prod["contactPoints"])
+
+    def declared(self, rule):
+        """`rule` with the job's declared keepFiringFor and expression changes."""
+        want = copy.deepcopy(rule)
+        if want["uid"] in alerts.KEEP_OVERRIDES:
+            want["keepFiringFor"] = alerts.KEEP_OVERRIDES[want["uid"]]
+        if want["uid"] in alerts.EXPR_OVERRIDES:
+            query = next(d for d in want["data"] if d["refId"] == "A")["model"]
+            query["expr"] = query["expr"].replace(*alerts.EXPR_OVERRIDES[want["uid"]])
+        return want
+
+    def test_a_scaled_wait_is_never_zero_and_one_burst_cannot_fire(self):
+        for d in (*alerts.FOR_OVERRIDES.values(), *alerts.KEEP_OVERRIDES.values()):
+            self.assertGreater(alerts.seconds(d), 0)
+        for uid in ("briqyard-out-of-room", "briqyard-host-pressure"):
+            window = alerts.EXPR_OVERRIDES[uid][1].strip("[]")
+            self.assertGreater(alerts.seconds(alerts.FOR_OVERRIDES[uid]), alerts.seconds(window) + 15)  # plus a scrape
+
+    def test_every_override_changes_its_rule(self):
+        rules = {r["uid"]: r for g in alerts.production_rules()["groups"] for r in g["rules"]}
+        self.assertLessEqual(set(alerts.KEEP_OVERRIDES), set(rules))
+        for uid, (old, _) in alerts.EXPR_OVERRIDES.items():
+            self.assertIn(old, next(d for d in rules[uid]["data"] if d["refId"] == "A")["model"]["expr"])
 
     def test_a_job_threshold_replaces_the_rules_own_and_nothing_else(self):
         prod = alerts.production_rules()
@@ -30,6 +53,7 @@ class TestConfig(unittest.TestCase):
         for r in (r for g in prod["groups"] for r in g["rules"]):
             want = copy.deepcopy(r)
             want["for"] = alerts.FOR_OVERRIDES.get(r["uid"], r["for"])
+            want = self.declared(want)
             if r["uid"] == "briqyard-host-memory":
                 next(d for d in want["data"] if d["refId"] == "C")["model"]["conditions"][0]["evaluator"]["params"] = [123]
             self.assertEqual(rules[r["uid"]], want, r["uid"])
@@ -56,7 +80,8 @@ class TestConfig(unittest.TestCase):
     def test_every_rule_has_a_case_or_a_reason(self):
         covered = {"briqyard-not-answering", "briqyard-host-condition", "briqyard-crash-loop", "briqyard-backup-failed",
                    "briqyard-out-of-room", "briqyard-host-pressure", "briqyard-slots-small", "briqyard-host-memory"}
-        uncovered = {"briqyard-pool-full",  # ADR 0094: a pool over 80 % needs tens of GB of disk
+        uncovered = {"briqyard-refused-with-room",  # a fleet that refuses with room is a fault no runner makes: promtool
+                     "briqyard-pool-full",  # ADR 0094: a pool over 80 % needs tens of GB of disk
                      "briqyard-registry-backup-stale",  # three hours of silence: no sandbox runner waits that long
                      "briqyard-registry-backup-failing",  # a store that refuses writes: the stale rule covers the same hours
                      "briqyard-registry-backup-write-rate",  # a day of writes: the bucket's version limit takes days to reach

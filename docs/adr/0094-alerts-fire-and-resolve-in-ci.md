@@ -27,14 +27,18 @@ contact points must be equal):
 |---|---|---|
 | Group evaluation interval 10 s | 1 m | firing and resolving are seen within seconds of the data |
 | Policy `group_wait` 5 s, `group_interval` 10 s | 30 s, 5 m | `resolved` is sent at the next group flush |
-| `Largest slot too small` `for: 1m` | 10 m | the wait, not the expression |
+| `Largest slot too small` `for: 1m` | 1 h | the wait, not the expression |
+| Refusal alerts' window 1 m, `for: 90s` | 10 m, 15 m | `for` stays longer than the window: one burst never fires (ADR 0212) |
+| `memory_pressure` held 90 s | 15 m | the wait ([ADR 0212](0212-alerts-that-need-someone.md)) |
+| `keepFiringFor: 1m` on host condition, backup failure, refusals, largest slot | 30 m, 1 h | `resolved` is seen within the job |
 | `LARGEST_SLOT_MB=8192`, given to the install | 16384 (default) | the fixture holds 12288 MB; the install's own knob |
 
 The Slack endpoint is the only thing replaced: the URL is a loopback receiver. After Grafana restarts, the
 script reads every rule back from Grafana's provisioning API and fails unless its queries, thresholds,
-labels, states, annotations, `for` and `keepFiringFor` equal the rendered file's (the `for` override
-aside), and the installed file equals the rendered one. Expressions are never shortened: the backup
-alert's ten-minute and the capacity alert's five-minute windows are waited out.
+labels, states, annotations, `for` and `keepFiringFor` equal the rendered file's (the overrides above
+aside), and the installed file equals the rendered one. The job also requires that these rules wait and hold: one burst of refusals, then nothing for 150 s,
+then sustained refusals that fire only after the delay; `resolved` no earlier than the window and the hold. The
+backup alert's ten-minute window is waited out.
 
 **Without `alerting.env` there is no notification path at all.** The install then provisions no alert
 rule and no contact point: a host can be down and nobody is told. The install now prints a warning to
@@ -51,9 +55,9 @@ alert of the group changes, so repeats of a status are one episode, while a `res
 | Alert | Cause | Recovery | Synthetic? |
 |---|---|---|---|
 | Backup failure observed | the backup store path is a file: `briqyard machine backup` fails and the daemon records `backup_failed` | the store put back (a backup succeeds); the alert resolves when the ten-minute window passes | no |
-| Creates refused: no room | a create of 20000 MB on a host of 12288 MB, asking region `dev`, no region, and a region no host is in (`other`) | the five-minute window passes | no |
+| Creates refused: no room | creates of 20000 MB on a host of 12288 MB, asking region `dev`, no region, and a region no host is in (`other`): once, then every 20 s | they stop; the window and the hold pass | no |
 | Host condition | one machine, sized from the host's free memory, commits over 95 % of its 12288 MB: `memory_pressure` | the machine destroyed | no |
-| Creates refused: host under pressure | a create in that machine's namespace, refused under the condition | the five-minute window passes | no |
+| Creates refused: host under pressure | creates in that machine's namespace, refused under the condition: once, then every 20 s | they stop; the window and the hold pass | no |
 | Largest slot too small | the same machine: the host is over the fill ceiling and takes no new namespace, so the region's largest slot is 0 | the machine destroyed | no |
 | Machine in a crash loop | a machine that runs 10 s and exits, restarted by its default policy (3 restarts) | the ten-minute window, then `keepFiringFor` (3 m) | no |
 | Not answering | the daemon stopped (`monitoring` suite, with the live daemon) | the daemon started | no |

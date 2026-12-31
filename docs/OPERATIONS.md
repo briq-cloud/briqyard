@@ -1123,16 +1123,17 @@ To verify delivery without an alert, `python3 hack/monitoring-webhook-check.py` 
 | Alert | When |
 |---|---|
 | Not answering | a target's `up == 0` for 2 minutes: a host down, or the fleet itself |
-| Host condition | a host condition true for a minute (`memory_pressure`, `disk_pressure`…) |
+| Host condition | a host condition true for a minute (`disk_pressure`, `storage_stalled`…); `memory_pressure` once it has held 15 minutes. Held an hour after it clears |
 | Pool over 80 % | for 5 minutes. On a host bootstrapped with `conditions.disk_free_pct: 20` this is also where `disk_pressure` starts, so the host condition alert fires with it |
 | Machine in a crash loop | restarted at least twice in 10 minutes by its policy (a first restart can predate the first sample), held 3 minutes after |
-| Backup failure observed | a host's `backup_failed` counter grew in 10 minutes, or is positive without a ten-minute baseline; one observed failure is enough |
+| Backup failure observed | a host's `backup_failed` counter grew in 10 minutes, or is positive without a ten-minute baseline; one observed failure is enough. Held 30 minutes after |
 | Registry backup not published | `briqyard_fleet_registry_backup_last_ack_timestamp_seconds` is over three hours old or absent for 10 minutes on a fleet with a backup: the fleet's `registry backup` errors say why (store, credentials, the bucket's object limits) |
 | Registry backup failing | `briqyard_fleet_registry_backup_caller_outcomes_total{outcome="failed"}` grew by more than 5 in 15 minutes (held 5 minutes): the store refused the writes (credentials, endpoint, the bucket's version limit); the fleet's `registry backup` errors say why |
 | Registry backup writing too fast | `briqyard_fleet_registry_backup_latest_puts_total` grew over 400 or `..._put_bytes_total` over 512 MiB in a day (normal: about 144 writes; the bytes follow the last day's creates) for 30 minutes: the object's versions are filling toward the store's limit; see the `registry backup` row above. It does not see whether old versions expire ([ADR 0210](adr/0210-registry-backup-bytes.md)) |
-| Creates refused: no room | `briqyard_fleet_unschedulable_total{resource=~"memory\|cpu\|disk"}` grew (the fleet's refusal, or a pinned namespace's full host; not a try the caller said it would send again, ADR 0191, 0207): check regional capacity and host compatibility |
-| Creates refused: host under pressure | `{resource="pressure"}` grew: free the namespace's host |
-| Largest slot too small | a region's largest memory slot under `LARGEST_SLOT_MB` for 10 minutes |
+| Creates refused: no room | `briqyard_fleet_unschedulable_total{resource=~"memory\|cpu\|disk"}` grew (the fleet's refusal, or a pinned namespace's full host; not a try the caller said it would send again, ADR 0191, 0207) in the last 10 minutes, for 15 minutes; held an hour after: check regional capacity and host compatibility |
+| Creates refused with room to spare | 5 or more memory refusals in 5 minutes while the region's largest slot is still `LARGEST_SLOT_MB` or more (no region asked: any region's); held an hour after: check what the fleet holds reserved, and hosts a namespace is pinned to |
+| Creates refused: host under pressure | `{resource="pressure"}` grew in the last 10 minutes, for 15 minutes; held an hour after: free the namespace's host |
+| Largest slot too small | a region's largest memory slot under `LARGEST_SLOT_MB` for an hour; held an hour after |
 | Region memory over 35 % | warning: a region's `briqyard_memory_mb{kind="used"}` over its `kind="capacity"`, summed over its hosts, above 0.35 for 10 minutes: about where a two-host region's runtime roll starts being refused (ADR 0158) |
 | Region memory over 60 % | critical: the same ratio above 0.6 for 10 minutes: more than the other host of a two-host region holds at the fill ceiling |
 | Host memory low | a host's `briqyard_warm_memory_available_bytes` (MemAvailable, from a probe under 60 s old) below 8 GiB for 5 minutes: real memory, which committed memory does not show (ADR 0199). Stop or move machines off the host |
