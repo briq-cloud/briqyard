@@ -275,6 +275,31 @@ impl Manager {
                 "VMM cgroup leaves a removal was refused for.",
                 st.leaves_retire_failed.load(Relaxed),
             ),
+            (
+                "briqyard_disk_cache_drops_total",
+                "Drops of the host's cache of a machine's disks.",
+                st.disk_cache.drops.load(Relaxed),
+            ),
+            (
+                "briqyard_disk_cache_drop_failures_total",
+                "Drops of a disk cache that failed.",
+                st.disk_cache.failures.load(Relaxed),
+            ),
+            (
+                "briqyard_disk_cache_behind_total",
+                "Looks that found more than four times the records a drop starts at.",
+                st.disk_cache.behind.load(Relaxed),
+            ),
+            (
+                "briqyard_disk_cache_drop_microseconds_total",
+                "Time spent dropping disk caches, off every other thread.",
+                st.disk_cache.drop_usec.load(Relaxed),
+            ),
+            (
+                "briqyard_disk_cache_look_microseconds_total",
+                "Time spent reading the counters that start a drop.",
+                st.disk_cache.look_usec.load(Relaxed),
+            ),
         ];
         host.cgroup_leaves = *st.leaves.lock().unwrap();
         metrics::render(&host, &machines)
