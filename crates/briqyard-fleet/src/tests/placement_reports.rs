@@ -251,6 +251,32 @@ async fn a_daemon_that_lists_nothing_keeps_the_rule_of_the_answer() {
 }
 
 #[tokio::test]
+async fn a_daemon_rolled_back_during_a_create_is_never_counted_less() {
+    let (f, _) = fleet_with_daemons(1).await;
+    let t0 = Utc::now();
+    let (hold, token) = held(&f);
+    report(&f, "a", 1, 1000, &[&token], t0);
+    assert_eq!(on_d1(&f), (1000, 1));
+    let used = api::Capacity {
+        memory_mb: 1000,
+        ..Default::default()
+    };
+    let older = |at| {
+        let mut reg = f.st.reg.lock().unwrap();
+        reg.hosts
+            .get_mut("d1")
+            .unwrap()
+            .report(used, None, None, at);
+    };
+    // The older daemon counts the machine and lists nothing: the hold is added again.
+    older(t0);
+    assert_eq!(on_d1(&f), (2000, 1));
+    made(&f, hold, t0);
+    older(t0 + Duration::seconds(1));
+    assert_eq!(on_d1(&f), (1000, 0));
+}
+
+#[tokio::test]
 async fn a_restarted_fleet_counts_from_the_report_alone_and_draws_new_tokens() {
     let (f, _) = fleet_with_daemons(1).await;
     let (_, old) = held(&f);
