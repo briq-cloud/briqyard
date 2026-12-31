@@ -11,6 +11,7 @@ SOURCE = ROOT / "hack/monitoring/grafana/alerting.yaml"
 UIDS = {
     "briqyard-host-condition": ("1m", {"type": "gt", "params": [0]}, "warning"),
     "briqyard-out-of-room": ("15m", {"type": "gt", "params": [0]}, "warning"),
+    "briqyard-refused-with-room": ("0s", {"type": "gt", "params": [4.5]}, "warning"),
     "briqyard-host-pressure": ("15m", {"type": "gt", "params": [0]}, "warning"),
     "briqyard-backup-failed": ("0s", {"type": "gt", "params": [0]}, "warning"),
     "briqyard-region-memory-warning": ("10m", {"type": "gt", "params": [0.35]}, "warning"),
@@ -27,6 +28,7 @@ UIDS = {
     "briqyard-disk-health-missing": ("30m", {"type": "gt", "params": [0]}, "warning"),
 }
 COMPARISONS = {"gt": ">", "lt": "<"}
+LARGEST_SLOT_MB = "16384"  # the install's default, filled in as hack/render-alerting.sh does
 
 
 def check_binding(source, fixture):
@@ -47,7 +49,8 @@ def check_binding(source, fixture):
                 or rule["noDataState"] != "OK"
                 or rule["execErrState"] != "Error"):
             raise ValueError(f"review changed Grafana evaluation policy: {uid}")
-        expected = f'({data["A"]["expr"]}) {COMPARISONS[evaluator["type"]]} bool {evaluator["params"][0]}'
+        query_of_a = data["A"]["expr"].replace("@LARGEST_SLOT_MB@", LARGEST_SLOT_MB)
+        expected = f'({query_of_a}) {COMPARISONS[evaluator["type"]]} bool {evaluator["params"][0]}'
         for query in test["promql_expr_test"]:
             if query["expr"] != expected:
                 raise ValueError(f"fixture expression/threshold differs from Grafana: {test['name']}")
