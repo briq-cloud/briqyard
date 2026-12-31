@@ -32,6 +32,13 @@ class TestConfig(unittest.TestCase):
             query["expr"] = query["expr"].replace(*alerts.EXPR_OVERRIDES[want["uid"]])
         return want
 
+    def test_a_scaled_wait_is_never_zero_and_one_burst_cannot_fire(self):
+        for d in (*alerts.FOR_OVERRIDES.values(), *alerts.KEEP_OVERRIDES.values()):
+            self.assertGreater(alerts.seconds(d), 0)
+        for uid in ("briqyard-out-of-room", "briqyard-host-pressure"):
+            window = alerts.EXPR_OVERRIDES[uid][1].strip("[]")
+            self.assertGreater(alerts.seconds(alerts.FOR_OVERRIDES[uid]), alerts.seconds(window) + 15)  # plus a scrape
+
     def test_every_override_changes_its_rule(self):
         rules = {r["uid"]: r for g in alerts.production_rules()["groups"] for r in g["rules"]}
         self.assertLessEqual(set(alerts.KEEP_OVERRIDES), set(rules))

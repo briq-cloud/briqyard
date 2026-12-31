@@ -18,8 +18,8 @@ minutes, one ongoing fault firing and resolving over and over.
 
 - **A real fault is as loud as before**: a host not answering, a backup failure and any condition other
   than `memory_pressure` fire when they did.
-- **`keepFiringFor` makes one ongoing problem one message.** It re-fires only after that long clear;
-  `resolved` comes that much later.
+- **`keepFiringFor` makes one ongoing problem one firing episode.** A new one starts only after that
+  long clear; `resolved` comes that much later. Grafana still repeats a firing alert every 4 hours.
 - **`for` on a refusal needs refusals that go on.** One burst leaves the 10-minute window before the
   15 minutes are up. The counter and the dashboard still hold it.
 - **`memory_pressure` is filtered in the expression**, so one rule keeps both delays.
