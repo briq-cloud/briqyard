@@ -318,6 +318,31 @@ pub fn valid_host_operation_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// A create or gateway `PUT` whose sender wants to know when the host's figures include it (ADR
+/// 0214): an opaque token of its own, listed in [`Counted`] once `used` does.
+pub const COUNT_TOKEN_HEADER: &str = "x-briqyard-count-token";
+
+/// Whether a host lists this token: 1 to 64 of `0-9`, `a-f` and `-`. Any other is ignored.
+pub fn valid_count_token(token: &str) -> bool {
+    (1..=64).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
+}
+
+/// Which requests the `used` figures beside it include (ADR 0214).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counted {
+    /// The daemon process: a new one is a new epoch.
+    pub epoch: String,
+    /// When that process started: it orders the reports of two processes.
+    pub since: DateTime<Utc>,
+    /// Rises with every report of the epoch: a lower one is older.
+    pub seq: u64,
+    /// The [`COUNT_TOKEN_HEADER`] of each request counted, while it runs and for a minute after.
+    pub tokens: Vec<String>,
+}
+
 /// What a daemon sends the fleet every 15 s, with its own API token as the bearer: the fleet
 /// accepts it for the host record that expects that token at that address.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -343,6 +368,9 @@ pub struct RegisterHostRequest {
     pub region: String,
     pub capacity: Capacity,
     pub used: Capacity,
+    /// Absent from a daemon older than ADR 0214.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted: Option<Counted>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_policy: Option<MemoryPolicy>,
     pub machines: usize,
@@ -462,6 +490,9 @@ pub struct Status {
     pub host_id: String,
     pub capacity: Capacity,
     pub used: Capacity,
+    /// Absent from a daemon older than ADR 0214, and from a fleet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted: Option<Counted>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_policy: Option<MemoryPolicy>,
     pub machines: usize,

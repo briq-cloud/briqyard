@@ -51,6 +51,7 @@ paths:
         "400": { description: "`invalid`: a label selector that is not `key=value` or `key`" }
     post:
       parameters:
+        - { $ref: "#/components/parameters/countToken" }
         - { name: x-briqyard-placement-request-id, in: header, schema: { type: string }, description: "fleet: the id of a placement admission (ADR 0128) this create is the `consumer` of; the create must be the admitted requirement and in the admitted region (409 otherwise, nothing forwarded), and goes to the admission's host" }
         - { name: x-briqyard-will-retry, in: header, schema: { type: string, enum: ["true"] }, description: "fleet: the caller sends this create again if refused `capacity` without any host being asked (`dispatched: false`); such a refusal is not counted in `briqyard_fleet_unschedulable_total` (ADR 0191). Leave it off the last try" }
         - { name: x-briqyard-will-retry-host-memory, in: header, schema: { type: string, enum: ["true"] }, description: "fleet: the caller sends this call again if its host refuses it for room: a disk fork on `host_memory_refused: true` (ADR 0202), or a create that is neither a fork nor seeded on a host full of memory or CPU (`... used of ...`, ADR 0207); such a refusal is not counted in `briqyard_fleet_unschedulable_total`. Leave it off the last try" }
@@ -582,6 +583,7 @@ paths:
     parameters: [{ $ref: "#/components/parameters/id" }]
     put:
       parameters:
+        - { $ref: "#/components/parameters/countToken" }
         - { name: region, in: query, schema: { type: string }, description: "fleet: where to place a namespace that has no host yet" }
         - { name: placement_request_id, in: query, schema: { type: string }, description: "fleet: the id of a placement admission (ADR 0128); the request is checked against it, and ends its cancellation. A gateway `PUT` is the admission's `gateway`; a quota `PUT` consumes no requirement" }
         - { name: source_machine, in: query, schema: { type: string }, description: "fleet: a policy fork's gateway (ADR 0176): the namespace goes on this machine's host and nowhere else. Needs a spec with `policy`, no `placement_request_id`, and `policy_fork_v1` on the fleet and the host. 404 `not_found`: an unknown machine; 409 `other_host`: the namespace is on another host; 409 `host_unavailable`: the host does not take namespaces now; 503 `capacity`: no room there, never another host. The answer is the namespace with `host`, the source's host, and the `x-briqyard-host` header" }
@@ -606,6 +608,8 @@ paths:
       - { $ref: "#/components/parameters/id" }
       - { name: generation, in: path, required: true, schema: { type: integer, minimum: 1 }, description: "the put's place in the caller's own order of its puts: a number it draws so a later write has a higher one" }
     put:
+      parameters:
+        - { $ref: "#/components/parameters/countToken" }
       summary: "Put the namespace's gateway as the plain `PUT` does, at a generation (ADR 0180): the comparison and the write are one step under the namespace's lock, so a put that waited its turn, or outlived its caller's timeout, is judged when it runs. A generation behind the gateway's is 409 `conflict` (`stale gateway generation`) and changes nothing; the same generation with the same spec is the same write again and is answered once the generation is on disk; the same generation with another spec is 409 `conflict` (`already holds another gateway spec`); a higher one with the same spec moves the generation only; a higher one with another spec replaces the spec and moves the generation in one record. The gateway's `generation` is in the answer. It is the form a client sends once the capability (`gateway_generation_v1`) is read: a server that does not have the route (older, or rolled back after its status was read) answers an unknown route and writes nothing, where a body field would be ignored and write. It is to a namespace that already exists, as the conditional quota write is (a host answers 404 for one it does not hold, the fleet for one it has not placed): the first put of a namespace is the plain one, which places it. A loaded policy in the body also needs `gateway_policy_v1`. Served by a host and by the fleet's own ingress; the plain `PUT` is unordered and leaves the generation as it is"
       requestBody:
         required: true
@@ -1146,6 +1150,11 @@ components:
       in: path
       required: true
       description: a snapshot's id or name
+      schema: { type: string }
+    countToken:
+      name: x-briqyard-count-token
+      in: header
+      description: "an opaque token of the caller's own, 1 to 64 of 0-9, a-f and `-` (any other is ignored): the host lists it in `counted.tokens` once its `used` figures include this request (ADR 0214). A fleet sets its own and drops the caller's on this request"
       schema: { type: string }
     ifMatch:
       name: If-Match

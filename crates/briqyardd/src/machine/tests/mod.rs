@@ -11,6 +11,7 @@ mod classes;
 mod close;
 #[cfg(target_os = "linux")]
 mod connections;
+mod counted;
 mod egress;
 mod event_log;
 mod gateway;
@@ -295,6 +296,7 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             host_health: Arc::new(crate::host_health::Monitor::host("byard")),
             sandbox_create_lock: tokio::sync::RwLock::new(()),
             sandbox_turns: Default::default(),
+            requests: Default::default(),
             warm_names: Mutex::new(HashMap::new()),
             assignments: Mutex::new(assignments::State::default()),
             warm_policy: Mutex::new(cfg.templates.warm_policy.clone()),

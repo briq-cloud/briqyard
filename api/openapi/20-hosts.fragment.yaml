@@ -127,6 +127,14 @@
       properties:
         version: { type: integer, minimum: 1 }
         vmm_overhead_mb: { type: integer, minimum: 0 }
+    Counted:
+      type: object
+      required: [epoch, since, seq, tokens]
+      properties:
+        epoch: { type: string, description: "the daemon process: a new one is a new epoch" }
+        since: { type: string, format: date-time, description: "when that process started: it orders the reports of two processes" }
+        seq: { type: integer, minimum: 1, description: "rises with every report of the epoch: a lower one is older" }
+        tokens: { type: array, items: { type: string }, description: "the `x-briqyard-count-token` of each create or gateway PUT that `used` includes, while it runs and for a minute after" }
     Capacity:
       type: object
       properties:
@@ -321,6 +329,9 @@
         memory_policy: { $ref: "#/components/schemas/MemoryPolicy" }
         capacity: { $ref: "#/components/schemas/Capacity" }
         used: { $ref: "#/components/schemas/Capacity" }
+        counted:
+          allOf: [{ $ref: "#/components/schemas/Counted" }]
+          description: "which requests `used` beside it includes (ADR 0214); absent from an older daemon and from a fleet"
         machines: { type: integer, description: the namespaces' machines, gateways not counted }
         running: { type: integer, description: machines up on the host, gateways included }
         disk_free_mb: { type: integer, description: "free space in the pool, in MB; absent when the host cannot read it (0 is a full pool)" }
@@ -638,6 +649,9 @@
         memory_policy: { $ref: "#/components/schemas/MemoryPolicy" }
         capacity: { $ref: "#/components/schemas/Capacity" }
         used: { $ref: "#/components/schemas/Capacity" }
+        counted:
+          allOf: [{ $ref: "#/components/schemas/Counted" }]
+          description: "which requests `used` beside it includes (ADR 0214); absent from an older daemon"
         machines: { type: integer }
         namespaces: { type: array, items: { type: string }, description: "explicitly empty when the host reports no namespaces; omission does not prove emptiness for permanent retirement" }
         version: { type: string }

@@ -292,6 +292,7 @@ pub(super) async fn start_daemon_on(
                 vcpus: ms.len() as u32,
                 cpu_millis: Some(ms.iter().map(|m| m.size.cpu_millis()).sum()),
             },
+            counted: None,
             machines: ms.len(),
             running: ms.len(),
             disk_free_mb: Some(100_000),

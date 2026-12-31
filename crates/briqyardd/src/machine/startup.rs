@@ -152,6 +152,7 @@ impl Manager {
             machines: Mutex::new(HashMap::new()),
             stopped_moves: Default::default(),
             stopped_move_compute: Default::default(),
+            requests: Default::default(),
             stopped_move_turns: Default::default(),
             stopped_move_io: Default::default(),
             address_holds: Mutex::new(std::collections::HashSet::new()),
