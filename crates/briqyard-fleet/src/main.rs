@@ -499,6 +499,7 @@ fn static_host(h: &config::StaticHost, now: chrono::DateTime<Utc>) -> HostRec {
         holds: Vec::new(),
         counted: None,
         counted_at: Default::default(),
+        whole_report: None,
         suspect: false,
     }
 }

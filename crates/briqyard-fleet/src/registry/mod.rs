@@ -177,6 +177,10 @@ pub struct HostRec {
     /// When the report `counted` comes from was applied.
     #[serde(skip)]
     pub counted_at: DateTime<Utc>,
+    /// The daemon process and `seq` of the last heartbeat or poll applied: an older one of that
+    /// process is ignored whole. A status probe reads the figures alone and is not one.
+    #[serde(skip)]
+    pub whole_report: Option<(String, u64)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -199,7 +203,7 @@ pub enum Reported {
     /// The same process has said something newer of its figures: they are kept, the rest of
     /// the report is taken.
     Superseded,
-    /// An earlier process's, arriving late: nothing of it is taken.
+    /// Out of order or from an earlier process: nothing of it is taken.
     Late,
 }
 
@@ -822,7 +826,15 @@ impl Registry {
             counted: None,
             ..h.clone()
         });
-        let reported = entry.report(h.used, h.disk_free_mb, h.counted, now);
+        let whole = h.counted.as_ref().map(|c| (c.epoch.clone(), c.seq));
+        let overtaken = whole
+            .as_ref()
+            .zip(entry.whole_report.as_ref())
+            .is_some_and(|((epoch, seq), (last, past))| epoch == last && seq < past);
+        let reported = match overtaken {
+            true => Reported::Late,
+            false => entry.report(h.used, h.disk_free_mb, h.counted, now),
+        };
         if reported == Reported::Late {
             // The address answered: nothing else of it is taken.
             entry.last_seen = now;
@@ -843,6 +855,9 @@ impl Registry {
         entry.boots_at_once = h.boots_at_once;
         if reported == Reported::Taken {
             entry.boot_queue = h.boot_queue;
+        }
+        if whole.is_some() {
+            entry.whole_report = whole;
         }
         entry.machines = h.machines;
         if h.stopped_move_custody == Some(true) {

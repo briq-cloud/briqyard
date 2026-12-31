@@ -65,6 +65,7 @@ impl Registry {
                 suspect: _,
                 counted: _,
                 counted_at: _,
+                whole_report: _,
             } = h;
             *last_seen = DateTime::UNIX_EPOCH;
             *used = Default::default();

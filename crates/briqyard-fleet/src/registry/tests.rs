@@ -52,6 +52,7 @@ fn host(id: &str, cap: u32, used: u32, machines: usize) -> HostRec {
         holds: Vec::new(),
         counted: None,
         counted_at: Default::default(),
+        whole_report: None,
         suspect: false,
     }
 }

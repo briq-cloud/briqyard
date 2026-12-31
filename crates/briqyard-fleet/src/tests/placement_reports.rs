@@ -159,26 +159,46 @@ async fn a_daemon_whose_clock_was_set_back_is_heard_again() {
 /// A static host's poll reads its status, then its namespaces; a probe's status can land in
 /// between, every time the second read is slow.
 #[tokio::test]
-async fn a_poll_a_probe_overtook_still_says_what_only_it_carries() {
+async fn only_a_probe_overtaking_a_poll_leaves_the_rest_of_it_taken() {
     let (f, _) = fleet_with_daemons(1).await;
     let mut reg = f.st.reg.lock().unwrap();
+    let since = Utc::now();
+    let counted = |seq| api::Counted {
+        epoch: "a".into(),
+        since,
+        seq,
+        tokens: vec![],
+    };
     let mut poll = reg.hosts["d1"].clone();
-    for (seq, used, queue, machines) in [(100, 1000, 3, 1), (99, 0, 0, 2)] {
-        poll.counted = Some(api::Counted {
-            epoch: "a".into(),
-            since: Utc::now(),
-            seq,
-            tokens: vec![],
-        });
-        poll.used.memory_mb = used;
+    let mut beat = |reg: &mut Registry, seq, queue, machines| {
+        poll.counted = Some(counted(seq));
         poll.boot_queue = Some(queue);
         poll.machines = machines;
         poll.namespaces = (0..machines).map(|i| format!("ns{i}")).collect();
         reg.heartbeat(poll.clone(), Utc::now());
-    }
-    let host = &reg.hosts["d1"];
-    assert_eq!((host.used.memory_mb, host.boot_queue), (1000, Some(3)));
-    assert_eq!((host.machines, host.namespaces.len()), (2, 2));
+    };
+    let figures = api::Capacity {
+        memory_mb: 1000,
+        ..Default::default()
+    };
+    let seen = |reg: &Registry| {
+        let h = &reg.hosts["d1"];
+        (
+            h.used.memory_mb,
+            h.boot_queue,
+            h.machines,
+            h.namespaces.len(),
+        )
+    };
+    beat(&mut reg, 100, 3, 1);
+    // A probe at 102 lands before the poll that read 101.
+    let host = reg.hosts.get_mut("d1").unwrap();
+    host.report(figures, None, Some(counted(102)), Utc::now());
+    beat(&mut reg, 101, 0, 2);
+    assert_eq!(seen(&reg), (1000, Some(3), 2, 2));
+    // A heartbeat from before that poll changes nothing.
+    beat(&mut reg, 99, 0, 0);
+    assert_eq!(seen(&reg), (1000, Some(3), 2, 2));
 }
 
 #[tokio::test]
