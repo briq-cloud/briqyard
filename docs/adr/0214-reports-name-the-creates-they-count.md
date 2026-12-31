@@ -41,6 +41,8 @@ Tokens start with a number the fleet draws when it starts, so a restarted fleet 
 
 ## What is left
 
+- With an older daemon or an older fleet the rule is ADR 0044's, its late report included: one composed before a create was recorded and received after its answer drops the hold until the next report.
+
 - A dispatch still does not walk to another host: a wake or a start between an admission and its create can fill the host, and the retry replays the same decision. With the count right, a burst overflows at admission, cold, to another host.
 - Starts, wakes and forks take no hold, so this changes nothing for them: the host refuses them from its own figure.
 - `queued` (ADR 0130) still counts every hold, listed or not.

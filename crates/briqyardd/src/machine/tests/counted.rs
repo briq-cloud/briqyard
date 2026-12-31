@@ -66,6 +66,22 @@ async fn a_larger_gateway_is_not_listed_while_the_smaller_one_is_counted() {
     assert_eq!(report(&h).0, [TOKEN]);
 }
 
+/// An older fleet sends no token and reads `used` alone.
+#[tokio::test]
+async fn a_create_without_a_token_is_counted_in_used_as_before() {
+    let h = harness("10.64.0.0/22", 4096).await;
+    h.ready().await;
+    let (_, _) = h.m.record(h.request("web"), None).await.unwrap();
+    let (used, _, _) = h.m.usage();
+    assert!(used.memory_mb >= 256);
+    let (reported, _, _, counted) = h.m.counted_usage();
+    assert_eq!(
+        (reported.memory_mb, reported.cpu_millis),
+        (used.memory_mb, used.cpu_millis)
+    );
+    assert!(counted.tokens.is_empty());
+}
+
 #[tokio::test]
 async fn a_failed_request_and_an_invalid_token_are_never_listed() {
     let h = harness("10.64.0.0/22", 4096).await;

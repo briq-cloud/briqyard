@@ -68,6 +68,22 @@ fn host_requests() {
     assert!(serde_json::from_value::<RegisterHostRequest>(json!({"id": "h1"})).is_err());
 }
 
+/// A daemon and a fleet are upgraded, and rolled back, one at a time: an older reader takes a
+/// report with fields it does not know, and a report without `counted` is read as before.
+#[test]
+fn a_report_is_read_by_an_older_or_a_newer_fleet() {
+    let mut report = json!({
+        "id": "h1", "url": "http://10.0.0.5:7420",
+        "capacity": {"memory_mb": 65536, "vcpus": 16}, "used": {"memory_mb": 512, "vcpus": 1},
+        "machines": 1
+    });
+    let older: RegisterHostRequest = serde_json::from_value(report.clone()).unwrap();
+    assert_eq!(older.counted, None);
+    report["a_field_this_reader_does_not_know"] = json!({"tokens": ["1f-2"]});
+    let r: RegisterHostRequest = serde_json::from_value(report).unwrap();
+    assert_eq!(r.used.memory_mb, 512);
+}
+
 #[test]
 fn status() {
     let s: Status = round_trip(
