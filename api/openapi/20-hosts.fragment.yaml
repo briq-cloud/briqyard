@@ -129,9 +129,10 @@
         vmm_overhead_mb: { type: integer, minimum: 0 }
     Counted:
       type: object
-      required: [epoch, seq, tokens]
+      required: [epoch, since, seq, tokens]
       properties:
         epoch: { type: string, description: "the daemon process: a new one is a new epoch" }
+        since: { type: string, format: date-time, description: "when that process started: it orders the reports of two processes" }
         seq: { type: integer, minimum: 1, description: "rises with every report of the epoch: a lower one is older" }
         tokens: { type: array, items: { type: string }, description: "the `x-briqyard-count-token` of each create or gateway PUT that `used` includes, while it runs and for a minute after" }
     Capacity:

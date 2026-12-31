@@ -129,6 +129,7 @@ impl Manager {
             .collect();
         let counted = api::Counted {
             epoch: self.inner.observation_incarnation.clone(),
+            since: self.started().at,
             seq: requests.seq,
             tokens,
         };

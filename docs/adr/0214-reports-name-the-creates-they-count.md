@@ -14,7 +14,7 @@ Time cannot tell the two apart. Only the daemon knows what its figure includes.
 
 ## Decisions
 
-**The caller names its request, the daemon says when it counted it.** The fleet sends `x-briqyard-count-token` with a create and a gateway `PUT`. Each heartbeat and `/v1/status` carries `counted`: `epoch` (the daemon process), `seq`, and the `tokens` whose memory `used` includes. The figure and the list are read under one lock of the machines.
+**The caller names its request, the daemon says when it counted it.** The fleet sends `x-briqyard-count-token` with a create and a gateway `PUT`. Each heartbeat and `/v1/status` carries `counted`: `epoch` (the daemon process), `since` (when it started), `seq`, and the `tokens` whose memory `used` includes. The figure and the list are read under one lock of the machines.
 
 | Request | Listed |
 |---|---|

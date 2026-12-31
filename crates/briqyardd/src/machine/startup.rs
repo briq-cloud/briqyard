@@ -936,7 +936,7 @@ impl Manager {
             e.rec.lock().unwrap().boot_identity = identity;
         }
         *e.live.lock().unwrap() = Some(vm.clone());
-        self.retain_memory_policy(e, &vm);
+        self.retain_adopted_memory_policy(e, &vm);
         *e.stop_req.lock().unwrap() = None;
         *e.pending_adoption.lock().unwrap() = Some((vm, ready));
         e.note(
