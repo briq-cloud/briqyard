@@ -210,7 +210,7 @@ pub trait Vmm: Send + Sync {
         _id: &str,
         _jailed: bool,
         expected_mb: u32,
-        _also_mb: Option<u32>,
+        _also_mb: &[u32],
         _class: briqyard_api::host_process::OomClass,
     ) -> MemoryProtection {
         MemoryProtection::verified(expected_mb)
@@ -417,7 +417,7 @@ impl Vmm for Firecracker {
         id: &str,
         jailed: bool,
         expected_mb: u32,
-        also_mb: Option<u32>,
+        also_mb: &[u32],
         class: briqyard_api::host_process::OomClass,
     ) -> MemoryProtection {
         enforce_memory(id, vm.pid, jailed, expected_mb, also_mb, class)

@@ -149,7 +149,7 @@ pub(super) struct Mock {
     pub(super) booted: Mutex<HashMap<String, api::Size>>,
     pub(super) memory_policy: Mutex<Option<fc::MemoryProtection>>,
     /// The ceilings each machine's VMM was last checked against.
-    pub(super) ceilings_seen: Mutex<HashMap<String, (u32, Option<u32>)>>,
+    pub(super) ceilings_seen: Mutex<HashMap<String, (u32, Vec<u32>)>>,
     /// The last boot of each machine, as the manager asked for it.
     pub(super) boots_seen: Mutex<HashMap<String, fc::Boot>>,
     /// What the VMM says it is (ADR 0027): another value is an upgraded Firecracker.
@@ -630,13 +630,13 @@ impl fc::Vmm for Mock {
         id: &str,
         _jailed: bool,
         expected_mb: u32,
-        also_mb: Option<u32>,
+        also_mb: &[u32],
         _class: briqyard_api::host_process::OomClass,
     ) -> fc::MemoryProtection {
         self.ceilings_seen
             .lock()
             .unwrap()
-            .insert(id.into(), (expected_mb, also_mb));
+            .insert(id.into(), (expected_mb, also_mb.to_vec()));
         self.memory_policy
             .lock()
             .unwrap()

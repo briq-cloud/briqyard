@@ -85,7 +85,7 @@ impl Manager {
             &rec.id,
             self.jail_for(&rec).is_some(),
             api::vmm_memory_mb(rec.size.memory_mb).unwrap_or(u32::MAX),
-            api::nested_vmm_memory_mb(rec.size.memory_mb).filter(|_| nested),
+            &api::also_accepted_vmm_mb(rec.size.memory_mb, nested),
             rec.oom_class(),
         );
         let policy = if api::vmm_memory_mb(rec.size.memory_mb).is_none() {

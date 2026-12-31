@@ -113,9 +113,9 @@ async fn only_a_nested_machines_vmm_is_allowed_a_second_ceiling_after_a_restart(
     h.m.recover().await.unwrap();
     h.m.resume_recovery_workers().await;
     let seen = h.host.ceilings_seen.lock().unwrap().clone();
-    assert_eq!(seen["m_nested"], (768, Some(820)));
-    assert_eq!(seen["m_plain"], (768, None));
-    assert_eq!(seen["m_default"], (768, None));
+    assert_eq!(seen["m_nested"], (768, vec![820]));
+    assert_eq!(seen["m_plain"], (768, vec![]));
+    assert_eq!(seen["m_default"], (768, vec![]));
 }
 
 #[tokio::test]

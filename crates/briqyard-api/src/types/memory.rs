@@ -16,6 +16,17 @@ pub fn nested_vmm_memory_mb(guest_mb: u32) -> Option<u32> {
     vmm_memory_mb(guest_mb)?.checked_add(guest_mb.div_ceil(10))
 }
 
+/// The ceilings, besides [`vmm_memory_mb`], that a daemon finds healthy on a VMM it adopts:
+/// those a later release launches, so that going back from it degrades nothing (ADR 0213). One
+/// is listed here, for its kind of machine, a release before anything launches with it.
+pub fn also_accepted_vmm_mb(guest_mb: u32, nested: bool) -> Vec<u32> {
+    nested
+        .then(|| nested_vmm_memory_mb(guest_mb))
+        .flatten()
+        .into_iter()
+        .collect()
+}
+
 /// Host accounting semantics. Absence on the wire denotes a legacy host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryPolicy {
@@ -49,6 +60,9 @@ mod tests {
         assert_eq!(nested_vmm_memory_mb(16_384), Some(18_279));
         assert_eq!(nested_vmm_memory_mb(262_144), Some(288_615));
         assert_eq!(nested_vmm_memory_mb(u32::MAX - 256), None);
+        assert_eq!(also_accepted_vmm_mb(16_384, true), [18_279]);
+        assert!(also_accepted_vmm_mb(16_384, false).is_empty());
+        assert!(also_accepted_vmm_mb(u32::MAX - 256, true).is_empty());
         assert_eq!(MemoryPolicy::CURRENT.reservation(2048), Some(2304));
         assert_eq!(
             MemoryPolicy {

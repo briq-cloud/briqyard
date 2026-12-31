@@ -49,13 +49,13 @@ fn leaf(id: &str) -> Option<String> {
 }
 
 /// Apply only after process ownership is established. A live ceiling is healthy at
-/// `expected_mb` or at `also_mb`. Read the live ceiling before writes; never lower it. An unknown ceiling reserves all remaining capacity and blocks admission.
+/// `expected_mb` or at one of `also_mb`. Read the live ceiling before writes; never lower it. An unknown ceiling reserves all remaining capacity and blocks admission.
 pub fn enforce(
     id: &str,
     pid: u32,
     jailed: bool,
     expected_mb: u32,
-    also_mb: Option<u32>,
+    also_mb: &[u32],
     class: OomClass,
 ) -> MemoryProtection {
     #[cfg(target_os = "linux")]
@@ -88,7 +88,7 @@ fn enforce_at(
     cgroup_root: &Path,
     jailed: bool,
     expected_mb: u32,
-    also_mb: Option<u32>,
+    also_mb: &[u32],
     class: OomClass,
 ) -> MemoryProtection {
     let mut report = MemoryProtection {
@@ -170,7 +170,7 @@ fn enforce_at(
         Some("local_oom_evidence_unavailable")
     } else if [charge, confirmed]
         .iter()
-        .any(|live| *live != Some(expected_mb) && *live != also_mb)
+        .any(|live| !live.is_some_and(|mb| mb == expected_mb || also_mb.contains(&mb)))
     {
         Some("live_ceiling_differs")
     } else if group
@@ -407,7 +407,7 @@ mod tests {
                 temp.path(),
                 true,
                 512,
-                None,
+                &[],
                 OomClass::Machine,
             )
         };
@@ -460,7 +460,7 @@ mod tests {
         let proc = temp.path().join("proc");
         process(&proc, 7);
         let group = cgroup(temp.path());
-        let apply = |live_mb: u64, also_mb| {
+        let apply = |live_mb: u64, also_mb: &[u32]| {
             fs::write(group.join("memory.max"), (live_mb << 20).to_string()).unwrap();
             enforce_at(
                 "m_owned",
@@ -473,10 +473,10 @@ mod tests {
             )
         };
         // This release's own launch, adopted after an upgrade or a restart.
-        let own = apply(512, Some(538));
+        let own = apply(512, &[538]);
         assert_eq!((own.degraded, own.charge_mb), (None, 512));
         // A later release's launch, adopted after going back: charged as it is, never lowered.
-        let later = apply(538, Some(538));
+        let later = apply(538, &[538]);
         assert_eq!((later.degraded, later.charge_mb), (None, 538));
         assert!(later.contained);
         assert_eq!(
@@ -489,13 +489,13 @@ mod tests {
         );
         for other in [511, 513, 537, 539, 1024] {
             assert_eq!(
-                apply(other, Some(538)).degraded,
+                apply(other, &[538]).degraded,
                 Some("live_ceiling_differs"),
                 "{other}"
             );
         }
         // A machine that is not nested has one ceiling.
-        assert_eq!(apply(538, None).degraded, Some("live_ceiling_differs"));
+        assert_eq!(apply(538, &[]).degraded, Some("live_ceiling_differs"));
     }
 
     #[test]
@@ -511,7 +511,7 @@ mod tests {
             temp.path(),
             true,
             512,
-            None,
+            &[],
             OomClass::Machine,
         );
         assert_eq!(report.charge_mb, 512);
@@ -539,7 +539,7 @@ mod tests {
                 temp.path(),
                 true,
                 512,
-                None,
+                &[],
                 OomClass::Machine,
             )
         };
@@ -570,7 +570,7 @@ mod tests {
                 temp.path(),
                 true,
                 512,
-                None,
+                &[],
                 OomClass::Machine,
             )
         };
@@ -600,7 +600,7 @@ mod tests {
             temp.path(),
             true,
             512,
-            None,
+            &[],
             OomClass::Machine
         )
         .degraded
@@ -611,7 +611,7 @@ mod tests {
             temp.path(),
             false,
             512,
-            None,
+            &[],
             OomClass::Machine,
         );
         assert_eq!(dev.degraded, None);
@@ -632,7 +632,7 @@ mod tests {
             temp.path(),
             true,
             512,
-            None,
+            &[],
             OomClass::Machine,
         );
         assert_eq!(report.degraded, Some("memory_policy_unavailable"));
