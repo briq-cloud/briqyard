@@ -192,6 +192,17 @@ const SETTLE: Duration = Duration::seconds(60);
 /// (ADR 0214). Past it, any process is heard: a clock set back never silences a host for good.
 const LATE: Duration = Duration::seconds(60);
 
+/// What the fleet takes of a report (ADR 0214).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reported {
+    Taken,
+    /// The same process has said something newer of its figures: they are kept, the rest of
+    /// the report is taken.
+    Superseded,
+    /// An earlier process's, arriving late: nothing of it is taken.
+    Late,
+}
+
 /// A create (or a gateway) placed on a host, counted in its `used` and `disk_free_mb` until a
 /// report counts it instead (ADR 0044, ADR 0214).
 #[derive(Clone, Debug, Default)]
@@ -361,8 +372,8 @@ impl HostRec {
 
     /// The host's own figures, received at `at`: they replace what the fleet had, and the holds
     /// they do not count yet are taken from them again, each create counted once (ADR 0214).
-    /// `false`: the report is older than one the fleet has, by the daemon's own count or from an
-    /// earlier process, and changes nothing.
+    /// A report older than one the fleet has, by the daemon's own count or from an earlier
+    /// process, changes no figure.
     ///
     /// A create the report lists is in `used`: its hold keeps only its disk, which a pool's free
     /// space does not show for a thin volume, and goes once the create is answered. One it does
@@ -374,9 +385,14 @@ impl HostRec {
         disk_free_mb: Option<u64>,
         counted: Option<api::Counted>,
         at: DateTime<Utc>,
-    ) -> bool {
-        if counted.as_ref().is_some_and(|new| self.is_late(new, at)) {
-            return false;
+    ) -> Reported {
+        if let (Some(new), Some(last)) = (&counted, &self.counted) {
+            if new.epoch == last.epoch && new.seq < last.seq {
+                return Reported::Superseded;
+            }
+            if new.epoch != last.epoch && new.since < last.since && at - self.counted_at < LATE {
+                return Reported::Late;
+            }
         }
         self.used = used;
         self.disk_free_mb = disk_free_mb;
@@ -401,17 +417,7 @@ impl HostRec {
             self.counted = counted;
             self.counted_at = at;
         }
-        true
-    }
-
-    fn is_late(&self, new: &api::Counted, at: DateTime<Utc>) -> bool {
-        self.counted.as_ref().is_some_and(|last| {
-            if last.epoch == new.epoch {
-                new.seq < last.seq
-            } else {
-                new.since < last.since && at - self.counted_at < LATE
-            }
-        })
+        Reported::Taken
     }
 
     pub fn fill(&self) -> f64 {
@@ -816,8 +822,9 @@ impl Registry {
             counted: None,
             ..h.clone()
         });
-        if !entry.report(h.used, h.disk_free_mb, h.counted, now) {
-            // Late or not, the address answered: nothing else of it is taken.
+        let reported = entry.report(h.used, h.disk_free_mb, h.counted, now);
+        if reported == Reported::Late {
+            // The address answered: nothing else of it is taken.
             entry.last_seen = now;
             return;
         }
@@ -834,7 +841,9 @@ impl Registry {
         entry.capacity = h.capacity;
         entry.memory_policy = h.memory_policy;
         entry.boots_at_once = h.boots_at_once;
-        entry.boot_queue = h.boot_queue;
+        if reported == Reported::Taken {
+            entry.boot_queue = h.boot_queue;
+        }
         entry.machines = h.machines;
         if h.stopped_move_custody == Some(true) {
             entry.stopped_move_custody = Some(true);

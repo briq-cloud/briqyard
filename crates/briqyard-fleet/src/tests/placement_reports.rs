@@ -156,22 +156,29 @@ async fn a_daemon_whose_clock_was_set_back_is_heard_again() {
     assert_eq!(on_d1(&f), (500, 0));
 }
 
+/// A static host's poll reads its status, then its namespaces; a probe's status can land in
+/// between, every time the second read is slow.
 #[tokio::test]
-async fn a_late_heartbeat_changes_no_other_figure_of_its_host() {
+async fn a_poll_a_probe_overtook_still_says_what_only_it_carries() {
     let (f, _) = fleet_with_daemons(1).await;
     let mut reg = f.st.reg.lock().unwrap();
-    let mut heartbeat = reg.hosts["d1"].clone();
-    for (seq, queue) in [(100, 3), (99, 0)] {
-        heartbeat.counted = Some(api::Counted {
+    let mut poll = reg.hosts["d1"].clone();
+    for (seq, used, queue, machines) in [(100, 1000, 3, 1), (99, 0, 0, 2)] {
+        poll.counted = Some(api::Counted {
             epoch: "a".into(),
             since: Utc::now(),
             seq,
             tokens: vec![],
         });
-        heartbeat.boot_queue = Some(queue);
-        reg.heartbeat(heartbeat.clone(), Utc::now());
+        poll.used.memory_mb = used;
+        poll.boot_queue = Some(queue);
+        poll.machines = machines;
+        poll.namespaces = (0..machines).map(|i| format!("ns{i}")).collect();
+        reg.heartbeat(poll.clone(), Utc::now());
     }
-    assert_eq!(reg.hosts["d1"].boot_queue, Some(3));
+    let host = &reg.hosts["d1"];
+    assert_eq!((host.used.memory_mb, host.boot_queue), (1000, Some(3)));
+    assert_eq!((host.machines, host.namespaces.len()), (2, 2));
 }
 
 #[tokio::test]

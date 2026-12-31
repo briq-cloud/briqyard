@@ -205,8 +205,8 @@ pub(crate) async fn refresh_within(
     let mut reg = st.reg.lock().unwrap();
     if let Some(s) = status {
         let current = reg.hosts.get_mut(&host.id).and_then(|h| {
-            h.report(s.used, s.disk_free_mb, s.counted, asked)
-                .then_some(h)
+            let reported = h.report(s.used, s.disk_free_mb, s.counted, asked);
+            (reported == crate::registry::Reported::Taken).then_some(h)
         });
         if let Some(h) = current {
             h.egress_siblings_v1 = s.egress_siblings_v1;
