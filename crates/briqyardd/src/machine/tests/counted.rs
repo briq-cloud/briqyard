@@ -78,6 +78,7 @@ async fn a_failed_request_and_an_invalid_token_are_never_listed() {
     let (_, _, _, first) = h.m.counted_usage();
     assert!(first.tokens.is_empty());
     let (_, _, _, second) = h.m.counted_usage();
-    assert_eq!(second.epoch, first.epoch);
+    assert_eq!((&second.epoch, second.since), (&first.epoch, first.since));
+    assert!(first.since.timestamp() > 0, "a start orders it");
     assert!(second.seq > first.seq);
 }
