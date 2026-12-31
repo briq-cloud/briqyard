@@ -62,8 +62,11 @@ fn report(f: &Fleet, epoch: &str, seq: u64, memory_mb: u32, listed: &[&str], at:
         vcpus: 0,
         cpu_millis: Some(0),
     };
+    // Processes are named in the order they started.
+    let since = DateTime::from_timestamp(epoch.as_bytes()[0].into(), 0).unwrap();
     let counted = api::Counted {
         epoch: epoch.into(),
+        since,
         seq,
         tokens: listed.iter().map(|t| t.to_string()).collect(),
     };
@@ -125,27 +128,32 @@ async fn late_repeated_and_out_of_order_reports_count_each_create_once() {
 }
 
 #[tokio::test]
-async fn a_late_report_of_a_replaced_daemon_changes_nothing() {
+async fn a_late_report_of_an_earlier_daemon_changes_nothing() {
     let (f, _) = fleet_with_daemons(1).await;
+    let t0 = Utc::now();
+    let at = |secs| t0 + Duration::seconds(secs);
     let (hold, token) = held(&f);
-    made(&f, hold, Utc::now());
-    report(&f, "a", 2, 1000, &[&token], Utc::now());
-    report(&f, "b", 2, 1000, &[], Utc::now());
-    report(&f, "a", 1, 0, &[], Utc::now());
+    made(&f, hold, at(0));
+    report(&f, "b", 2, 1000, &[&token], at(1));
+    report(&f, "c", 1, 1000, &[], at(2));
+    // Two processes back, one back, and one the fleet never heard of: all late.
+    report(&f, "b", 3, 0, &[], at(3));
+    report(&f, "a", 1, 0, &[], at(4));
     assert_eq!(on_d1(&f), (1000, 0));
-    // A rollback to a daemon that lists nothing does not let the replaced process back in.
-    let used = api::Capacity {
-        memory_mb: 1500,
-        ..Default::default()
-    };
-    {
-        let mut reg = f.st.reg.lock().unwrap();
-        let host = reg.hosts.get_mut("d1").unwrap();
-        assert!(host.report(used, None, None, Utc::now()));
-    }
-    report(&f, "a", 3, 0, &[], Utc::now());
-    report(&f, "b", 1, 0, &[], Utc::now());
-    assert_eq!(on_d1(&f), (1500, 0));
+    report(&f, "c", 2, 1200, &[], at(5));
+    assert_eq!(on_d1(&f), (1200, 0), "the live one is still heard");
+}
+
+#[tokio::test]
+async fn a_daemon_whose_clock_was_set_back_is_heard_again() {
+    let (f, _) = fleet_with_daemons(1).await;
+    let t0 = Utc::now();
+    let at = |secs| t0 + Duration::seconds(secs);
+    report(&f, "b", 1, 1000, &[], at(0));
+    report(&f, "a", 1, 500, &[], at(59));
+    assert_eq!(on_d1(&f), (1000, 0));
+    report(&f, "a", 2, 500, &[], at(60));
+    assert_eq!(on_d1(&f), (500, 0));
 }
 
 #[tokio::test]
@@ -156,6 +164,7 @@ async fn a_late_heartbeat_changes_no_other_figure_of_its_host() {
     for (seq, queue) in [(100, 3), (99, 0)] {
         heartbeat.counted = Some(api::Counted {
             epoch: "a".into(),
+            since: Utc::now(),
             seq,
             tokens: vec![],
         });

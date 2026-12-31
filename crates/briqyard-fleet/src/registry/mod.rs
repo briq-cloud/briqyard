@@ -174,9 +174,9 @@ pub struct HostRec {
     /// daemon of this host has said. In memory only, as the holds are.
     #[serde(skip)]
     pub counted: Option<api::Counted>,
-    /// The daemon process before `counted`'s: its reports are late ones.
+    /// When the report `counted` comes from was applied.
     #[serde(skip)]
-    pub previous_epoch: Option<String>,
+    pub counted_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -188,6 +188,9 @@ pub struct RetirementObservation {
 /// How long past its answer a create's hold waits for a report to list it, before the report's
 /// figure is taken to include it (ADR 0214).
 const SETTLE: Duration = Duration::seconds(60);
+/// How long after a daemon process was last heard a report of an earlier one is taken as late
+/// (ADR 0214). Past it, any process is heard: a clock set back never silences a host for good.
+const LATE: Duration = Duration::seconds(60);
 
 /// A create (or a gateway) placed on a host, counted in its `used` and `disk_free_mb` until a
 /// report counts it instead (ADR 0044, ADR 0214).
@@ -358,8 +361,8 @@ impl HostRec {
 
     /// The host's own figures, received at `at`: they replace what the fleet had, and the holds
     /// they do not count yet are taken from them again, each create counted once (ADR 0214).
-    /// `false`: the report is older than one the fleet has, by the daemon's own count or from the
-    /// process before it, and changes nothing.
+    /// `false`: the report is older than one the fleet has, by the daemon's own count or from an
+    /// earlier process, and changes nothing.
     ///
     /// A create the report lists is in `used`: its hold keeps only its disk, which a pool's free
     /// space does not show for a thin volume, and goes once the create is answered. One it does
@@ -372,7 +375,7 @@ impl HostRec {
         counted: Option<api::Counted>,
         at: DateTime<Utc>,
     ) -> bool {
-        if counted.as_ref().is_some_and(|new| self.is_late(new)) {
+        if counted.as_ref().is_some_and(|new| self.is_late(new, at)) {
             return false;
         }
         self.used = used;
@@ -394,21 +397,21 @@ impl HostRec {
                 self.take(hold);
             }
         }
-        if let Some(new) = counted {
-            let epoch = new.epoch.clone();
-            if let Some(last) = self.counted.replace(new).filter(|last| last.epoch != epoch) {
-                self.previous_epoch = Some(last.epoch);
-            }
+        if counted.is_some() {
+            self.counted = counted;
+            self.counted_at = at;
         }
         true
     }
 
-    fn is_late(&self, new: &api::Counted) -> bool {
-        self.previous_epoch.as_ref() == Some(&new.epoch)
-            || self
-                .counted
-                .as_ref()
-                .is_some_and(|last| last.epoch == new.epoch && new.seq < last.seq)
+    fn is_late(&self, new: &api::Counted, at: DateTime<Utc>) -> bool {
+        self.counted.as_ref().is_some_and(|last| {
+            if last.epoch == new.epoch {
+                new.seq < last.seq
+            } else {
+                new.since < last.since && at - self.counted_at < LATE
+            }
+        })
     }
 
     pub fn fill(&self) -> f64 {
@@ -814,6 +817,8 @@ impl Registry {
             ..h.clone()
         });
         if !entry.report(h.used, h.disk_free_mb, h.counted, now) {
+            // Late or not, the address answered: nothing else of it is taken.
+            entry.last_seen = now;
             return;
         }
         entry.url = h.url;

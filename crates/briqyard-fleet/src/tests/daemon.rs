@@ -304,6 +304,7 @@ pub(super) async fn start_daemon_on(
             },
             counted: Some(api::Counted {
                 epoch: d.id.clone(),
+                since: Default::default(),
                 seq: d.reports.fetch_add(1, Ordering::SeqCst) as u64 + 1,
                 tokens: d.counted.lock().unwrap().clone(),
             }),

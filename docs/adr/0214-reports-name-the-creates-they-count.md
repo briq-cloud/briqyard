@@ -33,7 +33,9 @@ An unanswered request is never forgotten for its age: a create can take minutes.
 | lists the token, create answered | dropped |
 | does not list it | taken again, until a report 60 s past the answer |
 | from a daemon without `counted` | ADR 0044's rule |
-| older: a lower `seq` of the last `epoch`, or the `epoch` before it | ignored whole, its other figures too |
+| late: a lower `seq` of the last `epoch`, or a process started earlier, within 60 s of the last one heard | ignored whole, its other figures too |
+
+A report is never refused for good: a daemon whose clock was set back between two processes is heard 60 s after the old one's last report. Status reads time out within seconds, far under that.
 
 Tokens start with a number the fleet draws when it starts, so a restarted fleet takes no earlier token for its own.
 

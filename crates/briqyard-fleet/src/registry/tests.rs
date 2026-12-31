@@ -51,7 +51,7 @@ fn host(id: &str, cap: u32, used: u32, machines: usize) -> HostRec {
         enrollment: None,
         holds: Vec::new(),
         counted: None,
-        previous_epoch: None,
+        counted_at: Default::default(),
         suspect: false,
     }
 }
