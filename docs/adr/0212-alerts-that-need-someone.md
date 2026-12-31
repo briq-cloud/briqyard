@@ -1,0 +1,25 @@
+# ADR 0212: An alert reaches Slack when someone should act
+
+2026-12-31 · Status: accepted; changes the timings of ADR 0054
+
+## Context
+
+Most notifications asked nothing of anyone: a single refused create, memory pressure that cleared in
+minutes, one ongoing fault firing and resolving over and over.
+
+## Decisions
+
+| Rule | Before | Now |
+|---|---|---|
+| Creates refused: no room, host under pressure | at the first refusal (5-minute window) | refusals lasting 15 minutes (10-minute window); held 1 h |
+| Host condition | any condition true for 1 minute | the same, but `memory_pressure` once held 15 minutes; held 1 h |
+| Backup failure observed | first failure | the same; held 30 minutes |
+| Largest slot too small | under the size for 10 minutes | for 1 h; held 1 h |
+
+- **A real fault is as loud as before**: a host not answering, a backup failure and any condition other
+  than `memory_pressure` fire when they did.
+- **`keepFiringFor` makes one ongoing problem one message.** It re-fires only after that long clear;
+  `resolved` comes that much later.
+- **`for` on a refusal needs refusals that go on.** One burst leaves the 10-minute window before the
+  15 minutes are up. The counter and the dashboard still hold it.
+- **`memory_pressure` is filtered in the expression**, so one rule keeps both delays.

@@ -9,7 +9,9 @@ FIXTURE = ROOT / "hack/monitoring/alert-tests.yaml"
 SOURCE = ROOT / "hack/monitoring/grafana/alerting.yaml"
 # Each rule the fixtures cover, with the `for`, the threshold and the severity its Grafana evaluation must keep.
 UIDS = {
-    "briqyard-out-of-room": ("0s", {"type": "gt", "params": [0]}, "warning"),
+    "briqyard-host-condition": ("1m", {"type": "gt", "params": [0]}, "warning"),
+    "briqyard-out-of-room": ("15m", {"type": "gt", "params": [0]}, "warning"),
+    "briqyard-host-pressure": ("15m", {"type": "gt", "params": [0]}, "warning"),
     "briqyard-backup-failed": ("0s", {"type": "gt", "params": [0]}, "warning"),
     "briqyard-region-memory-warning": ("10m", {"type": "gt", "params": [0.35]}, "warning"),
     "briqyard-region-memory-critical": ("10m", {"type": "gt", "params": [0.6]}, "critical"),

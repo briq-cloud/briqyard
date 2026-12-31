@@ -3,14 +3,14 @@
 ---
 evaluation_interval: 1m
 tests:
-- name: 'briqyard-out-of-room: cpu refusal and five-minute expiration'
+- name: 'briqyard-out-of-room: cpu refusal and ten-minute expiration'
   interval: 1m
   input_series:
   - series: briqyard_fleet_unschedulable_total{region="test-region", resource="cpu"}
-    values: 0 1+0x6
+    values: 0 1+0x11
   promql_expr_test:
   - expr: &capacity >-
-      (sum by (region, resource) (increase(briqyard_fleet_unschedulable_total{resource=~"memory|cpu|disk"}[5m]))) > bool 0
+      (sum by (region, resource) (increase(briqyard_fleet_unschedulable_total{resource=~"memory|cpu|disk"}[10m]))) > bool 0
     eval_time: 0m
     exp_samples: []
   - expr: *capacity
@@ -19,15 +19,15 @@ tests:
     - labels: '{region="test-region", resource="cpu"}'
       value: 1
   - expr: *capacity
-    eval_time: 6m
+    eval_time: 11m
     exp_samples:
     - labels: '{region="test-region", resource="cpu"}'
       value: 0
-- name: 'briqyard-out-of-room: memory refusal and five-minute expiration'
+- name: 'briqyard-out-of-room: memory refusal and ten-minute expiration'
   interval: 1m
   input_series:
   - series: briqyard_fleet_unschedulable_total{region="test-region", resource="memory"}
-    values: 0 1+0x6
+    values: 0 1+0x11
   promql_expr_test:
   - expr: *capacity
     eval_time: 0m
@@ -38,15 +38,15 @@ tests:
     - labels: '{region="test-region", resource="memory"}'
       value: 1
   - expr: *capacity
-    eval_time: 6m
+    eval_time: 11m
     exp_samples:
     - labels: '{region="test-region", resource="memory"}'
       value: 0
-- name: 'briqyard-out-of-room: disk refusal and five-minute expiration'
+- name: 'briqyard-out-of-room: disk refusal and ten-minute expiration'
   interval: 1m
   input_series:
   - series: briqyard_fleet_unschedulable_total{region="test-region", resource="disk"}
-    values: 0 1+0x6
+    values: 0 1+0x11
   promql_expr_test:
   - expr: *capacity
     eval_time: 0m
@@ -57,7 +57,7 @@ tests:
     - labels: '{region="test-region", resource="disk"}'
       value: 1
   - expr: *capacity
-    eval_time: 6m
+    eval_time: 11m
     exp_samples:
     - labels: '{region="test-region", resource="disk"}'
       value: 0
@@ -90,6 +90,53 @@ tests:
   - expr: *capacity
     eval_time: 0m
     exp_samples: []
+- name: 'briqyard-host-pressure: refusal and ten-minute expiration'
+  interval: 1m
+  input_series:
+  - series: briqyard_fleet_unschedulable_total{region="test-region", resource="pressure"}
+    values: 0 1+0x11
+  promql_expr_test:
+  - expr: &pressure >-
+      (sum by (region) (increase(briqyard_fleet_unschedulable_total{resource="pressure"}[10m]))) > bool 0
+    eval_time: 1m
+    exp_samples:
+    - labels: '{region="test-region"}'
+      value: 1
+  - expr: *pressure
+    eval_time: 11m
+    exp_samples:
+    - labels: '{region="test-region"}'
+      value: 0
+- name: 'briqyard-host-condition: memory_pressure counts once held, another condition at once'
+  interval: 1m
+  input_series:
+  - series: briqyard_host_condition{host="test-host",condition="memory_pressure"}
+    values: 0x4 1x4 0x4 1x20
+  - series: briqyard_host_condition{host="test-host",condition="disk_pressure"}
+    values: 0x4 1x30
+  promql_expr_test:
+  - expr: &condition >-
+      (max by (host, condition) (briqyard_host_condition{condition!="memory_pressure"} or min_over_time(briqyard_host_condition{condition="memory_pressure"}[15m]))) > bool 0
+    eval_time: 7m
+    exp_samples:
+    - labels: '{host="test-host",condition="disk_pressure"}'
+      value: 1
+    - labels: '{host="test-host",condition="memory_pressure"}'
+      value: 0
+  - expr: *condition
+    eval_time: 20m
+    exp_samples:
+    - labels: '{host="test-host",condition="disk_pressure"}'
+      value: 1
+    - labels: '{host="test-host",condition="memory_pressure"}'
+      value: 0
+  - expr: *condition
+    eval_time: 30m
+    exp_samples:
+    - labels: '{host="test-host",condition="disk_pressure"}'
+      value: 1
+    - labels: '{host="test-host",condition="memory_pressure"}'
+      value: 1
 - name: 'briqyard-backup-failed: first positive, second unchanged, ten-minute expiration'
   interval: 1m
   input_series:

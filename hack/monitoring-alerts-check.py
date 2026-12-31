@@ -53,8 +53,14 @@ NEW_RECEIVER_PORT = int(os.environ.get("ALERT_NEW_RECEIVER_PORT", "18198"))  # t
 INSTALL_ENV = ("GRAFANA_PASSWORD_FILE=" + os.environ.get("GRAFANA_PASSWORD_FILE", ""), f"LARGEST_SLOT_MB={LARGEST_SLOT_MB}")
 EVALUATION_INTERVAL = "10s"  # the rules' 1m
 NOTIFY = {"group_wait": "5s", "group_interval": "10s"}  # the policy's 30s and 5m; repeat_interval stays
-FOR_OVERRIDES = {"briqyard-slots-small": "1m",  # 10m
-                 "briqyard-host-memory": "1m"}  # 5m
+FOR_OVERRIDES = {"briqyard-slots-small": "1m",  # 1h
+                 "briqyard-host-memory": "1m",  # 5m
+                 "briqyard-out-of-room": "0s",  # 15m
+                 "briqyard-host-pressure": "0s"}  # 15m
+KEEP_OVERRIDES = {uid: "0s" for uid in ("briqyard-host-condition", "briqyard-backup-failed", "briqyard-out-of-room",
+                                        "briqyard-host-pressure", "briqyard-slots-small")}  # 30m and 1h
+# memory_pressure counts once it has held 15 minutes; the job waits one.
+EXPR_OVERRIDES = {"briqyard-host-condition": ("[15m]", "[1m]")}
 # Under 8 GiB available would mean filling the runner to the brim: the job's threshold is this far
 # under what the runner has available at setup, and a process then takes the memory down past it.
 HOST_MEMORY_MARGIN = 4 << 30
@@ -113,6 +119,11 @@ def test_overrides(installed):
         for r in g["rules"]:
             if r["uid"] in FOR_OVERRIDES:
                 r["for"] = FOR_OVERRIDES[r["uid"]]
+            if r["uid"] in KEEP_OVERRIDES:
+                r["keepFiringFor"] = KEEP_OVERRIDES[r["uid"]]
+            if r["uid"] in EXPR_OVERRIDES:
+                query = next(d for d in r["data"] if d["refId"] == "A")["model"]
+                query["expr"] = query["expr"].replace(*EXPR_OVERRIDES[r["uid"]])
             if r["uid"] in THRESHOLDS:
                 condition = next(d for d in r["data"] if d["refId"] == "C")["model"]["conditions"][0]
                 condition["evaluator"]["params"] = [THRESHOLDS[r["uid"]]]
@@ -437,7 +448,8 @@ def setup():
         "the contact point is Slack, its URL from SLACK_WEBHOOK_URL (alerting.env)")
     print("test-only changes on top of the installed alerting file:", flush=True)
     print(f"  group interval {EVALUATION_INTERVAL} (production 1m); policy {NOTIFY} (production group_wait 30s, group_interval 5m)", flush=True)
-    print(f"  for: {FOR_OVERRIDES} (production Largest slot too small 10m, Host memory low 5m)", flush=True)
+    print(f"  for: {FOR_OVERRIDES} (production Largest slot too small 1h, Host memory low 5m, refusals 15m)", flush=True)
+    print(f"  keepFiringFor: {KEEP_OVERRIDES}; expressions: {EXPR_OVERRIDES}", flush=True)
     THRESHOLDS["briqyard-host-memory"] = mem_available() - HOST_MEMORY_MARGIN
     print(f"  Host memory low: below {THRESHOLDS['briqyard-host-memory']} bytes (production 8589934592)", flush=True)
     print(f"  the install ran with LARGEST_SLOT_MB={LARGEST_SLOT_MB} (default 16384) and SLACK_WEBHOOK_URL={rx.url}; every expression, label, other threshold and the contact point is the file's", flush=True)
@@ -654,21 +666,21 @@ def rules_set():
 
     crash = Case("Machine in a crash loop", "briqyard-crash-loop", "Machine in a crash loop", {"namespace": "alert-crash", "host": "local"}, 240, 840, window=600)
     backup = Case("Backup failure observed", "briqyard-backup-failed", "Backup failure observed", {"host": "local"}, 240, 540, window=600)
-    room = Case("Creates refused: no room", "briqyard-out-of-room", "Creates refused: no room", {"region": "dev", "resource": "memory"}, 240, 300, window=300)
-    room_none = Case("Creates refused: no room (no region asked)", "briqyard-out-of-room", "Creates refused: no room", {"resource": "memory"}, 240, 300, window=300, absent=("region",))
-    room_other = Case("Creates refused: no room (unknown region)", "briqyard-out-of-room", "Creates refused: no room", {"region": "other", "resource": "memory"}, 240, 300, window=300)
+    room = Case("Creates refused: no room", "briqyard-out-of-room", "Creates refused: no room", {"region": "dev", "resource": "memory"}, 240, 600, window=600)
+    room_none = Case("Creates refused: no room (no region asked)", "briqyard-out-of-room", "Creates refused: no room", {"resource": "memory"}, 240, 600, window=600, absent=("region",))
+    room_other = Case("Creates refused: no room (unknown region)", "briqyard-out-of-room", "Creates refused: no room", {"region": "other", "resource": "memory"}, 240, 600, window=600)
     cond = Case("Host condition", "briqyard-host-condition", "Host condition", {"host": "local", "condition": "memory_pressure"}, 360, 300)
-    press = Case("Creates refused: host under pressure", "briqyard-host-pressure", "Creates refused: host under pressure", {"region": "dev"}, 240, 300, window=300)
+    press = Case("Creates refused: host under pressure", "briqyard-host-pressure", "Creates refused: host under pressure", {"region": "dev"}, 240, 600, window=600)
     slot = Case("Largest slot too small", "briqyard-slots-small", "Largest slot too small", {"region": "dev"}, 420, 300)
     crash.caused, backup.caused, room.caused, room_none.caused, room_other.caused = t_crash, t_backup, t_room, t_room, t_room
     cond.caused, slot.caused, press.caused = t_big, t_big, t_pressure
-    # The window alerts expire by themselves: ten minutes of restarts or backup events, five of refusals.
+    # The window alerts expire by themselves: ten minutes of restarts, backup events or refusals.
     # (A destroyed machine's restarts stay in the ten-minute window too: destroying it does not resolve the alert.)
     crash.recovery, backup.recovery, room.recovery, press.recovery = t_crash, t_backup, t_room, t_pressure
     room_none.recovery = room_other.recovery = t_room
     crash.resolve_within = 600 + 180 + 240  # the window, then keepFiringFor
     backup.resolve_within = 600 + 240
-    room.resolve_within = room_none.resolve_within = room_other.resolve_within = press.resolve_within = 300 + 240
+    room.resolve_within = room_none.resolve_within = room_other.resolve_within = press.resolve_within = 600 + 240
     destroy_big = Action("destroy the machine holding the host's memory", [cond, slot], lambda: destroy(big))
     cond.action = slot.action = destroy_big
     drive([crash, backup, room, room_none, room_other, cond, press, slot], [destroy_big], 1500)

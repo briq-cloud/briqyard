@@ -19,8 +19,24 @@ class TestConfig(unittest.TestCase):
                 want = dict(r)
                 if r["uid"] in alerts.FOR_OVERRIDES:
                     want["for"] = alerts.FOR_OVERRIDES[r["uid"]]
-                self.assertEqual(tr, want, r["uid"])
+                self.assertEqual(tr, self.declared(want), r["uid"])
         self.assertEqual(test["contactPoints"], prod["contactPoints"])
+
+    def declared(self, rule):
+        """`rule` with the job's declared keepFiringFor and expression changes."""
+        want = copy.deepcopy(rule)
+        if want["uid"] in alerts.KEEP_OVERRIDES:
+            want["keepFiringFor"] = alerts.KEEP_OVERRIDES[want["uid"]]
+        if want["uid"] in alerts.EXPR_OVERRIDES:
+            query = next(d for d in want["data"] if d["refId"] == "A")["model"]
+            query["expr"] = query["expr"].replace(*alerts.EXPR_OVERRIDES[want["uid"]])
+        return want
+
+    def test_every_override_changes_its_rule(self):
+        rules = {r["uid"]: r for g in alerts.production_rules()["groups"] for r in g["rules"]}
+        self.assertLessEqual(set(alerts.KEEP_OVERRIDES), set(rules))
+        for uid, (old, _) in alerts.EXPR_OVERRIDES.items():
+            self.assertIn(old, next(d for d in rules[uid]["data"] if d["refId"] == "A")["model"]["expr"])
 
     def test_a_job_threshold_replaces_the_rules_own_and_nothing_else(self):
         prod = alerts.production_rules()
@@ -30,6 +46,7 @@ class TestConfig(unittest.TestCase):
         for r in (r for g in prod["groups"] for r in g["rules"]):
             want = copy.deepcopy(r)
             want["for"] = alerts.FOR_OVERRIDES.get(r["uid"], r["for"])
+            want = self.declared(want)
             if r["uid"] == "briqyard-host-memory":
                 next(d for d in want["data"] if d["refId"] == "C")["model"]["conditions"][0]["evaluator"]["params"] = [123]
             self.assertEqual(rules[r["uid"]], want, r["uid"])

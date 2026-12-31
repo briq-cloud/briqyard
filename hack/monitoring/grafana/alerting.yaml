@@ -58,7 +58,9 @@ groups:
             datasourceUid: briqyard-prometheus
             model:
               refId: A
-              expr: 'max by (host, condition) (briqyard_host_condition)'
+              # A host's memory fills and empties with its machines: memory_pressure counts once it
+              # has held 15 minutes. Any other condition counts at once (ADR 0212).
+              expr: 'max by (host, condition) (briqyard_host_condition{condition!="memory_pressure"} or min_over_time(briqyard_host_condition{condition="memory_pressure"}[15m]))'
               instant: true
           - refId: C
             datasourceUid: __expr__
@@ -71,6 +73,7 @@ groups:
         noDataState: OK
         execErrState: Error
         for: 1m
+        keepFiringFor: 1h
         labels:
           severity: warning
         annotations:
@@ -156,6 +159,7 @@ groups:
         noDataState: OK
         execErrState: Error
         for: 0s
+        keepFiringFor: 30m
         labels:
           severity: warning
         annotations:
@@ -264,7 +268,7 @@ groups:
             datasourceUid: briqyard-prometheus
             model:
               refId: A
-              expr: 'sum by (region, resource) (increase(briqyard_fleet_unschedulable_total{resource=~"memory|cpu|disk"}[5m]))'
+              expr: 'sum by (region, resource) (increase(briqyard_fleet_unschedulable_total{resource=~"memory|cpu|disk"}[10m]))'
               instant: true
           - refId: C
             datasourceUid: __expr__
@@ -276,7 +280,8 @@ groups:
                 - evaluator: { type: gt, params: [0] }
         noDataState: OK
         execErrState: Error
-        for: 0s
+        for: 15m
+        keepFiringFor: 1h
         labels:
           severity: warning
         annotations:
@@ -290,7 +295,7 @@ groups:
             datasourceUid: briqyard-prometheus
             model:
               refId: A
-              expr: 'sum by (region) (increase(briqyard_fleet_unschedulable_total{resource="pressure"}[5m]))'
+              expr: 'sum by (region) (increase(briqyard_fleet_unschedulable_total{resource="pressure"}[10m]))'
               instant: true
           - refId: C
             datasourceUid: __expr__
@@ -302,7 +307,8 @@ groups:
                 - evaluator: { type: gt, params: [0] }
         noDataState: OK
         execErrState: Error
-        for: 0s
+        for: 15m
+        keepFiringFor: 1h
         labels:
           severity: warning
         annotations:
@@ -328,7 +334,8 @@ groups:
                 - evaluator: { type: lt, params: ["@LARGEST_SLOT_MB@"] }
         noDataState: OK
         execErrState: Error
-        for: 10m
+        for: 1h
+        keepFiringFor: 1h
         labels:
           severity: warning
         annotations:
