@@ -80,8 +80,9 @@ pub struct Config {
     /// The limits on each disk of every machine, by its size, unless the machine sets its own
     /// (ADR 0030).
     pub disk_limits: DiskLimits,
-    /// The host's cache of a large machine's disks is dropped once its records grow by this
-    /// many MiB, so that they cannot get its VMM killed (ADR 0215). 0: never dropped.
+    /// The host's cache of a large machine's disks is dropped once its records of evicted
+    /// pages pass this many MiB, to keep them from filling its VMM's allowance (ADR 0215).
+    /// 0: never dropped.
     pub disk_cache_drop_mb: u32,
     pub ingress: Ingress,
     /// The size of every root disk (thin: only written blocks take space).

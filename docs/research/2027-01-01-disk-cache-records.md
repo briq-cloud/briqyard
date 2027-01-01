@@ -54,17 +54,4 @@ Identical blocks differ by as much as these columns (the 3 GiB file without the 
 
 ## Cost of a look
 
-Opening, reading and closing a busy VMM's files, 500 times each, 10 ms apart: `memory.events.local` 15 to 20 µs on average (p99 under 50 µs), `memory.stat` 27 to 40 µs (p99 about 70 µs). For one watched machine, of one core: 0.02 % while it reclaims nothing (10 looks a second), 0.06 % while it reclaims, 0.3 % while its records grow fast (50 looks a second).
-
-## Disk speed and wakes
-
-With the script. Medians of 3 alternating blocks on one machine, drop off / every second, guest memory full.
-
-| | 8 GiB | 12 GiB |
-|---|---|---|
-| random 4k read, IOPS | 6191 / 6316 | 5436 / 5371 |
-| random 4k write + fsync, IOPS | 7073 / 7295 | 6589 / 6637 |
-| mixed 16k, read IOPS | 1444 / 1385 | 2009 / 1940 |
-| start to first command after a suspend, ms | 340 / 342 | 299 / 310 |
-
-One pass took 0.15 to 0.8 s with a large slab, a few ms otherwise. Sequential reads varied by 30 % between identical blocks, so they say nothing here. The runners' disks do about 15k IOPS.
+Opening, reading and closing a busy VMM's `memory.stat`, 500 times, 10 ms apart: 27 to 40 µs on average, p99 about 70 µs. For one watched machine that is about 0.04 % of one core at 10 looks a second, and 0.2 % at 50.

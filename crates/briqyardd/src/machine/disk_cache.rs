@@ -33,12 +33,19 @@ pub struct DiskCacheStats {
     pub look_usec: AtomicU64,
 }
 
+/// A machine's cgroup, as one look finds it.
+#[derive(Clone, Copy)]
+pub(super) struct Memory {
+    /// Pages reclaimed from it since it was made, by its own limits or by the host's.
+    pub reclaimed: u64,
+    /// Its reclaimable slab, in bytes.
+    pub slab: u64,
+}
+
 /// What the watch reads and does on the host.
 pub(super) trait Host: Send + Sync + 'static {
-    /// How many times the machine's cgroup was made to reclaim; none without a cgroup.
-    fn reclaims(&self, id: &str) -> Option<u64>;
-    /// Its reclaimable slab, in bytes.
-    fn slab(&self, id: &str) -> Option<u64>;
+    /// None without a cgroup.
+    fn memory(&self, id: &str) -> Option<Memory>;
     fn drop_cached(&self, disks: &[PathBuf]) -> std::io::Result<()>;
 }
 
@@ -51,15 +58,12 @@ fn field(text: &str, key: &str) -> Option<u64> {
 }
 
 impl Host for Cgroups {
-    fn reclaims(&self, id: &str) -> Option<u64> {
-        let events =
-            std::fs::read_to_string(fc::cgroup_dir(id).join("memory.events.local")).ok()?;
-        Some(field(&events, "high")? + field(&events, "max")?)
-    }
-
-    fn slab(&self, id: &str) -> Option<u64> {
+    fn memory(&self, id: &str) -> Option<Memory> {
         let stat = std::fs::read_to_string(fc::cgroup_dir(id).join("memory.stat")).ok()?;
-        field(&stat, "slab_reclaimable")
+        Some(Memory {
+            reclaimed: field(&stat, "pgsteal")?,
+            slab: field(&stat, "slab_reclaimable")?,
+        })
     }
 
     fn drop_cached(&self, disks: &[PathBuf]) -> std::io::Result<()> {
@@ -109,7 +113,7 @@ pub(super) fn can_overflow(guest_mb: u32) -> bool {
 
 #[derive(Default)]
 struct Seen {
-    reclaims: u64,
+    reclaimed: u64,
     slab: u64,
     /// When it is next looked at.
     due: Option<Instant>,
@@ -140,8 +144,9 @@ impl Watch {
     /// Looks at each machine that is due and says when the next one is. Never waits for a drop.
     pub(super) fn look(&mut self, targets: &[Target], now: Instant) -> Duration {
         let began = std::time::Instant::now();
+        // A machine with a drop running is kept, so that it never gets a second one.
         self.seen
-            .retain(|id, _| targets.iter().any(|t| &t.id == id));
+            .retain(|id, seen| seen.dropping.load(SeqCst) || targets.iter().any(|t| &t.id == id));
         let mut next = EVERY;
         for target in targets {
             let seen = self.seen.entry(target.id.clone()).or_default();
@@ -150,17 +155,15 @@ impl Watch {
                 continue;
             }
             seen.due = Some(now + EVERY);
-            let Some(reclaims) = self.host.reclaims(&target.id) else {
+            let Some(Memory { reclaimed, slab }) = self.host.memory(&target.id) else {
                 continue;
             };
-            // Records are made by eviction, which a cgroup under its ceiling does not do.
-            if reclaims == seen.reclaims {
+            // Records are made by reclaim. Without it the slab is the index of cached pages,
+            // which goes with them.
+            if reclaimed == seen.reclaimed {
                 continue;
             }
-            seen.reclaims = reclaims;
-            let Some(slab) = self.host.slab(&target.id) else {
-                continue;
-            };
+            seen.reclaimed = reclaimed;
             let grown = slab.saturating_sub(std::mem::replace(&mut seen.slab, slab));
             if grown >= FAST_GROWTH {
                 seen.due = Some(now + EVERY_WHILE_GROWING);
@@ -197,7 +200,7 @@ impl Watch {
                     Ok(()) => {
                         stats.drops.fetch_add(1, SeqCst);
                         warned.store(false, SeqCst);
-                        let after = host.slab(&id).unwrap_or(0);
+                        let after = host.memory(&id).map_or(0, |m| m.slab);
                         left.store(after, SeqCst);
                         tracing::debug!(
                             machine = id,
@@ -254,7 +257,8 @@ impl Manager {
     /// Starts the watch, unless `disk_cache_drop_mb` is 0. It ends with the manager.
     pub fn watch_disk_caches(&self) {
         let threshold = u64::from(self.inner.cfg.disk_cache_drop_mb) << 20;
-        if threshold == 0 {
+        // A diagnostic start runs no background work (ADR 0102).
+        if threshold == 0 || self.recovery_fault().is_some() {
             return;
         }
         let inner = Arc::downgrade(&self.inner);

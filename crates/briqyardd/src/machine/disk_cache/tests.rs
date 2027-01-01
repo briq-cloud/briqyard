@@ -8,7 +8,7 @@ const THRESHOLD: u64 = 32 * MIB;
 #[derive(Default)]
 struct Fake {
     machines: Mutex<HashMap<String, (u64, u64)>>,
-    slab_reads: AtomicU64,
+    reads: AtomicU64,
     drops: Mutex<Vec<String>>,
     /// The slab a drop leaves.
     left: AtomicU64,
@@ -18,11 +18,11 @@ struct Fake {
 }
 
 impl Fake {
-    fn set(&self, id: &str, reclaims: u64, slab: u64) {
+    fn set(&self, id: &str, reclaimed: u64, slab: u64) {
         self.machines
             .lock()
             .unwrap()
-            .insert(id.into(), (reclaims, slab));
+            .insert(id.into(), (reclaimed, slab));
     }
 
     fn dropped(&self) -> Vec<String> {
@@ -31,13 +31,12 @@ impl Fake {
 }
 
 impl Host for Fake {
-    fn reclaims(&self, id: &str) -> Option<u64> {
-        self.machines.lock().unwrap().get(id).map(|m| m.0)
-    }
-
-    fn slab(&self, id: &str) -> Option<u64> {
-        self.slab_reads.fetch_add(1, SeqCst);
-        self.machines.lock().unwrap().get(id).map(|m| m.1)
+    fn memory(&self, id: &str) -> Option<Memory> {
+        self.reads.fetch_add(1, SeqCst);
+        let machines = self.machines.lock().unwrap();
+        machines
+            .get(id)
+            .map(|&(reclaimed, slab)| Memory { reclaimed, slab })
     }
 
     fn drop_cached(&self, disks: &[PathBuf]) -> std::io::Result<()> {
@@ -88,13 +87,13 @@ fn settled(watch: &Watch) {
 }
 
 #[test]
-fn a_machine_that_reclaims_nothing_is_not_read_further() {
-    let (mut watch, fake, _) = watch();
+fn a_machine_that_reclaims_nothing_keeps_its_cache() {
+    let (mut watch, fake, stats) = watch();
     fake.set("a", 0, 200 * MIB);
     let next = watch.look(&[target("a")], Instant::now());
     assert_eq!(next, EVERY);
-    assert_eq!(fake.slab_reads.load(SeqCst), 0);
     assert!(fake.dropped().is_empty());
+    assert_eq!(stats.behind.load(SeqCst), 0);
 }
 
 #[test]
@@ -134,12 +133,12 @@ fn records_that_grow_fast_are_looked_at_sooner_for_that_machine_alone() {
     fake.set("a", 1, FAST_GROWTH);
     fake.set("b", 1, MIB);
     assert_eq!(watch.look(&both, now), EVERY_WHILE_GROWING);
-    assert_eq!(fake.slab_reads.load(SeqCst), 2);
+    assert_eq!(fake.reads.load(SeqCst), 2);
     fake.set("a", 2, FAST_GROWTH + 1);
     fake.set("b", 2, MIB);
     let sooner = now + EVERY_WHILE_GROWING;
     assert_eq!(watch.look(&both, sooner), EVERY - EVERY_WHILE_GROWING);
-    assert_eq!(fake.slab_reads.load(SeqCst), 3);
+    assert_eq!(fake.reads.load(SeqCst), 3);
     assert_eq!(stats.behind.load(SeqCst), 0);
     fake.set("a", 3, 4 * THRESHOLD);
     assert_eq!(watch.look(&both, sooner + EVERY), EVERY_WHILE_GROWING);
@@ -162,6 +161,10 @@ fn a_drop_that_hangs_holds_up_neither_the_watch_nor_another_machines_drop() {
     for after in 1..5 {
         watch.look(&both, now + AGAIN * after);
     }
+    // Nor after it left the machines to watch and came back, as a failed suspend does.
+    watch.look(&both[1..], now + AGAIN * 5);
+    fake.set("a", 3, 9 * THRESHOLD);
+    watch.look(&both, now + AGAIN * 6);
     assert_eq!(fake.dropped(), ["b"]);
     release.send(()).unwrap();
     until(|| stats.drops.load(SeqCst) == 2);
@@ -232,10 +235,8 @@ fn a_disk_that_is_not_there_is_not_a_failure() {
 
 #[test]
 fn counters_are_read_from_their_lines() {
-    let events = "low 0\nhigh 12\nmax 3\noom 0\n";
-    assert_eq!(field(events, "high"), Some(12));
-    assert_eq!(field(events, "max"), Some(3));
-    let stat = "slab_reclaimable_extra 1\nslab_reclaimable 4096\n";
+    let stat = "pgsteal_direct 1\npgsteal 12\nslab_reclaimable_extra 1\nslab_reclaimable 4096\n";
+    assert_eq!(field(stat, "pgsteal"), Some(12));
     assert_eq!(field(stat, "slab_reclaimable"), Some(4096));
     assert_eq!(field(stat, "shmem"), None);
 }
@@ -279,33 +280,37 @@ fn a_drop_loses_no_write() {
         .open(&path)
         .unwrap();
     file.set_len((BLOCKS * 4096) as u64).unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let dropper = std::thread::spawn({
-        let (stop, path) = (stop.clone(), path.clone());
-        move || {
-            let mut drops = 0;
-            while !stop.load(SeqCst) {
-                Cgroups.drop_cached(std::slice::from_ref(&path)).unwrap();
-                drops += 1;
-            }
-            drops
-        }
-    });
-    let mut last = vec![0u8; BLOCKS];
-    let mut block = [0u8; 4096];
-    for round in 1..=8u8 {
-        for i in 0..BLOCKS {
-            let at = (i * 1117) % BLOCKS;
-            // What the last round wrote is still there before it is written over.
-            file.read_exact_at(&mut block, (at * 4096) as u64).unwrap();
-            assert!(block.iter().all(|b| *b == last[at]), "block {at}");
-            block.fill(round);
-            file.write_all_at(&block, (at * 4096) as u64).unwrap();
-            last[at] = round;
+    /// Ends the dropping however the writes end.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
         }
     }
-    stop.store(true, SeqCst);
-    assert!(dropper.join().unwrap() > 0);
+    let (stop, drops) = (AtomicBool::new(false), AtomicU64::new(0));
+    let mut last = vec![0u8; BLOCKS];
+    let mut block = [0u8; 4096];
+    std::thread::scope(|scope| {
+        let _stop = Stop(&stop);
+        scope.spawn(|| {
+            while !stop.load(SeqCst) {
+                Cgroups.drop_cached(std::slice::from_ref(&path)).unwrap();
+                drops.fetch_add(1, SeqCst);
+            }
+        });
+        for round in 1..=8u8 {
+            for i in 0..BLOCKS {
+                let at = (i * 1117) % BLOCKS;
+                // What the last round wrote is still there before it is written over.
+                file.read_exact_at(&mut block, (at * 4096) as u64).unwrap();
+                assert!(block.iter().all(|b| *b == last[at]), "block {at}");
+                block.fill(round);
+                file.write_all_at(&block, (at * 4096) as u64).unwrap();
+                last[at] = round;
+            }
+        }
+    });
+    assert!(drops.load(SeqCst) > 0);
     // Written to disk, every page is clean, and a drop leaves the host none of them.
     file.sync_all().unwrap();
     Cgroups.drop_cached(std::slice::from_ref(&path)).unwrap();
