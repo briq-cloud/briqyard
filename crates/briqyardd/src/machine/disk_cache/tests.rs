@@ -82,8 +82,8 @@ fn until(done: impl Fn() -> bool) {
     }
 }
 
-fn settled(watch: &Watch) {
-    until(|| watch.seen.values().all(|s| !s.dropping.load(SeqCst)));
+fn settled(stats: &DiskCacheStats) {
+    until(|| stats.dropping.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn a_drop_follows_the_records_growing_past_the_threshold() {
     fake.set("a", 2, THRESHOLD);
     watch.look(&a, now + EVERY);
     until(|| stats.drops.load(SeqCst) == 1);
-    settled(&watch);
+    settled(&stats);
 
     // What a drop left is not tried again at once, only once it has grown by the threshold.
     fake.left.store(40 * MIB, SeqCst);
@@ -116,7 +116,7 @@ fn a_drop_follows_the_records_growing_past_the_threshold() {
     let second = now + EVERY + AGAIN;
     watch.look(&a, second);
     until(|| stats.drops.load(SeqCst) == 2);
-    settled(&watch);
+    settled(&stats);
     fake.set("a", 4, 40 * MIB + THRESHOLD - 1);
     watch.look(&a, second + EVERY);
     assert_eq!(stats.drops.load(SeqCst), 2);
@@ -179,7 +179,7 @@ fn a_drop_that_fails_is_counted_and_tried_again() {
     fake.set("a", 1, THRESHOLD);
     watch.look(&a, now);
     until(|| stats.failures.load(SeqCst) == 1);
-    settled(&watch);
+    settled(&stats);
     // Not at every look: once a second.
     fake.set("a", 2, THRESHOLD);
     watch.look(&a, now + EVERY);
@@ -225,6 +225,28 @@ async fn the_watched_are_the_large_running_machines_with_both_their_disks() {
             h.m.inner.zfs.dev("m/m_large/data")
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_destroy_waits_for_its_own_machines_drop_and_not_for_ever() {
+    let h = harness("10.64.0.0/22", 65_536).await;
+    let stats = h.m.inner.stats.disk_cache.clone();
+    let dropping = Dropping::begin(&stats, "m_a").unwrap();
+    assert!(Dropping::begin(&stats, "m_a").is_none());
+    let began = tokio::time::Instant::now();
+    h.m.disk_cache_settled("m_b").await;
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    let m = h.m.clone();
+    let waiting = tokio::spawn(async move { m.disk_cache_settled("m_a").await });
+    tokio::time::sleep(EVERY * 5).await;
+    assert!(!waiting.is_finished());
+    drop(dropping);
+    waiting.await.unwrap();
+
+    let _held = Dropping::begin(&stats, "m_a").unwrap();
+    let began = tokio::time::Instant::now();
+    h.m.disk_cache_settled("m_a").await;
+    assert_eq!(began.elapsed(), DROP_WAIT);
 }
 
 #[test]

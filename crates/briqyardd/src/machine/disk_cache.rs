@@ -8,6 +8,7 @@
 //! runtime worker anything else waits for.
 
 use super::*;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Instant;
 
@@ -22,15 +23,47 @@ const AGAIN: Duration = Duration::from_secs(1);
 /// How often the machines to watch are listed again.
 const LIST_EVERY: Duration = Duration::from_secs(1);
 
-/// What the watch counts, for `/metrics`.
+/// How long a destroy waits for the drop of its machine's disks.
+const DROP_WAIT: Duration = Duration::from_secs(60);
+
+/// What the watch counts, for `/metrics`, and the drops under way.
 #[derive(Default)]
 pub struct DiskCacheStats {
+    /// The machines with a drop under way: their disks are held open.
+    dropping: Mutex<HashSet<String>>,
     pub drops: AtomicU64,
     pub failures: AtomicU64,
     /// Looks that found more than four times the threshold: the drops are not keeping up.
     pub behind: AtomicU64,
     pub drop_usec: AtomicU64,
     pub look_usec: AtomicU64,
+}
+
+/// One machine's drop, under way until this is dropped.
+pub(super) struct Dropping {
+    stats: Arc<DiskCacheStats>,
+    id: String,
+}
+
+impl Dropping {
+    /// None while the machine has one.
+    pub(super) fn begin(stats: &Arc<DiskCacheStats>, id: &str) -> Option<Self> {
+        stats
+            .dropping
+            .lock()
+            .unwrap()
+            .insert(id.into())
+            .then(|| Self {
+                stats: stats.clone(),
+                id: id.into(),
+            })
+    }
+}
+
+impl Drop for Dropping {
+    fn drop(&mut self) {
+        self.stats.dropping.lock().unwrap().remove(&self.id);
+    }
 }
 
 /// A machine's cgroup, as one look finds it.
@@ -120,7 +153,6 @@ struct Seen {
     /// The slab the last drop left.
     left: Arc<AtomicU64>,
     dropped_at: Option<Instant>,
-    dropping: Arc<AtomicBool>,
     warned: Arc<AtomicBool>,
 }
 
@@ -144,9 +176,8 @@ impl Watch {
     /// Looks at each machine that is due and says when the next one is. Never waits for a drop.
     pub(super) fn look(&mut self, targets: &[Target], now: Instant) -> Duration {
         let began = std::time::Instant::now();
-        // A machine with a drop running is kept, so that it never gets a second one.
         self.seen
-            .retain(|id, seen| seen.dropping.load(SeqCst) || targets.iter().any(|t| &t.id == id));
+            .retain(|id, _| targets.iter().any(|t| &t.id == id));
         let mut next = EVERY;
         for target in targets {
             let seen = self.seen.entry(target.id.clone()).or_default();
@@ -179,17 +210,13 @@ impl Watch {
             if slab < self.threshold || (slab < left + self.threshold && !again) {
                 continue;
             }
-            if seen.dropping.swap(true, SeqCst) {
+            let Some(dropping) = Dropping::begin(&self.stats, &target.id) else {
                 continue;
-            }
+            };
             seen.dropped_at = Some(now);
             let (host, stats) = (self.host.clone(), self.stats.clone());
             let (id, disks) = (target.id.clone(), target.disks.clone());
-            let (dropping, left, warned) = (
-                seen.dropping.clone(),
-                seen.left.clone(),
-                seen.warned.clone(),
-            );
+            let (left, warned) = (seen.left.clone(), seen.warned.clone());
             let dropper = std::thread::Builder::new().name("disk-cache-drop".into());
             let spawned = dropper.spawn(move || {
                 let began = std::time::Instant::now();
@@ -218,11 +245,10 @@ impl Watch {
                         }
                     }
                 }
-                dropping.store(false, SeqCst);
+                drop(dropping);
             });
             if spawned.is_err() {
                 self.stats.failures.fetch_add(1, SeqCst);
-                seen.dropping.store(false, SeqCst);
             }
         }
         self.stats
@@ -233,6 +259,18 @@ impl Watch {
 }
 
 impl Manager {
+    /// Waits for a drop of the machine's disks, which holds them open, before they are
+    /// destroyed. The kernel writes what is unwritten when a disk's last user closes it, so a
+    /// destroy waits for that write whether a drop or the VMM was the last. A drop that does
+    /// not end is left to the destroy's own retries.
+    pub(super) async fn disk_cache_settled(&self, id: &str) {
+        let stats = &self.inner.stats.disk_cache;
+        let until = tokio::time::Instant::now() + DROP_WAIT;
+        while stats.dropping.lock().unwrap().contains(id) && tokio::time::Instant::now() < until {
+            tokio::time::sleep(EVERY).await;
+        }
+    }
+
     /// The machines to watch: running ones, large enough.
     fn disk_cache_targets(&self) -> Vec<Target> {
         let entries: Vec<_> = {
