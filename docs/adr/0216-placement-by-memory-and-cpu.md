@@ -31,7 +31,7 @@ A new namespace goes to the host with the lowest share of memory used (ADR 0132)
 
 **The fleet counts what it has just placed.** The CPU of every hold made in the last 60 s counts on its host besides the reported busy figure, a report listing the create or not. A gateway `PUT` is counted only when it places a namespace or first dispatches an admission's gateway, and a retry is not counted again: a gateway made or resized by another `PUT` is seen once the host's busy figure catches up, and a repeated `PUT` leaves no lasting penalty. A create that does not happen takes it back; a dispatch that takes an admission's hold over counts the machine once, its 60 s starting again then, since the machine starts at dispatch and admission can precede it by minutes. A machine already busy is counted partly twice: intended, as padding against a burst.
 
-**The rule was chosen by replaying placements:** a weight of 1.5 or 2 did about as well; at 1, and with room as each host's own share, more wakes found no room.
+**The rule was chosen by [replaying placements](../research/2027-01-01-placement-replay.md):** a weight of 1.5 or 2 did about as well; at 1, and with room as each host's own share, more wakes found no room.
 
 ## Alternatives rejected
 
