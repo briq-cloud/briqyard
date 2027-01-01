@@ -20,12 +20,12 @@ A week of creates, sleeps and wakes of a fleet with hosts of unequal memory and 
 | min(free memory share of the host, 1.5 × `cpu`) | under a tenth | a little fewer in the median, more in many variants |
 | min(free MB / largest host, `cpu`) | under a tenth | a little fewer |
 | **min(free MB / largest host, 1.5 × `cpu`)** | under a tenth | about half |
-| min(free MB / largest host, 2 × `cpu`) | under a tenth, above 1.5's | about half |
+| min(free MB / largest host, 2 × `cpu`) | about a tenth, above 1.5's | about half |
 
 With the chosen rule:
 
 - Refused creates fall to about a fifth where there were any. Create time is slightly lower.
-- In a region not short of memory, half of the variants refuse one wake in the week where the order by memory refuses none. Seed hits fall a few points.
+- In a region not short of memory, half of the variants refuse one wake in the week where the order by memory refuses none. Seed hits fall by several points.
 - Without the CPU of the machines just placed, bursts land on one host and the gain is gone.
 
 ## Limits
