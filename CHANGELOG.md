@@ -5,6 +5,7 @@
 ### Upgrade notes
 
 - **From 0.2.37 or older, the 0.2.38 upgrade notes below apply as well**, seeds and templates included.
+- **The init's digest is the one of 0.2.37, 0.2.38 and 0.2.39**, and this release changes neither the Firecracker build nor the guest kernel: by itself it does not ask for seeds to be made again.
 - **`disk_cache_drop_mb` is a new daemon setting, on by default at 32** (#421, ADR 0215). An older daemon refuses a configuration that names it: remove the key before going back.
 - **Going back loses the disk cache drop** (#421): a machine of 6 GiB or more under wide disk I/O can again be killed at its VMM's ceiling, as before this release.
 - **A nested or ordinary guest's larger VMM ceiling is accepted on adoption and launched by none** (#418, #421, ADR 0213, ADR 0215). A later release that launches one must not be installed on a host that has not run this one.
