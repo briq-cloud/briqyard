@@ -857,7 +857,7 @@ map value might point at another active tag, so revocation leaves those rows alo
 Any orphaned rows disappear at the next nft table rebuild.
 
 With `BRIQYARD_TEST_OLD_INIT` naming v0.2.33's init, as the native workflow does, e2e also runs `hack/e2e-old-init.sh`
-(9 checks, [ADR 0217](adr/0217-clock-of-an-older-init.md)): a machine made with that init has the right time after a wake,
+(10 checks, [ADR 0217](adr/0217-clock-of-an-older-init.md)): a machine made with that init has the right time after a wake,
 a daemon stop and start, a cold boot and, for its fork, a wake.
 
 Native e2e additionally runs `hack/e2e-seals.sh` (42 checks, disposable CI host only): both sandbox seed disk shapes seal,
