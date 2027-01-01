@@ -107,36 +107,42 @@ fn a_drop_follows_the_records_growing_past_the_threshold() {
     assert!(fake.dropped().is_empty());
 
     fake.set("a", 2, THRESHOLD);
-    watch.look(&a, now);
+    watch.look(&a, now + EVERY);
     until(|| stats.drops.load(SeqCst) == 1);
     settled(&watch);
 
     // What a drop left is not tried again at once, only once it has grown by the threshold.
     fake.left.store(40 * MIB, SeqCst);
     fake.set("a", 3, 40 * MIB);
-    watch.look(&a, now + AGAIN);
+    let second = now + EVERY + AGAIN;
+    watch.look(&a, second);
     until(|| stats.drops.load(SeqCst) == 2);
     settled(&watch);
     fake.set("a", 4, 40 * MIB + THRESHOLD - 1);
-    watch.look(&a, now + AGAIN);
+    watch.look(&a, second + EVERY);
     assert_eq!(stats.drops.load(SeqCst), 2);
     fake.set("a", 5, 40 * MIB + THRESHOLD);
-    watch.look(&a, now + AGAIN);
+    watch.look(&a, second + EVERY * 2);
     until(|| stats.drops.load(SeqCst) == 3);
 }
 
 #[test]
-fn records_that_grow_fast_are_looked_at_sooner() {
+fn records_that_grow_fast_are_looked_at_sooner_for_that_machine_alone() {
     let (mut watch, fake, stats) = watch();
-    let a = [target("a")];
+    let both = [target("a"), target("b")];
     let now = Instant::now();
     fake.set("a", 1, FAST_GROWTH);
-    assert_eq!(watch.look(&a, now), EVERY_WHILE_GROWING);
+    fake.set("b", 1, MIB);
+    assert_eq!(watch.look(&both, now), EVERY_WHILE_GROWING);
+    assert_eq!(fake.slab_reads.load(SeqCst), 2);
     fake.set("a", 2, FAST_GROWTH + 1);
-    assert_eq!(watch.look(&a, now), EVERY);
+    fake.set("b", 2, MIB);
+    let sooner = now + EVERY_WHILE_GROWING;
+    assert_eq!(watch.look(&both, sooner), EVERY - EVERY_WHILE_GROWING);
+    assert_eq!(fake.slab_reads.load(SeqCst), 3);
     assert_eq!(stats.behind.load(SeqCst), 0);
     fake.set("a", 3, 4 * THRESHOLD);
-    assert_eq!(watch.look(&a, now), EVERY_WHILE_GROWING);
+    assert_eq!(watch.look(&both, sooner + EVERY), EVERY_WHILE_GROWING);
     assert_eq!(stats.behind.load(SeqCst), 1);
 }
 

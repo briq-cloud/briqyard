@@ -111,6 +111,8 @@ pub(super) fn can_overflow(guest_mb: u32) -> bool {
 struct Seen {
     reclaims: u64,
     slab: u64,
+    /// When it is next looked at.
+    due: Option<Instant>,
     /// The slab the last drop left.
     left: Arc<AtomicU64>,
     dropped_at: Option<Instant>,
@@ -135,17 +137,22 @@ impl Watch {
         }
     }
 
-    /// Looks at each machine once and says when to look again. Never waits for a drop.
+    /// Looks at each machine that is due and says when the next one is. Never waits for a drop.
     pub(super) fn look(&mut self, targets: &[Target], now: Instant) -> Duration {
         let began = std::time::Instant::now();
         self.seen
             .retain(|id, _| targets.iter().any(|t| &t.id == id));
         let mut next = EVERY;
         for target in targets {
+            let seen = self.seen.entry(target.id.clone()).or_default();
+            if let Some(due) = seen.due.filter(|due| *due > now) {
+                next = next.min(due - now);
+                continue;
+            }
+            seen.due = Some(now + EVERY);
             let Some(reclaims) = self.host.reclaims(&target.id) else {
                 continue;
             };
-            let seen = self.seen.entry(target.id.clone()).or_default();
             // Records are made by eviction, which a cgroup under its ceiling does not do.
             if reclaims == seen.reclaims {
                 continue;
@@ -156,6 +163,7 @@ impl Watch {
             };
             let grown = slab.saturating_sub(std::mem::replace(&mut seen.slab, slab));
             if grown >= FAST_GROWTH {
+                seen.due = Some(now + EVERY_WHILE_GROWING);
                 next = EVERY_WHILE_GROWING;
             }
             if slab >= self.threshold.saturating_mul(4) {
