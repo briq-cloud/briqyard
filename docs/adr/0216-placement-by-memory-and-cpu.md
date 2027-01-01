@@ -14,11 +14,12 @@ A new namespace goes to the host with the lowest share of memory used (ADR 0132)
 
 | Term | Value |
 |---|---|
-| room | share of the host's memory free after this machine's reservation, holds counted |
+| room | the host's memory free after this machine's reservation, holds counted, over the memory of the largest candidate |
 | compute | free = (threads − busy − just placed − this machine) / threads; free × speed, or free / speed when free is negative |
 | speed | the host's highest clock over the highest among the candidates; 1 for all if one does not say |
 | score | min(room, 1.5 × compute), + 0.25 for a validated seed on the host |
 
+- room compares memory in MB, not each host's share: a wake needs its memory on its own host, however large that host is. A smaller host takes new work once the larger ones have no more memory free than it has, or are short of CPU.
 - CPU amounts are reservations (`cpu_millis` / 1000), not vCPUs.
 - compute is not floored at 0, so saturated hosts stay ordered. A negative share is divided by the speed, so a slower host still ranks below a faster one with the same share.
 - Highest score wins; then more room, then the lower id.
@@ -30,11 +31,12 @@ A new namespace goes to the host with the lowest share of memory used (ADR 0132)
 
 **The fleet counts what it has just placed.** The CPU of every hold made in the last 60 s counts on its host besides the reported busy figure, a report listing the create or not. A gateway `PUT` is counted only when it places a namespace or first dispatches an admission's gateway, and a retry is not counted again: a gateway made or resized by another `PUT` is seen once the host's busy figure catches up, and a repeated `PUT` leaves no lasting penalty. A create that does not happen takes it back; a dispatch that takes an admission's hold over counts the machine once, its 60 s starting again then, since the machine starts at dispatch and admission can precede it by minutes. A machine already busy is counted partly twice: intended, as padding against a burst.
 
-**The weight was chosen by replaying placements; any weight from 1 to 2 did about as well.**
+**The rule was chosen by replaying placements:** a weight of 1.5 or 2 did about as well; at 1, and with room as each host's own share, more wakes found no room.
 
 ## Alternatives rejected
 
 - A weighted sum of memory and CPU: idle CPU would outweigh short memory.
+- room as the share of the host's own memory: equal shares of unequal hosts are unequal room for wakes.
 - The reported busy figure alone: it is a minute's average, so a burst would all land on the host it showed idle, undoing the gain.
 - A measured speed benchmark: one more thing to run and keep; the highest clock needs nothing.
 

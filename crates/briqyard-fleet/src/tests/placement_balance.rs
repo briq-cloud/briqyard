@@ -112,6 +112,23 @@ fn the_wider_host_takes_new_work_until_memory_says_otherwise() {
 }
 
 #[test]
+fn room_is_free_memory_not_the_share_of_the_host() {
+    // The small host has the larger share free, the large one more memory free.
+    let large = |busy_millis| {
+        let mut h = host("large", CAP, cpu(16, busy_millis));
+        h.capacity.memory_mb = 2 * CAP;
+        h
+    };
+    let small = || host("small", 30_000, cpu(16, 0));
+    let mut reg = registry([large(0), small()]);
+    assert_eq!(place(&mut reg, 1000, &Policy::default()), "small");
+    assert_eq!(place(&mut reg, 1000, &balanced()), "large");
+    // Short of CPU, the large host loses it.
+    let mut reg = registry([large(12_000), small()]);
+    assert_eq!(place(&mut reg, 1000, &balanced()), "small");
+}
+
+#[test]
 fn idle_cpu_does_not_make_up_for_short_memory() {
     let mut reg = registry([
         host("short", 80_000, cpu(16, 0)),

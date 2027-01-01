@@ -294,15 +294,17 @@ pub fn choose<'h>(
         .map(|h| h.cpu.and_then(|c| c.max_mhz).filter(|mhz| *mhz > 0))
         .collect::<Option<Vec<_>>>()
         .and_then(|all| all.into_iter().max());
+    // Free memory is compared in MB, against the largest candidate: a wake needs its memory on
+    // its own host, however large that host is.
+    let top_memory = candidates.iter().map(|h| h.capacity.memory_mb).max();
+    let top_memory = f64::from(top_memory.unwrap_or(0).max(1));
     let deep = |h: &HostRec| choice.spill.is_some_and(|n| h.waves() >= n);
     let scored = |h: &HostRec| {
         let cpu = h.cpu.filter(|_| by_score)?;
         let seeded = seeded(h) && !deep(h);
-        let capacity = f64::from(h.capacity.memory_mb);
-        let room = match h.capacity.memory_mb {
-            0 => 0.0,
-            _ => (capacity - f64::from(h.used.memory_mb) - f64::from(need_mb(h))) / capacity,
-        };
+        let free_mb =
+            f64::from(h.capacity.memory_mb) - f64::from(h.used.memory_mb) - f64::from(need_mb(h));
+        let room = free_mb / top_memory;
         let speed = top_mhz
             .zip(cpu.max_mhz)
             .map_or(1.0, |(top, mhz)| f64::from(mhz) / f64::from(top));
