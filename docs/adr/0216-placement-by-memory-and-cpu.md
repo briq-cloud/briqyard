@@ -1,0 +1,48 @@
+# ADR 0216: Placement by memory and CPU
+
+Date: 2027-01-01 · Status: accepted; amends ADR 0132, 0184 (ordering)
+
+## Context
+
+A new namespace goes to the host with the lowest share of memory used (ADR 0132). Hosts of the same memory can differ in threads, clock and load, and that order cannot tell.
+
+## Decisions
+
+**A host is as good as its scarcer resource: free memory, or idle CPU. Memory has priority 1.5 to 1, because a sleeping machine can only wake where it is. A ready seed is worth a quarter of a host.**
+
+`placement.balance_cpu` (default `false`: the order is the one before). On, for the candidates of a new namespace, in a placement and in an admission alike:
+
+| Term | Value |
+|---|---|
+| room | share of the host's memory free after this machine's reservation, holds counted |
+| compute | (threads − busy − just placed − this machine) / threads × speed |
+| speed | the host's highest clock over the highest among the candidates; 1 for all if one does not say |
+| score | min(room, 1.5 × compute), + 0.25 for a validated seed on the host |
+
+- CPU amounts are reservations (`cpu_millis` / 1000), not vCPUs.
+- compute is not floored at 0, so saturated hosts stay ordered.
+- Highest score wins; then more room, then the lower id.
+- The keys above the share keep their order: suspect (0169), nested (0088), boot waves (0130), avoided (0133), second choice (0184). The seed stops being a key of its own and is the +0.25; a host deep in boot waves gets none.
+- If one candidate reports no CPU figures, the whole decision uses the order by memory, seed key included. Chosen per candidate set, never pair by pair, so the order stays total.
+- Filters, limits, pinned namespaces, forks and lineage hits are unchanged.
+
+**The daemon reports `cpu`** on its heartbeat and `/v1/status`: `threads`, `busy_millis` (busy threads × 1000) and `max_mhz`. Busy is the time of `/proc/stat`'s `cpu` line that is neither idle nor iowait, as a share, times the threads, over the last 60 s sampled every 5 s. No figure before two samples, once the newest is over 15 s old, or without `/proc/stat`. The fleet keeps it in memory only; a report without it clears it.
+
+**The fleet counts what it has just placed.** The CPU of every hold made in the last 60 s counts on its host besides the reported busy figure, a report listing the create or not. A create that does not happen takes it back; a dispatch that takes an admission's hold over counts the machine once, its 60 s starting again then, since the machine starts at dispatch and admission can precede it by minutes. A machine already busy is counted partly twice: intended, as padding against a burst.
+
+**The weight was chosen by replaying placements; any weight from 1 to 2 did about as well.**
+
+## Alternatives rejected
+
+- A weighted sum of memory and CPU: idle CPU would outweigh short memory.
+- The reported busy figure alone: it is a minute's average, so a burst would all land on the host it showed idle, undoing the gain.
+- A measured speed benchmark: one more thing to run and keep; the highest clock needs nothing.
+
+## Consequences
+
+- One log line per new placement while on: `rank=score` with `score`, `room`, `compute`, `seeded`, or `rank=memory` with the host `lacking` figures.
+- A daemon just started has no figure for its first heartbeat, and a fleet just restarted has none until reports arrive: those decisions use memory.
+- The highest clock says nothing of the work done per cycle.
+- Starts, wakes and forks take no hold, so they count only once the busy figure shows them.
+- A create with a seed outside an admission goes to the seed's host, as before; the score does not apply to it.
+- A fleet before this ADR ignores `cpu` and refuses `balance_cpu` in its configuration: set it after the fleet is upgraded, remove it before going back.

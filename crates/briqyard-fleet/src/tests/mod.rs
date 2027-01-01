@@ -38,6 +38,7 @@ fn fleet_at(mut cfg: config::Config, dir: tempfile::TempDir, state_path: PathBuf
             runtime_class: String::new(),
             fill_ceiling: cfg.placement.fill_ceiling,
             second_choice_hosts: cfg.placement.second_choice_hosts.clone(),
+            balance_cpu: cfg.placement.balance_cpu,
             down_after: Duration::seconds(cfg.placement.down_after_sec as i64),
             admission_hold: Duration::seconds(cfg.placement.admission_hold_sec as i64),
             spill_waves: cfg.placement.spill_waves,
@@ -279,6 +280,7 @@ mod observation;
 mod peer_loss;
 mod placement;
 mod placement_admission;
+mod placement_balance;
 mod placement_lineage;
 mod placement_reports;
 mod placement_seed_spill;

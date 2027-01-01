@@ -350,6 +350,7 @@ pub(super) async fn harness_config(f: impl FnOnce(&mut Config)) -> Harness {
             boot_gate: tokio::sync::Semaphore::new(2),
             boots_at_once: 2,
             boot_queue: AtomicU32::new(0),
+            cpu: Default::default(),
             probe_gate: tokio::sync::Semaphore::new(probes::PROBES_AT_ONCE),
             began: tokio::time::Instant::now(),
             probe_spread: Box::new(golden_spread()),

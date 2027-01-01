@@ -2,6 +2,7 @@
 //! list of regions. One decision, made under the registry lock before any host is asked, saved
 //! before it is answered, and held to by the gateway `PUT` and the create that carry its id.
 use super::*;
+use crate::registry::{choose, Choice, Ranked};
 use chrono::{DateTime, Duration, Utc};
 
 /// Seeds a consumer may offer: each is checked on its host before the walk.
@@ -307,37 +308,6 @@ fn region_class(classes: &[HostClass]) -> Class {
 /// A seed checked on its host before the walk.
 type Checked = (Selector, String);
 
-/// The host a region's pick chooses among its `candidates`: a host the fleet could reach lately
-/// first (ADR 0169), then a host with a validated seed,
-/// then a default machine away from a host with a hypervisor of its own, then (with `spill`,
-/// the waves from which a host is deep) fewer whole waves, then a host not in `second_choice`
-/// (ADR 0184), then the lowest share of memory used (ADR 0132). A deep
-/// host loses the seed and the hypervisor preference (ADR 0130).
-fn pick<'a>(
-    candidates: impl Iterator<Item = &'a HostRec>,
-    all_default: bool,
-    seeded: impl Fn(&HostRec) -> bool,
-    spill: Option<u32>,
-    second_choice: &[String],
-) -> &'a HostRec {
-    let key = |h: &HostRec| {
-        let deep = spill.is_some_and(|n| h.waves() >= n);
-        (
-            !h.suspect,
-            seeded(h) && !deep,
-            !(all_default && h.serves_nested()) && !deep,
-            std::cmp::Reverse(spill.map_or(0, |_| h.waves())),
-        )
-    };
-    candidates
-        .max_by(|a, b| {
-            key(a)
-                .cmp(&key(b))
-                .then_with(|| a.load_order(b, second_choice))
-        })
-        .expect("a placed region has a candidate")
-}
-
 struct Plan {
     volume: Option<VolumeDecision>,
     host: String,
@@ -346,6 +316,8 @@ struct Plan {
     mode: Mode,
     seed: Option<Selector>,
     regions: Vec<Outcome>,
+    /// How a new namespace's host was ranked, logged when the decision is taken.
+    ranked: Option<Ranked>,
     /// The candidate hosts of the regions found busy: read afresh before the walk is final.
     busy_hosts: Vec<HostRec>,
 }
@@ -414,6 +386,7 @@ fn decide(
     }
     let reqs = &request.requirements;
     let n = needs(reqs);
+    let (need_mb, n_cpu_millis) = (n.memory_mb, n.cpu_millis);
     let ask = Ask {
         namespace,
         region: &request.regions[0],
@@ -535,6 +508,7 @@ fn decide(
             },
             seed,
             regions,
+            ranked: None,
             busy_hosts: Vec::new(),
         }
     };
@@ -588,7 +562,7 @@ fn decide(
         .then_some(st.policy.spill_waves)
         .filter(|n| *n > 0);
     // The regions with a candidate, in order: where, the host the pick chooses, and its waves.
-    let mut found: Vec<(usize, &HostRec, u32)> = Vec::new();
+    let mut found: Vec<(usize, &HostRec, u32, Option<Ranked>)> = Vec::new();
     let mut busy_hosts: Vec<HostRec> = Vec::new();
     let mut outcomes: Vec<Outcome> = Vec::new();
     for (i, region) in request.regions.iter().enumerate() {
@@ -609,28 +583,37 @@ fn decide(
             outcome: class,
             depth: None,
         });
-        let candidates = || {
-            hosts
-                .iter()
-                .filter(|(_, c)| *c == HostClass::Candidate)
-                .map(|(h, _)| *h)
-        };
         match class {
             Class::Placed => {
-                let best = pick(
-                    candidates(),
+                let candidates: Vec<&HostRec> = hosts
+                    .iter()
+                    .filter(|(_, c)| *c == HostClass::Candidate)
+                    .map(|(h, _)| *h)
+                    .collect();
+                let choice = Choice {
+                    second_choice: &st.policy.second_choice_hosts,
+                    balance_cpu: st.policy.balance_cpu,
                     all_default,
-                    seeded,
                     spill,
-                    &st.policy.second_choice_hosts,
-                );
+                    cpu_millis: n_cpu_millis,
+                };
+                let (best, ranked) = choose(
+                    &candidates,
+                    &choice,
+                    seeded,
+                    |h| physical(h, reqs).unwrap_or(need_mb),
+                    now,
+                )
+                .expect("a placed region has a candidate");
                 let Some(n) = spill else {
-                    return Ok(finish(best, Binding::New, outcomes));
+                    let mut plan = finish(best, Binding::New, outcomes);
+                    plan.ranked = ranked;
+                    return Ok(plan);
                 };
                 if best.waves() >= n {
-                    busy_hosts.extend(candidates().cloned());
+                    busy_hosts.extend(candidates.into_iter().cloned());
                 }
-                found.push((i, best, best.waves()));
+                found.push((i, best, best.waves(), ranked));
             }
             // After a region with a candidate, a region without one is skipped, never a
             // refusal (ADR 0130).
@@ -651,25 +634,26 @@ fn decide(
     // Only a spilling walk gets here with a region found: the score decides, a later region
     // winning with a strictly lower one.
     let n = spill.unwrap_or(0);
-    let score = |(i, _, waves): &(usize, &HostRec, u32)| {
+    let score = |(i, _, waves, _): &(usize, &HostRec, u32, Option<Ranked>)| {
         waves.saturating_add((*i as u32).saturating_mul(n))
     };
-    let mut winner: Option<&(usize, &HostRec, u32)> = None;
+    let mut winner: Option<&(usize, &HostRec, u32, Option<Ranked>)> = None;
     for f in &found {
         if winner.is_none_or(|w| score(f) < score(w)) {
             winner = Some(f);
         }
     }
-    if let Some(&(won, host, _)) = winner {
+    if let Some(&(won, host, _, ref ranked)) = winner {
         // The regions after the winner were not needed. Before it, a region with a candidate
         // lost to its queue: a region below the threshold is never beaten by a later one.
         outcomes.truncate(won + 1);
-        for &(i, _, waves) in found.iter().filter(|(i, ..)| *i < won) {
+        for &(i, _, waves, _) in found.iter().filter(|(i, ..)| *i < won) {
             outcomes[i].outcome = Class::Busy;
             outcomes[i].depth = Some(waves);
         }
         let mut plan = finish(host, Binding::New, outcomes);
         plan.busy_hosts = busy_hosts;
+        plan.ranked = ranked.clone();
         return Ok(plan);
     }
     count_full(st, reg, &outcomes, &ask);
@@ -708,7 +692,12 @@ fn commit(
         ..request
     };
     match plan.binding {
-        Binding::New => reg.pin(namespace, &plan.host),
+        Binding::New => {
+            reg.pin(namespace, &plan.host);
+            if let Some(ranked) = &plan.ranked {
+                ranked.log(namespace, &plan.host);
+            }
+        }
         Binding::Existing => reg.note_namespace_create(namespace),
     }
     let k = key(namespace, id);
@@ -1075,6 +1064,9 @@ pub(crate) fn dispatch(
                 format!("host {host} has no room for this {}", ask.what),
             ));
         }
+        if let Some(hold) = &taken {
+            reg.forget_placed(host, hold);
+        }
     }
     if let Some(a) = reg.sandbox_admissions.get_mut(&k) {
         // The window counts from the last change: the first dispatch, or a role newly marked.
@@ -1119,6 +1111,27 @@ pub(super) fn expire(reg: &mut Registry, now: DateTime<Utc>, window: chrono::Dur
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A region's pick with `placement.balance_cpu` off.
+    fn pick<'a>(
+        candidates: impl Iterator<Item = &'a HostRec>,
+        all_default: bool,
+        seeded: impl Fn(&HostRec) -> bool,
+        spill: Option<u32>,
+        second_choice: &[String],
+    ) -> &'a HostRec {
+        let choice = Choice {
+            second_choice,
+            balance_cpu: false,
+            all_default,
+            spill,
+            cpu_millis: 0,
+        };
+        let candidates: Vec<&HostRec> = candidates.collect();
+        choose(&candidates, &choice, seeded, |_| 0, Utc::now())
+            .expect("a candidate")
+            .0
+    }
 
     fn outcome(value: serde_json::Value) -> Outcome {
         serde_json::from_value(value).unwrap()

@@ -168,6 +168,9 @@ pub struct Host {
     /// absent from a daemon older than that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_queue: Option<u32>,
+    /// The host's CPUs by its last report (ADR 0216); absent from a daemon older than that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<HostCpu>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_policy: Option<MemoryPolicy>,
     pub machines: usize,
@@ -195,6 +198,18 @@ pub struct Host {
     /// Its daemon's last start, from its heartbeat; absent from a daemon older than ADR 0027.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DaemonStart>,
+}
+
+/// A host's CPUs, as its daemon reports them (ADR 0216).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCpu {
+    /// Hardware threads the host runs on.
+    pub threads: u32,
+    /// Busy hardware threads x 1000, averaged over the last minute.
+    pub busy_millis: u32,
+    /// The highest clock of the CPU, in MHz; absent when the host does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mhz: Option<u32>,
 }
 
 /// When a daemon started and what it did with the machines the previous one left running
@@ -396,6 +411,10 @@ pub struct RegisterHostRequest {
     /// Boots accepted and not yet out of the gate (ADR 0130); absent from a daemon older than that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_queue: Option<u32>,
+    /// What the host's CPUs are and how busy (ADR 0216); absent from a daemon older than that,
+    /// and from one that cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<HostCpu>,
     /// The SHA-256 of the API's certificate; empty when the API is plain HTTP. The fleet
     /// refuses a heartbeat whose fingerprint is not the one it pinned (ADR 0020).
     #[serde(default)]
@@ -506,6 +525,10 @@ pub struct Status {
     /// Boots accepted and not yet out of the gate (ADR 0130); absent from a daemon older than that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_queue: Option<u32>,
+    /// What the host's CPUs are and how busy (ADR 0216); absent from a daemon older than that,
+    /// and from one that cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<HostCpu>,
     /// The SHA-256 of the API's certificate; empty when the API is plain HTTP (ADR 0020).
     #[serde(default)]
     pub tls_fingerprint: String,

@@ -132,6 +132,9 @@ pub struct Placement {
     /// Ids of the hosts a new namespace takes only once no other host of its region can, when the
     /// other keys tie (ADR 0184). Empty: every host is equal.
     pub second_choice_hosts: Vec<String>,
+    /// Rank the hosts for a new namespace by free memory and idle CPU together, where every
+    /// candidate reports its CPUs; off, by memory alone (ADR 0216).
+    pub balance_cpu: bool,
     pub down_after_sec: u64,
     /// How long a placement admission holds capacity for a requirement not dispatched yet (ADR
     /// 0128).
@@ -164,6 +167,7 @@ impl Default for Placement {
             policy_forks: false,
             fill_ceiling: 0.85,
             second_choice_hosts: Vec::new(),
+            balance_cpu: false,
             down_after_sec: 60,
             admission_hold_sec: 240,
             spill_waves: 2,

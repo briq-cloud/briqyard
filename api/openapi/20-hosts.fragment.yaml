@@ -127,6 +127,14 @@
       properties:
         version: { type: integer, minimum: 1 }
         vmm_overhead_mb: { type: integer, minimum: 0 }
+    HostCpu:
+      type: object
+      description: "a host's CPUs, as its daemon reports them (ADR 0216)"
+      required: [threads, busy_millis]
+      properties:
+        threads: { type: integer, minimum: 0, description: "hardware threads the host runs on" }
+        busy_millis: { type: integer, minimum: 0, description: "busy hardware threads x 1000, averaged over the last minute" }
+        max_mhz: { type: integer, minimum: 1, description: "the CPU's highest clock, in MHz; absent when the host does not say" }
     Counted:
       type: object
       required: [epoch, since, seq, tokens]
@@ -337,6 +345,9 @@
         disk_free_mb: { type: integer, description: "free space in the pool, in MB; absent when the host cannot read it (0 is a full pool)" }
         boots_at_once: { type: integer, minimum: 1, description: "how many boots the host runs at once (ADR 0129); absent from a daemon older than ADR 0130" }
         boot_queue: { type: integer, minimum: 0, description: "boots the host accepted and has not let out of that gate, from the moment the machine is recorded (ADR 0130); absent from a daemon older than that" }
+        cpu:
+          allOf: [{ $ref: "#/components/schemas/HostCpu" }]
+          description: "absent from an older daemon, from one that cannot tell, and from a fleet (ADR 0216)"
         tls_fingerprint: { type: string, description: "SHA-256 of the API's certificate, 64 hex digits; empty on plain HTTP (ADR 0020)" }
         conditions: { type: array, items: { $ref: "#/components/schemas/Condition" } }
         started: { $ref: "#/components/schemas/DaemonStart" }
@@ -430,6 +441,9 @@
         disk_free_mb: { type: integer, minimum: 1, description: "free space in the host's disk pool, in MB, as placement sees it: its last report less the disk of creates placed since; absent when the host reports none, and then placement does not hold it to a disk figure (fleet only)" }
         boots_at_once: { type: integer, minimum: 1, description: "how many boots the host runs at once (ADR 0129); absent from a daemon older than ADR 0130" }
         boot_queue: { type: integer, minimum: 0, description: "boots the host accepted and has not let out of that gate, from the moment the machine is recorded (ADR 0130); absent from a daemon older than that" }
+        cpu:
+          allOf: [{ $ref: "#/components/schemas/HostCpu" }]
+          description: "by its last report; absent from an older daemon or one that cannot tell (ADR 0216; fleet only)"
         machines: { type: integer }
         namespaces: { type: array, items: { type: string } }
         last_seen: { type: string, format: date-time }
@@ -658,6 +672,9 @@
         disk_free_mb: { type: integer, description: "free space in the pool, in MB; absent when the host cannot read it (0 is a full pool)" }
         boots_at_once: { type: integer, minimum: 1, description: "how many boots the host runs at once (ADR 0129); absent from a daemon older than ADR 0130" }
         boot_queue: { type: integer, minimum: 0, description: "boots the host accepted and has not let out of that gate, from the moment the machine is recorded (ADR 0130); absent from a daemon older than that" }
+        cpu:
+          allOf: [{ $ref: "#/components/schemas/HostCpu" }]
+          description: "absent from an older daemon and from one that cannot tell (ADR 0216)"
         tls_fingerprint: { type: string, description: "SHA-256 of the API's certificate; a fingerprint other than the pinned one is refused (403 tls_mismatch)" }
         conditions: { type: array, items: { $ref: "#/components/schemas/Condition" } }
         started: { $ref: "#/components/schemas/DaemonStart" }

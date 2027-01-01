@@ -222,3 +222,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0213: Room for a nested guest's page tables under its VMM's ceiling](0213-nested-vmm-headroom.md)
 - [0214: A report says which creates it counts](0214-reports-name-the-creates-they-count.md)
 - [0215: Dropping the host's cache of a large machine's disks](0215-disk-cache-records.md)
+- [0216: A new namespace is placed by memory and CPU](0216-placement-by-memory-and-cpu.md)

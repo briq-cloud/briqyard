@@ -215,6 +215,7 @@ pub(crate) async fn refresh_within(
             h.named_memory_profiles = s.named_memory_profiles;
             h.boots_at_once = s.boots_at_once;
             h.boot_queue = s.boot_queue;
+            h.cpu = s.cpu;
             h.memory_policy = s.memory_policy;
         }
     }

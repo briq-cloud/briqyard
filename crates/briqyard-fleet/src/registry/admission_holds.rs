@@ -40,6 +40,14 @@ impl Registry {
         Some(h.give_back(i))
     }
 
+    /// The CPU of a hold a dispatch took over stops counting as just placed: the create's own hold
+    /// counts the machine, from the dispatch that starts it (ADR 0216).
+    pub fn forget_placed(&mut self, host: &str, hold: &Hold) {
+        if let Some(h) = self.hosts.get_mut(host) {
+            h.just_placed.remove(&hold.id);
+        }
+    }
+
     /// Takes `hold` again on `host`, as it was.
     pub fn restore_hold(&mut self, host: &str, hold: Hold) {
         if let Some(h) = self.hosts.get_mut(host) {
@@ -55,7 +63,8 @@ impl Registry {
                 .iter()
                 .position(|x| x.owner.as_ref().is_some_and(|o| o.starts_with(prefix)))
             {
-                h.give_back(i);
+                let hold = h.give_back(i);
+                h.just_placed.remove(&hold.id);
             }
         }
     }
@@ -63,12 +72,14 @@ impl Registry {
     /// Gives back the admission holds whose deadline is before `now`.
     pub fn expire_holds(&mut self, now: DateTime<Utc>) {
         for h in self.hosts.values_mut() {
+            h.prune_just_placed(now);
             while let Some(i) = h
                 .holds
                 .iter()
                 .position(|x| x.deadline.is_some_and(|d| d < now))
             {
-                h.give_back(i);
+                let hold = h.give_back(i);
+                h.just_placed.remove(&hold.id);
             }
         }
     }
