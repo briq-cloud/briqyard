@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.2.40 — 2027-01-01
+
+### Upgrade notes
+
+- **From 0.2.37 or older, the 0.2.38 upgrade notes below apply as well**, seeds and templates included.
+- **The init's digest is the one of 0.2.37, 0.2.38 and 0.2.39**, and this release changes neither the Firecracker build nor the guest kernel: by itself it does not ask for seeds to be made again.
+- **`disk_cache_drop_mb` is a new daemon setting, on by default at 32** (#421, ADR 0215). An older daemon refuses a configuration that names it: remove the key before going back.
+- **Going back loses the disk cache drop** (#421): a machine of 6 GiB or more under wide disk I/O can again be killed at its VMM's ceiling, as before this release.
+- **A nested or ordinary guest's larger VMM ceiling is accepted on adoption and launched by none** (#418, #421, ADR 0213, ADR 0215). A later release that launches one must not be installed on a host that has not run this one.
+- **A create is counted once only when the fleet and the host both run this release** (#419, #420, ADR 0214), in either order. Until then the previous rule holds.
+- **New guest disks are made without ext4's `orphan_file`** (#416, ADR 0211). Existing disks and cached images are not converted.
+- **Alert rules change** (#414, #415, #417): new disk health rules, and other thresholds and timings. They reach an installed monitoring only when `hack/install-monitoring.sh` runs again.
+- **Going back after those rules are installed raises `Disk health no longer reported`** for each host that had reported it, for up to 7 days (ADR 0209): silence it.
+
+### Features
+
+- report the host's disk health and alert on it (#414) ([540bada9](https://github.com/briq-cloud/briqyard/commit/540bada903c542ac481ce559909193b63c748aff))
+
+- a host's report names the creates it counts (#419) ([d3dee23b](https://github.com/briq-cloud/briqyard/commit/d3dee23b96d9013b63b1949fb4ee610dbbda314e))
+
+
+### Fixes
+
+- compress the registry backup harder and widen its byte warning (#415) ([5a57bc1e](https://github.com/briq-cloud/briqyard/commit/5a57bc1ee1f5748dc93de4b84de0715dd4c739a9))
+
+- accept a nested guest's larger VMM ceiling on adoption (#418) ([720f5ac4](https://github.com/briq-cloud/briqyard/commit/720f5ac47cea8a40b176ff9cb73553e4ff1842d0))
+
+- alert when someone should act (#417) ([8d9e8c19](https://github.com/briq-cloud/briqyard/commit/8d9e8c19ad89059cd885f9a57a6f5b7b647b7ff5))
+
+- count a create once when a report lands while it is in flight (#420) ([f12d329c](https://github.com/briq-cloud/briqyard/commit/f12d329c5d54fffeff565084c02bb5f5a7432f8d))
+
+- drop the host's cache of large machines' disks before it gets a VMM killed (#421) ([e339ed58](https://github.com/briq-cloud/briqyard/commit/e339ed58cff69d12238c208cca515c2fc6551270))
+
+
+### Performance
+
+- make guest disks without ext4's orphan_file (#416) ([2345238e](https://github.com/briq-cloud/briqyard/commit/2345238e6f8df757c1df52ca8e8b98ecb5dd68be))
+
 ## 0.2.39
 
 - Version-only candidate artifact; no runtime code changed.
