@@ -332,8 +332,9 @@ A quota `PUT` with the id is checked the same way and consumes no requirement.
     taken needs room on the others. Drain it when they have room.
   - **Rollback.** A fleet before this field refuses the configuration: remove it first.
 - **Memory and CPU (ADR 0216).** `placement.balance_cpu` (default `false`) ranks the hosts for a
-  new namespace by the scarcer of free memory and idle CPU, memory first, and counts a validated
-  seed as a quarter of a host instead of putting it before every other. It needs an upgraded fleet
+  new namespace by the scarcer of free memory (in MB, against the largest candidate) and idle CPU,
+  memory first, and counts a validated seed as a quarter of the largest candidate's memory instead
+  of putting it before every other. CPU counts for less on hosts with less memory than the largest. It needs an upgraded fleet
   and hosts: while one candidate reports no CPU figures, that decision goes by memory.
   `host ls` shows each host's busy threads (`CPU BUSY`); the fleet's log says per new namespace
   what ranked it (`rank=score` or `rank=memory`).

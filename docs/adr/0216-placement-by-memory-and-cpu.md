@@ -8,7 +8,7 @@ A new namespace goes to the host with the lowest share of memory used (ADR 0132)
 
 ## Decisions
 
-**A host is as good as its scarcer resource: free memory, or idle CPU. Memory has priority 1.5 to 1, because a sleeping machine can only wake where it is. A ready seed is worth a quarter of a host.**
+**A host is as good as its scarcer resource: free memory, or idle CPU. Memory has priority 1.5 to 1, because a sleeping machine can only wake where it is. A ready seed is worth a quarter of the largest candidate's memory.**
 
 `placement.balance_cpu` (default `false`: the order is the one before). On, for the candidates of a new namespace, in a placement and in an admission alike:
 
@@ -19,7 +19,7 @@ A new namespace goes to the host with the lowest share of memory used (ADR 0132)
 | speed | the host's highest clock over the highest among the candidates; 1 for all if one does not say |
 | score | min(room, 1.5 × compute), + 0.25 for a validated seed on the host |
 
-- room compares memory in MB, not each host's share: a wake needs its memory on its own host, however large that host is. A smaller host takes new work once the larger ones have no more memory free than it has, or are short of CPU.
+- room compares memory in MB, not each host's share: a wake needs its memory on its own host, however large that host is. A smaller host takes new work once the larger ones have no more memory free than it has, or are short of CPU. So CPU counts for less among hosts with less memory than the largest: one of half its size has at most 0.5 of room, and CPU ranks it only once about two thirds of its threads are taken.
 - CPU amounts are reservations (`cpu_millis` / 1000), not vCPUs.
 - compute is not floored at 0, so saturated hosts stay ordered. A negative share is divided by the speed, so a slower host still ranks below a faster one with the same share.
 - Highest score wins; then more room, then the lower id.
