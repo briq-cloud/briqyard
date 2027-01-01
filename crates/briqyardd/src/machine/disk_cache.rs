@@ -18,6 +18,8 @@ const EVERY: Duration = Duration::from_millis(100);
 const EVERY_WHILE_GROWING: Duration = Duration::from_millis(20);
 /// Growth between two looks that is fast.
 const FAST_GROWTH: u64 = 4 << 20;
+/// How many thresholds of slab a machine may hold before it ever reclaims.
+const INDEX_CAP: u64 = 2;
 /// What an earlier drop could not remove is tried again this often.
 const AGAIN: Duration = Duration::from_secs(1);
 /// How often the machines to watch are listed again.
@@ -189,17 +191,18 @@ impl Watch {
             let Some(Memory { reclaimed, slab }) = self.host.memory(&target.id) else {
                 continue;
             };
-            // Records are made by reclaim. Without it the slab is the index of cached pages,
-            // which goes with them.
-            if reclaimed == seen.reclaimed {
-                continue;
-            }
-            seen.reclaimed = reclaimed;
             let grown = slab.saturating_sub(std::mem::replace(&mut seen.slab, slab));
             if grown >= FAST_GROWTH {
                 seen.due = Some(now + EVERY_WHILE_GROWING);
-                next = EVERY_WHILE_GROWING;
+                next = next.min(EVERY_WHILE_GROWING);
             }
+            // Records are made by reclaim. Without it the slab is the index of cached pages,
+            // which reclaim turns into records, faster than a drop that starts then can be
+            // sure to remove them: past the cap it does not wait for reclaim.
+            if reclaimed == seen.reclaimed && slab < self.threshold.saturating_mul(INDEX_CAP) {
+                continue;
+            }
+            seen.reclaimed = reclaimed;
             if slab >= self.threshold.saturating_mul(4) {
                 self.stats.behind.fetch_add(1, SeqCst);
             }
