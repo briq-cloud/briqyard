@@ -45,6 +45,12 @@ cat "$leaf/memory.swap.max" "$leaf/memory.swap.current" "$leaf/memory.events.loc
 Expected: hard memory is guest MiB plus 256 MiB, high is guest MiB plus 192 MiB, group 1, swap
 max 0. An adopted `nested` machine is healthy at that ceiling or a tenth of guest memory above it
 (rounded up), with high 64 MiB below whichever it has ([ADR 0213](adr/0213-nested-vmm-headroom.md)).
+Any other adopted machine is healthy at that ceiling or 1/64 of guest memory above it (rounded up,
+[ADR 0215](adr/0215-disk-cache-records.md)). No release launches with either.
+
+A machine of 6 GiB or more has the host's cache of its disks dropped when the kernel's records of
+evicted pages grow (ADR 0215): `slab_reclaimable` in its leaf's `memory.stat` stays near the
+`disk_cache_drop_mb` threshold. `briqyard_disk_cache_behind_total` rising means it does not.
 During adoption high is reset to the live hard ceiling minus 64 MiB. A manual hard-ceiling
 change must update high too, or it keeps its previous value until the next adoption. The process
 score is +500, or +250 for the runtime-owned gateway. The canonical leaf

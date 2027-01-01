@@ -34,6 +34,7 @@ mod classes;
 mod consistency;
 mod counted;
 mod create;
+mod disk_cache;
 mod egress;
 mod endpoints;
 mod exec;
@@ -1042,6 +1043,8 @@ pub struct Stats {
     pub leaves: Mutex<Option<leaves::Leaves>>,
     /// The machines whose leaf was refused at the last pass that looked at them.
     pub leaves_failing: Mutex<std::collections::HashSet<String>>,
+    /// The host's cache of the guests' disks being dropped (ADR 0215).
+    pub disk_cache: Arc<disk_cache::DiskCacheStats>,
 }
 
 struct Inner {

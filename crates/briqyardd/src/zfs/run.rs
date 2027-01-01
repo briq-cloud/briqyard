@@ -19,7 +19,8 @@ impl Zfs {
         format!("{}/{}", self.pool, name)
     }
 
-    pub(super) fn dev(&self, name: &str) -> PathBuf {
+    /// Where a volume's device link is, whether or not it is there.
+    pub(crate) fn dev(&self, name: &str) -> PathBuf {
         self.dev_root.join(self.ds(name))
     }
 

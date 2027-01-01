@@ -95,16 +95,17 @@ async fn a_machine_boots_its_classs_kernel_modules_and_template() {
 }
 
 #[tokio::test]
-async fn a_nested_machine_this_daemon_launches_has_one_ceiling() {
+async fn a_machine_this_daemon_launches_has_one_ceiling() {
     let h = classes_harness().await;
-    let nested = h.m.create_made(of_class(&h, "n", "nested")).await.unwrap();
-    assert!(h.host.ceilings_seen.lock().unwrap()[&nested.id]
-        .1
-        .is_empty());
+    for (name, class) in [("n", "nested"), ("d", "default")] {
+        let m = h.m.create_made(of_class(&h, name, class)).await.unwrap();
+        let seen = h.host.ceilings_seen.lock().unwrap()[&m.id].clone();
+        assert_eq!(seen, (m.size.memory_mb + 256, vec![]), "{class}");
+    }
 }
 
 #[tokio::test]
-async fn only_a_nested_machines_vmm_is_allowed_a_second_ceiling_after_a_restart() {
+async fn a_vmm_adopted_after_a_restart_is_allowed_its_kinds_second_ceiling() {
     let h = classes_harness().await;
     h.namespace("t1");
     let adopted = [
@@ -123,8 +124,8 @@ async fn only_a_nested_machines_vmm_is_allowed_a_second_ceiling_after_a_restart(
     h.m.resume_recovery_workers().await;
     let seen = h.host.ceilings_seen.lock().unwrap().clone();
     assert_eq!(seen["m_nested"], (768, vec![820]));
-    assert_eq!(seen["m_plain"], (768, vec![]));
-    assert_eq!(seen["m_default"], (768, vec![]));
+    assert_eq!(seen["m_plain"], (768, vec![776]));
+    assert_eq!(seen["m_default"], (768, vec![776]));
 }
 
 #[tokio::test]
@@ -146,6 +147,27 @@ async fn a_nested_machine_adopted_at_a_larger_ceiling_is_charged_it_and_degrades
     h.m.resume_recovery_workers().await;
     assert_eq!(e.snapshot().state, state::RUNNING);
     assert_eq!(h.m.usage().0.memory_mb, 820);
+    assert!(!h
+        .m
+        .conditions()
+        .iter()
+        .any(|c| c.kind == "memory_protection" && c.status));
+}
+
+#[tokio::test]
+async fn an_ordinary_machine_adopted_at_a_larger_ceiling_is_charged_it_and_degrades_nothing() {
+    let h = classes_harness().await;
+    h.namespace("t1");
+    let e = h.add("m_plain", state::RUNNING, 512);
+    let pid = h
+        .host
+        .left_running("m_plain", &h.m.inner.cfg.run_dir().join("m_plain"));
+    e.rec.lock().unwrap().pid = pid;
+    *h.host.memory_policy.lock().unwrap() = Some(fc::MemoryProtection::verified(776));
+    h.m.recover().await.unwrap();
+    h.m.resume_recovery_workers().await;
+    assert_eq!(e.snapshot().state, state::RUNNING);
+    assert_eq!(h.m.usage().0.memory_mb, 776);
     assert!(!h
         .m
         .conditions()

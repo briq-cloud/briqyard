@@ -58,7 +58,9 @@ Host memory admission reserves the VMM hard ceiling (guest memory plus 256 MiB),
 namespace quotas and usage retain guest memory. Unresolved launches, clone mappings and
 retirement keep their reservation; live policy failures retain adoption and block new
 admission ([ADR 0065](adr/0065-oom-protection-and-physical-memory.md),
-[ADR 0068](adr/0068-cgroup-retirement.md)).
+[ADR 0068](adr/0068-cgroup-retirement.md)). The guest's disks are cached inside that ceiling, so on a
+machine of 6 GiB or more the daemon drops the host's cache of them when the kernel's records of
+evicted pages grow ([ADR 0215](adr/0215-disk-cache-records.md)).
 
 A create that fails leaves the machine in `error`, `error_reason` saying why: `pull_failed`
 (the image), `create_failed` (its disks, its start refused, a restart of the daemon during a fork's or a restore's: one from an image is taken up again),

@@ -214,6 +214,7 @@ grep "mirror failed"`); `image_pulled` events say `through <mirror>` when it ser
 | `kernel_args` | none | Appended to the boot arguments, which start with `console=ttyS0 quiet`: the console carries the kernel's errors and panics only, each line stamped (`printk.time=1`, which tells the kernel's lines from the program's, ADR 0115). `loglevel=7` brings every boot message back (ADR 0093) |
 | `pci` | `false` | Firecracker's PCI transport (needs a guest kernel with PCI) |
 | `block_queues` | none | Queues of every writable drive (the root disk and the volume), each served by a host thread of its own instead of the VMM thread, at most the machine's vCPUs ([ADR 0183](adr/0183-firecracker-1-19.md)). Read at the daemon's start, applied at a machine's next cold boot; a snapshot keeps the count it was taken with. Absent: one queue on the VMM thread |
+| `disk_cache_drop_mb` | `32` | The host drops its cache of a machine's disks (6 GiB of memory or more) once the kernel's records of evicted pages pass this, to keep them from filling its VMM's allowance ([ADR 0215](adr/0215-disk-cache-records.md)). `0`: never. Read at the daemon's start |
 | `root_disk_gb` | `8` | Size of every root disk (thin). A new machine's root is this size, and an existing machine keeps its own. A new host is bootstrapped with `20`, and `host upgrade` lifts an absent or `8` to `20` (ADR 0155); any other value is yours and stays. The value is part of every image key: the first upgrade that changes it invalidates the host's sealed seeds and named templates, like a new init digest, so follow the init-digest procedure. A config that must stay at `8` needs a release or a per-host procedure that does not lift it |
 | `image_keep_days` | `14` | An image no machine uses is removed this long after it was built; under disk pressure, sooner (ADR 0021) |
 | `usage_keep_days` | `90` | Closed hours of usage (`GET /v1/usage`) are kept this long, then removed by the tick |
@@ -820,6 +821,9 @@ registry backups, operator archives and local backing/reference scopes are exclu
   | `briqyard_{boots,resumes,suspends,execs,starts_failed,backups}_total`, `briqyard_namespaces`, `briqyard_endpoints` | | counts (`execs`: exec sessions included) |
   | `briqyard_cgroup_leaves`, `_idle` | | VMM cgroup leaves on the host, and those no running VMM explains (0 when nothing leaks; ADR 0099) |
   | `briqyard_cgroup_leaves_{retired,retire_failed}_total` | | leaves removed after their VMM went, and removals the kernel refused (retried 15 s later) |
+  | `briqyard_disk_cache_{drops,drop_failures}_total` | | drops of the host's cache of a machine's disks, and those that failed (ADR 0215) |
+  | `briqyard_disk_cache_behind_total` | | looks that found more than four times the drop's threshold: the drops are not keeping up with the disk |
+  | `briqyard_disk_cache_{drop,look}_microseconds_total` | | time spent dropping, and reading the counters that start a drop, both off every request's path |
   | `process_resident_memory_bytes` | | the daemon's own resident memory |
   | `briqyard_machine_cpu_seconds_total` | `machine`, `namespace`, `name`, `role` (a gateway's) | its cgroup's CPU time |
   | `briqyard_machine_memory_bytes`, `_memory_limit_bytes` | same | its cgroup's memory, its size |

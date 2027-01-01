@@ -926,6 +926,7 @@ impl Manager {
                     );
                 }
             }
+            self.disk_cache_settled(id).await;
             z.destroy(&rec.dataset()).await.context("disks")?;
         }
         if rec.launch_identity.is_some() {
