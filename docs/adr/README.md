@@ -222,3 +222,4 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0213: Room for a nested guest's page tables under its VMM's ceiling](0213-nested-vmm-headroom.md)
 - [0214: A report says which creates it counts](0214-reports-name-the-creates-they-count.md)
 - [0215: Dropping the host's cache of a large machine's disks](0215-disk-cache-records.md)
+- [0217: The clock of a machine with an older init is set by a program the daemon runs](0217-clock-of-an-older-init.md)

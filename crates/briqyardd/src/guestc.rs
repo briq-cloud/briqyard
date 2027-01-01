@@ -15,6 +15,7 @@ pub mod active_operations;
 mod capture_tests;
 mod deadline;
 pub mod guarded_operations;
+mod old_clock;
 pub use deadline::CommandDeadline;
 use deadline::ExpiringConnection;
 
@@ -221,14 +222,26 @@ impl Guest for Vsock {
     }
     async fn ping_awake(&self, vsock: &Path, timeout: Duration) -> Result<Response> {
         let first = tokio::time::timeout(timeout, ping_with_clock(vsock, "")).await??;
-        Ok(refine_clock(vsock, first, "").await)
+        let pong = refine_clock(vsock, first, "").await;
+        if !pong.clock_set {
+            // An assigned run, whose guest takes no other process at this point.
+            warn_clock_not_set(vsock, &pong.version, "the init does not take the time");
+        }
+        Ok(pong)
     }
     async fn wait_awake(&self, vsock: &Path, timeout: Duration, machine: &str) -> Result<Response> {
         let waiting = crate::profile::span("wake_first_pong", machine);
         let first = until_answered(timeout, machine, || ping_with_clock(vsock, machine)).await?;
         drop(waiting);
         let _refining = crate::profile::span("wake_clock_refine", machine);
-        Ok(refine_clock(vsock, first, machine).await)
+        let mut pong = refine_clock(vsock, first, machine).await;
+        if !pong.clock_set {
+            match old_clock::set(vsock).await {
+                Ok(()) => pong.clock_set = true,
+                Err(e) => warn_clock_not_set(vsock, &pong.version, &format!("{e:#}")),
+            }
+        }
+        Ok(pong)
     }
     async fn shutdown(&self, vsock: &Path, grace: Duration) -> Result<()> {
         shutdown(vsock, grace).await
@@ -750,12 +763,14 @@ async fn refine_clock(uds: &Path, first: (Response, Duration), machine: &str) ->
             _ => break,
         }
     }
-    if !pong.clock_set {
-        tracing::warn!(vsock = %uds.display(), init = pong.version, "guest clock not set after a resume");
-    } else if took > CLOCK_EXCHANGE {
+    if pong.clock_set && took > CLOCK_EXCHANGE {
         tracing::warn!(vsock = %uds.display(), ?took, "guest clock set over a slow exchange");
     }
     pong
+}
+
+fn warn_clock_not_set(uds: &Path, init: &str, why: &str) {
+    tracing::warn!(vsock = %uds.display(), init, why, "guest clock not set after a resume");
 }
 
 /// The host's wall clock, for a request sent now; None from a clock before the epoch.
@@ -1559,6 +1574,82 @@ mod tests {
             .await;
         assert!(pong.unwrap().clock_set);
         assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    /// An init older than `realtime_ns`: its pongs say no `clock_set`, it answers a `put` with
+    /// `put`, and its `exec` exits with `code`, or never answers without one. The requests, as
+    /// they came.
+    fn serve_old_init(
+        uds: &Path,
+        put: &'static str,
+        code: Option<i32>,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<Request> {
+        let ln = UnixListener::bind(uds).unwrap();
+        let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (s, _) = ln.accept().await.unwrap();
+                let mut r = BufReader::new(s);
+                let mut line = String::new();
+                r.read_line(&mut line).await.unwrap();
+                r.get_mut().write_all(OK.as_bytes()).await.unwrap();
+                let req: Request = read_frame(&mut r).await.unwrap();
+                let answer = match req.op.as_str() {
+                    "ping" => Some(Response::new("pong")),
+                    "put" => Some(Response::new(put)),
+                    _ => code.map(|code| Response::exit(code, false)),
+                };
+                let _ = seen.send(req);
+                match answer {
+                    Some(a) => r.get_mut().write_all(&frame(&a)).await.unwrap(),
+                    None => held.push(r),
+                }
+            }
+        });
+        requests
+    }
+
+    #[tokio::test]
+    async fn an_old_inits_clock_is_set_by_a_program_and_its_failure_never_fails_the_wake() {
+        for (code, clock_set) in [(Some(0), true), (Some(1), false), (None, false)] {
+            let (_dir, path) = socket();
+            let mut requests = serve_old_init(&path, "ok", code);
+            let sent = wall_clock_ns().unwrap();
+            let pong = Vsock
+                .wait_awake(&path, Duration::from_secs(5), "m_000000000000")
+                .await;
+            assert_eq!(pong.unwrap().clock_set, clock_set, "exit {code:?}");
+            assert_eq!(requests.recv().await.unwrap().op, "ping");
+            let put = requests.recv().await.unwrap();
+            assert_eq!(
+                (put.op.as_str(), put.path.as_str(), put.mode),
+                ("put", "/run/briqyard-clock", 0o700)
+            );
+            let exec = requests.recv().await.unwrap();
+            assert_eq!(
+                (exec.op.as_str(), exec.cwd.as_str(), exec.cmd),
+                ("exec", "/", vec![put.path.clone()])
+            );
+            let secs = u64::from_le_bytes(exec.stdin[..8].try_into().unwrap());
+            assert!(secs >= sent / 1_000_000_000, "{secs}");
+        }
+
+        // A guest that takes no file, such as one behind a barrier, wakes all the same.
+        let (_dir, path) = socket();
+        let _requests = serve_old_init(&path, "error", Some(0));
+        let pong = Vsock
+            .wait_awake(&path, Duration::from_secs(5), "m_000000000000")
+            .await;
+        assert!(!pong.unwrap().clock_set);
+
+        // An assigned run's first ping runs nothing in the guest.
+        let (_dir, path) = socket();
+        let mut requests = serve_old_init(&path, "ok", Some(0));
+        let pong = Vsock.ping_awake(&path, Duration::from_secs(5)).await;
+        assert!(!pong.unwrap().clock_set);
+        assert_eq!(requests.recv().await.unwrap().op, "ping");
+        assert!(requests.try_recv().is_err());
     }
 
     #[tokio::test]

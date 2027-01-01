@@ -1,6 +1,6 @@
 # ADR 0185: A resumed guest gets the host's wall clock before it is served
 
-Date: 2026-12-23 · Status: proposed; amends ADR 0005 (it left clocks after a resume to the guest) and ADR 0072 (the activation's time gains nanoseconds)
+Date: 2026-12-23 · Status: proposed, amended by ADR 0217; amends ADR 0005 (it left clocks after a resume to the guest) and ADR 0072 (the activation's time gains nanoseconds)
 
 ## Context
 
@@ -52,5 +52,5 @@ The clock adds at most 1 ms to the median of a whole wake, and nothing that show
 
 - The init's digest changes (ADR 0101): seeds and named templates are sealed again after the upgrade.
 - **A machine keeps the init on its root disk** (ADR 0027), over cold boots too. A machine made before this release goes on waking with the old time until its root disk is made again: an image change (ADR 0024) to another reference, the same image by its digest included, which keeps the volume and loses what was written outside it. A clone or a fork of such a machine has the old init too.
-- **Not done: correcting the clock of a machine with an older init from the host.** It works in the lab: the daemon writes a 752-byte static program into the guest and runs it at each wake (5 to 14 ms behind afterwards, wakes about 15 ms longer). But an exec runs as the image's user, so the program has to be setuid root in the guest's filesystem for that moment, and one left behind by an interrupted wake lets any user there set the clock.
+- **Done since, by [ADR 0217](0217-clock-of-an-older-init.md), without setuid: an `exec` runs as root, not as the image's user as said below.** Not done here: correcting the clock of a machine with an older init from the host. It works in the lab: the daemon writes a 752-byte static program into the guest and runs it at each wake (5 to 14 ms behind afterwards, wakes about 15 ms longer). But an exec runs as the image's user, so the program has to be setuid root in the guest's filesystem for that moment, and one left behind by an interrupted wake lets any user there set the clock.
 - A machine that stays up is not corrected: its clock drifts from the host's by some parts per million (0.99 s in 29.5 h on one machine) until its next resume. Following `/dev/ptp0` from the init would close that, and has to stand aside for an NTP client in the guest and a clock the user set; not done here.
