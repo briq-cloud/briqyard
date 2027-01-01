@@ -24,21 +24,23 @@ Same hosts, the daemon of ADR 0215 at its defaults. Each burst also wrote and ve
 |---|---|---|
 | burst, killed, drop on (guest + 256 and guest + 160) | 0/4 | 0/4 |
 | burst, killed, drop off (guest + 160) | 1/1 | 1/1 |
-| records at their peak in a 60 s burst, MiB, drop on / off | 32 / 155 | 34 / 155 |
-| drops in a burst, failed, behind | 4 to 6, 0, 0 | 4 or 5, 0, 0 |
+| records at their peak in a 60 s burst, MiB, drop on / off | 32 / 155 | 32 / 151 |
+| drops in a burst, failed, behind | 4 to 6, 0, 0 | 4 to 8, 0, 0 |
 
 Every checksum matched and no write failed verification.
 
-A second case: the guest leaves its memory free while its disk is read wide, then fills it at once. The host's cache is then large, sparse and under no pressure, and its index, counted in the same `slab_reclaimable`, reached 228 to 368 MiB, more than the allowance, with nothing reclaimed and so nothing dropped. The fill starts the reclaim that turns that index into shadow entries, and the drop.
+A second case: the guest leaves its memory free while its disk is read wide, then fills it at once. The host's cache is then large, sparse and under no pressure, and its index, counted in the same `slab_reclaimable`, reached up to 370 MiB, more than the allowance, with nothing reclaimed and so nothing dropped. The fill starts the reclaim that turns that index into shadow entries, and the drop.
 
 | Filling after a wide read | 8 GiB | 12 GiB |
 |---|---|---|
 | killed, drop on | 0/4 | 0/4 |
 | killed, drop off | 0/2 | 1/2 |
 
-One look in each run with the drop found more than four times the threshold: the index that was already there.
+At most one look per run with the drop found more than four times the threshold: the index that was already there.
 
-Disk speed with the daemon's drop, medians of 3 alternating blocks on one machine, off / on, guest memory full. A block with the drop on had 12 or 13 drops, none behind, and about 0.1 s in each.
+Reclaim that is not the cgroup's own limit (a write to its `memory.reclaim`) raises no `high` or `max` event and does move `pgsteal`: one drop followed, and the slab went from 218 and 157 MiB to 0.
+
+Disk speed with the daemon's drop (measured before its trigger read `pgsteal`; the drop is the same), medians of 3 alternating blocks on one machine, off / on, guest memory full. A block with the drop on had 12 or 13 drops, none behind, and about 0.1 s in each.
 
 | IOPS unless said | 8 GiB | 12 GiB |
 |---|---|---|
