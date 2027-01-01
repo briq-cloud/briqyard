@@ -52,15 +52,8 @@ impl Manager {
                 .ok()
                 .and_then(|khz| crate::host_cpu::mhz(&khz));
         self.inner.cpu.lock().unwrap().set_max_mhz(max_mhz);
-        let mut every = tokio::time::interval(crate::host_cpu::EVERY);
-        loop {
-            every.tick().await;
-            let reading = std::fs::read_to_string("/proc/stat")
-                .ok()
-                .and_then(|stat| crate::host_cpu::parse(&stat));
-            let mut samples = self.inner.cpu.lock().unwrap();
-            samples.push(std::time::Instant::now(), reading);
-        }
+        let stat = || std::fs::read_to_string("/proc/stat");
+        crate::host_cpu::sample(&self.inner.cpu, stat).await;
     }
 
     /// The host's CPUs and how busy they were lately (ADR 0216), when the daemon can tell.

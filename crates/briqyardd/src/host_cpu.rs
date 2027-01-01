@@ -3,6 +3,7 @@
 
 use briqyard_api as api;
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const EVERY: Duration = Duration::from_secs(5);
@@ -47,6 +48,33 @@ pub fn parse(stat: &str) -> Option<Reading> {
 pub fn mhz(khz: &str) -> Option<u32> {
     let khz: u64 = khz.trim().parse().ok()?;
     u32::try_from(khz / 1000).ok().filter(|mhz| *mhz > 0)
+}
+
+/// Samples what `read` gives of `/proc/stat` for as long as the daemon runs. Each read is on a
+/// thread of its own, which neither the API nor the daemon's stop waits for (a dropped runtime
+/// waits for its blocking pool), so one that hangs costs the figure and nothing else. Each starts
+/// `EVERY` after the last ended: a stall is not made up by readings moments apart, which say
+/// nothing of the minute.
+pub async fn sample(
+    samples: &Mutex<Samples>,
+    read: impl Fn() -> std::io::Result<String> + Send + Sync + 'static,
+) {
+    let read = Arc::new(read);
+    loop {
+        let read = read.clone();
+        let (done, stat) = tokio::sync::oneshot::channel();
+        // A thread that cannot be started drops `done`: no figure this time.
+        let _ = std::thread::Builder::new()
+            .name("cpu-stat".into())
+            .spawn(move || done.send(read()));
+        let reading = stat
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|stat| parse(&stat));
+        samples.lock().unwrap().push(Instant::now(), reading);
+        tokio::time::sleep(EVERY).await;
+    }
 }
 
 #[derive(Default)]
@@ -157,6 +185,81 @@ mod tests {
         assert_eq!(samples.report(at(60)).unwrap().busy_millis, 166);
         samples.push(at(70), of(250, 14_000));
         assert_eq!(samples.report(at(70)).unwrap().busy_millis, 0);
+    }
+
+    const STAT: &str = "cpu 1 1 1 1 1\ncpu0 1 1 1 1 1\n";
+
+    #[test]
+    fn a_read_that_hangs_does_not_hold_the_runtime_when_it_is_dropped() {
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let (started, reading) = std::sync::mpsc::channel();
+        let hung = Mutex::new(hung);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.spawn(async move {
+            sample(&Mutex::default(), move || {
+                let _ = started.send(());
+                let _ = hung.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                Ok(STAT.into())
+            })
+            .await;
+        });
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
+        reading.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start = Instant::now();
+        drop(runtime);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_hangs_does_not_hold_the_async_thread() {
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let hung = Mutex::new(hung);
+        let sampling = tokio::spawn(async move {
+            sample(&Mutex::default(), move || {
+                // Returns on its own in the end, so a read made on the async thread fails the
+                // test instead of hanging it.
+                let _ = hung.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                Ok(STAT.into())
+            })
+            .await;
+        });
+        let start = Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        sampling.abort();
+        drop(release);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_is_not_made_up_by_readings_at_once() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = || reads.load(std::sync::atomic::Ordering::SeqCst);
+        let counted = reads.clone();
+        let sampling = tokio::spawn(async move {
+            sample(&Mutex::default(), move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(STAT.into())
+            })
+            .await;
+        });
+        // The paused clock must not run on while a read is on its thread: yield, never sleep.
+        let settle = || async {
+            let until = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < until {
+                tokio::task::yield_now().await;
+            }
+        };
+        settle().await;
+        assert_eq!(count(), 1);
+        // A minute and more goes by without the task running, as when the daemon is stopped.
+        tokio::time::advance(Duration::from_secs(70)).await;
+        settle().await;
+        assert_eq!(count(), 2);
+        sampling.abort();
     }
 
     #[test]
