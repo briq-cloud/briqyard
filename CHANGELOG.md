@@ -11,7 +11,8 @@
 - **A nested or ordinary guest's larger VMM ceiling is accepted on adoption and launched by none** (#418, #421, ADR 0213, ADR 0215). A later release that launches one must not be installed on a host that has not run this one.
 - **A create is counted once only when the fleet and the host both run this release** (#419, #420, ADR 0214), in either order. Until then the previous rule holds.
 - **New guest disks are made without ext4's `orphan_file`** (#416, ADR 0211). Existing disks and cached images are not converted.
-- **New alert rules reach an installed monitoring only when `hack/install-monitoring.sh` runs again** (#414, #417).
+- **Alert rules change** (#414, #415, #417): new disk health rules, and other thresholds and timings. They reach an installed monitoring only when `hack/install-monitoring.sh` runs again.
+- **Going back after those rules are installed raises `Disk health no longer reported`** for each host that had reported it, for up to 7 days (ADR 0209): silence it.
 
 ### Features
 
