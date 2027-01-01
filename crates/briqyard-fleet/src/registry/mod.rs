@@ -310,7 +310,13 @@ pub fn choose<'h>(
         let taken = f64::from(cpu.busy_millis)
             + h.just_placed_millis(now) as f64
             + f64::from(choice.cpu_millis);
-        let compute = (threads - taken) / threads * speed;
+        let free = (threads - taken) / threads;
+        // A slower host ranks below a faster one with the same share, saturated or not.
+        let compute = if free >= 0.0 {
+            free * speed
+        } else {
+            free / speed
+        };
         let bonus = if seeded { SEED_BONUS } else { 0.0 };
         Some(Score {
             score: room.min(COMPUTE_WEIGHT * compute) + bonus,
@@ -366,7 +372,7 @@ pub enum Reported {
 /// report counts it instead (ADR 0044, ADR 0214).
 #[derive(Clone, Debug, Default)]
 pub struct Hold {
-    id: u64,
+    pub(crate) id: u64,
     namespace: String,
     memory_mb: u32,
     memory_policy: Option<api::MemoryPolicy>,

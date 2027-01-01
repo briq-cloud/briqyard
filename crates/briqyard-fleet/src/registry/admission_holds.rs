@@ -40,11 +40,12 @@ impl Registry {
         Some(h.give_back(i))
     }
 
-    /// The CPU of a hold a dispatch took over stops counting as just placed: the create's own hold
-    /// counts the machine, from the dispatch that starts it (ADR 0216).
-    pub fn forget_placed(&mut self, host: &str, hold: &Hold) {
+    /// The CPU of hold `id` stops counting as just placed, the hold itself unchanged: a dispatch
+    /// took it over and the create's own hold counts the machine, or it is for a `PUT` that
+    /// places no new machine (ADR 0216).
+    pub fn forget_placed(&mut self, host: &str, id: u64) {
         if let Some(h) = self.hosts.get_mut(host) {
-            h.just_placed.remove(&hold.id);
+            h.just_placed.remove(&id);
         }
     }
 

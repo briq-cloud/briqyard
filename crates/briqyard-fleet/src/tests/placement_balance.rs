@@ -1,6 +1,6 @@
 //! Placement by memory and CPU (`placement.balance_cpu`, ADR 0216).
 
-use super::placement_admission::{admit, body, consumer, create_under};
+use super::placement_admission::{admit, body, both, consumer, create_under};
 use super::*;
 use crate::registry::{choose, Choice, HostRec, Ranked};
 use chrono::{DateTime, Duration, Utc};
@@ -272,6 +272,17 @@ fn clocks_count_only_when_every_candidate_says_one() {
 }
 
 #[test]
+fn a_slower_saturated_host_ranks_below_a_faster_one() {
+    let clocked = |id: &str, mhz| {
+        let mut h = host(id, 0, cpu(8, 12_000));
+        h.cpu.as_mut().unwrap().max_mhz = Some(mhz);
+        h
+    };
+    let hosts = [clocked("a", 3000), clocked("b", 6000)];
+    assert_eq!(ranked(&hosts, "", None).0, "b");
+}
+
+#[test]
 fn a_restarted_fleet_has_no_cpu_figures_and_no_ledger() {
     let mut reg = registry([host("a", 0, cpu(8, 0))]);
     reg.hold("a", 1000, 0, 2000);
@@ -405,4 +416,49 @@ async fn an_admission_ranks_by_cpu_and_its_dispatch_counts_the_machine_once() {
     assert_eq!(after.len(), 1, "{after:?}");
     assert_eq!(after[0].0, cpu_millis);
     assert!(after[0].1 >= dispatched, "{after:?}");
+}
+
+#[tokio::test]
+async fn a_repeated_gateway_put_is_counted_once() {
+    let (f, ds) = fleet_in_regions_with(&["bhs"], |cfg| {
+        cfg.placement.balance_cpu = true;
+    })
+    .await;
+    *ds[0].stub.cpu.lock().unwrap() = cpu(8, 0);
+    poll_static_hosts_once(&f.st).await;
+    let put = || async {
+        let path = "/v1/namespaces/ns/gateway?region=bhs";
+        let (s, _, text) = call(&f.st, "PUT", path, "api", Some(gateway_body())).await;
+        assert_eq!(s, StatusCode::OK, "{text}");
+    };
+    let placed = || placed_millis(&f.st.reg.lock().unwrap(), "d1", Utc::now());
+    put().await;
+    let first = placed();
+    assert!(first > 0);
+    for _ in 0..3 {
+        put().await;
+    }
+    assert_eq!(placed(), first);
+}
+
+#[tokio::test]
+async fn a_repeated_admitted_gateway_put_is_counted_once() {
+    let (f, ds) = fleet_in_regions_with(&["bhs"], |cfg| {
+        cfg.placement.balance_cpu = true;
+    })
+    .await;
+    *ds[0].stub.cpu.lock().unwrap() = cpu(8, 0);
+    poll_static_hosts_once(&f.st).await;
+    let (s, b) = admit(&f, "ns", "req", both(&["bhs"])).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let placed = || placed_millis(&f.st.reg.lock().unwrap(), "d1", Utc::now());
+    // The gateway's and the consumer's admission holds.
+    let admitted = placed();
+    assert!(admitted > 0);
+    for _ in 0..4 {
+        let path = "/v1/namespaces/ns/gateway?region=bhs&placement_request_id=req";
+        let (s, _, text) = call(&f.st, "PUT", path, "api", Some(gateway_body())).await;
+        assert_eq!(s, StatusCode::OK, "{text}");
+        assert_eq!(placed(), admitted);
+    }
 }

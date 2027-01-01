@@ -1026,7 +1026,8 @@ pub(crate) fn check_namespace_put(
 /// hold is counted as free while the host's room is checked, so the room is not counted twice;
 /// if it is not there the hold is put back and the answer is 503 `capacity`, with the role not
 /// marked. `role` `None` is a quota, which only ends cancellation. A role dispatched before is
-/// the caller's retry: no hold taken over, no check.
+/// the caller's retry: no hold taken over, no check. `true`: this call marked the role
+/// dispatched.
 pub(crate) fn dispatch(
     st: &AppState,
     reg: &mut Registry,
@@ -1035,7 +1036,7 @@ pub(crate) fn dispatch(
     role: Option<Role>,
     host: &str,
     ask: &Ask,
-) -> Result<(), Refusal> {
+) -> Result<bool, Refusal> {
     let k = key(namespace, id);
     let done = reg
         .sandbox_admissions
@@ -1065,7 +1066,7 @@ pub(crate) fn dispatch(
             ));
         }
         if let Some(hold) = &taken {
-            reg.forget_placed(host, hold);
+            reg.forget_placed(host, hold.id);
         }
     }
     if let Some(a) = reg.sandbox_admissions.get_mut(&k) {
@@ -1083,7 +1084,7 @@ pub(crate) fn dispatch(
             a.at = Some(Utc::now());
         }
     }
-    Ok(())
+    Ok(role.is_some() && !done)
 }
 
 /// Ends the pending placement admissions left alone for `window` since their last change: the

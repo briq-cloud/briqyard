@@ -65,9 +65,8 @@ impl Manager {
 
     /// The host's CPUs and how busy they were lately (ADR 0216), when the daemon can tell.
     pub fn cpu(&self) -> Option<api::HostCpu> {
-        let threads = std::thread::available_parallelism().ok()?.get();
         let samples = self.inner.cpu.lock().unwrap();
-        samples.report(std::time::Instant::now(), u32::try_from(threads).ok()?)
+        samples.report(std::time::Instant::now())
     }
 
     /// The images on the host.
