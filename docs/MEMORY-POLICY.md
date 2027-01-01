@@ -49,7 +49,8 @@ Any other adopted machine is healthy at that ceiling or 1/64 of guest memory abo
 [ADR 0215](adr/0215-disk-cache-records.md)). No release launches with either.
 
 A machine of 6 GiB or more has the host's cache of its disks dropped when the kernel's records of
-evicted pages grow (ADR 0215): `slab_reclaimable` in its leaf's `memory.stat` stays near the
+evicted pages grow (ADR 0215), or its index of cached pages passes twice the threshold
+(ADR 0218): `slab_reclaimable` in its leaf's `memory.stat` stays within a few times the
 `disk_cache_drop_mb` threshold. `briqyard_disk_cache_behind_total` rising means it does not.
 During adoption high is reset to the live hard ceiling minus 64 MiB. A manual hard-ceiling
 change must update high too, or it keeps its previous value until the next adoption. The process
