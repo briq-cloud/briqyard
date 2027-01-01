@@ -17,6 +17,8 @@ ADR 0185 left them alone because "an exec runs as the image's user", so a progra
 
 Once, within 1 s in all, before the machine counts as `running`. Any failure is a warning and `clock_set: false` on the `resumed` event, as before; it never fails the wake. The program is a few system calls in the daemon's source, for x86_64 and aarch64, so it needs nothing from the image, no release artifact and no new init.
 
+A clone's first activation is another path and needs none of this: a seed or template sealed on another init than the host's is refused, so a clone is never first activated on an older one. Its later wakes are ordinary ones.
+
 | Machine | Its clock after a resume |
 |---|---|
 | Older init: created before 0.2.34, and its forks, disk and memory restores, activated clones | set by the program, from the first resume under this daemon |

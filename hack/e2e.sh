@@ -57,9 +57,18 @@ cleanup() {
     fi
   fi
   # The old-init section names another init in the configuration for a moment.
-  if sudo -n test -f /etc/briqyard/config.yaml.e2e-old-init; then
-    sudo mv /etc/briqyard/config.yaml.e2e-old-init /etc/briqyard/config.yaml
-    handover
+  if [ -n "${BRIQYARD_TEST_OLD_INIT:-}" ] && [ -n "$UNIT" ]; then
+    if sudo -n test -f /etc/briqyard/config.yaml.e2e-old-init; then
+      sudo mv /etc/briqyard/config.yaml.e2e-old-init /etc/briqyard/config.yaml || rc=1
+      handover
+      briqyard status >/dev/null 2>&1 || rc=1
+    fi
+    # Its copy of that init goes once the configuration no longer names it.
+    if sudo -n grep -q '^init: /var/lib/briqyard/e2e-old-init$' /etc/briqyard/config.yaml; then
+      echo "the configuration still names the old init" >&2; rc=1
+    else
+      sudo -n rm -f /var/lib/briqyard/e2e-old-init || rc=1
+    fi
   fi
   # Every namespace of the run: "$T" and "$T-<section>" (-eg, -gw, -other, -par1…).
   for t in $(briqyard namespace ls 2>/dev/null | jq -r --arg t "$T" '.[].id | select(. == $t or startswith($t + "-"))'); do

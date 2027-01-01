@@ -43,6 +43,21 @@ nap "$OF"
 check "old init: the fork's clock within 100 ms after a wake" 'right "$OF"'
 briqyard machine rm "$OF" >/dev/null
 
+# For the log, what the program adds to a wake: against a machine with this release's init.
+wake_ms() {
+  local i from
+  for i in $(seq 1 10); do
+    briqyard machine stop --suspend "$1" >/dev/null
+    from=${EPOCHREALTIME/[.,]/}
+    briqyard machine start "$1" >/dev/null
+    echo $(((${EPOCHREALTIME/[.,]/} - from) / 1000))
+  done | sort -n | sed -n 5p
+}
+ON=$(briqyard machine run --image nginxinc/nginx-unprivileged:1.28-alpine-slim --name newinit --namespace "$T" --memory 128 | jq -r .id)
+briqyard machine wait "$ON" >/dev/null 2>&1 || true
+echo "  wake, median of 10: $(wake_ms "$OI") ms with the old init, $(wake_ms "$ON") ms with this release's"
+briqyard machine rm "$ON" >/dev/null
+
 # A host restart: every machine suspended by the stop, resumed by the start.
 sudo systemctl stop briqyardd
 sleep 5
@@ -55,4 +70,3 @@ sleep 5
 briqyard machine start "$OI" >/dev/null
 check "old init: the clock within 100 ms after a cold boot" 'has_old_init "$OI" && right "$OI"'
 briqyard machine rm "$OI" >/dev/null
-sudo rm /var/lib/briqyard/e2e-old-init

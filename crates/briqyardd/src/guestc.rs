@@ -1610,6 +1610,11 @@ mod tests {
         requests
     }
 
+    async fn next(requests: &mut tokio::sync::mpsc::UnboundedReceiver<Request>) -> Request {
+        let next = tokio::time::timeout(Duration::from_secs(5), requests.recv()).await;
+        next.expect("the guest was asked nothing more").unwrap()
+    }
+
     #[tokio::test]
     async fn an_old_inits_clock_is_set_by_a_program_and_its_failure_never_fails_the_wake() {
         for (code, clock_set) in [(Some(0), true), (Some(1), false), (None, false)] {
@@ -1620,13 +1625,13 @@ mod tests {
                 .wait_awake(&path, Duration::from_secs(5), "m_000000000000")
                 .await;
             assert_eq!(pong.unwrap().clock_set, clock_set, "exit {code:?}");
-            assert_eq!(requests.recv().await.unwrap().op, "ping");
-            let put = requests.recv().await.unwrap();
+            assert_eq!(next(&mut requests).await.op, "ping");
+            let put = next(&mut requests).await;
             assert_eq!(
                 (put.op.as_str(), put.path.as_str(), put.mode),
                 ("put", "/run/briqyard-clock", 0o700)
             );
-            let exec = requests.recv().await.unwrap();
+            let exec = next(&mut requests).await;
             assert_eq!(
                 (exec.op.as_str(), exec.cwd.as_str(), exec.cmd),
                 ("exec", "/", vec![put.path.clone()])
@@ -1648,7 +1653,7 @@ mod tests {
         let mut requests = serve_old_init(&path, "ok", Some(0));
         let pong = Vsock.ping_awake(&path, Duration::from_secs(5)).await;
         assert!(!pong.unwrap().clock_set);
-        assert_eq!(requests.recv().await.unwrap().op, "ping");
+        assert_eq!(next(&mut requests).await.op, "ping");
         assert!(requests.try_recv().is_err());
     }
 
