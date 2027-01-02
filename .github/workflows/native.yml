@@ -154,9 +154,17 @@ jobs:
         env:
           NATIVE_FIRECRACKER_BUNDLE: ${{ needs.firecracker.outputs.rebuild == 'true' && format('{0}/bundle/firecracker-checked-linux-x86_64.tar.gz', github.workspace) || '' }}
         run: bash .native-harness/hack/native-ci.sh "$GITHUB_WORKSPACE"
+      # The init of the last release before `realtime_ns`, for a machine made with it (ADR 0217).
+      - name: Fetch an older release's init
+        run: |
+          mkdir -p "$RUNNER_TEMP/old-init" && cd "$RUNNER_TEMP/old-init"
+          url=https://github.com/$GITHUB_REPOSITORY/releases/download/v0.2.33
+          curl -fsSLO "$url/briqyard-init-linux-x86_64"
+          echo "98e207169cbcf477a96564d559b51ceb6a352a0b38e45dbfefabed9a7c556d92  briqyard-init-linux-x86_64" | sha256sum -c
       - name: e2e
         env:
           BRIQYARD_TEST_SEALS: "1"
+          BRIQYARD_TEST_OLD_INIT: ${{ runner.temp }}/old-init/briqyard-init-linux-x86_64
         id: e2e
         run: |
           mkdir -p native-logs
