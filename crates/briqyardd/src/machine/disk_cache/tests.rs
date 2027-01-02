@@ -87,13 +87,28 @@ fn settled(stats: &DiskCacheStats) {
 }
 
 #[test]
-fn a_machine_that_reclaims_nothing_keeps_its_cache() {
+fn a_machine_that_reclaims_nothing_keeps_its_cache_while_the_index_is_small() {
     let (mut watch, fake, stats) = watch();
-    fake.set("a", 0, 200 * MIB);
-    let next = watch.look(&[target("a")], Instant::now());
-    assert_eq!(next, EVERY);
+    let a = [target("a")];
+    let now = Instant::now();
+    fake.set("a", 0, INDEX_CAP * THRESHOLD - 1);
+    watch.look(&a, now);
+    assert_eq!(watch.look(&a, now + EVERY), EVERY);
     assert!(fake.dropped().is_empty());
     assert_eq!(stats.behind.load(SeqCst), 0);
+}
+
+#[test]
+fn an_index_past_the_cap_is_dropped_before_any_reclaim() {
+    let (mut watch, fake, stats) = watch();
+    let a = [target("a")];
+    let now = Instant::now();
+    fake.set("a", 0, THRESHOLD);
+    assert_eq!(watch.look(&a, now), EVERY_WHILE_GROWING);
+    assert!(fake.dropped().is_empty());
+    fake.set("a", 0, INDEX_CAP * THRESHOLD);
+    watch.look(&a, now + EVERY);
+    until(|| stats.drops.load(SeqCst) == 1);
 }
 
 #[test]
