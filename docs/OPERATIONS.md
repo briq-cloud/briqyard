@@ -823,7 +823,7 @@ registry backups, operator archives and local backing/reference scopes are exclu
   | `briqyard_cgroup_leaves`, `_idle` | | VMM cgroup leaves on the host, and those no running VMM explains (0 when nothing leaks; ADR 0099) |
   | `briqyard_cgroup_leaves_{retired,retire_failed}_total` | | leaves removed after their VMM went, and removals the kernel refused (retried 15 s later) |
   | `briqyard_disk_cache_{drops,drop_failures}_total` | | drops of the host's cache of a machine's disks, and those that failed (ADR 0215) |
-  | `briqyard_disk_cache_behind_total` | | looks that found more than five times the drop's threshold: the drops are not keeping up with the disk |
+  | `briqyard_disk_cache_behind_total` | | looks that found five times the drop's threshold or more: the drops are not keeping up with the disk |
   | `briqyard_disk_cache_{drop,look}_microseconds_total` | | time spent dropping, and reading the counters that start a drop, both off every request's path |
   | `process_resident_memory_bytes` | | the daemon's own resident memory |
   | `briqyard_machine_cpu_seconds_total` | `machine`, `namespace`, `name`, `role` (a gateway's) | its cgroup's CPU time |

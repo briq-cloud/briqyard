@@ -58,8 +58,9 @@ The same runners and release, with each cap built in. A sparse read of 100 or 14
 | the same, 12 GiB, no huge pages | 0/40 | 0/40 |
 | the guest | 0/56 | 0/56 |
 | the guest, while it reads at random | 0/24 | 0/24 |
+| every MiB resident while a process in the cgroup reads the volume at random, 89,000 to 142,000 IOPS | 0/112 | 0/112 |
 
-- The index standing when the memory was taken was at most 64 MiB with one cap and 125 MiB with the other.
+- The index standing when the memory was taken was at most 64 MiB with one cap and 125 MiB with the other. With reads going on it peaked at 71 and 133 MiB, and a drop took a median 0.36 and 0.49 s (443 and 600 ms at most); the least room left was 113 MiB with both.
 - Page tables, both kinds: 40 to 46 MiB for 12 GiB, 48 to 54 for 14 GiB. All kernel memory but the reclaimable slab: 43 to 50, and 51 to 58.
 - With every MiB resident, the least room left under the ceiling beside the page cache was 119 MiB and 102 MiB.
 
@@ -72,6 +73,15 @@ Random 8 KiB direct reads, 32 in flight, of a 56 GiB file by a 6 GiB guest with 
 | second runner, 4 rounds | 4,493 (3,286 to 5,605) | 4,732 (4,150 to 6,144) | 3,927 (3,119 to 4,351) |
 
 Two earlier rounds of the same case gave 7,233 and 9,486 with 0.2.40, 6,192 and 6,486 with 64 MiB, 9,495 and 7,572 with 128 MiB. The second runner's disk varied more between identical rounds than the daemons differ. Of 40 GiB, skewed, and of 40 or 56 GiB read uniformly, two rounds each showed no difference beyond that variation. Without a warm-up in the same run, skewed reads pick another hot set; with `--randrepeat=1` they replay the same offsets and overstate the cost.
+
+The guest above reads around its own cache (`--direct=1`), so the host's cache is the only one. The same reads through the guest's page cache (32 readers, `psync`), by a guest that has used all its memory, 3 rounds on each of two runners, mean reads per second:
+
+| | 0.2.40 | 64 MiB | 128 MiB |
+|---|---|---|---|
+| first runner | 8,386 | 8,508 | 8,512 |
+| second runner | 13,628 | 13,569 | 13,747 |
+
+The host held 165 to 210 MiB of cache in every cell: a guest whose memory is resident leaves its VMM's cgroup no room for more, whatever the cap.
 
 A faster disk, without a VM: a `null_blk` device answering after 80 µs, read through the page cache in a 7 GiB cgroup, the drop rule applied by a script. One run each, thousands of reads per second:
 
@@ -87,4 +97,4 @@ Separate from the records. A guest that has just written 1 GiB and then takes it
 
 ## Not measured
 
-A real 16 GiB guest (it does not fit these hosts), Intel, and disks faster than above.
+A real 16 GiB guest (it does not fit these hosts), Intel, and reads faster than above: a disk limit can allow more (ADR 0030).
