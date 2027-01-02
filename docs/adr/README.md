@@ -223,3 +223,5 @@ Format: `# ADR NNNN: Title`, `Date · Status`, `## Context` (the problem, in a f
 - [0214: A report says which creates it counts](0214-reports-name-the-creates-they-count.md)
 - [0215: Dropping the host's cache of a large machine's disks](0215-disk-cache-records.md)
 - [0216: A new namespace is placed by memory and CPU](0216-placement-by-memory-and-cpu.md)
+- [0217: The clock of a machine with an older init is set by a program the daemon runs](0217-clock-of-an-older-init.md)
+- [0218: A large index of cached pages is dropped before any reclaim](0218-disk-cache-index.md)

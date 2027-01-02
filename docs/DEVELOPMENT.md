@@ -856,6 +856,10 @@ Revocation removes the address key and the attachment's own counter rows. A stal
 map value might point at another active tag, so revocation leaves those rows alone.
 Any orphaned rows disappear at the next nft table rebuild.
 
+With `BRIQYARD_TEST_OLD_INIT` naming v0.2.33's init, as the native workflow does, e2e also runs `hack/e2e-old-init.sh`
+(10 checks, [ADR 0217](adr/0217-clock-of-an-older-init.md)): a machine made with that init has the right time after a wake,
+a daemon stop and start, a cold boot and, for its fork, a wake.
+
 Native e2e additionally runs `hack/e2e-seals.sh` (42 checks, disposable CI host only): both sandbox seed disk shapes seal,
 create siblings with distinct network identities and vsock nonces, execute their first commands,
 check restored wall clocks and retain the source exec barrier. The volume-free source is then

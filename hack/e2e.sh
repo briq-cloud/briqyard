@@ -56,6 +56,20 @@ cleanup() {
       handover
     fi
   fi
+  # The old-init section names another init in the configuration for a moment.
+  if [ -n "${BRIQYARD_TEST_OLD_INIT:-}" ] && [ -n "$UNIT" ]; then
+    if sudo -n test -f /etc/briqyard/config.yaml.e2e-old-init; then
+      sudo mv /etc/briqyard/config.yaml.e2e-old-init /etc/briqyard/config.yaml || rc=1
+      handover
+      briqyard status >/dev/null 2>&1 || rc=1
+    fi
+    # Its copy of that init goes once the configuration no longer names it.
+    if sudo -n grep -q '^init: /var/lib/briqyard/e2e-old-init$' /etc/briqyard/config.yaml; then
+      echo "the configuration still names the old init" >&2; rc=1
+    else
+      sudo -n rm -f /var/lib/briqyard/e2e-old-init || rc=1
+    fi
+  fi
   # Every namespace of the run: "$T" and "$T-<section>" (-eg, -gw, -other, -par1…).
   for t in $(briqyard namespace ls 2>/dev/null | jq -r --arg t "$T" '.[].id | select(. == $t or startswith($t + "-"))'); do
     for id in $(briqyard machine ls --namespace "$t" 2>/dev/null | awk 'NR>1{print $1}'); do briqyard machine rm "$id" >/dev/null 2>&1 || true; done
@@ -119,6 +133,7 @@ if [ "${BRIQYARD_TEST_SEALS_ONLY:-}" != 1 ]; then
   . "$(dirname "${BASH_SOURCE[0]}")/e2e-storage.sh"
   . "$(dirname "${BASH_SOURCE[0]}")/e2e-lineages.sh"
 fi
+if [ -n "${BRIQYARD_TEST_OLD_INIT:-}" ] && [ -n "$UNIT" ]; then . "$(dirname "${BASH_SOURCE[0]}")/e2e-old-init.sh"; fi
 if [ "${BRIQYARD_TEST_SEALS:-}" = 1 ] || [ "${BRIQYARD_TEST_SEALS_ONLY:-}" = 1 ]; then . "$(dirname "${BASH_SOURCE[0]}")/e2e-seals.sh"; fi
 
 suite_summary

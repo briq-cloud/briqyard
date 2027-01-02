@@ -414,7 +414,7 @@ A stop can keep a memory snapshot instead (`POST /machines/{id}/stop {"suspend":
 and state into its jail (on the pool), and the next start loads them into a fresh Firecracker and
 resumes, in about a quarter of a second under nested virtualization, without a boot: processes,
 connections and uptime carry on, and the init sets the wall clock to the host's before the machine
-counts as running (ADR 0185). The snapshot is used once; if it cannot be loaded, or was taken
+counts as running (ADR 0185; for an older init the daemon runs a small program that does it, ADR 0217). The snapshot is used once; if it cannot be loaded, or was taken
 under another Firecracker or host kernel (the machine's `vmm_version`), or with another CPU template (the boot identity's `cpu_config`), the start is a cold boot. One exception: a machine suspended with the template of the release before resumes, and keeps that template until it boots cold (ADR 0206).
 
 Every x86_64 cold boot sends Firecracker a CPU template that clears VMX and SVM from the guest's CPUID (ADR 0087), except in a `nested` class: no other guest runs a hypervisor. It always clears `KVM_FEATURE_PV_UNHALT`, so a vCPU waiting for a spinlock spins instead of halting (ADR 0206).
