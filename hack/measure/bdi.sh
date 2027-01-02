@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# The kernel alone, no VM: a cgroup that writes a zvol and then needs its memory, under each
+# way of bounding what is unwritten. Disposable host only.
+#   bdi.sh OUT
+set -uo pipefail
+OUT=$1
+D=$(dirname "$0")
+gcc -O2 -static -pthread -o /tmp/fill "$D/fill.c" || exit 1
+sudo apt-get install -y -qq zfsutils-linux >/dev/null
+sudo modprobe zfs
+truncate -s 60G /tmp/pool.img && sudo zpool create -O compression=lz4 p /tmp/pool.img && sudo zfs create -s -V 40G p/v
+sudo udevadm settle; dev=/dev/zvol/p/v
+bdi=/sys/class/bdi/$(( 0x$(stat -L -c %t $dev) )):$(( 0x$(stat -L -c %T $dev) ))
+G=/sys/fs/cgroup/t
+echo '+memory' | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
+echo "kernel $(uname -r); $(cat $bdi/strict_limit) $(cat $bdi/max_ratio); dirty_ratio $(cat /proc/sys/vm/dirty_ratio)"
+
+config() { # name
+  echo 0 | sudo tee $bdi/strict_limit >/dev/null; echo 100 | sudo tee $bdi/max_ratio >/dev/null
+  sudo sysctl -q vm.dirty_ratio=20 vm.dirty_background_ratio=10
+  high=max
+  case $1 in
+  none) ;;
+  strict64) echo 1 | sudo tee $bdi/strict_limit >/dev/null; echo $(( 64 << 20 )) | sudo tee $bdi/max_bytes >/dev/null ;;
+  strict256) echo 1 | sudo tee $bdi/strict_limit >/dev/null; echo $(( 256 << 20 )) | sudo tee $bdi/max_bytes >/dev/null ;;
+  max64) echo $(( 64 << 20 )) | sudo tee $bdi/max_bytes >/dev/null ;;
+  global64) sudo sysctl -q vm.dirty_bytes=$(( 64 << 20 )) vm.dirty_background_bytes=$(( 32 << 20 )) ;;
+  high) high=$(( (MAX - 512) << 20 )) ;;
+  esac
+}
+in_group() { sudo sh -c "echo \$\$ > $G/cgroup.procs && exec $*"; }
+field() { sudo awk -v k="$1" '$1==k{print int($2/1048576)}' $G/memory.stat; }
+MAX=4352   # a 4 GiB guest's ceiling
+echo -e "config\tcase\trep\tkilled\tseconds\tMBps_alone\tunwritten_before\tunwritten_peak" > "$OUT/bdi.tsv"
+for c in ${CONFIGS:-none strict64 strict256 max64 global64 high}; do
+  config $c
+  # What the limit costs a writer that has memory to spare.
+  sudo mkdir -p $G; echo $(( MAX << 20 )) | sudo tee $G/memory.max >/dev/null; [ $high = max ] || echo $high | sudo tee $G/memory.high >/dev/null
+  sync; alone=$(in_group /tmp/fill stream $dev 8192 | awk '{print int(8192*1.048576/$(NF-1))}')
+  sudo rmdir $G
+  for case in fill stream; do
+    for rep in $(seq "${REPS:-10}"); do
+      sudo mkdir -p $G; echo $(( MAX << 20 )) | sudo tee $G/memory.max >/dev/null; [ $high = max ] || echo $high | sudo tee $G/memory.high >/dev/null
+      echo 1 | sudo tee $G/memory.oom.group >/dev/null; echo 0 | sudo tee $G/memory.swap.max >/dev/null
+      sync
+      ( peak=0; while [ -d $G ]; do u=$(( $(field file_dirty 2>/dev/null) + $(field file_writeback 2>/dev/null) )); [ $u -gt $peak ] && peak=$u && echo $peak > /tmp/peak; sleep 0.05; done ) 2>/dev/null & w=$!
+      echo 0 > /tmp/peak; began=$(date +%s.%N)
+      if [ $case = fill ]; then
+        # Written with memory free, then the memory is taken at once: all but 96 MiB.
+        in_group /tmp/fill stream $dev 1024 >/dev/null
+        before=$(( $(field file_dirty) + $(field file_writeback) ))
+        in_group env KEEP=1 /tmp/fill go $(( MAX - 96 )) 4 >/dev/null 2>&1
+      else
+        # Written while the memory fills, as a guest's page cache does under a large copy.
+        before=-
+        in_group /tmp/fill stream $dev 16384 >/dev/null 2>&1 & wr=$!
+        sleep 1
+        in_group env KEEP=25 /tmp/fill grow $(( MAX - 96 )) 256 >/dev/null 2>&1
+        wait $wr
+      fi
+      secs=$(echo "$(date +%s.%N) - $began" | bc)
+      killed=$(sudo awk '$1=="oom_kill"{print ($2>0)}' $G/memory.events)
+      sudo sh -c "cat $G/cgroup.procs | xargs -r kill -9" 2>/dev/null; sleep 1
+      sudo rmdir $G; wait $w 2>/dev/null
+      echo -e "$c\t$case\t$rep\t$killed\t$secs\t$alone\t$before\t$(cat /tmp/peak)" | tee -a "$OUT/bdi.tsv"
+    done
+  done
+done

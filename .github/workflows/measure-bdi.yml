@@ -1,0 +1,28 @@
+name: measure bdi
+on:
+  push:
+    branches: [measure/writeback-bdi]
+permissions:
+  contents: read
+jobs:
+  bdi:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        configs: [none, strict64, strict256, max64, global64, high]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo swapoff -a
+          mkdir -p out
+          CONFIGS=${{ matrix.configs }} REPS=8 bash hack/measure/bdi.sh "$PWD/out" 2>&1 | tee out/run.log
+          sudo dmesg | grep -i -A60 'invoked oom-killer' | head -n 200 > out/oom.txt || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: bdi-${{ matrix.configs }}
+          path: out/

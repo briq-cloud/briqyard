@@ -1,3 +1,4 @@
+// grow MB MIB_PER_S  touches MB at that pace, then keeps it
 // hold MB            touches MB of anonymous memory and keeps it (0: all but MARGIN)
 // go MB THREADS      touches it as fast as it can, then keeps it
 // stride DEV SPAN_MB reads one 4 KiB block of every 256 KiB: a full index, little cache
@@ -92,6 +93,15 @@ int main(int argc, char **argv) {
             if (f) fclose(f);
         }
         sleep(!strcmp(cmd, "hold") ? 1000000 : atoi(getenv("KEEP") ? getenv("KEEP") : "2"));
+    } else if (!strcmp(cmd, "grow")) {
+        long mb = atol(argv[2]), rate = atol(argv[3]);
+        unsigned char *p = mmap(NULL, mb << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) { perror("mmap"); return 1; }
+        for (long i = 0; i < mb; i++) {
+            memset(p + (i << 20), 1, 1 << 20);
+            while (now() - began < (double)(i + 1) / rate) usleep(1000);
+        }
+        sleep(atoi(getenv("KEEP") ? getenv("KEEP") : "2"));
     } else if (!strcmp(cmd, "stride")) {
         open_direct(argv[2], O_RDONLY);
         span = atol(argv[3]) << 20;
