@@ -1140,6 +1140,8 @@ struct Inner {
     boots_at_once: u32,
     /// Boots accepted and not yet out of the gate (`boot_queue`, ADR 0130).
     boot_queue: AtomicU32,
+    /// The samples behind `Manager::cpu` (ADR 0216).
+    cpu: Mutex<crate::host_cpu::Samples>,
     /// Probe executions run at once (ADR 0022).
     probe_gate: tokio::sync::Semaphore,
     /// When this daemon started: a probe that starts within its period of it spreads its

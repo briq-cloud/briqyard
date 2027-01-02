@@ -63,6 +63,8 @@ impl Registry {
                 retirement_observation: _,
                 holds: _,
                 suspect: _,
+                cpu: _,
+                just_placed: _,
                 counted: _,
                 counted_at: _,
                 whole_report: _,

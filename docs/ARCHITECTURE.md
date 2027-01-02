@@ -446,7 +446,8 @@ that runs the machine. It places each namespace on one host: a namespace's machi
 its private network needs no overlay. Placement picks, among ready hosts under the fill
 ceiling, with no condition true and of the create's `region` when it names one, the one with the
 lowest share of memory used (ties by most free MB, then host id; ADR 0132), those in
-`placement.second_choice_hosts` after the others (ADR 0184); a fork lands where its source is, and a namespace's host or a fork's source's
+`placement.second_choice_hosts` after the others (ADR 0184), or, with `placement.balance_cpu`,
+the best score of free memory and idle CPU (ADR 0216); a fork lands where its source is, and a namespace's host or a fork's source's
 with a condition true answers 503 `capacity` before it is asked. A create's `capacity` refused before any host was
 asked says `dispatched: false` (ADR 0190). A namespace's region is its host's:
 a create naming another answers 400 (ADR 0025). What a placement

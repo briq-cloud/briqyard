@@ -51,6 +51,7 @@ pub(super) async fn status(State(st): S) -> Json<api::Status> {
         disk_free_mb: st.mgr.disk_free_mb().await,
         boots_at_once: Some(st.mgr.boots_at_once()),
         boot_queue: Some(st.mgr.boot_queue()),
+        cpu: st.mgr.cpu(),
         tls_fingerprint: st.tls_fingerprint.clone(),
         conditions: st.mgr.conditions(),
         started: Some(st.mgr.started()),

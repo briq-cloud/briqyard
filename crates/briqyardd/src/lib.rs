@@ -12,6 +12,7 @@ pub mod execution_custody;
 pub mod fc;
 pub mod guestc;
 pub mod heartbeat;
+mod host_cpu;
 pub mod host_health;
 mod host_process;
 pub mod image;

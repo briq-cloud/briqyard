@@ -45,6 +45,23 @@ fn reported_state(r: &Record) -> &str {
 }
 
 impl Manager {
+    /// Samples the host's CPUs for `cpu`, for as long as the daemon runs.
+    pub async fn sample_cpu(self) {
+        let max_mhz =
+            std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+                .ok()
+                .and_then(|khz| crate::host_cpu::mhz(&khz));
+        self.inner.cpu.lock().unwrap().set_max_mhz(max_mhz);
+        let stat = || std::fs::read_to_string("/proc/stat");
+        crate::host_cpu::sample(&self.inner.cpu, stat).await;
+    }
+
+    /// The host's CPUs and how busy they were lately (ADR 0216), when the daemon can tell.
+    pub fn cpu(&self) -> Option<api::HostCpu> {
+        let samples = self.inner.cpu.lock().unwrap();
+        samples.report(std::time::Instant::now())
+    }
+
     /// The images on the host.
     pub async fn images(&self) -> Result<Vec<api::Image>, MError> {
         Ok(self

@@ -39,6 +39,8 @@ fn host(id: &str, cap: u32, used: u32, machines: usize) -> HostRec {
         disk_free_mb: None,
         boots_at_once: None,
         boot_queue: None,
+        cpu: None,
+        just_placed: Default::default(),
         note: String::new(),
         bootstrap_attempts: 0,
         public_tcp_ports: None,

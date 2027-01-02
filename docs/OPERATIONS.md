@@ -800,7 +800,8 @@ registry backups, operator archives and local backing/reference scopes are exclu
 
 ## Watch
 
-- `GET /healthz`: the daemon is up. `GET /v1/status`: capacity, use, free disk, `conditions`.
+- `GET /healthz`: the daemon is up. `GET /v1/status`: capacity, use, free disk, `cpu` (busy
+  threads over the last minute, ADR 0216; Linux only), `conditions`.
 - `GET /metrics`: Prometheus text, from the tick's last measure (15 s; a scrape probes
   nothing). `metrics_token` gives the scraper a token of its own.
 

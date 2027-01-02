@@ -91,6 +91,8 @@ pub(super) struct Daemon {
     pub(super) backup_records: Mutex<Vec<serde_json::Value>>,
     /// The `boots_at_once` and `boot_queue` its status reports (ADR 0129); none: neither.
     pub(super) boot_figures: Mutex<Option<(u32, u32)>>,
+    /// The CPU figures its status reports (ADR 0216); none, as an older daemon.
+    pub(super) cpu: Mutex<Option<api::HostCpu>>,
 }
 
 impl Daemon {
@@ -250,6 +252,7 @@ pub(super) async fn start_daemon_on(
         status_body_failure: std::sync::atomic::AtomicBool::new(false),
         backup_records: Mutex::new(vec![]),
         boot_figures: Mutex::new(None),
+        cpu: Mutex::new(None),
     });
     type D = State<Arc<Daemon>>;
     async fn status(State(d): D) -> Response {
@@ -274,6 +277,7 @@ pub(super) async fn start_daemon_on(
         let figures = *d.boot_figures.lock().unwrap();
         let ms = d.machines.lock().unwrap();
         Json(api::Status {
+            cpu: *d.cpu.lock().unwrap(),
             prepared_upgrade_v1: false,
             stopped_move_reader_v1: false,
             stopped_move_custody: *d.stopped_move_custody.lock().unwrap(),

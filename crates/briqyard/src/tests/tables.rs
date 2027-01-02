@@ -249,6 +249,11 @@ fn the_host_table() {
         disk_free_mb: Some(4096),
         boots_at_once: None,
         boot_queue: None,
+        cpu: Some(api::HostCpu {
+            threads: 32,
+            busy_millis: 3_250,
+            max_mhz: None,
+        }),
         machines: 3,
         namespaces: vec!["t1".into(), "t2".into()],
         last_seen: ts(),
@@ -285,6 +290,7 @@ fn the_host_table() {
         disk_free_mb: None,
         boots_at_once: None,
         boot_queue: None,
+        cpu: None,
         machines: 0,
         namespaces: vec![],
         note: "bootstrap attempt 2: ssh: connect to host 10.0.0.9 port 22: Connection refused"
@@ -315,11 +321,11 @@ fn the_host_table() {
     );
     assert_eq!(
         lines[0],
-        "ID               URL                          STATE        REGION   MEMORY MB      CPU m      MACHINES  NAMESPACES VERSION              MEM POLICY         LAST SEEN"
+        "ID               URL                          STATE        REGION   MEMORY MB      CPU m      CPU BUSY  MACHINES  NAMESPACES VERSION              MEM POLICY         LAST SEEN"
     );
     assert_eq!(
         lines[1],
-        "h_byard-1        https://10.0.0.9:7420        ready        par      8192/64000     6000/32000 3         2          0.1.0                v1:+256MB          2026-10-19T08:30:00+00:00"
+        "h_byard-1        https://10.0.0.9:7420        ready        par      8192/64000     6000/32000 3.2/32    3         2          0.1.0                v1:+256MB          2026-10-19T08:30:00+00:00"
     );
     assert_eq!(
         lines[2], "                 disk free: 4096 MB",
@@ -336,7 +342,7 @@ fn the_host_table() {
     );
     assert_eq!(
         lines[5],
-        "h_srv-9          -                            provisioning -        0/0            0/0        0         0          -                    legacy             2026-10-19T08:30:00+00:00",
+        "h_srv-9          -                            provisioning -        0/0            0/0        -         0         0          -                    legacy             2026-10-19T08:30:00+00:00",
         "no address, region nor version yet shows as -"
     );
     assert_eq!(
@@ -345,7 +351,7 @@ fn the_host_table() {
     );
     assert_eq!(
         lines[7],
-        "h_10-42-0-11     https://10.42.0.11:7420      provisioning gra      0/0            0/0        0         0          -                    legacy             2026-10-19T08:30:00+00:00"
+        "h_10-42-0-11     https://10.42.0.11:7420      provisioning gra      0/0            0/0        -         0         0          -                    legacy             2026-10-19T08:30:00+00:00"
     );
     assert_eq!(
         lines[8], "                 ssh: 51.68.1.2",
@@ -482,6 +488,7 @@ fn a_rolling_upgrade_goes_host_by_host_over_those_in_service() {
         capacity: api::Capacity::default(),
         used: api::Capacity::default(),
         disk_free_mb: None,
+        cpu: None,
         boots_at_once: None,
         boot_queue: None,
         machines: 0,

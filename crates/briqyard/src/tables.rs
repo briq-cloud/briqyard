@@ -197,13 +197,14 @@ pub(super) fn class_label(c: &api::RuntimeClassInfo) -> String {
 /// each condition that is true and its note when the bootstrap or an upgrade left one.
 pub(super) fn host_table(hs: &[api::Host]) -> String {
     let mut out = format!(
-        "{:<16} {:<28} {:<12} {:<8} {:<14} {:<10} {:<9} {:<10} {:<20} {:<18} LAST SEEN\n",
+        "{:<16} {:<28} {:<12} {:<8} {:<14} {:<10} {:<9} {:<9} {:<10} {:<20} {:<18} LAST SEEN\n",
         "ID",
         "URL",
         "STATE",
         "REGION",
         "MEMORY MB",
         "CPU m",
+        "CPU BUSY",
         "MACHINES",
         "NAMESPACES",
         "VERSION",
@@ -211,13 +212,17 @@ pub(super) fn host_table(hs: &[api::Host]) -> String {
     );
     for h in hs {
         out.push_str(&format!(
-            "{:<16} {:<28} {:<12} {:<8} {:<14} {:<10} {:<9} {:<10} {:<20} {:<18} {}\n",
+            "{:<16} {:<28} {:<12} {:<8} {:<14} {:<10} {:<9} {:<9} {:<10} {:<20} {:<18} {}\n",
             h.id,
             if h.url.is_empty() { "-" } else { &h.url },
             h.state,
             if h.region.is_empty() { "-" } else { &h.region },
             format!("{}/{}", h.used.memory_mb, h.capacity.memory_mb),
             format!("{}/{}", h.used.cpu_millis(), h.capacity.cpu_millis()),
+            h.cpu.map_or_else(
+                || "-".to_string(),
+                |c| format!("{:.1}/{}", f64::from(c.busy_millis) / 1000.0, c.threads)
+            ),
             h.machines,
             h.namespaces.len(),
             if h.version.is_empty() {

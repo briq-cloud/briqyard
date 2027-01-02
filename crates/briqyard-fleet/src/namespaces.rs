@@ -305,13 +305,19 @@ pub(super) async fn put_on_namespace(
             .ok_or_else(|| no_room(st, &reg, &ask))?;
         // Under a placement admission the gateway `PUT` is a dispatch (ADR 0128): the room is
         // checked for its requirement, and the role marked, before the host is asked.
+        let mut newly_dispatched = false;
         if let (Some(role), Some(pid)) = (admitted, placement.placement_request_id.as_deref()) {
-            crate::sandbox_admissions::placement::dispatch(
+            newly_dispatched = crate::sandbox_admissions::placement::dispatch(
                 st, &mut reg, id, pid, role, &host.id, &ask,
             )?;
         }
         let hold = reg.hold(&host.id, physical, need_disk_mb, need_cpu_millis);
         reg.bind_hold_namespace(&host.id, hold, id);
+        // Any other `PUT` changes a namespace already there, often not at all: counted each time,
+        // a caller that repeats it would keep the host looking busy (ADR 0216).
+        if !(first || newly_dispatched) {
+            reg.forget_placed(&host.id, hold);
+        }
         // A quota write makes no machine: no host lists it.
         let token = (what == "gateway")
             .then(|| reg.count_token(&host.id, hold))

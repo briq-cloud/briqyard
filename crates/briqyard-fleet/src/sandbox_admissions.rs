@@ -404,7 +404,8 @@ pub(super) fn dispatch_create(
             Some(placement::Role::Consumer),
             host,
             ask,
-        ),
+        )
+        .map(drop),
         _ => {
             dispatched(reg, &req.namespace, id);
             Ok(())

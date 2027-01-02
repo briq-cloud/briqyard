@@ -136,7 +136,8 @@ impl Registry {
             .retain(|id, h| !(h == host && machines.contains(id)));
         if let Some(h) = self.hosts.get_mut(host) {
             while let Some(i) = h.holds.iter().position(|x| x.namespace == namespace) {
-                h.give_back(i);
+                let hold = h.give_back(i);
+                h.just_placed.remove(&hold.id);
             }
         }
         self.vacated.insert(

@@ -45,6 +45,7 @@ pub async fn run(cfg: FleetClient, api_token: String, tls_fingerprint: String, m
             disk_free_mb: mgr.disk_free_mb().await,
             boots_at_once: Some(mgr.boots_at_once()),
             boot_queue: Some(mgr.boot_queue()),
+            cpu: mgr.cpu(),
             tls_fingerprint: tls_fingerprint.clone(),
             conditions: mgr.conditions(),
             started: Some(mgr.started()),

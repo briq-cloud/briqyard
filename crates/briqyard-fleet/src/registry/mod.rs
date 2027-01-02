@@ -131,6 +131,15 @@ pub struct HostRec {
     /// Boots the host had accepted and not let out of the gate, by its last report (ADR 0130).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_queue: Option<u32>,
+    /// The host's CPUs, by its last report (ADR 0216). In memory only: a restarted fleet has
+    /// none until the next report.
+    #[serde(skip)]
+    pub cpu: Option<api::HostCpu>,
+    /// The CPU of each hold made in the last `JUST_PLACED`, and when, by hold id: kept when a
+    /// report lists the create, since its busy figure does not show it yet (ADR 0216). In memory
+    /// only.
+    #[serde(skip)]
+    pub just_placed: BTreeMap<u64, (u32, DateTime<Utc>)>,
     /// The last thing the bootstrap or an upgrade said.
     #[serde(default)]
     pub note: String,
@@ -196,6 +205,160 @@ const SETTLE: Duration = Duration::seconds(60);
 /// (ADR 0214). Past it, any process is heard: a clock set back never silences a host for good.
 const LATE: Duration = Duration::seconds(60);
 
+/// How long a create's CPU counts on its host besides what the host reports busy (ADR 0216).
+const JUST_PLACED: Duration = Duration::seconds(60);
+/// How much a host's idle CPU counts against its free memory: memory has priority (ADR 0216).
+const COMPUTE_WEIGHT: f64 = 1.5;
+/// What a ready seed adds to a host's score (ADR 0216).
+const SEED_BONUS: f64 = 0.25;
+
+/// What one decision for a new namespace asks of the hosts it ranks.
+pub struct Choice<'a> {
+    pub second_choice: &'a [String],
+    /// `placement.balance_cpu` (ADR 0216).
+    pub balance_cpu: bool,
+    pub all_default: bool,
+    /// For a request that spills, the waves from which a host is deep (ADR 0130).
+    pub spill: Option<u32>,
+    pub cpu_millis: u32,
+}
+
+/// What memory and CPU say of a host for a new namespace (ADR 0216).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Score {
+    pub score: f64,
+    pub room: f64,
+    pub compute: f64,
+    pub seeded: bool,
+}
+
+/// How a host was chosen with `placement.balance_cpu` on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ranked {
+    Score(Score),
+    /// By memory alone, since `lacking` reports no CPU figures.
+    Memory {
+        lacking: String,
+    },
+}
+
+impl Ranked {
+    pub fn log(&self, namespace: &str, host: &str) {
+        match self {
+            Ranked::Score(s) => tracing::info!(
+                namespace,
+                host,
+                rank = "score",
+                score = s.score,
+                room = s.room,
+                compute = s.compute,
+                seeded = s.seeded,
+                "namespace placed"
+            ),
+            Ranked::Memory { lacking } => tracing::info!(
+                namespace,
+                host,
+                rank = "memory",
+                lacking,
+                "namespace placed"
+            ),
+        }
+    }
+}
+
+/// The host a new namespace takes among `candidates`, each able to take it: a host the fleet
+/// could reach lately first (ADR 0169), then a host with a validated seed, then a default machine
+/// away from a host with a hypervisor of its own (ADR 0088), then, for a request that spills,
+/// fewer whole waves, then `HostRec::load_order`. A deep host loses the seed and the hypervisor
+/// preference (ADR 0130).
+///
+/// With `balance_cpu` on and CPU figures from every candidate, the share of memory used gives way
+/// to a score of memory and CPU, and the seed is a part of that score instead of a key of its own
+/// (ADR 0216). `need_mb` is what the machine reserves on a host.
+pub fn choose<'h>(
+    candidates: &[&'h HostRec],
+    choice: &Choice,
+    seeded: impl Fn(&HostRec) -> bool,
+    need_mb: impl Fn(&HostRec) -> u32,
+    now: DateTime<Utc>,
+) -> Option<(&'h HostRec, Option<Ranked>)> {
+    let lacking = candidates
+        .iter()
+        .filter(|h| h.cpu.is_none_or(|c| c.threads == 0))
+        .map(|h| &h.id)
+        .min()
+        .filter(|_| choice.balance_cpu);
+    let by_score = choice.balance_cpu && lacking.is_none();
+    let top_mhz = candidates
+        .iter()
+        .map(|h| h.cpu.and_then(|c| c.max_mhz).filter(|mhz| *mhz > 0))
+        .collect::<Option<Vec<_>>>()
+        .and_then(|all| all.into_iter().max());
+    // Free memory is compared in MB, against the largest candidate: a wake needs its memory on
+    // its own host, however large that host is.
+    let top_memory = candidates.iter().map(|h| h.capacity.memory_mb).max();
+    let top_memory = f64::from(top_memory.unwrap_or(0).max(1));
+    let deep = |h: &HostRec| choice.spill.is_some_and(|n| h.waves() >= n);
+    let scored = |h: &HostRec| {
+        let cpu = h.cpu.filter(|_| by_score)?;
+        let seeded = seeded(h) && !deep(h);
+        let free_mb =
+            f64::from(h.capacity.memory_mb) - f64::from(h.used.memory_mb) - f64::from(need_mb(h));
+        let room = free_mb / top_memory;
+        let speed = top_mhz
+            .zip(cpu.max_mhz)
+            .map_or(1.0, |(top, mhz)| f64::from(mhz) / f64::from(top));
+        let threads = f64::from(cpu.threads) * 1000.0;
+        let taken = f64::from(cpu.busy_millis)
+            + h.just_placed_millis(now) as f64
+            + f64::from(choice.cpu_millis);
+        let free = (threads - taken) / threads;
+        // A slower host ranks below a faster one with the same share, saturated or not.
+        let compute = if free >= 0.0 {
+            free * speed
+        } else {
+            free / speed
+        };
+        let bonus = if seeded { SEED_BONUS } else { 0.0 };
+        Some(Score {
+            score: room.min(COMPUTE_WEIGHT * compute) + bonus,
+            room,
+            compute,
+            seeded,
+        })
+    };
+    let key = |h: &HostRec| {
+        (
+            !h.suspect,
+            !by_score && seeded(h) && !deep(h),
+            !(choice.all_default && h.serves_nested()) && !deep(h),
+            std::cmp::Reverse(choice.spill.map_or(0, |_| h.waves())),
+        )
+    };
+    let preferred = |h: &HostRec| !choice.second_choice.contains(&h.id);
+    let (best, score) = candidates
+        .iter()
+        .map(|h| (*h, scored(h)))
+        .max_by(|(a, x), (b, y)| {
+            key(a).cmp(&key(b)).then_with(|| match (x, y) {
+                (Some(x), Some(y)) => (!a.avoided())
+                    .cmp(&!b.avoided())
+                    .then_with(|| preferred(a).cmp(&preferred(b)))
+                    .then_with(|| x.score.total_cmp(&y.score))
+                    .then_with(|| x.room.total_cmp(&y.room))
+                    .then_with(|| b.id.cmp(&a.id)),
+                _ => a.load_order(b, choice.second_choice),
+            })
+        })?;
+    let ranked = match lacking {
+        Some(lacking) => Some(Ranked::Memory {
+            lacking: lacking.clone(),
+        }),
+        None => score.map(Ranked::Score),
+    };
+    Some((best, ranked))
+}
+
 /// What the fleet takes of a report (ADR 0214).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reported {
@@ -211,7 +374,7 @@ pub enum Reported {
 /// report counts it instead (ADR 0044, ADR 0214).
 #[derive(Clone, Debug, Default)]
 pub struct Hold {
-    id: u64,
+    pub(crate) id: u64,
     namespace: String,
     memory_mb: u32,
     memory_policy: Option<api::MemoryPolicy>,
@@ -348,6 +511,20 @@ impl HostRec {
         self.capacity.cpu_millis.is_some() && self.free_cpu_millis() >= need
     }
 
+    /// The CPU of the holds made in the last `JUST_PLACED`, in millis.
+    pub fn just_placed_millis(&self, now: DateTime<Utc>) -> u64 {
+        self.just_placed
+            .values()
+            .filter(|(_, at)| now - *at < JUST_PLACED)
+            .map(|(cpu, _)| u64::from(*cpu))
+            .sum()
+    }
+
+    fn prune_just_placed(&mut self, now: DateTime<Utc>) {
+        self.just_placed
+            .retain(|_, (_, at)| now - *at < JUST_PLACED);
+    }
+
     /// Takes what a hold asks from the host's figures and keeps it.
     fn take(&mut self, mut hold: Hold) {
         if !hold.listed {
@@ -463,6 +640,7 @@ impl HostRec {
             disk_free_mb: self.disk_free_mb,
             boots_at_once: self.boots_at_once,
             boot_queue: self.boot_queue,
+            cpu: self.cpu,
             machines: self.machines,
             namespaces: self.namespaces.clone(),
             last_seen: self.last_seen,
@@ -603,6 +781,8 @@ pub struct Policy {
     pub fill_ceiling: f64,
     /// Hosts a new namespace takes after the others (ADR 0184).
     pub second_choice_hosts: Vec<String>,
+    /// New namespaces are ranked by memory and CPU together (ADR 0216).
+    pub balance_cpu: bool,
     /// A host silent for this long is down.
     pub down_after: Duration,
     /// How long a placement admission holds capacity for a requirement not dispatched yet (ADR
@@ -625,6 +805,7 @@ impl Default for Policy {
             runtime_class: String::new(),
             fill_ceiling: 0.85,
             second_choice_hosts: Vec::new(),
+            balance_cpu: false,
             down_after: Duration::seconds(60),
             admission_hold: Duration::minutes(4),
             spill_waves: 2,
@@ -855,6 +1036,7 @@ impl Registry {
         entry.boots_at_once = h.boots_at_once;
         if reported == Reported::Taken {
             entry.boot_queue = h.boot_queue;
+            entry.cpu = h.cpu;
         }
         if whole.is_some() {
             entry.whole_report = whole;
@@ -1127,7 +1309,7 @@ impl Registry {
                 h.clone()
             }
             None => {
-                let best = self
+                let candidates: Vec<&HostRec> = self
                     .hosts
                     .values()
                     .filter(|h| {
@@ -1139,17 +1321,25 @@ impl Registry {
                             && h.reservation_mb(need_mb)
                                 .is_some_and(|need| h.has_room(need, need_disk_mb, need_cpu_millis))
                     })
-                    // A default machine goes where nothing runs a hypervisor of its own when
-                    // such a host has room (ADR 0088); then a host that is not a second choice
-                    // (ADR 0184); then the lowest share of memory used (ADR 0132).
-                    .max_by(|a, b| {
-                        let default = api::class_name(&policy.runtime_class) == api::DEFAULT_CLASS;
-                        let key = |h: &HostRec| (!h.suspect, !(default && h.serves_nested()));
-                        key(a)
-                            .cmp(&key(b))
-                            .then_with(|| a.load_order(b, &policy.second_choice_hosts))
-                    })?;
+                    .collect();
+                let choice = Choice {
+                    second_choice: &policy.second_choice_hosts,
+                    balance_cpu: policy.balance_cpu,
+                    all_default: api::class_name(&policy.runtime_class) == api::DEFAULT_CLASS,
+                    spill: None,
+                    cpu_millis: need_cpu_millis,
+                };
+                let (best, ranked) = choose(
+                    &candidates,
+                    &choice,
+                    |_| false,
+                    |h| h.reservation_mb(need_mb).unwrap_or(need_mb),
+                    Utc::now(),
+                )?;
                 let id = best.id.clone();
+                if let Some(ranked) = ranked {
+                    ranked.log(namespace, &id);
+                }
                 self.namespaces.insert(namespace.to_string(), id.clone());
                 self.pinned_at.insert(namespace.to_string(), Utc::now());
                 id
@@ -1175,6 +1365,9 @@ impl Registry {
             return 0;
         };
         self.last_hold += 1;
+        let now = Utc::now();
+        h.prune_just_placed(now);
+        h.just_placed.insert(self.last_hold, (need_cpu_millis, now));
         h.take(Hold {
             id: self.last_hold,
             memory_mb: need_mb,
@@ -1239,6 +1432,7 @@ impl Registry {
         let Some(h) = self.hosts.get_mut(host) else {
             return;
         };
+        h.just_placed.remove(&id);
         let Some(i) = h.holds.iter().position(|x| x.id == id) else {
             return;
         };

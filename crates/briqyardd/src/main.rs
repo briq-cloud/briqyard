@@ -294,6 +294,7 @@ async fn run(args: Args) -> Result<()> {
         listeners.clone(),
     );
     ing.start().await?;
+    tokio::spawn(mgr.clone().sample_cpu());
     if let Some(f) = cfg.fleet.clone() {
         if !f.url.is_empty() {
             tokio::spawn(heartbeat::run(
