@@ -19,7 +19,7 @@ const EVERY_WHILE_GROWING: Duration = Duration::from_millis(20);
 /// Growth between two looks that is fast.
 const FAST_GROWTH: u64 = 4 << 20;
 /// How many thresholds of slab a machine may hold before it ever reclaims.
-const INDEX_CAP: u64 = 2;
+const INDEX_CAP: u64 = 4;
 /// What an earlier drop could not remove is tried again this often.
 const AGAIN: Duration = Duration::from_secs(1);
 /// How often the machines to watch are listed again.
@@ -35,7 +35,7 @@ pub struct DiskCacheStats {
     dropping: Mutex<HashSet<String>>,
     pub drops: AtomicU64,
     pub failures: AtomicU64,
-    /// Looks that found more than four times the threshold: the drops are not keeping up.
+    /// Looks that found a threshold past the index cap: the drops are not keeping up.
     pub behind: AtomicU64,
     pub drop_usec: AtomicU64,
     pub look_usec: AtomicU64,
@@ -203,7 +203,7 @@ impl Watch {
                 continue;
             }
             seen.reclaimed = reclaimed;
-            if slab >= self.threshold.saturating_mul(4) {
+            if slab >= self.threshold.saturating_mul(INDEX_CAP + 1) {
                 self.stats.behind.fetch_add(1, SeqCst);
             }
             let left = seen.left.fetch_min(slab, SeqCst).min(slab);

@@ -304,7 +304,7 @@ impl Manager {
             ),
             (
                 "briqyard_disk_cache_behind_total",
-                "Looks that found more than four times the records a drop starts at.",
+                "Looks that found five times the records a drop starts at, or more.",
                 st.disk_cache.behind.load(Relaxed),
             ),
             (
