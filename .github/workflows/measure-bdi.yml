@@ -7,11 +7,11 @@ permissions:
 jobs:
   bdi:
     runs-on: ubuntu-26.04
-    timeout-minutes: 120
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        configs: [high64, high128, high256, high64fast, high128fast, high256fast]
+        configs: [high64fast, plus64fast, plus128fast, plus192fast, plus256fast, strict64fast, strict1024fast]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -19,7 +19,7 @@ jobs:
       - run: |
           sudo swapoff -a
           mkdir -p out
-          CONFIGS=${{ matrix.configs }} MAX=12528 WRITE=24576 ARC=1024 REPS=8 bash hack/measure/bdi.sh "$PWD/out" 2>&1 | tee out/run.log
+          CONFIGS=${{ matrix.configs }} MAX=12528 WRITE=8192 ARC=1024 REPS=8 bash hack/measure/bdi.sh "$PWD/out" 2>&1 | tee out/run.log
           sudo dmesg | grep -i -A60 'invoked oom-killer' | head -n 200 > out/oom.txt || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

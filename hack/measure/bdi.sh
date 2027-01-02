@@ -18,11 +18,14 @@ echo "kernel $(uname -r); $(cat $bdi/strict_limit) $(cat $bdi/max_ratio); dirty_
 config() { # name
   echo 0 | sudo tee $bdi/strict_limit >/dev/null; echo 100 | sudo tee $bdi/max_ratio >/dev/null
   sudo sysctl -q vm.dirty_ratio=20 vm.dirty_background_ratio=10
-  high=max rate=256
+  high=max rate=256 extra=0
   case $1 in *fast) rate=1024 ;; esac
   case ${1%fast} in
+  # The ceiling N MiB higher, memory.high where production has it.
+  plus*) extra=${1%fast}; extra=${extra#plus}; high=$(( (MAX - 64) << 20 )) ;;
   none) ;;
   strict64) echo 1 | sudo tee $bdi/strict_limit >/dev/null; echo $(( 64 << 20 )) | sudo tee $bdi/max_bytes >/dev/null ;;
+  strict1024) echo 1 | sudo tee $bdi/strict_limit >/dev/null; echo $(( 1024 << 20 )) | sudo tee $bdi/max_bytes >/dev/null ;;
   strict256) echo 1 | sudo tee $bdi/strict_limit >/dev/null; echo $(( 256 << 20 )) | sudo tee $bdi/max_bytes >/dev/null ;;
   max64) echo $(( 64 << 20 )) | sudo tee $bdi/max_bytes >/dev/null ;;
   global64) sudo sysctl -q vm.dirty_bytes=$(( 64 << 20 )) vm.dirty_background_bytes=$(( 32 << 20 )) ;;
@@ -37,11 +40,11 @@ in_group() { sudo sh -c "echo \$\$ > $G/cgroup.procs && exec $*"; }
 field() { sudo awk -v k="$1" '$1==k{print int($2/1048576)}' $G/memory.stat; }
 MAX=${MAX:-4352}   # the ceiling: 4352 is a 4 GiB guest's
 [ -n "${ARC:-}" ] && echo $(( ARC << 20 )) | sudo tee /sys/module/zfs/parameters/zfs_arc_max >/dev/null
-echo -e "config\tcase\trep\tkilled\tseconds\tMBps_alone\tunwritten_before\tunwritten_peak" > "$OUT/bdi.tsv"
+echo -e "config\tcase\trep\tkilled\tseconds\tMBps_alone\tunwritten_before\tunwritten_peak\twriter_s" > "$OUT/bdi.tsv"
 for c in ${CONFIGS:-none strict64 strict256 max64 global64 high}; do
   config $c
   # What the limit costs a writer that has memory to spare.
-  sudo mkdir -p $G; echo $(( MAX << 20 )) | sudo tee $G/memory.max >/dev/null; [ $high = max ] || echo $high | sudo tee $G/memory.high >/dev/null
+  sudo mkdir -p $G; echo $(( (MAX + extra) << 20 )) | sudo tee $G/memory.max >/dev/null; [ $high = max ] || echo $high | sudo tee $G/memory.high >/dev/null
   # What the kernel applies, and what its throttle sees while one writer has memory to spare.
   echo "$c: strict_limit $(cat $bdi/strict_limit) max_bytes $(cat $bdi/max_bytes) max_ratio $(cat $bdi/max_ratio)"
   T=/sys/kernel/tracing
@@ -56,7 +59,7 @@ for c in ${CONFIGS:-none strict64 strict256 max64 global64 high}; do
   sudo rmdir $G
   for case in ${CASES:-stream}; do
     for rep in $(seq "${REPS:-10}"); do
-      sudo mkdir -p $G; echo $(( MAX << 20 )) | sudo tee $G/memory.max >/dev/null; [ $high = max ] || echo $high | sudo tee $G/memory.high >/dev/null
+      sudo mkdir -p $G; echo $(( (MAX + extra) << 20 )) | sudo tee $G/memory.max >/dev/null; [ $high = max ] || echo $high | sudo tee $G/memory.high >/dev/null
       echo 1 | sudo tee $G/memory.oom.group >/dev/null; echo 0 | sudo tee $G/memory.swap.max >/dev/null
       sync
       ( peak=0; while [ -d $G ]; do u=$(( $(field file_dirty 2>/dev/null) + $(field file_writeback 2>/dev/null) )); [ $u -gt $peak ] && peak=$u && echo $peak > /tmp/peak; sleep 0.05; done ) 2>/dev/null & w=$!
@@ -69,7 +72,7 @@ for c in ${CONFIGS:-none strict64 strict256 max64 global64 high}; do
       else
         # Written while the memory fills, as a guest's page cache does under a large copy.
         before=-
-        in_group /tmp/fill stream $dev ${WRITE:-8192} >/dev/null 2>&1 & wr=$!
+        in_group timeout 900 /tmp/fill stream $dev ${WRITE:-8192} >/tmp/writer.log 2>&1 & wr=$!
         sleep 1
         in_group env KEEP=25 /tmp/fill grow $(( MAX - 96 )) $rate >/dev/null 2>&1
         wait $wr
@@ -78,7 +81,7 @@ for c in ${CONFIGS:-none strict64 strict256 max64 global64 high}; do
       killed=$(sudo awk '$1=="oom_kill"{print ($2>0)}' $G/memory.events)
       sudo sh -c "cat $G/cgroup.procs | xargs -r kill -9" 2>/dev/null; sleep 1
       sudo rmdir $G; wait $w 2>/dev/null
-      echo -e "$c\t$case\t$rep\t$killed\t$secs\t$alone\t$before\t$(cat /tmp/peak)" | tee -a "$OUT/bdi.tsv"
+      echo -e "$c\t$case\t$rep\t$killed\t$secs\t$alone\t$before\t$(cat /tmp/peak)\t$(awk '/ in /{print $(NF-1)}' /tmp/writer.log 2>/dev/null)" | tee -a "$OUT/bdi.tsv"
     done
   done
 done
