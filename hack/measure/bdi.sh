@@ -25,6 +25,8 @@ config() { # name
   strict256) echo 1 | sudo tee $bdi/strict_limit >/dev/null; echo $(( 256 << 20 )) | sudo tee $bdi/max_bytes >/dev/null ;;
   max64) echo $(( 64 << 20 )) | sudo tee $bdi/max_bytes >/dev/null ;;
   global64) sudo sysctl -q vm.dirty_bytes=$(( 64 << 20 )) vm.dirty_background_bytes=$(( 32 << 20 )) ;;
+  global256) sudo sysctl -q vm.dirty_bytes=$(( 256 << 20 )) vm.dirty_background_bytes=$(( 128 << 20 )) ;;
+  high128) high=$(( (MAX - 128) << 20 )) ;;
   high) high=$(( (MAX - 512) << 20 )) ;;
   esac
 }
@@ -36,9 +38,19 @@ for c in ${CONFIGS:-none strict64 strict256 max64 global64 high}; do
   config $c
   # What the limit costs a writer that has memory to spare.
   sudo mkdir -p $G; echo $(( MAX << 20 )) | sudo tee $G/memory.max >/dev/null; [ $high = max ] || echo $high | sudo tee $G/memory.high >/dev/null
+  # What the kernel applies, and what its throttle sees while one writer has memory to spare.
+  echo "$c: strict_limit $(cat $bdi/strict_limit) max_bytes $(cat $bdi/max_bytes) max_ratio $(cat $bdi/max_ratio)"
+  T=/sys/kernel/tracing
+  sudo sh -c "echo > $T/trace"; sudo sh -c "echo 1 > $T/events/writeback/balance_dirty_pages/enable"
+  echo 0 > /tmp/peak
+  ( peak=0; while [ -d $G ]; do u=$(( $(field file_dirty 2>/dev/null) + $(field file_writeback 2>/dev/null) )); [ $u -gt $peak ] && peak=$u && echo $peak > /tmp/peak; sleep 0.05; done ) 2>/dev/null & w=$!
   sync; alone=$(in_group /tmp/fill stream $dev 8192 | awk '{print int(8192*1.048576/$(NF-1))}')
+  sudo sh -c "echo 0 > $T/events/writeback/balance_dirty_pages/enable"
+  kill $w 2>/dev/null; wait $w 2>/dev/null
+  echo "$c: alone $alone MB/s, unwritten peak $(cat /tmp/peak) MiB, throttle events $(sudo grep -c balance_dirty_pages $T/trace)"
+  sudo grep balance_dirty_pages $T/trace | awk 'NR%500==1' | head -n 12 || true
   sudo rmdir $G
-  for case in fill stream; do
+  for case in ${CASES:-stream}; do
     for rep in $(seq "${REPS:-10}"); do
       sudo mkdir -p $G; echo $(( MAX << 20 )) | sudo tee $G/memory.max >/dev/null; [ $high = max ] || echo $high | sudo tee $G/memory.high >/dev/null
       echo 1 | sudo tee $G/memory.oom.group >/dev/null; echo 0 | sudo tee $G/memory.swap.max >/dev/null
@@ -53,7 +65,7 @@ for c in ${CONFIGS:-none strict64 strict256 max64 global64 high}; do
       else
         # Written while the memory fills, as a guest's page cache does under a large copy.
         before=-
-        in_group /tmp/fill stream $dev 16384 >/dev/null 2>&1 & wr=$!
+        in_group /tmp/fill stream $dev 8192 >/dev/null 2>&1 & wr=$!
         sleep 1
         in_group env KEEP=25 /tmp/fill grow $(( MAX - 96 )) 256 >/dev/null 2>&1
         wait $wr
