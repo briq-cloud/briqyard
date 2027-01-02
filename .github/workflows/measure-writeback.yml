@@ -1,0 +1,80 @@
+name: measure writeback
+# Scratch branch only: disposable hosted runners.
+on:
+  push:
+    branches: [measure/writeback-kill]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq pkg-config libssl-dev
+          cargo build --release --locked -p briqyardd
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fixed
+          path: target/release/briqyardd
+  run:
+    needs: build
+    name: ${{ matrix.job }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {job: kill-native, size: 12288, run: 'writeback.sh kill native'}
+          - {job: kill-guest, size: 12288, run: 'writeback.sh kill guest'}
+          - {job: write-speed, size: 12288, run: 'writeback.sh speed'}
+          - {job: dbcost, size: 8192, run: 'dbcost.sh'}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: fixed
+          path: fixed
+      - name: Install the released host
+        run: |
+          base=https://github.com/briq-cloud/briqyard/releases/download/v0.2.40
+          mkdir -p dl target/release target/x86_64-unknown-linux-musl/release
+          for f in SHA256SUMS-x86_64 briqyardd-linux-x86_64 briqyard-linux-x86_64 briqyard-fleet-linux-x86_64 briqyard-init-linux-x86_64 firecracker-checked-linux-x86_64.tar.gz; do
+            curl -fsSL "$base/$f" -o "dl/$f"
+          done
+          (cd dl && sha256sum -c --ignore-missing SHA256SUMS-x86_64)
+          for b in briqyardd briqyard briqyard-fleet; do cp "dl/$b-linux-x86_64" "target/release/$b"; done
+          cp dl/briqyard-init-linux-x86_64 target/x86_64-unknown-linux-musl/release/briqyard-init
+          chmod +x target/release/* target/x86_64-unknown-linux-musl/release/*
+          sudo swapoff -a
+          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          sudo apt-get update -qq && sudo apt-get install -y -qq iperf3 python3-yaml jq >/dev/null
+          sed -i "s/'memory_mb':12288/'memory_mb':$(( ${{ matrix.size }} + 512 )),'reserved_memory_mb':512/" hack/native-ci.sh
+          BRIQYARD_POOL_FILE_GB=300 NATIVE_FIRECRACKER_BUNDLE="$PWD/dl/firecracker-checked-linux-x86_64.tar.gz" bash hack/native-ci.sh "$GITHUB_WORKSPACE"
+      - name: Measure
+        run: |
+          uname -r; nproc; free -m
+          mkdir -p out
+          SIZE=${{ matrix.size }} FIXED=$PWD/fixed/briqyardd bash hack/measure/${{ matrix.run }} "$PWD/out" 2>&1 | tee out/run.log
+          exit ${PIPESTATUS[0]}
+      - name: Keep the evidence
+        if: always()
+        run: |
+          uname -r > out/kernel.txt
+          sudo dmesg | grep -i -A110 'invoked oom-killer' | head -n 600 > out/oom.txt || true
+          for f in out/*.tsv; do echo "== $f"; cat "$f"; done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ${{ matrix.job }}
+          path: out/
