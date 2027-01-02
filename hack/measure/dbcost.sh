@@ -8,11 +8,11 @@ echo -e "round\tdaemon\tdistribution\tIOPS\tmean_ms\tp50_ms\tp99_ms\tdisk_read_I
 new
 x 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fio >/dev/null && echo installed'
 phase prepare
-x "fio --name=p --filename=/data/db --rw=write --bs=1M --size=${DATA}G --refill_buffers --end_fsync=1 >/dev/null && echo prepared"
+x "fio --name=p --filename=/data/db --rw=write --bs=1M --size=${DATA}G --refill_buffers --direct=1 --iodepth=16 --ioengine=libaio --end_fsync=1 >/dev/null && echo prepared"
 sudo zpool list -v; df -h /
 pool=$(sudo zpool status -P | awk '$1 ~ /^\// {print $1; exit}')
 disk=$(lsblk -no PKNAME "$(findmnt -n -o SOURCE /)" | head -n 1)
-[ -f "$pool" ] && [ -n "$disk" ] || { echo "no pool file or disk: $pool $disk" >&2; exit 1; }
+sudo test -f "$pool" && [ -n "$disk" ] || { echo "no pool file or disk: $pool $disk" >&2; exit 1; }
 # The pool is a file on this runner: without this the runner's own page cache answers for the
 # disk. The machine's cache of its zvols is another mapping and is not touched.
 sudo python3 -I -c '

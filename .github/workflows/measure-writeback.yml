@@ -33,9 +33,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {job: kill-native, size: 12288, run: 'writeback.sh kill native'}
-          - {job: kill-guest, size: 12288, run: 'writeback.sh kill guest'}
-          - {job: write-speed, size: 12288, run: 'writeback.sh speed'}
+          - {job: kill-stream, size: 8192, run: 'writeback.sh kill stream'}
           - {job: dbcost, size: 8192, run: 'dbcost.sh'}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -65,7 +63,7 @@ jobs:
         run: |
           uname -r; nproc; free -m
           mkdir -p out
-          SIZE=${{ matrix.size }} FIXED=$PWD/fixed/briqyardd bash hack/measure/${{ matrix.run }} "$PWD/out" 2>&1 | tee out/run.log
+          SIZE=${{ matrix.size }} WRITES="${{ matrix.job == 'kill-stream' && '24576' || '' }}" FIXED=$PWD/fixed/briqyardd bash hack/measure/${{ matrix.run }} "$PWD/out" 2>&1 | tee out/run.log
           exit ${PIPESTATUS[0]}
       - name: Keep the evidence
         if: always()

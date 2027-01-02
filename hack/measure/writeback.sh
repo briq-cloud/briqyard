@@ -10,16 +10,18 @@ if [ "$PART" = kill ]; then
     for lim in ${LIMITS:-0 32 64 128}; do
       for w in ${WRITES:-1024 2048}; do
         phase "$FILL limit=$lim write=$w rep=$rep"
-        new; ceiling $(( SIZE + 240 )); hold 3072; limit "$lim"
+        new; ceiling $(( SIZE + 240 )); [ "$FILL" = stream ] || hold 3072; limit "$lim"
         k0=$(kills)
         sudo python3 -I "$D/sample.py" "$CG" /tmp/samples & sampler=$!
-        wrote=$(x "fill write /data/w $w" 2>&1 | tail -n 1)
+        if [ "$FILL" = stream ]; then wrote=-; else wrote=$(x "fill write /data/w $w" 2>&1 | tail -n 1); fi
         u0=$(( ($(stat_of file_dirty) + $(stat_of file_writeback)) >> 20 )); f0=$(( $(stat_of file) >> 20 ))
         if [ "$FILL" = native ]; then
           # All but 160 MiB of what is not page cache: what a full 16 GiB guest leaves.
           left=$(( $(stat_of anon) + $(stat_of kernel) - $(stat_of slab_reclaimable) ))
           mb=$(( SIZE + 240 - (left >> 20) - 160 ))
           out=$(sudo sh -c "echo \$\$ > $CG/cgroup.procs && HUGE=1 KEEP=2 exec /tmp/fill go $mb 4" 2>&1 | tail -n 1)
+        elif [ "$FILL" = stream ]; then
+          out=$(x "fill stream /data/w $w" 2>&1 | tail -n 1)
         else
           out=$(x "MARGIN=64 fill go 0 8" 2>&1 | tail -n 1)
         fi

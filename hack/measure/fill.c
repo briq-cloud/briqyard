@@ -2,7 +2,8 @@
 // go MB THREADS      touches it as fast as it can, then keeps it
 // stride DEV SPAN_MB reads one 4 KiB block of every 256 KiB: a full index, little cache
 // rand DEV SPAN_MB SECONDS   random 4 KiB reads
-// write FILE MB      writes MB once, 1 MiB at a time
+// write FILE MB      writes MB once, 1 MiB at a time, past the page cache
+// stream FILE MB     the same through the page cache, as a copy or a restore does
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
@@ -104,15 +105,17 @@ int main(int argc, char **argv) {
         long n = 0;
         for (int i = 0; i < 128; i++) n += done[i];
         printf("rand %.0f IOPS\n", n / (now() - began));
-    } else if (!strcmp(cmd, "write")) {
-        open_direct(argv[2], O_WRONLY | O_CREAT);
+    } else if (!strcmp(cmd, "write") || !strcmp(cmd, "stream")) {
+        if (!strcmp(cmd, "write")) open_direct(argv[2], O_WRONLY | O_CREAT);
+        else if ((fd = open(argv[2], O_WRONLY | O_CREAT, 0600)) < 0) { perror(argv[2]); return 1; }
         void *buf;
         if (posix_memalign(&buf, 4096, 1 << 20)) return 1;
         for (long i = 0; i < atol(argv[3]); i++) {
             for (long o = 0; o < (1 << 20); o += 8) *(long *)((char *)buf + o) = (i + 1) * 2654435761L + o;
             if (pwrite(fd, buf, 1 << 20, i << 20) != (1 << 20)) { perror("pwrite"); return 1; }
         }
-        printf("write %s MiB in %.1f s\n", argv[3], now() - began);
+        if (fsync(fd)) { perror("fsync"); return 1; }
+        printf("%s %s MiB in %.1f s\n", cmd, argv[3], now() - began);
     } else {
         fprintf(stderr, "unknown command\n");
         return 2;
