@@ -8,7 +8,7 @@ ADR 0215 drops a large machine's disk cache only once the cgroup reclaims, and t
 
 ## Decisions
 
-**The disks are also dropped once `slab_reclaimable` passes twice `disk_cache_drop_mb` (64 MiB), whether or not anything was reclaimed.** The records a machine can be left with are then bounded before its guest takes the memory, however fast it does. Nothing else about the drop changes.
+**The disks are also dropped once `slab_reclaimable` passes twice `disk_cache_drop_mb` (64 MiB), whether or not anything was reclaimed.** The index then no longer waits for the first reclaim, so how fast the guest takes its memory no longer decides what is left. 64 MiB is a trigger, not a ceiling: the index passes it by what is read during one look and one drop, and pages not yet on disk keep theirs. Nothing else about the drop changes.
 
 **64 MiB.** A node covers 256 KiB of disk, so such an index means cached pages spread over more than about 28 GiB of disk. Reads confined to 28 GiB of a disk do not reach it. Twice the threshold, so that the allowance keeps room for a 16 GiB machine's page tables (64 MiB) and its VMM.
 
