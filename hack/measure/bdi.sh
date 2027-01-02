@@ -35,7 +35,8 @@ config() { # name
 }
 in_group() { sudo sh -c "echo \$\$ > $G/cgroup.procs && exec $*"; }
 field() { sudo awk -v k="$1" '$1==k{print int($2/1048576)}' $G/memory.stat; }
-MAX=4352   # a 4 GiB guest's ceiling
+MAX=${MAX:-4352}   # the ceiling: 4352 is a 4 GiB guest's
+[ -n "${ARC:-}" ] && echo $(( ARC << 20 )) | sudo tee /sys/module/zfs/parameters/zfs_arc_max >/dev/null
 echo -e "config\tcase\trep\tkilled\tseconds\tMBps_alone\tunwritten_before\tunwritten_peak" > "$OUT/bdi.tsv"
 for c in ${CONFIGS:-none strict64 strict256 max64 global64 high}; do
   config $c
@@ -68,7 +69,7 @@ for c in ${CONFIGS:-none strict64 strict256 max64 global64 high}; do
       else
         # Written while the memory fills, as a guest's page cache does under a large copy.
         before=-
-        in_group /tmp/fill stream $dev 8192 >/dev/null 2>&1 & wr=$!
+        in_group /tmp/fill stream $dev ${WRITE:-8192} >/dev/null 2>&1 & wr=$!
         sleep 1
         in_group env KEEP=25 /tmp/fill grow $(( MAX - 96 )) $rate >/dev/null 2>&1
         wait $wr

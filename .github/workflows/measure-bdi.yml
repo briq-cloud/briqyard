@@ -19,7 +19,7 @@ jobs:
       - run: |
           sudo swapoff -a
           mkdir -p out
-          CONFIGS=${{ matrix.configs }} REPS=8 bash hack/measure/bdi.sh "$PWD/out" 2>&1 | tee out/run.log
+          CONFIGS=${{ matrix.configs }} MAX=12528 WRITE=24576 ARC=1024 REPS=8 bash hack/measure/bdi.sh "$PWD/out" 2>&1 | tee out/run.log
           sudo dmesg | grep -i -A60 'invoked oom-killer' | head -n 200 > out/oom.txt || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
