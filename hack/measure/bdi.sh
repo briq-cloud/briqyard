@@ -18,15 +18,18 @@ echo "kernel $(uname -r); $(cat $bdi/strict_limit) $(cat $bdi/max_ratio); dirty_
 config() { # name
   echo 0 | sudo tee $bdi/strict_limit >/dev/null; echo 100 | sudo tee $bdi/max_ratio >/dev/null
   sudo sysctl -q vm.dirty_ratio=20 vm.dirty_background_ratio=10
-  high=max
-  case $1 in
+  high=max rate=256
+  case $1 in *fast) rate=1024 ;; esac
+  case ${1%fast} in
   none) ;;
   strict64) echo 1 | sudo tee $bdi/strict_limit >/dev/null; echo $(( 64 << 20 )) | sudo tee $bdi/max_bytes >/dev/null ;;
   strict256) echo 1 | sudo tee $bdi/strict_limit >/dev/null; echo $(( 256 << 20 )) | sudo tee $bdi/max_bytes >/dev/null ;;
   max64) echo $(( 64 << 20 )) | sudo tee $bdi/max_bytes >/dev/null ;;
   global64) sudo sysctl -q vm.dirty_bytes=$(( 64 << 20 )) vm.dirty_background_bytes=$(( 32 << 20 )) ;;
   global256) sudo sysctl -q vm.dirty_bytes=$(( 256 << 20 )) vm.dirty_background_bytes=$(( 128 << 20 )) ;;
+  high64) high=$(( (MAX - 64) << 20 )) ;;
   high128) high=$(( (MAX - 128) << 20 )) ;;
+  high256) high=$(( (MAX - 256) << 20 )) ;;
   high) high=$(( (MAX - 512) << 20 )) ;;
   esac
 }
@@ -67,7 +70,7 @@ for c in ${CONFIGS:-none strict64 strict256 max64 global64 high}; do
         before=-
         in_group /tmp/fill stream $dev 8192 >/dev/null 2>&1 & wr=$!
         sleep 1
-        in_group env KEEP=25 /tmp/fill grow $(( MAX - 96 )) 256 >/dev/null 2>&1
+        in_group env KEEP=25 /tmp/fill grow $(( MAX - 96 )) $rate >/dev/null 2>&1
         wait $wr
       fi
       secs=$(echo "$(date +%s.%N) - $began" | bc)
