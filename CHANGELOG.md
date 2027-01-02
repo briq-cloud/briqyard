@@ -5,6 +5,7 @@
 ### Upgrade notes
 
 - **From 0.2.39 or older, the 0.2.40 upgrade notes below apply as well**, and from 0.2.37 or older the 0.2.38 ones.
+- **The init's digest is the one of 0.2.37 to 0.2.40**, and this release changes neither the Firecracker build nor the guest kernel: by itself it does not ask for seeds to be made again.
 - **A large machine's disk cache is also dropped before any reclaim** (#425, ADR 0218): once its index of cached pages passes twice `disk_cache_drop_mb` (64 MiB at the default). A machine of 6 GiB or more that reads at random over much more of its disks than that index covers loses most of the host's cache of those reads. No new setting.
 - **A machine made before 0.2.34 wakes with the right clock** (#424, ADR 0217), as do its forks, restores and clones: when its init does not set the clock on a resume, the daemon runs a small program in the guest, as root from `/run`, once and for at most 1 s. A failure is a warning and the wake goes on. A machine already running late stays late until it next resumes or boots. The daemon alone does this: no reseal.
 - **`placement.balance_cpu` is a new fleet setting, off by default** (#423, ADR 0216). Off, placement is unchanged. Daemons report their CPUs and `host ls` shows them. A fleet older than this release refuses the key: remove it before going back.
