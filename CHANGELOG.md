@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.41 — 2027-01-02
+
+### Upgrade notes
+
+- **From 0.2.39 or older, the 0.2.40 upgrade notes below apply as well**, and from 0.2.37 or older the 0.2.38 ones.
+- **A large machine's disk cache is also dropped before any reclaim** (#425, ADR 0218): once its index of cached pages passes twice `disk_cache_drop_mb` (64 MiB at the default). A machine of 6 GiB or more that reads at random over much more of its disks than that index covers loses most of the host's cache of those reads. No new setting.
+- **A machine made before 0.2.34 wakes with the right clock** (#424, ADR 0217), as do its forks, restores and clones: when its init does not set the clock on a resume, the daemon runs a small program in the guest, as root from `/run`, once and for at most 1 s. A failure is a warning and the wake goes on. A machine already running late stays late until it next resumes or boots. The daemon alone does this: no reseal.
+- **`placement.balance_cpu` is a new fleet setting, off by default** (#423, ADR 0216). Off, placement is unchanged. Daemons report their CPUs and `host ls` shows them. A fleet older than this release refuses the key: remove it before going back.
+- **Going back loses the two fixes**: a large machine can again be killed at its VMM's ceiling by that index, and old machines wake late again from their next resume.
+
+### Features
+
+- rank new namespaces by memory and CPU (#423) ([b85fb2f3](https://github.com/briq-cloud/briqyard/commit/b85fb2f37baea6c93cccd68f1da0b9767b6a7eeb))
+
+
+### Fixes
+
+- drop a large index of cached disk pages before any reclaim (#425) ([acf13872](https://github.com/briq-cloud/briqyard/commit/acf13872d06f5cd601513e1086d81aee78ee7ed5))
+
+- set the clock of a resumed guest whose init does not take the time (#424) ([436065e0](https://github.com/briq-cloud/briqyard/commit/436065e003a08cafa2ec85814e4cb0d454b75659))
+
 ## 0.2.40 — 2027-01-01
 
 ### Upgrade notes
