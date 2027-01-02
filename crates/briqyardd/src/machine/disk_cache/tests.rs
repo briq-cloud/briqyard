@@ -109,6 +109,7 @@ fn an_index_past_the_cap_is_dropped_before_any_reclaim() {
     fake.set("a", 0, INDEX_CAP * THRESHOLD);
     watch.look(&a, now + EVERY);
     until(|| stats.drops.load(SeqCst) == 1);
+    assert_eq!(stats.behind.load(SeqCst), 0);
 }
 
 #[test]
@@ -155,7 +156,7 @@ fn records_that_grow_fast_are_looked_at_sooner_for_that_machine_alone() {
     assert_eq!(watch.look(&both, sooner), EVERY - EVERY_WHILE_GROWING);
     assert_eq!(fake.reads.load(SeqCst), 3);
     assert_eq!(stats.behind.load(SeqCst), 0);
-    fake.set("a", 3, 4 * THRESHOLD);
+    fake.set("a", 3, (INDEX_CAP + 1) * THRESHOLD);
     assert_eq!(watch.look(&both, sooner + EVERY), EVERY_WHILE_GROWING);
     assert_eq!(stats.behind.load(SeqCst), 1);
 }
